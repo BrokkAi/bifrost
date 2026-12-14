@@ -8,7 +8,10 @@
 
 pub(crate) mod authority;
 pub(crate) mod build_scripts;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod call_relation_hooks;
 pub mod catalog_reader;
+pub(crate) mod dead_code_vetoes;
 pub(crate) mod dependency_discovery;
 pub mod dependency_evidence;
 #[doc(hidden)]
@@ -21,11 +24,26 @@ pub(crate) mod java_artifact;
 pub(crate) mod jdk_artifact;
 pub(crate) mod jmod_artifact;
 pub(crate) mod kotlin_artifact;
+mod member_names;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod native_call_relations;
 pub(crate) mod native_hierarchy;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod native_outgoing;
 #[doc(hidden)]
 pub mod native_points;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod native_rename;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod native_usages;
 pub(crate) mod producer_codes;
 pub(crate) mod realm_builder;
+pub(crate) mod reflection;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod rename_hooks;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod reverse_hooks;
+pub(crate) mod sam;
 pub(crate) mod scala_artifact;
 pub(crate) mod scala_collection_contracts;
 pub(crate) mod scala_owner_inventory;
@@ -33,7 +51,10 @@ pub(crate) mod scala_owner_inventory;
 #[allow(dead_code)]
 pub(crate) mod selected_inputs;
 pub(crate) mod selected_operation;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod selected_reverse;
 pub(crate) mod selection_codec;
+pub(crate) mod structural_calls;
 pub(crate) mod toolchains_document;
 pub(crate) mod topology;
 pub(crate) mod verified_selection;
@@ -114,7 +135,15 @@ pub(crate) fn java_array_dimension_count(dimensions: Node<'_>) -> usize {
 // #19009: member identity folds in declared method type-parameter bounds, so
 // bound-only overloads stop sharing one stable id.
 // #19561: correctly bounded nested annotations restore valid class declarations.
-const JVM_PACK_PRODUCER_VERSION: u32 = 14;
+// 15 and 16 are reserved by #19560 and #20684; 17 (#21028/#20965)
+// supports versioned module descriptors; 18 is skipped. #20964 PR A takes 19
+// for binary-authoritative Java pairs.
+// #21101: paired source-JAR formal names are accepted only when the binary
+// member signature proves the same declaration.
+// #21134: certify external nested hierarchy names from InnerClasses chains.
+// #21138: preserve per-owner completeness through lowering and merges.
+// Version 22 is retired: local provisional #21134 and parked #21138 builds used it.
+const JVM_PACK_PRODUCER_VERSION: u32 = 23;
 
 pub(crate) fn jvm_pack_producer_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {

@@ -1847,6 +1847,18 @@ pub struct PendingOccurrenceRole {
     pub role: OccurrenceRole,
 }
 
+/// Disposition of a non-skipped direct named collection child.
+pub enum CollectionElement<'tree> {
+    Include(Node<'tree>),
+    IncludeWithGap(Node<'tree>, RoleCoverageGap),
+}
+
+/// Whether an owner is refused before its edges or certified after the walk.
+pub enum CollectionCoverage {
+    Before(RoleCoverage),
+    After(RoleCoverage),
+}
+
 /// Collects the name and role edges for one fact during extraction. Target
 /// nodes remain exact tree-sitter node keys until the structural collector has
 /// seen every event in the language-owned walk.
@@ -1965,6 +1977,56 @@ impl<'a> RoleSink<'a> {
             self.stop.get_or_insert(RoleSinkStop::IndexOverflow);
         }
         result
+    }
+
+    /// Walk direct named children in source order, including extras: skipping
+    /// extras is a language rule supplied by `skip`. A stopped sink aborts
+    /// the entire file collection, so no partial owner outcome is published.
+    pub fn collection_elements<'tree>(
+        &mut self,
+        owner: Node<'tree>,
+        policy: CollectionCoverage,
+        mut skip: impl FnMut(Node<'tree>) -> bool,
+        mut classify: impl FnMut(Node<'tree>, &str) -> CollectionElement<'tree>,
+        name_of: impl Fn(Node<'tree>) -> Option<Node<'tree>>,
+    ) {
+        let mut coverage = match policy {
+            CollectionCoverage::Before(coverage) => {
+                self.record_role_coverage(Role::Element, coverage, None);
+                None
+            }
+            CollectionCoverage::After(mut coverage) => {
+                if owner.has_error() {
+                    coverage.add_gap(RoleCoverageGap::Recovery);
+                }
+                Some(coverage)
+            }
+        };
+        let mut cursor = owner.walk();
+        for child in owner.named_children(&mut cursor) {
+            if skip(child) {
+                continue;
+            }
+            if !self.should_continue() {
+                return;
+            }
+            let (target, gap) = match classify(child, self.source()) {
+                CollectionElement::Include(target) => (target, None),
+                CollectionElement::IncludeWithGap(target, gap) => (target, Some(gap)),
+            };
+            if let (Some(coverage), Some(gap)) = (&mut coverage, gap) {
+                coverage.add_gap(gap);
+            }
+            super::adapter_helpers::attach_role_with_derived_name(
+                self,
+                Role::Element,
+                target,
+                &name_of,
+            );
+        }
+        if let Some(coverage) = coverage {
+            self.record_role_coverage(Role::Element, coverage, Some(owner));
+        }
     }
 
     /// Record the outcome of a list whose edges are emitted by the adapter's

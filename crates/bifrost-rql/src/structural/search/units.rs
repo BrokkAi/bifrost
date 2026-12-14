@@ -928,6 +928,7 @@ impl PrefixBackendExt for IntersectPrefixProduct {
                     | PipelineValue::ControlRelation(_)
                     | PipelineValue::BranchRelation(_)
                     | PipelineValue::ContractCase(_)
+                    | PipelineValue::ValueTransfer(_)
                     | PipelineValue::GuardedPath(_)
                     | PipelineValue::LoopRelation(_)
                     | PipelineValue::Directive(_)
@@ -1765,6 +1766,7 @@ fn encode_trace_value(
         | PipelineTraceValue::ControlRelation(_)
         | PipelineTraceValue::BranchRelation(_)
         | PipelineTraceValue::ContractCase(_)
+        | PipelineTraceValue::ValueTransfer(_)
         | PipelineTraceValue::GuardedPath(_)
         | PipelineTraceValue::LoopRelation(_)
         | PipelineTraceValue::Directive(_)
@@ -2583,6 +2585,87 @@ pub fn execute_intersect_prefix_backend(
     cancellation: Option<&CancellationToken>,
     scope: CodeQueryExecutionScope<'_>,
 ) -> IntersectPrefixProduct {
+    let build = scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            execute_intersect_prefix_backend_once(
+                access,
+                analyzer,
+                flow_state.clone(),
+                workspace,
+                query,
+                limits,
+                cancellation,
+                scope.clone(),
+            )
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, mut result| {
+            if matches!(
+                outcome,
+                crate::analyzer::i_analyzer::RustPlacementRetryUnready::InvalidatedAfterEnsure
+            ) {
+                withhold_invalidated_intersect_prefix(access, analyzer, cancellation, &mut result);
+            }
+            (result, true)
+        },
+    )
+}
+
+pub(in crate::structural::search) fn withhold_invalidated_intersect_prefix(
+    access: BackendAccess,
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&CancellationToken>,
+    result: &mut IntersectPrefixProduct,
+) {
+    result.completion = CodeQueryCompletion::Incomplete {
+        codes: vec![CodeQueryDiagnosticCode::SemanticProviderFailed],
+    };
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        result.completion = CodeQueryCompletion::Cancelled;
+    }
+    let refusal = rust_placement_unready_result(
+        analyzer,
+        crate::analyzer::i_analyzer::RustPlacementRetryUnready::InvalidatedAfterEnsure,
+    );
+    result
+        .diagnostics
+        .extend(refusal.diagnostics.semantic().iter().cloned());
+    result.reads_closed = false;
+    let payload = result.payload_mut(access);
+    for rows in &mut payload.operands {
+        rows.clear();
+    }
+    payload.reservation = MemoryReservation::empty();
+    result
+        .reuse
+        .join_in(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_intersect_prefix_backend_once(
+    access: BackendAccess,
+    analyzer: &dyn IAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    workspace: Option<&WorkspaceAnalyzer>,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    scope: CodeQueryExecutionScope<'_>,
+) -> IntersectPrefixProduct {
     let crate::query::PlanPartitioning::Prefix { cut } =
         PlanPartitioning::classify_for_prefix(&query.plan)
     else {
@@ -2837,6 +2920,57 @@ impl ScopeBackendExt for CodeQueryExecutionScope<'_> {
 /// a unit must run under whichever of the two its whole execution would have
 /// used, or its rows would not be that execution's rows.
 pub(crate) fn execute_code_query_unit_backend(
+    analyzer: &dyn IAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    workspace: Option<&WorkspaceAnalyzer>,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    scope: CodeQueryExecutionScope<'_>,
+) -> UnitExecutionResult {
+    let build = scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    *crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            Box::new(execute_code_query_unit_backend_once(
+                analyzer,
+                flow_state.clone(),
+                workspace,
+                query,
+                limits,
+                cancellation,
+                scope.clone(),
+            ))
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, _| {
+            (
+                Box::new(finish_unexecuted_query(
+                    ProjectUnitOnlyRows,
+                    rust_placement_unready_result(analyzer, outcome),
+                    query,
+                    &scope,
+                )),
+                false,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_code_query_unit_backend_once(
     analyzer: &dyn IAnalyzer,
     flow_state: impl Into<SemanticFlowResources> + Clone,
     workspace: Option<&WorkspaceAnalyzer>,
@@ -3389,6 +3523,56 @@ pub(crate) fn execute_code_query_selector_unit_backend(
     parent_semantic: &SemanticBudget,
     parent_execution: &SemanticExecutionBudget,
     artifact_leases: SemanticArtifactLeaseSnapshot,
+    scope: CodeQueryExecutionScope<'_>,
+) -> SelectorUnitExecution {
+    let build = scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        workspace.analyzer(),
+        cancellation,
+        || {
+            execute_code_query_selector_unit_backend_once(
+                workspace,
+                flow_state.clone(),
+                query,
+                limits,
+                root_allotment,
+                cancellation,
+                parent_semantic,
+                parent_execution,
+                artifact_leases.clone(),
+                scope.clone(),
+            )
+        },
+        || workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait),
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    ProjectSelectorRows,
+                    rust_placement_unready_result(workspace.analyzer(), outcome),
+                    query,
+                    &scope,
+                ),
+                false,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_code_query_selector_unit_backend_once(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    root_allotment: super::CodeQueryRootAllotment,
+    cancellation: Option<&CancellationToken>,
+    parent_semantic: &SemanticBudget,
+    parent_execution: &SemanticExecutionBudget,
+    artifact_leases: SemanticArtifactLeaseSnapshot,
     mut scope: CodeQueryExecutionScope<'_>,
 ) -> SelectorUnitExecution {
     let effective_query = query.with_intrinsic_language_scopes();
@@ -3530,18 +3714,48 @@ pub fn execute_code_query_semantic_unit_in_scope(
     cancellation: Option<&CancellationToken>,
     scope: CodeQueryExecutionScope<'_>,
 ) -> SelectorUnitExecution {
-    execute_unit_with_finalizer(
+    let build = scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
         analyzer,
-        flow_state,
-        workspace,
-        query,
-        limits,
         cancellation,
-        scope,
-        &mut Vec::new(),
-        None,
-        OwnerProofEligibility::QueryResult,
-        ProjectSelectorRows,
+        || {
+            execute_unit_with_finalizer(
+                analyzer,
+                flow_state.clone(),
+                workspace,
+                query,
+                limits,
+                cancellation,
+                scope.clone(),
+                &mut Vec::new(),
+                None,
+                OwnerProofEligibility::QueryResult,
+                ProjectSelectorRows,
+            )
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    ProjectSelectorRows,
+                    rust_placement_unready_result(analyzer, outcome),
+                    query,
+                    &scope,
+                ),
+                false,
+            )
+        },
     )
 }
 
@@ -3558,18 +3772,48 @@ pub(crate) fn execute_code_query_unit_only_in_scope_backend(
     cancellation: Option<&CancellationToken>,
     scope: CodeQueryExecutionScope<'_>,
 ) -> UnitExecutionResult {
-    execute_unit_with_finalizer(
+    let build = scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
         analyzer,
-        flow_state,
-        workspace,
-        query,
-        limits,
         cancellation,
-        scope,
-        &mut Vec::new(),
-        None,
-        OwnerProofEligibility::QueryResult,
-        ProjectUnitOnlyRows,
+        || {
+            execute_unit_with_finalizer(
+                analyzer,
+                flow_state.clone(),
+                workspace,
+                query,
+                limits,
+                cancellation,
+                scope.clone(),
+                &mut Vec::new(),
+                None,
+                OwnerProofEligibility::QueryResult,
+                ProjectUnitOnlyRows,
+            )
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    ProjectUnitOnlyRows,
+                    rust_placement_unready_result(analyzer, outcome),
+                    query,
+                    &scope,
+                ),
+                false,
+            )
+        },
     )
 }
 
@@ -3938,6 +4182,7 @@ pub(super) fn unit_row_key(key_value: &PipelineKey) -> UnitRowKey {
         PipelineKey::BranchRelation(_, id) => key("branch_relation").text(id).finish(),
         PipelineKey::GuardedPath(path_id) => key("guarded_path").text(path_id).finish(),
         PipelineKey::ContractCase(case_id) => key("contract_case").text(case_id).finish(),
+        PipelineKey::ValueTransfer(id) => key("value_transfer").text(id).finish(),
         PipelineKey::LoopRelation(id) => key("loop_relation").text(id).finish(),
         PipelineKey::Directive(id) => key("directive").text(id).finish(),
         PipelineKey::CppExpression(id) => key("cpp_expression").text(id).finish(),
@@ -4776,8 +5021,7 @@ fn resolved_merge_columns(
     if item.projected_field_names.is_empty() && incoming_item.projected_field_names.is_empty() {
         Some(
             domain
-                .row_fields()
-                .iter()
+                .stored_unit_row_fields()
                 .map(|field| (field.name.to_string(), field.name.to_string()))
                 .collect(),
         )
@@ -5183,8 +5427,10 @@ pub(crate) fn plan_refused_source_gaps_backend(
     {
         return RefusedSourceGaps::default();
     }
-    let sources =
-        brokk_bifrost_analysis::analyzer::selected_source_gaps::reverse_source_inventory(analyzer);
+    let sources = match brokk_bifrost_analysis::analyzer::selected_source_gaps::reverse_source_inventory_with_cancellation(analyzer, cancellation) {
+        Ok(sources) => sources,
+        Err(_) => return RefusedSourceGaps { cancelled: true, ..RefusedSourceGaps::default() },
+    };
     if sources.is_empty() {
         return RefusedSourceGaps::default();
     }

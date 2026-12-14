@@ -18,6 +18,15 @@ pub trait ResolutionBackfillProvider: Send + Sync {
     fn resolution_context_identity(&self) -> Option<StableDigest> {
         None
     }
+    /// Stable inputs hashed into the in-flight preparation key (`language_plan`).
+    /// Defaults to [`Self::resolution_context_identity`] for providers whose
+    /// context identity does not advance during publication.
+    fn resolution_flight_identity(&self) -> Option<StableDigest> {
+        self.resolution_context_identity()
+    }
+    fn resolution_context_warm_cacheable(&self) -> bool {
+        true
+    }
     fn resolution_epoch_rotated(&self) {}
     fn resolution_context_ready(
         &self,
@@ -239,7 +248,11 @@ fn refresh_pending_stats(
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    let refreshed = store.refresh_planner_statistics_if_stale()?.is_some();
+    let refreshed = if brokk_bifrost_core::cache_gc::planner_statistics_enabled() {
+        store.refresh_planner_statistics_if_stale()?.is_some()
+    } else {
+        false
+    };
     store.clear_pending_resolution_statistics(version);
     Ok(Some(refreshed))
 }
@@ -281,11 +294,12 @@ fn warm_entry_matches(
         && entry.probe.publication_stamp == probe.publication_stamp
 }
 
-fn is_eager_without_provider(view: &ResolutionView, language: Language) -> bool {
-    !crate::analyzer::language_defers_resolution(language) && view.provider(language).is_none()
-}
-
-fn warm_ready(view: &ResolutionView, store: &Arc<AnalyzerStore>, languages: &[Language]) -> bool {
+fn warm_ready(
+    view: &ResolutionView,
+    store: &Arc<AnalyzerStore>,
+    languages: &[Language],
+    cancel: &CancellationToken,
+) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if test_verify_gate::is_armed(store) {
         return false;
@@ -295,31 +309,92 @@ fn warm_ready(view: &ResolutionView, store: &Arc<AnalyzerStore>, languages: &[La
     }
     let start = store.publication_stamp();
     let lifetime = store.lifetime();
-    let mut cache = WARM_READY_CACHE.lock().expect("warm-ready cache poisoned");
-    cache.retain(|e| {
-        e.store_lifetime.strong_count() > 0 && e.probe.live_snapshot.strong_count() > 0
-    });
     for &language in languages {
-        if is_eager_without_provider(view, language) {
-            continue;
-        }
         let Some(probe) = capture_warm_probe(view, store, language) else {
             return false;
         };
-        if Some(probe.publication_stamp) != start
-            || !cache
+        if Some(probe.publication_stamp) != start || active_store_language(store, language) {
+            return false;
+        }
+        let (exact, same_inputs) = {
+            let mut cache = WARM_READY_CACHE.lock().expect("warm-ready cache poisoned");
+            cache.retain(|e| {
+                e.store_lifetime.strong_count() > 0 && e.probe.live_snapshot.strong_count() > 0
+            });
+            let exact = cache
                 .iter()
-                .any(|entry| warm_entry_matches(entry, &lifetime, language, &probe))
+                .any(|entry| warm_entry_matches(entry, &lifetime, language, &probe));
+            let same_inputs = cache.iter().any(|entry| {
+                entry.language == language
+                    && Weak::ptr_eq(&entry.store_lifetime, &lifetime)
+                    && Weak::ptr_eq(&entry.probe.live_snapshot, &probe.live_snapshot)
+                    && entry.probe.selected_snapshots_digest == probe.selected_snapshots_digest
+                    && entry.probe.epoch == probe.epoch
+                    && entry.probe.publication_stamp == probe.publication_stamp
+            });
+            (exact, same_inputs)
+        };
+        if exact
+            && view
+                .provider(language)
+                .is_none_or(|p| p.resolution_context_warm_cacheable())
+        {
+            continue;
+        }
+        if !same_inputs || cancel.is_cancelled() {
+            return false;
+        }
+        let Some(provider) = view.provider(language) else {
+            return false;
+        };
+        if !matches!(
+            provider.resolution_context_ready(store, probe.epoch, cancel),
+            Ok(true)
+        ) {
+            return false;
+        }
+        let Some(refreshed) = capture_warm_probe(view, store, language) else {
+            return false;
+        };
+        if !provider.resolution_context_warm_cacheable()
+            || cancel.is_cancelled()
+            || !Weak::ptr_eq(&refreshed.live_snapshot, &probe.live_snapshot)
+            || refreshed.selected_snapshots_digest != probe.selected_snapshots_digest
+            || refreshed.epoch != probe.epoch
+            || Some(refreshed.publication_stamp) != start
+            || store.publication_stamp() != start
+            || has_active_publications(store)
+            || has_pending_stats(store)
             || active_store_language(store, language)
         {
             return false;
         }
+        let mut cache = WARM_READY_CACHE.lock().expect("warm-ready cache poisoned");
+        if !cache
+            .iter()
+            .any(|entry| warm_entry_matches(entry, &lifetime, language, &refreshed))
+        {
+            if cache.len() == WARM_READY_CACHE_LIMIT {
+                cache.remove(0);
+            }
+            cache.push(WarmReadyEntry {
+                store_lifetime: lifetime.clone(),
+                language,
+                probe: refreshed,
+            });
+        }
     }
-    drop(cache);
     start.is_some()
+        && languages.iter().all(|&language| {
+            view.provider(language)
+                .is_none_or(|p| p.resolution_context_warm_cacheable())
+        })
         && start == store.publication_stamp()
         && !has_pending_stats(store)
         && !has_active_publications(store)
+        && !languages
+            .iter()
+            .any(|&language| active_store_language(store, language))
 }
 
 fn cache_verified(
@@ -335,13 +410,13 @@ fn cache_verified(
     let lifetime = store.lifetime();
     let mut probes = Vec::new();
     for (&language, previous) in languages.iter().zip(before) {
-        if is_eager_without_provider(view, language) {
-            continue;
-        }
         let Some(probe) = capture_warm_probe(view, store, language) else {
             return;
         };
-        if probe.publication_stamp != stamp
+        if !view
+            .provider(language)
+            .is_none_or(|p| p.resolution_context_warm_cacheable())
+            || probe.publication_stamp != stamp
             || !previous
                 .as_ref()
                 .is_some_and(|previous| previous.same_view(&probe))
@@ -549,7 +624,7 @@ fn language_plan(
             .pending_python_runtime_token(snapshot)
     });
     let mut generations = HashMap::default();
-    if let Some(selected) = selected_snapshots {
+    if let Some(selected) = &selected_snapshots {
         for (lang, snapshot) in selected.iter() {
             generations.insert(lang.clone(), snapshot.generation);
         }
@@ -579,16 +654,21 @@ fn language_plan(
         .collect::<Vec<_>>();
     keys.sort();
     let mut digest = LengthDelimitedDigest::new(b"bifrost-resolution-ensure-selection:v1");
-    if let Some(identity) = resolution.resolution_context_identity() {
+    if let Some(identity) = resolution.resolution_flight_identity() {
         digest.push(identity.as_bytes());
     }
-    if let Some(snapshot) = &python_snapshot {
-        digest.push(snapshot.workspace_id.as_str().as_bytes());
-        digest.push(&snapshot.generation.get().to_le_bytes());
-        digest.push(&snapshot.revision.to_le_bytes());
-        if let Some(token) = python_token {
-            digest.push(&token.to_le_bytes());
+    if let Some(selected) = &selected_snapshots {
+        let mut snapshots = selected.iter().collect::<Vec<_>>();
+        snapshots.sort_by_key(|(language, _)| *language);
+        for (lang, snapshot) in snapshots {
+            digest.push(lang.as_bytes());
+            digest.push(snapshot.workspace_id.as_str().as_bytes());
+            digest.push(&snapshot.generation.get().to_le_bytes());
+            digest.push(&snapshot.revision.to_le_bytes());
         }
+    }
+    if let Some(token) = python_token {
+        digest.push(&token.to_le_bytes());
     }
     for (lang, oid, variant, additional) in keys {
         digest.push(lang.as_bytes());
@@ -1085,9 +1165,6 @@ fn languages_sorted(languages: &[Language]) -> Vec<Language> {
 }
 
 fn unsupported_file_count(view: &ResolutionView, language: Language) -> usize {
-    if !crate::analyzer::language_defers_resolution(language) {
-        return 0;
-    }
     let ResolutionView::Workspace(WorkspaceAnalyzer::Multi(multi)) = view else {
         return 0;
     };
@@ -1116,7 +1193,7 @@ fn verify_resolution_view(
         ));
     };
     let sorted = languages_sorted(languages);
-    if warm_ready(view, store, &sorted) {
+    if warm_ready(view, store, &sorted, &cancel) {
         return Ok(ResolutionEnsureOutcome::Ready(
             ResolutionEnsureReport::default(),
         ));
@@ -1178,7 +1255,6 @@ fn verify_resolution_view(
             .collect::<Vec<_>>();
         let mut missing_count = 0usize;
         let mut certified = 0usize;
-        let mut eager_exempt = 0usize;
         let mut preparing = (0usize, 0usize);
         let mut still_preparing = false;
         for &language in &sorted {
@@ -1211,9 +1287,6 @@ fn verify_resolution_view(
                 }
                 certified += 1;
             } else {
-                if is_eager_without_provider(view, language) {
-                    eager_exempt += 1;
-                }
                 missing_count =
                     missing_count.saturating_add(unsupported_file_count(view, language));
             }
@@ -1221,10 +1294,7 @@ fn verify_resolution_view(
         if build.is_cancelled() || wait.is_cancelled() {
             return Ok(ResolutionEnsureOutcome::Cancelled);
         }
-        if missing_count > 0 {
-            return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count });
-        }
-        if still_preparing {
+        if missing_count == 0 && still_preparing {
             return Ok(ResolutionEnsureOutcome::StillPreparing {
                 completed: preparing.0,
                 total: preparing.1,
@@ -1257,9 +1327,12 @@ fn verify_resolution_view(
             unchanged
         };
         if certified == 0 || stable {
+            if missing_count > 0 {
+                return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count });
+            }
             if let Some(stamp) = end_witness
                 .and_then(|witness| witness.quiescent_stamp)
-                .filter(|_| certified > 0 && certified + eager_exempt == sorted.len())
+                .filter(|_| certified > 0 && certified == sorted.len())
             {
                 cache_verified(view, store, &sorted, stamp, &probes_before);
             }
@@ -1292,7 +1365,6 @@ fn ensure_resolution_view(
 ) -> Result<ResolutionEnsureOutcome, StoreError> {
     let _guard = EnsureGuard::enter();
     let _attribution = crate::analyzer::i_analyzer::ReadAttribution::for_build_phase().install();
-    let cancel = build.combined_with(wait);
     if build.is_cancelled() {
         return Ok(ResolutionEnsureOutcome::Cancelled);
     }
@@ -1315,7 +1387,8 @@ fn ensure_resolution_view(
             other => return Ok(other),
         }
     }
-    if warm_ready(view, store, &sorted) {
+    let check_cancel = build.combined_with(wait);
+    if warm_ready(view, store, &sorted, &check_cancel) {
         return Ok(ResolutionEnsureOutcome::Ready(report));
     }
     let mut flights = Vec::new();
@@ -1340,12 +1413,18 @@ fn ensure_resolution_view(
             flights.push(flight);
             continue;
         }
-        let keys = missing(store, language, &plan)?;
-        let ready = keys.is_empty() && view.context_ready(store, language, plan.epoch, &cancel)?;
+        let (ready, pending_count) = if wait.is_cancelled() {
+            (false, plan.requests.len().max(1))
+        } else {
+            let keys = missing(store, language, &plan)?;
+            let ready = keys.is_empty()
+                && view.context_ready(store, language, plan.epoch, &check_cancel)?;
+            (ready, keys.len().max(1))
+        };
         if build.is_cancelled() {
             return Ok(ResolutionEnsureOutcome::Cancelled);
         }
-        if ready {
+        if !wait.is_cancelled() && ready {
             // A flight can publish between the first registry check and the
             // missing query. Join it so readiness follows its statistics refresh.
             if let Some(flight) = join_unfinished(&key, build) {
@@ -1376,7 +1455,7 @@ fn ensure_resolution_view(
                             .is_none()
                     })
             });
-            let flight = super::backfill_flight::new_flight(keys.len().max(1));
+            let flight = super::backfill_flight::new_flight(pending_count);
             assert!(flight_join(&flight, build));
             registry.push((key, Arc::downgrade(&flight)));
             let worker_flight = flight.clone();
@@ -1436,6 +1515,8 @@ fn ensure_resolution_view(
     let mut preparing = (0usize, 0usize);
     let mut still_preparing = false;
     for flight in flights {
+        #[cfg(any(test, feature = "test-support"))]
+        test_gate::run_before_wait(store, wait);
         match flight_wait(&flight, build, wait)? {
             ResolutionEnsureOutcome::Ready(extra) => {
                 report.published += extra.published;
@@ -1545,6 +1626,178 @@ pub fn ensure_standalone_resolution(
 mod tests {
     use super::*;
 
+    #[test]
+    fn rust_snapshot_revisions_have_independent_resolution_flights() {
+        use std::sync::{Condvar, atomic::AtomicBool, mpsc};
+        struct RevisionProvider {
+            store: Arc<AnalyzerStore>,
+            revision: i64,
+            started: mpsc::Sender<i64>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            ready: AtomicBool,
+            include_blob: AtomicBool,
+        }
+        impl ResolutionBackfillProvider for RevisionProvider {
+            fn indexed_files(&self) -> Vec<ProjectFile> {
+                if self.include_blob.load(Ordering::SeqCst) {
+                    vec![ProjectFile::new(std::env::temp_dir(), "same.rs")]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn selected_blob_key(&self, _: &ProjectFile) -> SelectedBlobKey {
+                SelectedBlobKey::Persisted {
+                    key: BlobKey::unvaried(git2::Oid::zero(), "rust"),
+                    source_bytes: Some(5),
+                }
+            }
+            fn selected_snapshots(&self) -> Arc<crate::analyzer::store::WorkspaceSnapshots> {
+                let mut snapshots = crate::analyzer::store::WorkspaceSnapshots::default();
+                snapshots.insert(
+                    "rust".into(),
+                    crate::analyzer::store::WorkspaceSnapshotId {
+                        workspace_id: crate::analyzer::store::WorkspaceId("same-workspace".into()),
+                        lang: "rust".into(),
+                        generation: GenerationId::from_persisted(1),
+                        revision: self.revision,
+                    },
+                );
+                Arc::new(snapshots)
+            }
+            fn store(&self) -> &Arc<AnalyzerStore> {
+                &self.store
+            }
+            fn can_write(&self) -> bool {
+                true
+            }
+            fn resolution_epoch(&self) -> &'static str {
+                "rust-revision-flight-test"
+            }
+            fn warm_view_identity(
+                &self,
+            ) -> Option<(Weak<dyn std::any::Any + Send + Sync>, StableDigest)> {
+                None
+            }
+            fn resolution_context_ready(
+                &self,
+                _: &Arc<AnalyzerStore>,
+                _: &str,
+                _: &CancellationToken,
+            ) -> Result<bool, StoreError> {
+                Ok(self.ready.load(Ordering::SeqCst))
+            }
+            fn ensure_resolution_context(
+                &self,
+                _: &Arc<AnalyzerStore>,
+                _: &CancellationToken,
+            ) -> Result<ResolutionContextEnsureOutcome, StoreError> {
+                self.started.send(self.revision).unwrap();
+                let mut released = self.gate.0.lock().unwrap();
+                while !*released {
+                    released = self.gate.1.wait(released).unwrap();
+                }
+                self.ready.store(true, Ordering::SeqCst);
+                Ok(ResolutionContextEnsureOutcome::Ready)
+            }
+            fn possible_projections(&self, _: &ProjectFile) -> &'static [&'static str] {
+                &[]
+            }
+            fn prepare_resolution(
+                &self,
+                _: &ProjectFile,
+                _: &BlobKey,
+                _: usize,
+                _: &CancellationToken,
+            ) -> Result<Option<PreparedResolutionRows>, StoreError> {
+                unreachable!()
+            }
+        }
+        let store: Arc<AnalyzerStore> =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started, received) = mpsc::channel();
+        let make = |revision| {
+            Arc::new(RevisionProvider {
+                store: store.clone(),
+                revision,
+                started: started.clone(),
+                gate: gate.clone(),
+                ready: AtomicBool::new(false),
+                include_blob: AtomicBool::new(true),
+            })
+        };
+        let old = make(1);
+        let new = make(2);
+        let old_view = ResolutionView::Standalone {
+            language: Language::Rust,
+            provider: old.clone(),
+        };
+        let new_view = ResolutionView::Standalone {
+            language: Language::Rust,
+            provider: new.clone(),
+        };
+        let old_plan = language_plan(&old_view, &store, Language::Rust)
+            .unwrap()
+            .unwrap();
+        let new_plan = language_plan(&new_view, &store, Language::Rust)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_plan.requests.len(), 1);
+        assert_eq!(old_plan.requests[0].key(), new_plan.requests[0].key());
+        assert_eq!(old_plan.generations, new_plan.generations);
+        assert_ne!(old_plan.digest, new_plan.digest);
+        // The flight phase is summary-only so both workers can be held at the
+        // context seam without publishing a synthetic blob.
+        old.include_blob.store(false, Ordering::SeqCst);
+        new.include_blob.store(false, Ordering::SeqCst);
+        let run = |provider: Arc<RevisionProvider>| {
+            std::thread::spawn(move || {
+                ensure_standalone_resolution(
+                    Language::Rust,
+                    provider,
+                    &CancellationToken::new(),
+                    &CancellationToken::new(),
+                )
+            })
+        };
+        let first = run(old.clone());
+        assert_eq!(
+            received
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            1
+        );
+        let same_revision = run(old);
+        let second = run(new);
+        let observed = received.recv_timeout(std::time::Duration::from_secs(10));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let first_result = first.join().unwrap().unwrap();
+        let same_result = same_revision.join().unwrap().unwrap();
+        let second_result = second.join().unwrap().unwrap();
+        assert_eq!(
+            observed.unwrap(),
+            2,
+            "new revision must start a separate flight"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "same revision must not start a second flight"
+        );
+        assert!(
+            matches!(first_result, ResolutionEnsureOutcome::Ready(_)),
+            "{first_result:?}"
+        );
+        assert!(
+            matches!(same_result, ResolutionEnsureOutcome::Ready(_)),
+            "{same_result:?}"
+        );
+        assert!(
+            matches!(second_result, ResolutionEnsureOutcome::Ready(_)),
+            "{second_result:?}"
+        );
+    }
+
     struct EmptyResolutionProvider {
         store: Arc<AnalyzerStore>,
     }
@@ -1593,6 +1846,99 @@ mod tests {
         ) -> Result<Option<PreparedResolutionRows>, StoreError> {
             Ok(None)
         }
+    }
+
+    #[test]
+    fn resolution_verification_retries_transient_missing_during_publication() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Transient {
+            inner: EmptyResolutionProvider,
+            calls: AtomicUsize,
+        }
+        impl ResolutionBackfillProvider for Transient {
+            fn indexed_files(&self) -> Vec<ProjectFile> {
+                self.inner.indexed_files()
+            }
+            fn selected_blob_key(&self, file: &ProjectFile) -> SelectedBlobKey {
+                self.inner.selected_blob_key(file)
+            }
+            fn selected_snapshots(&self) -> Arc<crate::analyzer::store::WorkspaceSnapshots> {
+                self.inner.selected_snapshots()
+            }
+            fn store(&self) -> &Arc<AnalyzerStore> {
+                &self.inner.store
+            }
+            fn can_write(&self) -> bool {
+                false
+            }
+            fn resolution_epoch(&self) -> &'static str {
+                "transient-readiness-test"
+            }
+            fn warm_view_identity(
+                &self,
+            ) -> Option<(Weak<dyn std::any::Any + Send + Sync>, StableDigest)> {
+                None
+            }
+            fn resolution_context_ready(
+                &self,
+                _: &Arc<AnalyzerStore>,
+                _: &str,
+                _: &CancellationToken,
+            ) -> Result<bool, StoreError> {
+                Ok(self.calls.fetch_add(1, Ordering::SeqCst) > 0)
+            }
+            fn possible_projections(&self, _: &ProjectFile) -> &'static [&'static str] {
+                &[]
+            }
+            fn prepare_resolution(
+                &self,
+                _: &ProjectFile,
+                _: &BlobKey,
+                _: usize,
+                _: &CancellationToken,
+            ) -> Result<Option<PreparedResolutionRows>, StoreError> {
+                unreachable!()
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let store: Arc<AnalyzerStore> = Arc::new(
+            crate::analyzer::store::ConcreteAnalyzerStore::open_persistent(
+                &directory.path().join("store.sqlite"),
+            )
+            .unwrap(),
+        );
+        let provider = Arc::new(Transient {
+            inner: EmptyResolutionProvider {
+                store: Arc::clone(&store),
+            },
+            calls: AtomicUsize::new(0),
+        });
+        let published = Arc::new(AtomicBool::new(false));
+        let writer_store = Arc::clone(&store);
+        let writer_published = Arc::clone(&published);
+        let _gate = test_verify_gate::pause(&store, move || {
+            if !writer_published.swap(true, Ordering::SeqCst) {
+                crate::analyzer::store::concrete_store_for_test(writer_store.as_ref())
+                    .conn
+                    .execute_fixture(|conn| {
+                        conn.execute(
+                            "UPDATE resolution_producer_epochs SET producer_epoch=producer_epoch",
+                            [],
+                        )
+                        .unwrap();
+                    });
+            }
+        });
+        let token = CancellationToken::new();
+        let outcome =
+            ensure_standalone_resolution(Language::Java, provider.clone(), &token, &token).unwrap();
+        assert!(
+            matches!(outcome, ResolutionEnsureOutcome::Ready(_)),
+            "{outcome:?}"
+        );
+        assert!(published.load(Ordering::SeqCst));
+        assert!(provider.calls.load(Ordering::SeqCst) >= 2);
     }
 
     #[test]
@@ -1673,6 +2019,7 @@ mod tests {
         use std::sync::{Condvar, mpsc};
         struct SummaryOnly {
             store: Arc<AnalyzerStore>,
+            identity: Arc<dyn std::any::Any + Send + Sync>,
             started: Mutex<Option<mpsc::Sender<()>>>,
             gate: (Mutex<bool>, Condvar),
             ready: std::sync::atomic::AtomicBool,
@@ -1699,7 +2046,10 @@ mod tests {
             fn warm_view_identity(
                 &self,
             ) -> Option<(Weak<dyn std::any::Any + Send + Sync>, StableDigest)> {
-                None
+                Some((
+                    Arc::downgrade(&self.identity),
+                    StableDigest::from_array([0; 32]),
+                ))
             }
             fn resolution_context_ready(
                 &self,
@@ -1746,11 +2096,55 @@ mod tests {
         let (started, received) = mpsc::channel();
         let provider = Arc::new(SummaryOnly {
             store,
+            identity: Arc::new(()),
             started: Mutex::new(Some(started)),
             gate: (Mutex::new(false), Condvar::new()),
-            ready: std::sync::atomic::AtomicBool::new(false),
+            ready: std::sync::atomic::AtomicBool::new(true),
         });
         let build = CancellationToken::new();
+        let expired = CancellationToken::new().with_timeout(std::time::Duration::ZERO);
+        assert!(expired.is_cancelled());
+        assert!(expired.is_timed_out());
+        let cold =
+            ensure_standalone_resolution(Language::Go, provider.clone(), &build, &expired).unwrap();
+        assert!(
+            matches!(
+                cold,
+                ResolutionEnsureOutcome::Ready(_) | ResolutionEnsureOutcome::StillPreparing { .. }
+            ),
+            "{cold:?}"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "ready cold view ran ensure_resolution_context"
+        );
+        let live = CancellationToken::new();
+        assert!(matches!(
+            ensure_standalone_resolution(Language::Go, provider.clone(), &build, &live).unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert!(
+            WARM_READY_CACHE
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| Weak::ptr_eq(&entry.store_lifetime, &provider.store.lifetime()))
+        );
+        let warm =
+            ensure_standalone_resolution(Language::Go, provider.clone(), &build, &expired).unwrap();
+        assert!(
+            matches!(warm, ResolutionEnsureOutcome::Ready(_)),
+            "{warm:?}"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "ready warm view spawned a flight"
+        );
+        WARM_READY_CACHE
+            .lock()
+            .unwrap()
+            .retain(|entry| !Weak::ptr_eq(&entry.store_lifetime, &provider.store.lifetime()));
+        provider.ready.store(false, Ordering::Release);
         let wait = CancellationToken::new().with_timeout(std::time::Duration::from_millis(200));
         let result =
             ensure_standalone_resolution(Language::Go, provider.clone(), &build, &wait).unwrap();
@@ -1767,6 +2161,132 @@ mod tests {
                 total: 1
             }
         );
+        assert!(matches!(
+            ensure_standalone_resolution(Language::Go, provider, &build, &CancellationToken::new())
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn request_cancellation_interrupts_context_check_and_keeps_build_flight() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        struct SlowContext {
+            inner: EmptyResolutionProvider,
+            started: Mutex<Option<mpsc::Sender<()>>>,
+            checks: AtomicUsize,
+            ready: AtomicBool,
+        }
+        impl ResolutionBackfillProvider for SlowContext {
+            fn indexed_files(&self) -> Vec<ProjectFile> {
+                Vec::new()
+            }
+            fn selected_blob_key(&self, _: &ProjectFile) -> SelectedBlobKey {
+                unreachable!()
+            }
+            fn selected_snapshots(&self) -> Arc<crate::analyzer::store::WorkspaceSnapshots> {
+                Arc::default()
+            }
+            fn store(&self) -> &Arc<AnalyzerStore> {
+                &self.inner.store
+            }
+            fn can_write(&self) -> bool {
+                true
+            }
+            fn resolution_epoch(&self) -> &'static str {
+                "slow-context-test"
+            }
+            fn warm_view_identity(
+                &self,
+            ) -> Option<(Weak<dyn std::any::Any + Send + Sync>, StableDigest)> {
+                None
+            }
+            fn resolution_context_ready(
+                &self,
+                _: &Arc<AnalyzerStore>,
+                _: &str,
+                cancellation: &CancellationToken,
+            ) -> Result<bool, StoreError> {
+                if self.checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.started
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(())
+                        .unwrap();
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !cancellation.is_cancelled() && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    assert!(
+                        cancellation.is_cancelled(),
+                        "request cancellation did not reach context check"
+                    );
+                    return Ok(false);
+                }
+                Ok(self.ready.load(Ordering::SeqCst))
+            }
+            fn ensure_resolution_context(
+                &self,
+                _: &Arc<AnalyzerStore>,
+                cancel: &CancellationToken,
+            ) -> Result<ResolutionContextEnsureOutcome, StoreError> {
+                assert!(!cancel.is_cancelled(), "durable build was cancelled");
+                self.ready.store(true, Ordering::SeqCst);
+                Ok(ResolutionContextEnsureOutcome::Ready)
+            }
+            fn possible_projections(&self, _: &ProjectFile) -> &'static [&'static str] {
+                &[]
+            }
+            fn prepare_resolution(
+                &self,
+                _: &ProjectFile,
+                _: &BlobKey,
+                _: usize,
+                _: &CancellationToken,
+            ) -> Result<Option<PreparedResolutionRows>, StoreError> {
+                unreachable!()
+            }
+        }
+        let store: Arc<AnalyzerStore> =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let (sent, started) = mpsc::channel();
+        let provider = Arc::new(SlowContext {
+            inner: EmptyResolutionProvider { store },
+            started: Mutex::new(Some(sent)),
+            checks: AtomicUsize::new(0),
+            ready: AtomicBool::new(false),
+        });
+        let build = CancellationToken::new();
+        let wait = CancellationToken::new();
+        let worker_provider = provider.clone();
+        let worker_build = build.clone();
+        let worker_wait = wait.clone();
+        let (done, received) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            done.send(ensure_standalone_resolution(
+                Language::Go,
+                worker_provider,
+                &worker_build,
+                &worker_wait,
+            ))
+            .unwrap();
+        });
+        started
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        wait.cancel();
+        let outcome = received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("request did not return promptly")
+            .unwrap();
+        assert!(
+            matches!(outcome, ResolutionEnsureOutcome::StillPreparing { .. }),
+            "{outcome:?}"
+        );
+        thread.join().unwrap();
         assert!(matches!(
             ensure_standalone_resolution(Language::Go, provider, &build, &CancellationToken::new())
                 .unwrap(),
@@ -1870,6 +2390,39 @@ pub mod test_gate {
     type Gate = Arc<dyn Fn() + Send + Sync>;
     static GATES: std::sync::Mutex<Vec<(usize, Gate)>> = std::sync::Mutex::new(Vec::new());
     static WITNESS_GATES: std::sync::Mutex<Vec<(usize, Gate)>> = std::sync::Mutex::new(Vec::new());
+    type WaitGate = Arc<dyn Fn(&CancellationToken) + Send + Sync>;
+    static WAIT_GATES: Mutex<Vec<(usize, WaitGate)>> = Mutex::new(Vec::new());
+    pub struct WaitPause(usize);
+    impl Drop for WaitPause {
+        fn drop(&mut self) {
+            WAIT_GATES
+                .lock()
+                .unwrap()
+                .retain(|(store, _)| *store != self.0);
+        }
+    }
+    pub fn before_wait(
+        store: &Arc<AnalyzerStore>,
+        gate: impl Fn(&CancellationToken) + Send + Sync + 'static,
+    ) -> WaitPause {
+        let id = Arc::as_ptr(store) as *const () as usize;
+        let mut gates = WAIT_GATES.lock().unwrap();
+        gates.retain(|(candidate, _)| *candidate != id);
+        gates.push((id, Arc::new(gate)));
+        WaitPause(id)
+    }
+    pub(super) fn run_before_wait(store: &Arc<AnalyzerStore>, wait: &CancellationToken) {
+        let id = Arc::as_ptr(store) as *const () as usize;
+        let gate = WAIT_GATES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, gate)| Arc::clone(gate));
+        if let Some(gate) = gate {
+            gate(wait);
+        }
+    }
     pub struct WitnessPause(usize);
     impl Drop for WitnessPause {
         fn drop(&mut self) {

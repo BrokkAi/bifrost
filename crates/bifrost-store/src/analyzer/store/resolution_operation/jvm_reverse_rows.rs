@@ -9,15 +9,20 @@ use crate::analyzer::resolution::{
     CompanionTypeRelation, EndpointSignature, JvmAliasProperty, LoweredMemberOwnerProperty,
     SelectedSemanticLocator, SelectedTypedFactSource, StackPattern,
 };
+use crate::analyzer::store::selected_read::queries::jvm::{
+    JvmDefinitionNamespaces, JvmDefinitionProbes,
+};
 use brokk_bifrost_core::analyzer::common::language_for_target;
-use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
+use brokk_bifrost_core::analyzer::resolution_facts::{
+    ResolutionJvmAliasKind, ResolutionMemberKind, ResolutionNamespace, ResolutionSiteId,
+};
 use brokk_bifrost_core::analyzer::source_facts::{DeclarationAccessBoundary, PackageAccessRegion};
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use rusqlite::OptionalExtension;
 
 use super::nominal_reverse::*;
 
-const JVM_STORAGE_LANGUAGES: [(Language, &str); 3] = [
+pub(super) const JVM_STORAGE_LANGUAGES: [(Language, &str); 3] = [
     (Language::Java, "java"),
     (Language::Kotlin, "kotlin"),
     (Language::Scala, "scala"),
@@ -45,7 +50,7 @@ impl NominalReverseTargetRules for JavaReverseTargetRules {
         families: &mut TargetFamilies,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        complete_jvm_target_families(operation, target, definitions, families, cancellation)
+        complete_jvm_target_families(self, operation, target, definitions, families, cancellation)
     }
 
     fn target_access(
@@ -148,7 +153,7 @@ impl NominalReverseTargetRules for KotlinReverseTargetRules {
         families: &mut TargetFamilies,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        complete_jvm_target_families(operation, target, definitions, families, cancellation)
+        complete_jvm_target_families(self, operation, target, definitions, families, cancellation)
     }
 
     fn target_access(
@@ -219,6 +224,31 @@ impl NominalReverseTargetRules for KotlinReverseTargetRules {
 }
 
 impl NominalReverseTargetRules for ScalaReverseTargetRules {
+    fn add_member_spelling_families(
+        &self,
+        unit: &CodeUnit,
+        member_kind: Option<ResolutionMemberKind>,
+        bound: &[ResolutionNamespace],
+        families: &mut TargetFamilies,
+    ) {
+        if unit.source().language() != Language::Scala
+            || !unit.is_function()
+            || member_kind == Some(ResolutionMemberKind::Constructor)
+        {
+            return;
+        }
+        let encoded =
+            brokk_bifrost_jvm::scala::resolution::scala_jvm_member_name(unit.terminal_name());
+        if encoded != unit.terminal_name() {
+            let kinds = gap_target_kinds(unit, member_kind);
+            push_gap_keys(families, jvm_gap_keys_for_spelling(&encoded, &kinds, bound));
+            families.nominations.push(NominalReverseFamilyRoute {
+                member_name: encoded,
+                owner_segments: Vec::new(),
+            });
+        }
+    }
+
     fn complete_target_families(
         &self,
         operation: &SelectedResolutionOperation<'_, '_>,
@@ -227,7 +257,7 @@ impl NominalReverseTargetRules for ScalaReverseTargetRules {
         families: &mut TargetFamilies,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        complete_jvm_target_families(operation, target, definitions, families, cancellation)
+        complete_jvm_target_families(self, operation, target, definitions, families, cancellation)
     }
 
     fn target_access(
@@ -315,6 +345,143 @@ impl NominalReverseTargetRules for ScalaReverseTargetRules {
                 )),
             },
         }
+    }
+}
+
+/// What a reference to a target can be: the kinds decide which namespaces a
+/// name-keyed gap must be keyed in to reach it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GapTargetKind {
+    Callable,
+    Constructor,
+    Value,
+    Type,
+}
+
+/// `member_kind` is the target's persisted member kind. A constructor is keyed
+/// only in the constructor namespace and a method only in the callable one
+/// (Java selects a constructor through `new`, never as a call), so a legal
+/// `void R(int)` in `class R` is not a constructor. Without a member row the
+/// kind is unknown, and a function named like its enclosing type is keyed as
+/// both: over-matching only fails closed.
+fn gap_target_kinds(
+    unit: &CodeUnit,
+    member_kind: Option<ResolutionMemberKind>,
+) -> Vec<GapTargetKind> {
+    if unit.is_class() {
+        return vec![GapTargetKind::Type];
+    }
+    if unit.is_field() {
+        return vec![GapTargetKind::Value];
+    }
+    if !unit.is_function() {
+        return Vec::new();
+    }
+    match member_kind {
+        Some(ResolutionMemberKind::Constructor) => return vec![GapTargetKind::Constructor],
+        Some(_) => return vec![GapTargetKind::Callable],
+        None => {}
+    }
+    let segments = unit.fq_segments_debug();
+    let named_like_owner = segments
+        .len()
+        .checked_sub(2)
+        .and_then(|owner| segments.get(owner))
+        .is_some_and(|(_, owner)| owner == unit.terminal_name());
+    if named_like_owner {
+        vec![GapTargetKind::Callable, GapTargetKind::Constructor]
+    } else {
+        vec![GapTargetKind::Callable]
+    }
+}
+
+/// The namespaces, beyond the ones a declaration binds itself, in which a
+/// boundary gap written by a file of `referencing` selects a declaration of
+/// `kind`, from the referencing language's forward lookup rule:
+///
+/// * Java selects a member by the namespace of its kind: a method call looks
+///   up `Callable`, a field read `Value`, a type name `Type`, `new T()` a
+///   `Constructor`. A bare type name used as an expression qualifier is an
+///   ambiguous name that the producer publishes in both `Value` and `Type`.
+/// * Kotlin looks the same namespaces up. A class name written as an
+///   expression is its companion object (`Value`), and a type in call position
+///   (`Foo()`, `type_in_call_position` is `Constructors`) is looked up as a
+///   callable that falls back to the type, so a `Type` target is also reached
+///   in `Value` and `Callable`, and a constructor in `Callable` and `Type`.
+/// * Scala also applies a value (`r(0)` is a `Callable` reference that selects
+///   a value's `apply`) and a nested object or class (`r.f(x)` can select
+///   `object f`), so a `Callable` gap also reaches `Value` and `Type` targets,
+///   and a class name written as an expression is its companion object, so a
+///   `Type` target is also reached in `Value`.
+fn gap_namespaces(referencing: Language, kind: GapTargetKind) -> &'static [ResolutionNamespace] {
+    use ResolutionNamespace::{Callable, Constructor, Type, Value};
+    match (referencing, kind) {
+        (Language::Scala, GapTargetKind::Value) => &[Callable, Value],
+        (Language::Scala, GapTargetKind::Type) => &[Callable, Type, Value],
+        (Language::Kotlin, GapTargetKind::Type) => &[Type, Value, Callable],
+        (Language::Kotlin, GapTargetKind::Constructor) => &[Constructor, Callable, Type],
+        (_, GapTargetKind::Callable) => &[Callable],
+        (_, GapTargetKind::Constructor) => &[Constructor],
+        (_, GapTargetKind::Value) => &[Value],
+        (_, GapTargetKind::Type) => &[Type],
+    }
+}
+
+/// The keys one JVM spelling of a family member can be written with in a
+/// name-keyed gap, for every selected JVM language that can write one: only the
+/// member's own name or alias, never an owner segment, in
+///
+/// * every namespace its source declaration binds (`bound`: the declaration
+///   identifier's namespace and the additional namespaces the producer
+///   published, the data forward resolution binds the declared name with), and
+/// * every namespace the referencing language can select a declaration of its
+///   kind through ([`gap_namespaces`]), which a declaration's own bindings do
+///   not say (a Scala `r(0)` is a callable lookup that selects a value).
+fn jvm_gap_keys_for_spelling(
+    spelling: &str,
+    kinds: &[GapTargetKind],
+    bound: &[ResolutionNamespace],
+) -> Vec<MountGapKey> {
+    let mut keys = Vec::new();
+    for &(language, storage_language) in &JVM_STORAGE_LANGUAGES {
+        let reachable = kinds
+            .iter()
+            .flat_map(|&kind| gap_namespaces(language, kind).iter().copied());
+        for namespace in bound.iter().copied().chain(reachable) {
+            let key = MountGapKey {
+                storage_language,
+                key: GapKey {
+                    namespace,
+                    spelling: spelling.to_owned(),
+                },
+            };
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+fn push_gap_keys(families: &mut TargetFamilies, keys: Vec<MountGapKey>) {
+    for key in keys {
+        if !families.gap_keys.contains(&key) {
+            families.gap_keys.push(key);
+        }
+    }
+}
+
+/// What a reference to an alias spelling looks up: the same namespaces the
+/// alias gap lowering uses for that alias kind.
+fn alias_gap_target_kind(kind: ResolutionJvmAliasKind) -> GapTargetKind {
+    match kind {
+        ResolutionJvmAliasKind::Field
+        | ResolutionJvmAliasKind::CompanionObject
+        | ResolutionJvmAliasKind::SingletonInstance => GapTargetKind::Value,
+        ResolutionJvmAliasKind::Constructor => GapTargetKind::Constructor,
+        ResolutionJvmAliasKind::Getter
+        | ResolutionJvmAliasKind::Setter
+        | ResolutionJvmAliasKind::Method => GapTargetKind::Callable,
     }
 }
 
@@ -870,6 +1037,7 @@ const JVM_REVERSE_LOCAL_USE_SQL: &str = "SELECT DISTINCT reference.source_site F
 const JVM_REVERSE_IMPORT_KIND_SQL: &str = "SELECT import_source_site,import_route_kind FROM main.resolution_semantic_catalog WHERE blob_id=?1 AND local_key=?2 AND import_source_site IS NOT NULL";
 
 fn complete_jvm_target_families(
+    rules: &dyn NominalReverseTargetRules,
     operation: &SelectedResolutionOperation<'_, '_>,
     target_semantic: SemanticId,
     target_definitions: &[(SemanticId, SelectedNativeDefinition)],
@@ -939,6 +1107,198 @@ fn complete_jvm_target_families(
                 }),
             )?;
         jvm_reverse_family_read(families, outcome, target_semantic, cancellation)?;
+    }
+    push_family_gap_keys(
+        rules,
+        operation,
+        target_semantic,
+        target_definitions,
+        families,
+        cancellation,
+    )
+}
+
+/// The namespaces each family member's source declaration binds, as the
+/// producer published them (the declaration identifier's namespace plus its
+/// additional definition namespaces). A member with no published row has no
+/// entry and is keyed by its kind alone. `None` means the read was cancelled.
+fn jvm_definition_bindings(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    units: &[(SemanticId, &CodeUnit)],
+    cancellation: &CancellationToken,
+) -> Result<Option<HashMap<SemanticId, Vec<ResolutionNamespace>>>> {
+    let mut definitions = Vec::new();
+    let mut languages = Vec::new();
+    for (semantic, unit) in units {
+        if let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key()) {
+            definitions.push((ordinal, key));
+            let language = unit.source().language();
+            if !languages.contains(&language) {
+                languages.push(language);
+            }
+        }
+    }
+    if definitions.is_empty() {
+        return Ok(Some(HashMap::default()));
+    }
+    let rows = match operation
+        .ready
+        .recorded_read()
+        .selection::<JvmDefinitionNamespaces>(&JvmDefinitionProbes {
+            definitions,
+            languages,
+        }) {
+        Ok(rows) => rows,
+        Err(error)
+            if error.is_cancelled()
+                || error.is_sqlite_interrupted()
+                || cancellation.is_cancelled()
+                || operation
+                    .ready
+                    .inventory
+                    .selected_read_cancellation()
+                    .is_cancelled() =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut bindings = HashMap::<SemanticId, Vec<ResolutionNamespace>>::default();
+    for row in rows {
+        let namespaces = bindings
+            .entry(SemanticId::local(row.ordinal, row.semantic_key))
+            .or_default();
+        if !namespaces.contains(&row.namespace) {
+            namespaces.push(row.namespace);
+        }
+    }
+    Ok(Some(bindings))
+}
+
+/// The one derivation of a target's name-keyed gap keys, over the complete
+/// family the positioned search uses: the target and every equivalent target
+/// (a generated Scala `apply`, `unapply` or constructor bridge). Each member
+/// contributes its own name in the namespaces its SOURCE DECLARATION binds
+/// (what the producer published, not what the CodeUnit's shape suggests: a
+/// Scala or Kotlin `object` is class-shaped but binds its name as a term, a
+/// Kotlin property also binds the callable namespace for `invoke`) together
+/// with the namespaces its kind is selected through, decided by its persisted
+/// member kind (a constructor is keyed only as a constructor and a method only
+/// as a callable, so a legal `void R(int)` in class `R` is not a
+/// constructor), and every alias spelling the producers published for it
+/// (`@JvmName`, accessors, fields, constructors) in the namespaces that alias
+/// kind occupies. The family also carries owner segments and nomination tries
+/// them in every namespace; none of them is a key, because a gap that matches
+/// an owner would open every member of that owner.
+fn push_family_gap_keys(
+    rules: &dyn NominalReverseTargetRules,
+    operation: &SelectedResolutionOperation<'_, '_>,
+    target_semantic: SemanticId,
+    target_definitions: &[(SemanticId, SelectedNativeDefinition)],
+    families: &mut TargetFamilies,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    let mut members = vec![target_semantic];
+    for &semantic in &families.equivalent_targets {
+        if !members.contains(&semantic) {
+            members.push(semantic);
+        }
+    }
+    let facts = operation.ready.typed_source();
+    let mut member_kinds = HashMap::<SemanticId, ResolutionMemberKind>::default();
+    let mut aliases = Vec::new();
+    for chunk in members.chunks(crate::analyzer::resolution::MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
+        let outcome = facts.visit_member_owner_pages_for_definitions(
+            TypedFactRequest::new(chunk),
+            cancellation,
+            &mut FactPageVisitor::new(&mut |page: &[SelectedTypedRow<
+                LoweredMemberOwnerProperty,
+            >]| {
+                for row in page {
+                    member_kinds.insert(row.row().definition(), row.row().kind());
+                }
+                Ok(!cancellation.is_cancelled())
+            }),
+        )?;
+        jvm_reverse_family_read(families, outcome, target_semantic, cancellation)?;
+        let outcome = facts.visit_jvm_alias_pages_for_definitions(
+            TypedFactRequest::new(chunk),
+            cancellation,
+            &mut FactPageVisitor::new(&mut |page: &[SelectedTypedRow<JvmAliasProperty>]| {
+                aliases.extend(page.iter().map(|row| row.row().clone()));
+                Ok(!cancellation.is_cancelled())
+            }),
+        )?;
+        jvm_reverse_family_read(families, outcome, target_semantic, cancellation)?;
+    }
+    let units = target_definitions
+        .iter()
+        .filter_map(|(semantic, definition)| match definition {
+            SelectedNativeDefinition::Unit(unit) if members.contains(semantic) => {
+                Some((*semantic, unit))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let bindings = match jvm_definition_bindings(operation, &units, cancellation)? {
+        Some(bindings) => bindings,
+        None => {
+            families.completion = families.completion.combine(&cancelled_completion());
+            return Ok(());
+        }
+    };
+    for &(semantic, unit) in &units {
+        let bound = bindings.get(&semantic).map_or(&[][..], Vec::as_slice);
+        let kinds = gap_target_kinds(unit, member_kinds.get(&semantic).copied());
+        push_gap_keys(
+            families,
+            jvm_gap_keys_for_spelling(unit.terminal_name(), &kinds, bound),
+        );
+        rules.add_member_spelling_families(
+            unit,
+            member_kinds.get(&semantic).copied(),
+            bound,
+            families,
+        );
+    }
+    for (semantic, unit) in &units {
+        if unit.is_function()
+            && unit.source().language() == Language::Java
+            && member_kinds.get(semantic) != Some(&ResolutionMemberKind::Constructor)
+        {
+            // Kotlin reads a Java `getX()` or `setX(v)` as the property `x`, and
+            // an `isX()` as the property `isX`: the same spellings the Kotlin
+            // producer and the external member rows use. No other referencing
+            // language has synthetic properties.
+            for property in
+                brokk_bifrost_jvm::kotlin::resolution::kotlin_synthetic_property_spellings(
+                    unit.terminal_name(),
+                )
+            {
+                push_gap_keys(
+                    families,
+                    vec![MountGapKey {
+                        storage_language: "kotlin",
+                        key: GapKey {
+                            namespace: ResolutionNamespace::Value,
+                            spelling: property,
+                        },
+                    }],
+                );
+            }
+        }
+    }
+    for alias in aliases {
+        // An alias spelling is a generated name: its namespaces are those of
+        // its alias kind, the same ones the alias gap lowering uses.
+        push_gap_keys(
+            families,
+            jvm_gap_keys_for_spelling(
+                &alias.member_name,
+                &[alias_gap_target_kind(alias.kind)],
+                &[],
+            ),
+        );
     }
     Ok(())
 }

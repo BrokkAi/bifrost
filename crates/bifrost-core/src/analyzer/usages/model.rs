@@ -1,4 +1,5 @@
 use crate::analyzer::derivation_cause::DerivationExecutionCause;
+use crate::analyzer::resolution_facts::ResolutionSiteKind;
 use crate::analyzer::{CodeUnit, ProjectFile, Range};
 use crate::hash::HashMap;
 use std::collections::BTreeSet;
@@ -7,9 +8,11 @@ use std::ops::Not;
 
 /// Immutable metadata describing a single usage occurrence.
 ///
-/// Equality and hashing intentionally key only on `(file, start_offset, end_offset, enclosing)`;
+/// Equality and hashing intentionally key only on
+/// `(file, start_offset, end_offset, enclosing, spelling)`;
 /// `confidence` and `snippet` are excluded so duplicate hits coming from different patterns
-/// collapse into one.
+/// collapse into one. Spelling is part of the key so a spelled hit and an
+/// implied-by-syntax hit at the same range never collapse into one.
 /// Whether a hit is a real reference to the symbol (a call, read, write, type
 /// use, ...), a binding that brings or forwards the symbol (`import` / re-export),
 /// or an internal self/this receiver reference.
@@ -151,6 +154,43 @@ impl UsageHitKind {
     }
 }
 
+/// Whether a reference hit's range spells the referenced name.
+///
+/// `Spelled` is the ordinary case: the source token at the hit range is the
+/// referenced identifier. `Implied` is a convention reference: source
+/// syntax implies the member (an operator, an argument-list application),
+/// so the anchor range spells some other token and carries no editable
+/// occurrence of the name. Find-references still lists implied hits;
+/// rename refuses them before any text logic. This is a field on the hit,
+/// not a [`UsageHitKind`], so existing readers keep rendering implied hits
+/// as ordinary references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum ReferenceSpelling {
+    /// The hit range spells the referenced name.
+    #[default]
+    Spelled,
+    /// The referenced member is implied by source syntax; the hit range
+    /// does not spell its name.
+    Implied,
+}
+
+impl ReferenceSpelling {
+    /// The single derivation from a resolution site kind to a hit's
+    /// spelling. Every route that builds a [`UsageHit`] from a resolution
+    /// site goes through here, so a `ConventionReference` site can never
+    /// produce a `Spelled` hit.
+    pub const fn from_site_kind(kind: ResolutionSiteKind) -> Self {
+        match kind {
+            ResolutionSiteKind::ConventionReference => Self::Implied,
+            _ => Self::Spelled,
+        }
+    }
+
+    pub const fn is_implied(self) -> bool {
+        matches!(self, Self::Implied)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UsageHit {
     pub file: ProjectFile,
@@ -167,6 +207,12 @@ pub struct UsageHit {
     /// Structured source-reference classification when the analyzer can
     /// determine it without guessing from source text.
     pub reference_kind: ReferenceFacets,
+    /// Whether this hit's range spells the referenced name, or the member
+    /// is implied by source syntax. Required at construction: routes that
+    /// build a hit from a resolution site set it through
+    /// [`ReferenceSpelling::from_site_kind`]; text-derived hits are
+    /// `Spelled` by construction.
+    pub spelling: ReferenceSpelling,
 }
 
 impl UsageHit {
@@ -191,6 +237,7 @@ impl UsageHit {
             proof: UsageProof::Proven,
             reason_kind: None,
             reference_kind: facets_from_classified(None),
+            spelling: ReferenceSpelling::Spelled,
         }
     }
 
@@ -249,6 +296,7 @@ impl UsageHit {
             proof: self.proof,
             reason_kind: self.reason_kind.clone(),
             reference_kind: self.reference_kind,
+            spelling: self.spelling,
         }
     }
 
@@ -259,6 +307,15 @@ impl UsageHit {
 
     pub fn with_reference_kind(mut self, kind: ReferenceKind) -> Self {
         self.reference_kind = facets_from_classified(Some(kind));
+        self
+    }
+
+    /// Record whether this hit's range spells the referenced name. Routes
+    /// building a hit from a resolution site pass
+    /// [`ReferenceSpelling::from_site_kind`] so a convention site can
+    /// never produce a `Spelled` hit.
+    pub fn with_spelling(mut self, spelling: ReferenceSpelling) -> Self {
+        self.spelling = spelling;
         self
     }
 
@@ -286,6 +343,7 @@ impl PartialEq for UsageHit {
             && self.start_offset == other.start_offset
             && self.end_offset == other.end_offset
             && self.enclosing == other.enclosing
+            && self.spelling == other.spelling
     }
 }
 
@@ -297,6 +355,7 @@ impl Hash for UsageHit {
         self.start_offset.hash(state);
         self.end_offset.hash(state);
         self.enclosing.hash(state);
+        self.spelling.hash(state);
     }
 }
 
@@ -457,6 +516,43 @@ pub fn facets_from_classified(kind: Option<ReferenceKind>) -> ReferenceFacets {
     }))
 }
 
+/// Classify a resolution site without treating a convention anchor as a name.
+/// A convention reference is the callee of exactly one call fact and its
+/// anchor spells no member name. It denotes an implied method invocation,
+/// never a constructor, field access, type reference, inheritance or super call.
+pub fn reference_facets_for_site(
+    site_kind: ResolutionSiteKind,
+    classify: impl FnOnce() -> Option<ReferenceFacets>,
+) -> Option<ReferenceFacets> {
+    reference_facets_for_spelling(ReferenceSpelling::from_site_kind(site_kind), classify)
+}
+
+/// An implied reference is the callee of exactly one call fact and spells no
+/// name. It denotes a method invocation, never a constructor, field access,
+/// type reference, inheritance or super call. Static access remains undecided.
+pub fn reference_facets_for_spelling(
+    spelling: ReferenceSpelling,
+    classify: impl FnOnce() -> Option<ReferenceFacets>,
+) -> Option<ReferenceFacets> {
+    if spelling == ReferenceSpelling::Implied {
+        Some(ReferenceFacets::from_proofs(ReferenceKind::ALL.map(
+            |kind| match kind {
+                ReferenceKind::MethodCall => FacetProof::Present,
+                ReferenceKind::StaticReference => FacetProof::Undecided,
+                ReferenceKind::ConstructorCall
+                | ReferenceKind::FieldRead
+                | ReferenceKind::FieldWrite
+                | ReferenceKind::TypeReference
+                | ReferenceKind::SelfTypeAlias
+                | ReferenceKind::SuperCall
+                | ReferenceKind::Inheritance => FacetProof::Absent,
+            },
+        )))
+    } else {
+        classify()
+    }
+}
+
 /// A resolved reference emitted by graph strategies before rendering as a usage hit.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReferenceHit {
@@ -464,6 +560,7 @@ pub struct ReferenceHit {
     pub range: Range,
     pub enclosing_unit: CodeUnit,
     pub kind: ReferenceFacets,
+    pub spelling: ReferenceSpelling,
     pub resolved: CodeUnit,
     pub confidence: u32,
     pub usage_kind: UsageHitKind,
@@ -771,6 +868,7 @@ impl Ord for UsageHit {
             .then_with(|| self.start_offset.cmp(&other.start_offset))
             .then_with(|| self.end_offset.cmp(&other.end_offset))
             .then_with(|| self.enclosing.cmp(&other.enclosing))
+            .then_with(|| self.spelling.cmp(&other.spelling))
     }
 }
 
@@ -902,6 +1000,73 @@ mod tests {
             "pkg",
             "Foo.bar",
         )
+    }
+
+    #[test]
+    fn implied_reference_has_exact_method_call_facets() {
+        let expected = ReferenceFacets::from_proofs(ReferenceKind::ALL.map(|kind| match kind {
+            ReferenceKind::MethodCall => FacetProof::Present,
+            ReferenceKind::StaticReference => FacetProof::Undecided,
+            _ => FacetProof::Absent,
+        }));
+        let actual = reference_facets_for_spelling(ReferenceSpelling::Implied, || {
+            panic!("implied sites must not classify their anchor")
+        })
+        .expect("implied call facets");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn spelling_derives_only_convention_reference_as_implied() {
+        use crate::analyzer::resolution_facts::ALL_RESOLUTION_SITE_KINDS;
+        for kind in ALL_RESOLUTION_SITE_KINDS {
+            let expected = if *kind == ResolutionSiteKind::ConventionReference {
+                ReferenceSpelling::Implied
+            } else {
+                ReferenceSpelling::Spelled
+            };
+            assert_eq!(
+                ReferenceSpelling::from_site_kind(*kind),
+                expected,
+                "site kind {kind:?}"
+            );
+        }
+        assert_eq!(
+            ReferenceSpelling::from_site_kind(ResolutionSiteKind::ConventionReference),
+            ReferenceSpelling::Implied
+        );
+        assert!(!ReferenceSpelling::Spelled.is_implied());
+        assert!(ReferenceSpelling::Implied.is_implied());
+    }
+
+    #[test]
+    fn spelled_and_implied_hits_at_the_same_range_do_not_collapse() {
+        use std::collections::{BTreeSet, HashSet};
+        let unit = enclosing_unit();
+        let spelled = UsageHit::new(
+            project_file("Main.scala"),
+            3,
+            40,
+            45,
+            unit.clone(),
+            1.0,
+            "apply",
+        );
+        let implied = UsageHit::new(project_file("Main.scala"), 3, 40, 45, unit, 1.0, "apply")
+            .with_spelling(ReferenceSpelling::Implied);
+        assert_ne!(spelled, implied);
+        let hashed: HashSet<_> = [spelled.clone(), implied.clone()].into_iter().collect();
+        assert_eq!(
+            hashed.len(),
+            2,
+            "HashSet must keep spelled and implied apart"
+        );
+        let ordered: BTreeSet<_> = [spelled, implied].into_iter().collect();
+        assert_eq!(
+            ordered.len(),
+            2,
+            "BTreeSet must keep spelled and implied apart"
+        );
     }
 
     #[test]

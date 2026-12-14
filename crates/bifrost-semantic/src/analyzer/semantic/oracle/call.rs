@@ -1075,6 +1075,15 @@ pub enum CallBindingPortIncomplete {
     UnboundRequiredFormal,
     UnprovenEvidence,
     TruncatedBinding,
+    /// A directly awaited lazy async body returns at the await's resume, not
+    /// as the call's result, which is the constructed future (#18156). No
+    /// native binding names that value; stored-partial-flow composition binds
+    /// the return where the caller's partial flow delivers it.
+    AwaitResumeDelivery,
+    /// The call's result is awaited at once, but the callee is not a lazy
+    /// async body the await activates (#18156): awaiting the returned
+    /// coroutine or awaitable runs code no binding models.
+    UnmodeledAwait,
 }
 
 /// A boundary step retains every mapping and its evidence. A port-specific
@@ -2464,6 +2473,11 @@ impl CallBindings {
                         | CallBindingPort::Return(_) => false,
                     },
                 });
+        // Resume delivery is discharged by composition, so it must not hide
+        // an opening of the binding itself.
+        let explicit = explicit.filter(|reason| {
+            !(affected && *reason == CallBindingPortIncomplete::AwaitResumeDelivery)
+        });
         let incomplete = if explicit.is_some() {
             explicit
         } else if affected {
@@ -2507,6 +2521,8 @@ impl CallBindings {
                 (CallBindingPort::Actual(_), UnboundRequiredFormal) => "actual.unbound_formal",
                 (CallBindingPort::Actual(_), UnprovenEvidence) => "actual.unproven_evidence",
                 (CallBindingPort::Actual(_), TruncatedBinding) => "actual.truncated",
+                (CallBindingPort::Actual(_), AwaitResumeDelivery) => "actual.await_resume",
+                (CallBindingPort::Actual(_), UnmodeledAwait) => "actual.unmodeled_await",
                 (CallBindingPort::Formal(_), LoneResultOfMultiResultCallee) => {
                     "formal.lone_multi_result"
                 }
@@ -2514,6 +2530,8 @@ impl CallBindings {
                 (CallBindingPort::Formal(_), UnboundRequiredFormal) => "formal.unbound_formal",
                 (CallBindingPort::Formal(_), UnprovenEvidence) => "formal.unproven_evidence",
                 (CallBindingPort::Formal(_), TruncatedBinding) => "formal.truncated",
+                (CallBindingPort::Formal(_), AwaitResumeDelivery) => "formal.await_resume",
+                (CallBindingPort::Formal(_), UnmodeledAwait) => "formal.unmodeled_await",
                 (CallBindingPort::Result(_), LoneResultOfMultiResultCallee) => {
                     "result.lone_multi_result"
                 }
@@ -2521,6 +2539,8 @@ impl CallBindings {
                 (CallBindingPort::Result(_), UnboundRequiredFormal) => "result.unbound_formal",
                 (CallBindingPort::Result(_), UnprovenEvidence) => "result.unproven_evidence",
                 (CallBindingPort::Result(_), TruncatedBinding) => "result.truncated",
+                (CallBindingPort::Result(_), AwaitResumeDelivery) => "result.await_resume",
+                (CallBindingPort::Result(_), UnmodeledAwait) => "result.unmodeled_await",
                 (CallBindingPort::Return(_), LoneResultOfMultiResultCallee) => {
                     "return.lone_multi_result"
                 }
@@ -2528,6 +2548,8 @@ impl CallBindings {
                 (CallBindingPort::Return(_), UnboundRequiredFormal) => "return.unbound_formal",
                 (CallBindingPort::Return(_), UnprovenEvidence) => "return.unproven_evidence",
                 (CallBindingPort::Return(_), TruncatedBinding) => "return.truncated",
+                (CallBindingPort::Return(_), AwaitResumeDelivery) => "return.await_resume",
+                (CallBindingPort::Return(_), UnmodeledAwait) => "return.unmodeled_await",
             };
             brokk_bifrost_core::profiling::profile_count_labeled(
                 "semantic.call_binding.port_incomplete",

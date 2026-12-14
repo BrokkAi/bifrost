@@ -40,6 +40,7 @@ fn caller() {
 }
 "#;
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", source)]);
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
@@ -227,6 +228,7 @@ fn caller() {
 }
 "#;
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", source)]);
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();

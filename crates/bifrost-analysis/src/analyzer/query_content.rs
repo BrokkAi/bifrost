@@ -390,16 +390,21 @@ pub(super) fn retained_reason(reason: &QueryReadIncomplete, heap: &mut RetainedH
         }),
         QueryReadIncomplete::StructureUnavailable(file) => retained_file(file, heap),
         QueryReadIncomplete::ArtifactUnavailable(text) => heap.add_allocation(text.len()),
-        QueryReadIncomplete::SemanticEvidenceGap(text) => heap.add_allocation(text.len()),
+        // Native reasons retain public evidence and typed fields beside their
+        // identity text, so charge the whole reason rather than the text alone.
+        QueryReadIncomplete::SemanticEvidenceGap(_)
+        | QueryReadIncomplete::SemanticEvidenceUnavailable(_) => {
+            heap.add_allocation(reason.retained_payload_bytes())
+        }
         QueryReadIncomplete::RouteEvidenceGap(gap) => {
             heap.add_allocation(std::mem::size_of_val(gap.as_ref()));
             heap.add_allocation(gap.payload_bytes());
         }
-        QueryReadIncomplete::SemanticEvidenceUnavailable(cause) => heap.add_allocation(cause.len()),
         QueryReadIncomplete::StoreFailure(error) => {
             heap.add_allocation(error.retained_message_capacity())
         }
         QueryReadIncomplete::Cancelled
+        | QueryReadIncomplete::ProviderNotPrepared
         | QueryReadIncomplete::BudgetRefusal
         | QueryReadIncomplete::InternalInvariant(_)
         | QueryReadIncomplete::SemanticModelsPending
@@ -1938,5 +1943,36 @@ pub(crate) mod tests {
         ) -> Option<crate::analyzer::DeclarationInfo> {
             unimplemented!()
         }
+    }
+
+    #[test]
+    fn native_reason_metadata_is_charged_to_retained_heap() {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            NativeReason, NativeReasonMetadata, SemanticEvidenceGap,
+        };
+        let evidence = "retained evidence\n".repeat(256);
+        let reason = QueryReadIncomplete::SemanticEvidenceGap(SemanticEvidenceGap::native_reason(
+            NativeReason {
+                json: "{}".into(),
+                metadata: NativeReasonMetadata {
+                    determinism: "unaudited",
+                    request_cause: None,
+                    operation: None,
+                    operands: Box::new([]),
+                    producer: None,
+                    evidence: Some(evidence.clone().into()),
+                    lowering: None,
+                    type_transfer: None,
+                    snapshot_inputs: None,
+                },
+            },
+        ));
+        let mut heap = RetainedHeap::default();
+        retained_reason(&reason, &mut heap);
+        assert!(
+            heap.bytes() >= evidence.len(),
+            "native evidence is retained but was charged {} bytes",
+            heap.bytes()
+        );
     }
 }

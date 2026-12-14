@@ -916,6 +916,9 @@ mod outer {
         let state = parse_state(&RustAdapter::for_tests(), &fixture.file("src/lib.rs"));
         let source = state.source_facts.as_ref().expect("Rust source facts");
         let mut expected_items = source.rust_items.clone();
+        assert!(!expected_items.native_impl_scopes.is_empty());
+        // Native scopes are parsed publication inputs, not source-inventory readback.
+        expected_items.native_impl_scopes.clear();
         let mut expected_types = source.rust_types.clone();
         let expected_declarations = source.occurrences.declarations().to_vec();
         let expected_imports = source.imports.clone();

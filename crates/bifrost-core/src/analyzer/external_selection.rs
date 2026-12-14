@@ -33,7 +33,10 @@ use super::config::{JvmAnalyzerConfig, JvmDependencyDiscoveryMode};
 /// coordinates it reported as a partial manifest before.
 /// v7 (#17167): discovery reads sbt Scala toolchain declarations.
 /// v8 (#17416): a verified artifact-free selection also supplies its release identity.
-pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v8";
+/// v9 is reserved by #12428/#19991; v10 (#21028/#20965) certifies descriptor-only multi-release JARs.
+/// v11 (#20964 PR A): binary-authoritative pair selection.
+/// v12 (#20912 PR 5): JVM manifest omission checks use ListingOmissionMatcher so certified directory symlinks with no JVM build inputs no longer fail discovery or selection.
+pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v12";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalSelectionQuestionKind {
@@ -174,6 +177,16 @@ pub trait ExternalSelectionAuthority: Send + Sync {
         retry: &SelectionRetry,
         cancellation: &crate::cancellation::CancellationToken,
     ) -> Result<Arc<VerifiedSelection>, SelectionRefused>;
+
+    /// Whether an already verified JVM dependency selection contains no
+    /// external artifacts. Unknown never proves that production was unneeded.
+    fn jvm_dependency_artifacts_empty(
+        &self,
+        _question: &ExternalSelectionQuestion,
+        _selection: &VerifiedSelection,
+    ) -> Option<bool> {
+        None
+    }
 
     /// The tree part of a `Split` question: what this authority's project
     /// declares, recorded beside an aggregate evaluation's read (#11607). It is

@@ -23,6 +23,10 @@ impl SelectedGoImportBindingDescriptor {
         &self.import
     }
 
+    pub fn unindexed_provider(&self) -> Option<&UnindexedExternalFrontier> {
+        self.unindexed_provider.as_ref()
+    }
+
     pub fn completion(&self) -> &ResolutionCompletion {
         &self.completion
     }
@@ -150,9 +154,6 @@ impl SelectedGoImportBindingDescriptor {
     ) -> StoreResult<Option<(CandidatePathIdentity, PartialPath)>> {
         if cancellation.is_cancelled() || !session.scope_step() {
             return Ok(None);
-        }
-        if let Some(provider) = &self.unindexed_provider {
-            identities.record_unindexed_go_import(self.import.definition, provider.clone());
         }
         Ok(Some((
             CandidatePathIdentity::new(

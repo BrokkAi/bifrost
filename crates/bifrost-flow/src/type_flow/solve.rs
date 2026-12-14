@@ -156,6 +156,7 @@ pub fn solve_type_flow_for_root_with_refinements(
 ) -> Result<TypeFlowRootResult, TypeFlowError> {
     let field_slots = field_slots.field_slot_index();
     let summary_state = summary_state.type_flow_summary().clone();
+    let active_pack = super::field_slots::active_semantic_model_pack_digest(&semantic_model_input);
 
     let _semantic_scope = AnalyzerQueryScope::with_semantic_model_input(
         workspace.analyzer(),
@@ -187,6 +188,7 @@ pub fn solve_type_flow_for_root_with_refinements(
             field_slots,
             root,
             semantic_model_input,
+            active_pack,
             limits,
             feedback_limits,
             value_flow_cache,
@@ -208,6 +210,7 @@ pub fn solve_type_flow_for_root_with_refinements(
         field_slots: &FieldSlotIndex,
         root: &ProcedureHandle,
         semantic_model_input: SemanticModelInput,
+        active_pack: crate::analyzer::semantic::StableDigest,
         limits: ClosureLimits,
         feedback_limits: FeedbackLimits,
         value_flow_cache: ValueFlowCache,
@@ -301,13 +304,14 @@ pub fn solve_type_flow_for_root_with_refinements(
                 provider.behavior_identity(),
                 value_flow_cache.clone(),
             );
-            let mut acquisition_cuts = ClassSetAcquisitionCuts::new(
+            let mut acquisition_cuts = ClassSetAcquisitionCuts::new_with_input_digest(
                 summary_state.clone(),
                 workspace,
                 &discovery_provider,
                 provider.behavior_identity(),
                 field_slots,
                 HashSet::<DurableProcedureKey>::default(),
+                active_pack,
             );
             let mut attempt = PlanAttempt::WithSummaryCuts;
             // The plan this iteration actually solves, before source refinement
@@ -536,13 +540,14 @@ pub fn solve_type_flow_for_root_with_refinements(
                     PlanAttempt::WithSummaryCuts => acquisition_cuts.take_manifest(),
                     PlanAttempt::Full => Default::default(),
                 };
-                let mut summaries = PreparedClassSetSummaries::new_with_cuts(
+                let mut summaries = PreparedClassSetSummaries::new_with_cuts_and_input_digest(
                     summary_state.clone(),
                     workspace,
                     &plan,
                     field_slots,
                     provider.behavior_identity(),
                     cut_manifest,
+                    active_pack,
                 );
                 if summaries.take_retained_publication_writes() {
                     // Semantic component publication happens during construction,

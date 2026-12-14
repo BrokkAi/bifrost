@@ -1,6 +1,37 @@
 use super::*;
 use crate::analyzer::semantic::SemanticBudget;
 
+/// Exercise two real point lookups through the same retained scalar session.
+pub fn scalar_provider_stop_recovery(
+    analyzer: &dyn IAnalyzer,
+    request: DefinitionLookupRequest,
+    file: ProjectFile,
+    source: Arc<str>,
+    tree: &Tree,
+) -> (
+    Vec<CallTargetLookupOutcome>,
+    Vec<CallTargetLookupOutcome>,
+    bool,
+) {
+    let scope =
+        AnalyzerQueryScope::with_outer_request(analyzer, crate::analyzer::OuterRequest::new());
+    let mut session = ScalarCallTargetSession::new(analyzer);
+    let first =
+        brokk_bifrost_core::analyzer::carried_context::with_unprepared_provider_for_test(|| {
+            session.resolve(
+                scope.token(),
+                vec![request.clone()],
+                file.clone(),
+                source.clone(),
+                tree,
+                None,
+            )
+        });
+    let store_failed = scope.store_error().is_some();
+    let second = session.resolve(scope.token(), vec![request], file, source, tree, None);
+    (first, second, store_failed)
+}
+
 /// Explicit test-only access for cross-crate batch/cache regression tests.
 pub fn resolve_definition_requests<'a>(
     analyzer: &'a dyn IAnalyzer,
@@ -233,17 +264,6 @@ impl<'a> DefinitionBatchResolver<'a> for QueryFault<'a> {
     > {
         self.real
             .expand_imported_external_callee(analyzer, file, callee_text, site)
-    }
-    fn refine_resolved_call_targets(
-        &mut self,
-        analyzer: &'a dyn IAnalyzer,
-        token: QueryToken<'_>,
-        file: &ProjectFile,
-        site: &crate::analyzer::languages::ExternalCalleeSite<'_>,
-        targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
-    ) {
-        self.real
-            .refine_resolved_call_targets(analyzer, token, file, site, targets);
     }
     fn retain_file_operation(&mut self) {
         self.real.retain_file_operation();

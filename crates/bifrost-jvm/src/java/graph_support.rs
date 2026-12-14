@@ -151,6 +151,11 @@ pub fn unique_class_from_candidates<'a>(
 }
 
 pub trait JavaSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProvider {
+    /// Whether the current read frame has stopped on an unprepared provider.
+    fn provider_not_prepared(&self) -> bool {
+        false
+    }
+
     /// Completeness of the import-split inventory. Analyzer implementations
     /// certify the inventory even when an import proof performs no name seek.
     fn import_inventory_is_complete(&self) -> bool {
@@ -182,7 +187,10 @@ pub trait JavaSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProv
     /// The file's single-type and on-demand imports resolved to declarations,
     /// keyed by the simple name each binds. Memoized by the analyzer; the
     /// uncached build is [`resolve_java_import_infos`].
-    fn resolved_imports(&self, file: &ProjectFile) -> Arc<HashMap<String, CodeUnit>>;
+    fn resolved_imports(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Arc<HashMap<String, CodeUnit>>, crate::ExternalDataStop>;
 
     /// Declarations this analyzer indexes under the fully qualified name `fqn`,
     /// answered forward without building the workspace usage index.
@@ -419,7 +427,7 @@ pub fn java_type_parameter_bounds<'tree>(parameter: Node<'tree>) -> Vec<Node<'tr
 
 /// Receiver and terminal token of a Java method or constructor reference.
 /// Explicit type arguments sit between them, and `new` is an unnamed token.
-pub(crate) fn java_method_reference_parts(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+pub fn java_method_reference_parts(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     if node.kind() != "method_reference" {
         return None;
     }

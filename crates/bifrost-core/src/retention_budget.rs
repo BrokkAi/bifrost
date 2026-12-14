@@ -171,9 +171,7 @@ impl<A: RetainedBytes, B: RetainedBytes, C: RetainedBytes> RetainedBytes for (A,
 impl<T: RetainedBytes> RetainedBytes for Vec<T> {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of_val(self)
-            + crate::allocation_size::allocation_size(
-                self.capacity().saturating_mul(std::mem::size_of::<T>()),
-            )
+            + crate::hash::allocated_vec_slot_bytes(self)
             + self
                 .iter()
                 .map(|item| {

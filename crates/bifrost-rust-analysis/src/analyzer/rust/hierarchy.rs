@@ -46,18 +46,28 @@ use brokk_bifrost_rust::hierarchy::{
 };
 
 use crate::analyzer::rust::RustAnalyzer;
+use crate::analyzer::rust::header_evidence::member_family_reason;
+#[cfg(test)]
+use brokk_bifrost_rust::header_evidence::SpellingSet;
+
+fn effective_hierarchy_cancellation(
+    analyzer: &RustAnalyzer,
+    scoped_cancellation: Option<&CancellationToken>,
+) -> Option<CancellationToken> {
+    let enclosing = analyzer.active_query_cancellation();
+    match (enclosing, scoped_cancellation) {
+        (Some(enclosing), Some(scoped)) => Some(scoped.combined_with_observing_self(&enclosing)),
+        (Some(enclosing), None) => Some(enclosing),
+        (None, Some(scoped)) => Some(scoped.clone()),
+        (None, None) => None,
+    }
+}
 
 fn hierarchy_capture_scope<'a>(
     analyzer: &'a RustAnalyzer,
     scoped_cancellation: Option<&CancellationToken>,
 ) -> (AnalyzerQueryScope<'a>, Option<CancellationToken>) {
-    let enclosing = analyzer.active_query_cancellation();
-    let effective = match (enclosing, scoped_cancellation) {
-        (Some(enclosing), Some(scoped)) => Some(scoped.combined_with_observing_self(&enclosing)),
-        (Some(enclosing), None) => Some(enclosing),
-        (None, Some(scoped)) => Some(scoped.clone()),
-        (None, None) => None,
-    };
+    let effective = effective_hierarchy_cancellation(analyzer, scoped_cancellation);
     let capture = match effective.as_ref() {
         Some(token) => {
             AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(analyzer, token)
@@ -293,6 +303,7 @@ impl RustAnalyzer {
         member: &CodeUnit,
         cancellation: Option<&CancellationToken>,
     ) -> brokk_bifrost_analysis::analyzer::usages::member_family::MemberOwnerSelections {
+        use crate::analyzer::rust::header_evidence::owner_inventory_reason;
         use brokk_bifrost_analysis::analyzer::usages::member_family::{
             MemberOwnerIdentity, MemberOwnerInventoryReason, MemberOwnerInventoryStatus,
             MemberOwnerRows, MemberOwnerSelection, MemberOwnerSelectionReason,
@@ -308,18 +319,25 @@ impl RustAnalyzer {
         #[cfg(test)]
         OWNER_SELECTION_FILLS.with(|fills| fills.set(fills.get() + 1));
         let (scope, cancellation) = hierarchy_capture_scope(self, cancellation);
-        let family_completeness = self
-            .member_family(member, cancellation.as_ref())
-            .descendants;
+        // One context serves the family lookup and the owner selection: one
+        // selected operation, and each operational cause recorded once.
+        let keep_going = || {
+            !cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
+        let mut headers = brokk_bifrost_rust::graph_support::RustFactSource::hierarchy_read_context(
+            self,
+            &keep_going,
+        );
+        let family_completeness =
+            rust_member_family_in(self, member, cancellation.as_ref(), &mut *headers).descendants;
         let selected = match rust_member_owner_selections(
             self,
+            &mut *headers,
             scope.token(),
             member,
-            &|| {
-                !cancellation
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-            },
+            &|owner, keep_going| self.workspace_trait_spellings_while(owner, keep_going),
             &self._retention_budget,
         ) {
             Ok(selected) => selected,
@@ -350,11 +368,18 @@ impl RustAnalyzer {
             owners_charge: owner_charge,
         }) = selected
         else {
+            // An unproved owning-trait header leaves the contract unavailable;
+            // an operational one also says the facts were not available.
+            let mut reasons = vec![MemberOwnerInventoryReason::ContractUnavailable];
+            if let Some(gap) = headers.operational_gap() {
+                let reason = owner_inventory_reason(gap);
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
             return MemberOwnerSelections::new(
                 family_completeness,
-                MemberOwnerInventoryStatus::Open(vec![
-                    MemberOwnerInventoryReason::ContractUnavailable,
-                ]),
+                MemberOwnerInventoryStatus::Open(reasons),
                 MemberOwnerRows::empty(),
                 &self._retention_budget,
             );
@@ -427,6 +452,12 @@ impl RustAnalyzer {
             || !scope.captured_read_incompleteness().is_empty()
         {
             reasons.push(MemberOwnerInventoryReason::FactsUnavailable);
+        }
+        if let Some(gap) = headers.operational_gap() {
+            let reason = owner_inventory_reason(gap);
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
         }
         drop(owner_charge);
         drop(projection_charge);
@@ -627,11 +658,34 @@ pub fn rust_member_family_capability(member: &CodeUnit) -> MemberFamilyCapabilit
     MemberFamilyCapability::NameAndArity
 }
 
-/// One Rust member's family, read out of the workspace trait-impl index.
+/// One Rust member's family, read out of the workspace trait-impl index, with
+/// the request's own header context.
 fn rust_member_family(
     analyzer: &RustAnalyzer,
     member: &CodeUnit,
     cancellation: Option<&CancellationToken>,
+) -> MemberFamilyAnswer {
+    let effective = effective_hierarchy_cancellation(analyzer, cancellation);
+    let keep_going = || {
+        !effective
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    };
+    let mut headers = brokk_bifrost_rust::graph_support::RustFactSource::hierarchy_read_context(
+        analyzer,
+        &keep_going,
+    );
+    rust_member_family_in(analyzer, member, cancellation, &mut *headers)
+}
+
+/// [`rust_member_family`] over a request's context: a request that also reads
+/// owner selections shares one context (one selected operation, one stop per
+/// cause) across both.
+fn rust_member_family_in<'a>(
+    analyzer: &RustAnalyzer,
+    member: &CodeUnit,
+    cancellation: Option<&CancellationToken>,
+    headers: &mut dyn brokk_bifrost_rust::graph_support::HierarchyReadContext<'a>,
 ) -> MemberFamilyAnswer {
     let capability = rust_member_family_capability(member);
     if capability == MemberFamilyCapability::Unsupported {
@@ -669,11 +723,46 @@ fn rust_member_family(
         }
     }
 
+    // An advisory probe's captured gaps must either be forwarded to enclosing
+    // frames when acting on its answer, or its answer must be completely discarded.
+    let advisory = AnalyzerQueryScope::for_advisory_read(analyzer);
+    let probe: Result<bool, RustCargoRouteError> = (|| {
+        // Check the parent trait property directly so the probe never builds
+        // its whole-file declarations(); is_trait_owner stays unchanged (#21222).
+        let implementation = is_rust_trait_impl_member_declaration(analyzer, member);
+        match implementation {
+            Ok(true) => return Ok(true),
+            Err(RustCargoRouteError::Cancelled) => return Err(RustCargoRouteError::Cancelled),
+            _ => {}
+        }
+        if let Some(parent) = analyzer.parent_of(member)
+            && brokk_bifrost_rust::graph_support::is_rust_trait_declaration(analyzer, &parent)?
+        {
+            return Ok(true);
+        }
+        implementation
+    })();
+    let probe_gaps = advisory.captured_read_incompleteness();
+    drop(advisory);
+    if cancelled() || matches!(probe, Err(RustCargoRouteError::Cancelled)) {
+        return MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::HierarchyTruncated);
+    }
+    if matches!(probe, Ok(false)) {
+        if probe_gaps.is_empty() {
+            return MemberFamilyAnswer::no_family(capability, MemberFamilyReason::NotAMethod);
+        }
+        for reason in probe_gaps {
+            brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(reason);
+        }
+        return MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::HierarchyTruncated);
+    }
+
     let family = match brokk_bifrost_rust::hierarchy::rust_member_family_and_setup_of_while(
         analyzer,
+        &mut *headers,
         scope.token(),
         member,
-        &|| !cancelled(),
+        &|owner, keep_going| analyzer.workspace_trait_spellings_while(owner, keep_going),
     ) {
         Ok(answer) => answer,
         Err(RustCargoRouteError::Cancelled) => {
@@ -693,6 +782,13 @@ fn rust_member_family(
         }
     };
     let (family, setup_unavailable) = family;
+    // An operational header gap decides the product reason of every open
+    // channel below: the request is not content, a rerun may answer.
+    let open_reason = |reason: MemberFamilyReason| {
+        headers
+            .operational_gap()
+            .map_or(reason, member_family_reason)
+    };
     if cancelled() {
         return MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::HierarchyTruncated);
     }
@@ -720,7 +816,7 @@ fn rust_member_family(
             if !scope.captured_read_incompleteness().is_empty() {
                 return MemberFamilyAnswer::incomplete(
                     capability,
-                    MemberFamilyReason::HierarchyTruncated,
+                    open_reason(MemberFamilyReason::HierarchyTruncated),
                 );
             }
             let associated: Result<bool, RustCargoRouteError> = (|| {
@@ -764,10 +860,13 @@ fn rust_member_family(
                 .into_iter()
                 .map(|edge| (edge.member, edge.owner)),
         );
-    if let Some(reason) = reason.or_else(|| {
-        (!scope.captured_read_incompleteness().is_empty())
-            .then_some(MemberFamilyReason::HierarchyTruncated)
-    }) {
+    if let Some(reason) = reason
+        .or_else(|| {
+            (!scope.captured_read_incompleteness().is_empty())
+                .then_some(MemberFamilyReason::HierarchyTruncated)
+        })
+        .map(open_reason)
+    {
         MemberFamilyAnswer::incomplete_with_edges(capability, reason, answer.edges, Vec::new())
     } else {
         answer
@@ -845,7 +944,9 @@ impl RustAnalyzer {
         }
         let descendants = (|| {
             if !self.descendant_eligible(code_unit)? {
-                return Ok(HashSet::default());
+                return Ok(
+                    brokk_bifrost_rust::graph_support::RustProofAnswer::complete(HashSet::default()),
+                );
             }
             rust_direct_descendants(self, capture.token(), code_unit, &|| !cancelled())
         })();
@@ -854,9 +955,17 @@ impl RustAnalyzer {
         }
         match descendants {
             Ok(descendants) => {
-                let mut edges: Vec<_> = descendants.into_iter().collect();
+                let mut edges: Vec<_> = descendants.value.into_iter().collect();
                 edges.sort();
                 let mut answer = HierarchyAnswer::complete(edges);
+                if !matches!(
+                    descendants.completion,
+                    brokk_bifrost_rust::graph_support::RustProofCompletion::Complete
+                ) {
+                    answer.open.push(HierarchyOpenReason::MemberFamily(
+                        MemberFamilyReason::CoverageIncomplete,
+                    ));
+                }
                 if !capture.captured_read_incompleteness().is_empty() {
                     answer
                         .open
@@ -886,8 +995,13 @@ impl RustAnalyzer {
         code_unit: &CodeUnit,
     ) -> Result<Vec<CodeUnit>, RustCargoRouteError> {
         let answer = self.direct_ancestors_routed(code_unit, &|| true)?;
-        if answer.complete {
-            Ok(answer.value)
+        if answer.value.complete
+            && matches!(
+                answer.completion,
+                brokk_bifrost_rust::graph_support::RustProofCompletion::Complete
+            )
+        {
+            Ok(answer.value.value)
         } else {
             Err(RustCargoRouteError::Unavailable)
         }
@@ -898,19 +1012,28 @@ impl RustAnalyzer {
         code_unit: &CodeUnit,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<
-        brokk_bifrost_rust::graph_support::RustRoutedAnswer<Vec<CodeUnit>>,
+        brokk_bifrost_rust::graph_support::RustProofAnswer<
+            brokk_bifrost_rust::graph_support::RustRoutedAnswer<Vec<CodeUnit>>,
+        >,
         RustCargoRouteError,
     > {
         if !self.declares(code_unit.source(), code_unit) {
-            return Ok(brokk_bifrost_rust::graph_support::RustRoutedAnswer::complete(Vec::new()));
+            return Ok(
+                brokk_bifrost_rust::graph_support::RustProofAnswer::complete(
+                    brokk_bifrost_rust::graph_support::RustRoutedAnswer::complete(Vec::new()),
+                ),
+            );
         }
-        let is_trait = is_rust_trait_declaration(self, code_unit)?;
-        if is_trait
-            || !(is_rust_struct_declaration(self, code_unit)?
-                || is_rust_enum_declaration(self, code_unit)?
-                || is_rust_type_alias_declaration(self, code_unit)?)
-        {
-            return Ok(brokk_bifrost_rust::graph_support::RustRoutedAnswer::complete(Vec::new()));
+        let is_type = is_rust_struct_declaration(self, code_unit)?
+            || is_rust_enum_declaration(self, code_unit)?
+            || brokk_bifrost_rust::graph_support::is_rust_union_declaration(self, code_unit)?
+            || is_rust_type_alias_declaration(self, code_unit)?;
+        if !is_type {
+            return Ok(
+                brokk_bifrost_rust::graph_support::RustProofAnswer::complete(
+                    brokk_bifrost_rust::graph_support::RustRoutedAnswer::complete(Vec::new()),
+                ),
+            );
         }
         let scope = AnalyzerQueryScope::new(self);
         rust_direct_ancestors_answer(self, scope.token(), code_unit, keep_going)
@@ -918,19 +1041,30 @@ impl RustAnalyzer {
 
     fn project_direct_ancestors(
         &self,
-        answer: brokk_bifrost_rust::graph_support::RustRoutedAnswer<Vec<CodeUnit>>,
+        answer: brokk_bifrost_rust::graph_support::RustProofAnswer<
+            brokk_bifrost_rust::graph_support::RustRoutedAnswer<Vec<CodeUnit>>,
+        >,
     ) -> HierarchyAnswer {
-        if answer.complete {
-            HierarchyAnswer::complete(answer.value)
+        let mut projected = if answer.value.complete {
+            HierarchyAnswer::complete(answer.value.value)
         } else {
             self.record_hierarchy_error(RustCargoRouteError::Unavailable);
             HierarchyAnswer {
                 open: vec![HierarchyOpenReason::MemberFamily(
                     MemberFamilyReason::HierarchyTruncated,
                 )],
-                ..HierarchyAnswer::complete(answer.value)
+                ..HierarchyAnswer::complete(answer.value.value)
             }
+        };
+        if !matches!(
+            answer.completion,
+            brokk_bifrost_rust::graph_support::RustProofCompletion::Complete
+        ) {
+            projected.open.push(HierarchyOpenReason::MemberFamily(
+                MemberFamilyReason::CoverageIncomplete,
+            ));
         }
+        projected
     }
 
     /// Report route incompleteness at the query boundary. Store failures are
@@ -963,6 +1097,10 @@ fn hierarchy_has_trait_implementation_relation(
 }
 
 #[cfg(test)]
+#[path = "../../../../../test-support/declaration_facts_pack.rs"]
+mod declaration_facts_pack;
+
+#[cfg(test)]
 mod tests {
 
     use crate::analyzer::rust::hierarchy::*;
@@ -976,6 +1114,1981 @@ mod tests {
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
+
+    /// One answer per trait-impl header of `file`, in source order, from one
+    /// reader.
+    fn header_answers(
+        analyzer: &RustAnalyzer,
+        reader: &mut dyn brokk_bifrost_rust::graph_support::HierarchyReadContext<'_>,
+        suffix: &str,
+    ) -> Vec<(
+        String,
+        brokk_bifrost_rust::graph_support::RustImplTraitHeader,
+    )> {
+        let file = analyzer
+            .get_analyzed_files()
+            .into_iter()
+            .find(|file| file.rel_path().ends_with(suffix))
+            .expect("analyzed file");
+        let facts = analyzer
+            .canonical_rust_hierarchy_source_facts(&file, &|| true)
+            .unwrap();
+        let impls: Vec<_> = facts
+            .items
+            .impls
+            .iter()
+            .filter(|fact| fact.trait_type.is_some())
+            .collect();
+        let declarations: Vec<_> = impls.iter().map(|fact| fact.declaration).collect();
+        let answers = reader.read(&file, facts.as_ref(), &declarations).unwrap();
+        let source = std::fs::read_to_string(file.abs_path()).unwrap();
+        impls
+            .iter()
+            .zip(answers)
+            .map(|(fact, answer)| {
+                let (start, end) = facts.impl_spans[&fact.declaration];
+                (source[start..end].to_owned(), answer)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn open_proof_reads_retain_hierarchy_and_usage_positives() {
+        use brokk_bifrost_rust::graph_support::{RustFactSource, RustProofCompletion};
+        use brokk_bifrost_rust::hierarchy::{
+            rust_direct_ancestors_answer, rust_direct_descendants,
+        };
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"prep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Contract { fn run(&self); } pub struct S; impl Contract for S { fn run(&self) {} }",
+            ),
+        ]);
+        let owner = definition(&analyzer, "prep.Contract");
+        let member = definition(&analyzer, "prep.Contract.run");
+        let subject = definition(&analyzer, "prep.S");
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::TEST_OPEN_PROOFS.with(|slot| slot.set(false));
+            }
+        }
+        let _reset = Reset;
+        super::super::TEST_OPEN_PROOFS.with(|slot| slot.set(true));
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let ancestors =
+            rust_direct_ancestors_answer(&analyzer, scope.token(), &subject, &|| true).unwrap();
+        assert!(!matches!(
+            ancestors.completion,
+            RustProofCompletion::Complete
+        ));
+        assert!(ancestors.value.value.contains(&owner));
+        let descendants =
+            rust_direct_descendants(&analyzer, scope.token(), &owner, &|| true).unwrap();
+        assert!(!matches!(
+            descendants.completion,
+            RustProofCompletion::Complete
+        ));
+        assert!(descendants.value.contains(&subject));
+        let mut headers = analyzer.hierarchy_read_context(&|| true);
+        let usage = analyzer
+            .rust_trait_member_implementations_in(&member, &mut *headers, &|_| true)
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(usage.completion, RustProofCompletion::Complete));
+        assert_eq!(usage.implementations.len(), 1);
+        let family = analyzer.member_family(&member, None);
+        assert!(!family.is_proven());
+        assert!(!established_family_edges(&family, MethodFamilyRelation::ImplementedBy).is_empty());
+    }
+
+    #[test]
+    fn inactive_headers_exclude_proofs_but_keep_matching_navigation_candidates() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
+        use brokk_bifrost_core::hash::HashSet;
+        use brokk_bifrost_rust::graph_support::{
+            HierarchyReadContext, RustImplHeaderOpen, RustImplTraitHeader, RustInactiveTrait,
+            rust_trait_member_implementations, rust_trait_member_implementations_navigation,
+        };
+        use brokk_bifrost_rust::header_evidence::{HeaderGap, Implements, WhichTrait};
+        use brokk_bifrost_rust::hierarchy::{
+            RustHierarchySourceFacts, rust_implicit_impl_callers_for_file,
+        };
+        struct Inactive<'a> {
+            keep: &'a dyn Fn() -> bool,
+            matching: CodeUnit,
+            unrelated: CodeUnit,
+            reads: usize,
+        }
+        impl<'a> HierarchyReadContext<'a> for Inactive<'a> {
+            fn keep_going(&self) -> &'a (dyn Fn() -> bool + 'a) {
+                self.keep
+            }
+            fn operational_gap(&self) -> Option<HeaderGap> {
+                None
+            }
+            fn cfg_conditional(
+                &mut self,
+                _: &ProjectFile,
+                _: &RustHierarchySourceFacts,
+                ids: &[SourceDeclarationId],
+            ) -> Result<HashSet<SourceDeclarationId>, RustCargoRouteError> {
+                Ok(ids.iter().copied().collect())
+            }
+            fn read(
+                &mut self,
+                _: &ProjectFile,
+                facts: &RustHierarchySourceFacts,
+                ids: &[SourceDeclarationId],
+            ) -> Result<Vec<RustImplTraitHeader>, RustCargoRouteError> {
+                self.reads += ids.len();
+                if ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                assert_eq!(facts.items.impls.len(), 2);
+                Ok(ids
+                    .iter()
+                    .map(|id| {
+                        let trait_unit = if *id == facts.items.impls[0].declaration {
+                            &self.matching
+                        } else {
+                            assert_eq!(*id, facts.items.impls[1].declaration);
+                            &self.unrelated
+                        };
+                        RustImplTraitHeader::ProvedInactive(RustInactiveTrait::Workspace(
+                            trait_unit.clone(),
+                        ))
+                    })
+                    .collect())
+            }
+        }
+        let (fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"prep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a { pub trait Contract { fn run(&self); } } pub mod b { pub trait Contract { fn run(&self); } } mod impls;",
+            ),
+            (
+                "src/impls.rs",
+                "pub struct A; pub struct B; impl crate::a::Contract for A { fn run(&self) {} } impl crate::b::Contract for B { fn run(&self) {} }",
+            ),
+        ]);
+        let owner = definition(&analyzer, "prep.a.Contract");
+        let other = definition(&analyzer, "prep.b.Contract");
+        let member = definition(&analyzer, "prep.a.Contract.run");
+        let inactive =
+            RustImplTraitHeader::ProvedInactive(RustInactiveTrait::Workspace(owner.clone()));
+        assert!(matches!(inactive.which_trait(), WhichTrait::Inactive));
+        assert_eq!(inactive.implements(&owner), Implements::Excluded);
+        assert_eq!(inactive.navigation_implements(&owner), Implements::Proved);
+        assert_eq!(inactive.navigation_implements(&other), Implements::Excluded);
+        assert!(matches!(
+            RustImplTraitHeader::ProvedInactive(RustInactiveTrait::Open(
+                RustImplHeaderOpen::Unresolved
+            ))
+            .navigation_implements(&owner),
+            Implements::Gap(_)
+        ));
+        assert_eq!(
+            RustImplTraitHeader::ProvedInactive(RustInactiveTrait::External)
+                .navigation_implements(&owner),
+            Implements::Excluded
+        );
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let keep = || true;
+        let mut headers = Inactive {
+            keep: &keep,
+            matching: owner.clone(),
+            unrelated: other,
+            reads: 0,
+        };
+        let spellings = |_: &_| Ok(SpellingSet::complete(vec!["Contract".to_owned()]));
+        let proof = rust_trait_member_implementations(
+            &analyzer,
+            &mut headers,
+            &member,
+            &spellings,
+            &|_| true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(headers.reads >= 2);
+        assert!(proof.implementations.is_empty());
+        let nav = rust_trait_member_implementations_navigation(
+            &analyzer,
+            &mut headers,
+            &member,
+            &spellings,
+            &|_| true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            nav.implementations,
+            vec![definition(&analyzer, "prep.impls.A.run")]
+        );
+        let impl_file = ProjectFile::new(fixture.project_root(), "src/impls.rs");
+        let callers =
+            rust_implicit_impl_callers_for_file(&analyzer, &mut headers, scope.token(), &impl_file)
+                .unwrap();
+        assert!(headers.reads >= 4);
+        assert!(callers.is_empty());
+    }
+
+    #[test]
+    fn impl_trait_headers_classify_and_share_one_operation() {
+        use brokk_bifrost_rust::graph_support::{RustFactSource, RustImplTraitHeader as H};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"cls\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod other;\npub trait Local {}\npub struct A;\npub struct B;\n\
+                 impl Local for A {}\nimpl Missing for B {}\nimpl Default for A { fn default() -> Self { A } }\n\
+                 impl std::fmt::Display for B { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\n",
+            ),
+            (
+                "src/other.rs",
+                "use crate::Local;\nuse crate::B;\nstruct C;\nimpl Local for C {}\nimpl Local for B {}\n",
+            ),
+        ]);
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let local = definition(&analyzer, "cls.Local");
+        crate::analyzer::rust::native_points::reset_rust_definition_operation_open_count_for_test();
+        let mut reader = analyzer.hierarchy_read_context(&|| true);
+        assert_eq!(
+            crate::analyzer::rust::native_points::rust_definition_operation_open_count_for_test(),
+            0,
+            "a reader opens nothing until it must read a header"
+        );
+        let lib = header_answers(&analyzer, &mut *reader, "src/lib.rs");
+        let other = header_answers(&analyzer, &mut *reader, "src/other.rs");
+        assert_eq!(
+            crate::analyzer::rust::native_points::rust_definition_operation_open_count_for_test(),
+            1,
+            "one operation serves every residual header of the request: {lib:?} {other:?}"
+        );
+        let kinds: Vec<_> = lib.iter().map(|(_, answer)| answer.clone()).collect();
+        assert_eq!(kinds[0], H::Workspace(local.clone()), "{lib:?}");
+        assert_eq!(
+            kinds[1],
+            H::Open(brokk_bifrost_rust::graph_support::RustImplHeaderOpen::Unresolved),
+            "{lib:?}"
+        );
+        assert_eq!(kinds[2], H::External, "bare prelude trait: {lib:?}");
+        assert_eq!(kinds[3], H::External, "qualified std trait: {lib:?}");
+        assert!(
+            other
+                .iter()
+                .all(|(_, answer)| *answer == H::Workspace(local.clone())),
+            "{other:?}"
+        );
+        assert!(scope.store_error().is_none());
+    }
+
+    #[test]
+    fn the_workspace_graph_reads_every_files_impl_headers_through_one_operation() {
+        use crate::analyzer::rust::native_graph::build_rust_native_workspace_graph_for_files;
+        let mut files = vec![
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname = \"onop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_owned(),
+            ),
+            (
+                "src/lib.rs".to_owned(),
+                "mod m0;\nmod m1;\nmod m2;\n".to_owned(),
+            ),
+        ];
+        for index in 0..3 {
+            files.push((
+                format!("src/m{index}.rs"),
+                format!(
+                    "pub struct T{index};\n\
+                     impl Default for T{index} {{ fn default() -> Self {{ T{index} }} }}\n\
+                     impl std::fmt::Display for T{index} {{ fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {{ Ok(()) }} }}\n"
+                ),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (_fixture, analyzer) = analyzer_with_files(&borrowed);
+        let rust_files = analyzer
+            .get_analyzed_files()
+            .into_iter()
+            .filter(|file| file.rel_path().to_string_lossy().ends_with(".rs"))
+            .collect::<Vec<_>>();
+        assert!(rust_files.len() >= 4);
+        crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test();
+        build_rust_native_workspace_graph_for_files(
+            &analyzer,
+            &rust_files,
+            8,
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        )
+        .expect("projection");
+        assert!(
+            crate::analyzer::rust::impl_trait_header::take_header_reads_for_test() >= 6,
+            "every file's trait impls were read as headers"
+        );
+        assert_eq!(
+            brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test(),
+            1,
+            "one selected operation serves the whole graph request, header reads included"
+        );
+    }
+
+    /// A row names one placement of the trait or the self type it binds, so a
+    /// row is taken only when every declaration file it trusts is mounted once.
+    /// The reads counted are the residual (locator) header reads: a trusted row
+    /// needs none, so a count of zero would mean the row was taken.
+    #[test]
+    fn a_row_is_never_taken_through_a_multi_mounted_trait_or_self_type_file() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::MemberFamilyProvider;
+        let manifest = "[package]\nname = \"pl\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/lib.rs\"\n[[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n";
+        // The trait file is mounted by the library and by the binary; the impl
+        // file is mounted once.
+        let (_fixture, trait_case) = analyzer_with_files(&[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "#[path = \"shared.rs\"] pub mod shared; mod imp;",
+            ),
+            (
+                "src/main.rs",
+                "#[path = \"shared.rs\"] mod shared; fn main() {}",
+            ),
+            ("src/shared.rs", "pub trait Runner { fn run(&self); }"),
+            (
+                "src/imp.rs",
+                "use crate::shared::Runner; pub struct S; impl Runner for S { fn run(&self) {} }",
+            ),
+        ]);
+        let run = definition(&trait_case, "pl.shared.Runner.run");
+        let impl_run = definition(&trait_case, "pl.imp.S.run");
+        let _ = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let family = trait_case.member_family(&impl_run, None);
+        let trait_reads = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        assert!(
+            trait_reads > 0,
+            "the impl bound to a multi-mounted trait is read, not taken from a row: {family:?}"
+        );
+        let found = trait_member_implementations_for_test(&trait_case, &run, &|owner| {
+            Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]))
+        })
+        .unwrap()
+        .unwrap();
+        let reads = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        assert!(
+            reads > 0,
+            "trait-member implementations read the multi-mounted trait's impl header: {found:?}"
+        );
+
+        // The self type's file is mounted twice; the trait and impl are not.
+        let (_fixture, subject_case) = analyzer_with_files(&[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "pub trait Runner { fn run(&self); } #[path = \"shared.rs\"] pub mod shared; mod imp;",
+            ),
+            (
+                "src/main.rs",
+                "#[path = \"shared.rs\"] mod shared; fn main() {}",
+            ),
+            ("src/shared.rs", "pub struct Service;"),
+            (
+                "src/imp.rs",
+                "use crate::Runner; use crate::shared::Service; impl Runner for Service { fn run(&self) {} }",
+            ),
+        ]);
+        let run = definition(&subject_case, "pl.Runner.run");
+        let _ = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let family = subject_case.member_family(&run, None);
+        let subject_reads = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        assert!(
+            subject_reads > 0,
+            "the impl row whose subject sits in a multi-mounted file is read, not taken: {family:?}"
+        );
+
+        // Control: with every file mounted once, the row binds the impl and no
+        // header is read.
+        let (_fixture, single) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"pl\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Runner { fn run(&self); } mod shared; mod imp;",
+            ),
+            ("src/shared.rs", "pub struct Service;"),
+            (
+                "src/imp.rs",
+                "use crate::Runner; use crate::shared::Service; impl Runner for Service { fn run(&self) {} }",
+            ),
+        ]);
+        let run = definition(&single, "pl.Runner.run");
+        let _ = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let family = single.member_family(&run, None);
+        assert_eq!(
+            crate::analyzer::rust::impl_trait_header::take_header_reads_for_test(),
+            0,
+            "control: a uniquely placed row binds without a header read: {family:?}"
+        );
+    }
+
+    #[test]
+    fn cancelling_during_an_implicit_caller_read_is_the_graphs_cancelled_outcome() {
+        use crate::analyzer::rust::native_graph::{
+            RustNativeWorkspaceGraphOutcome, build_rust_native_workspace_graph_for_files,
+        };
+        let mut files = vec![
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname = \"cx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_owned(),
+            ),
+            ("src/lib.rs".to_owned(), "mod m0;\nmod m1;\n".to_owned()),
+        ];
+        for index in 0..2 {
+            files.push((
+                format!("src/m{index}.rs"),
+                format!(
+                    "pub struct T{index};\nimpl Default for T{index} {{ fn default() -> Self {{ T{index} }} }}\n"
+                ),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (fixture, analyzer) = analyzer_with_files(&borrowed);
+        let rust_files = analyzer
+            .get_analyzed_files()
+            .into_iter()
+            .filter(|file| file.rel_path().to_string_lossy().ends_with(".rs"))
+            .collect::<Vec<_>>();
+        // The hierarchy facts read of the last module is cancelled (through
+        // the enclosing query's token, not the graph's own): the read happens
+        // inside the graph's implicit-caller pass.
+        let query_token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let _query = AnalyzerQueryScope::with_cancellation(&analyzer, &query_token);
+        let (outcome, hits) = crate::analyzer::rust::test_support::with_cancelled_hierarchy_facts(
+            brokk_bifrost_core::analyzer::model::ProjectFile::new(
+                fixture.project_root(),
+                "src/m1.rs",
+            ),
+            || {
+                build_rust_native_workspace_graph_for_files(
+                    &analyzer,
+                    &rust_files,
+                    8,
+                    &brokk_bifrost_core::cancellation::CancellationToken::new(),
+                )
+            },
+        );
+        assert!(
+            hits > 0,
+            "the implicit-caller pass reached the cancelled file"
+        );
+        assert!(
+            matches!(outcome, Ok(RustNativeWorkspaceGraphOutcome::Cancelled)),
+            "a cancelled header read is a cancelled graph, not a store failure"
+        );
+    }
+
+    /// The family census asks whether each bound impl's Self-type file is
+    /// multi-mounted: with N impls whose Self types live in one file, that
+    /// file's placement is computed once for the request (it was once per
+    /// impl, quadratic in the impls).
+    #[test]
+    fn the_family_census_computes_each_files_placement_once() {
+        let impls = (0..6)
+            .map(|index| format!("use crate::types::S{index};\nimpl Contract for S{index} {{ fn run(&self) {{}} }}\n"))
+            .collect::<String>();
+        let types = (0..6)
+            .map(|index| format!("pub struct S{index};\n"))
+            .collect::<String>();
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod types;\npub mod impls;\npub trait Contract { fn run(&self); }\n",
+            ),
+            ("src/types.rs", types.as_str()),
+            (
+                "src/impls.rs",
+                format!("use crate::Contract;\n{impls}").as_str(),
+            ),
+        ]);
+        let member = definition(&analyzer, "Contract.run");
+        brokk_bifrost_rust::graph_support::take_mount_computes_for_test();
+        let answer = analyzer.member_family(&member, None);
+        assert!(answer.is_proven(), "{answer:?}");
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy).len(),
+            6,
+            "{answer:?}"
+        );
+        // lib.rs (the trait), impls.rs (the impls) and types.rs (the Self
+        // types): three files, however many impls.
+        assert_eq!(
+            brokk_bifrost_rust::graph_support::take_mount_computes_for_test(),
+            3
+        );
+    }
+
+    /// Many cfg-conditional impls of one trait each leave one header gap: the
+    /// gaps keep the order they were found in and none is duplicated (the
+    /// membership test is a set, not a scan of the list).
+    #[test]
+    fn many_header_gaps_keep_their_order_without_duplicates() {
+        let impls = (0..40)
+            .map(|index| {
+                format!(
+                    "pub struct S{index};\n#[cfg(feature = \"one\")]\nimpl Contract for S{index} {{ fn run(&self) {{}} }}\n"
+                )
+            })
+            .collect::<String>();
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"gp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n",
+            ),
+            (
+                "src/lib.rs",
+                format!("pub trait Contract {{ fn run(&self); }}\n{impls}").as_str(),
+            ),
+        ]);
+        let member = definition(&analyzer, "gp.Contract.run");
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let keep_going = || true;
+        let mut headers = brokk_bifrost_rust::graph_support::RustFactSource::hierarchy_read_context(
+            &analyzer,
+            &keep_going,
+        );
+        let found = analyzer
+            .rust_trait_member_implementations_in(&member, &mut *headers, &|_| true)
+            .expect("scan")
+            .expect("a trait member");
+        assert_eq!(found.header_gaps.len(), 40, "{:?}", found.header_gaps);
+        let starts = found
+            .header_gaps
+            .iter()
+            .map(|gap| gap.start_byte)
+            .collect::<Vec<_>>();
+        assert!(
+            starts.windows(2).all(|pair| pair[0] < pair[1]),
+            "gaps are in source order with no duplicate: {starts:?}"
+        );
+    }
+
+    /// The trait-implementation nomination checks cancellation between the
+    /// rows and spellings it materialises: its checks grow with the rows, and
+    /// a request cancelled at any of them is `Cancelled`, never a partial
+    /// nomination.
+    #[test]
+    fn cancelling_mid_nomination_is_cancelled() {
+        use brokk_bifrost_rust::graph_support::impl_files_of_trait_proof_while;
+        let mut files = vec![
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname = \"nm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_owned(),
+            ),
+            (
+                "src/lib.rs".to_owned(),
+                format!(
+                    "pub trait Contract {{ fn run(&self); }}\n{}",
+                    (0..20)
+                        .map(|index| format!("mod m{index};\n"))
+                        .collect::<String>()
+                ),
+            ),
+        ];
+        for index in 0..20 {
+            files.push((
+                format!("src/m{index}.rs"),
+                format!(
+                    "use crate::Contract;\npub struct S{index};\nimpl Contract for S{index} {{ fn run(&self) {{}} }}\n"
+                ),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (_fixture, analyzer) = analyzer_with_files(&borrowed);
+        let owner = definition(&analyzer, "nm.Contract");
+        let spellings = SpellingSet::complete(vec!["Contract".into(), "Renamed".into()]);
+        let run = |budget: usize| {
+            let calls = std::cell::Cell::new(0usize);
+            let keep_going = || {
+                calls.set(calls.get() + 1);
+                calls.get() <= budget
+            };
+            let outcome =
+                impl_files_of_trait_proof_while(&analyzer, &owner, &spellings, &keep_going);
+            (outcome, calls.get())
+        };
+        // The first run warms the analyzer's caches; the sweep is over the
+        // warm run's checks.
+        run(usize::MAX).0.expect("an uncancelled nomination");
+        let (full, calls) = run(usize::MAX);
+        let nominated = full.expect("an uncancelled nomination");
+        assert_eq!(nominated.value.len(), 21, "{nominated:?}");
+        // One check per trait-impl row (twenty), per spelling and per
+        // occurrence row: the checks grow with the rows.
+        assert!(calls >= 20, "{calls} cancellation checks");
+        for budget in 0..calls {
+            assert!(
+                matches!(run(budget).0, Err(RustCargoRouteError::Cancelled)),
+                "budget {budget} of {calls}"
+            );
+        }
+    }
+
+    /// A cancelled alias-inventory read under a header read is the graph's
+    /// cancelled outcome: not an unavailable header, not an incomplete graph
+    /// and not a provider stop.
+    #[test]
+    fn a_cancelled_alias_inventory_read_is_the_graphs_cancelled_outcome() {
+        use crate::analyzer::rust::native_graph::{
+            RustNativeWorkspaceGraphOutcome, build_rust_native_workspace_graph_for_files,
+        };
+        use crate::analyzer::rust::test_support::{InventoryFault, with_inventory_fault};
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, QueryReadIncomplete};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"al\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub struct T;\nimpl Default for T { fn default() -> Self { T } }\n",
+            ),
+        ]);
+        let files = analyzer
+            .get_analyzed_files()
+            .into_iter()
+            .filter(|file| file.rel_path().to_string_lossy().ends_with(".rs"))
+            .collect::<Vec<_>>();
+        let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (outcome, hits) = with_inventory_fault(
+            LookupKind::RustModuleImportCandidateInventory,
+            InventoryFault::Cancelled,
+            || {
+                build_rust_native_workspace_graph_for_files(
+                    &analyzer,
+                    &files,
+                    8,
+                    &brokk_bifrost_core::cancellation::CancellationToken::new(),
+                )
+            },
+        );
+        assert!(hits > 0, "the alias inventory read ran");
+        assert!(
+            matches!(outcome, Ok(RustNativeWorkspaceGraphOutcome::Cancelled)),
+            "a cancelled alias inventory read is a cancelled graph"
+        );
+        let provider_stops = capture
+            .captured_read_incompleteness()
+            .into_iter()
+            .filter(|reason| {
+                matches!(
+                    reason,
+                    QueryReadIncomplete::ProofStopped {
+                        stop: ProofStop::Provider(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(provider_stops, 0, "no provider stop is recorded");
+    }
+
+    /// The gap of an unproved header is evidence in the projection, not a flag
+    /// on one outcome: an aggregate over disjoint contributions recomputes its
+    /// completeness from that evidence.
+    #[test]
+    fn an_unproved_header_gap_survives_aggregation_of_disjoint_projections() {
+        use crate::analyzer::rust::native_graph::{
+            RustNativeWorkspaceGraphOutcome, build_rust_native_workspace_graph_for_files,
+        };
+        use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
+            EdgeCompleteness, EdgeIncompleteReason,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::workspace_graph::canonical_workspace_graph::{
+            SelectedWorkspaceUsageGraphProjectionOutcome as Merged,
+            aggregate_disjoint_workspace_usage_projections,
+        };
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"agg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Run { fn run(&self); }\nmod open;\nmod clean;\n",
+            ),
+            (
+                "src/open.rs",
+                "use crate::Run;\npub struct A;\n#[cfg(feature = \"one\")]\nimpl Run for A { fn run(&self) {} }\n",
+            ),
+            (
+                "src/clean.rs",
+                "use crate::Run;\npub struct B;\nimpl Run for B { fn run(&self) {} }\n",
+            ),
+        ]);
+        let file = |name: &str| {
+            analyzer
+                .get_analyzed_files()
+                .into_iter()
+                .find(|file| file.rel_path().ends_with(name))
+                .expect("analyzed file")
+        };
+        let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let build = |name: &str| {
+            build_rust_native_workspace_graph_for_files(&analyzer, &[file(name)], 8, &token)
+                .expect("projection")
+        };
+        let RustNativeWorkspaceGraphOutcome::Incomplete(open) = build("open.rs") else {
+            panic!("an unproved impl header makes its own projection incomplete");
+        };
+        assert!(matches!(
+            &open.forward_completeness,
+            EdgeCompleteness::Incomplete { reasons }
+                if reasons.contains(&EdgeIncompleteReason::ForwardResolutionIncomplete)
+        ));
+        let RustNativeWorkspaceGraphOutcome::Complete(clean) = build("clean.rs") else {
+            panic!("a plain impl projects completely");
+        };
+        let merged = aggregate_disjoint_workspace_usage_projections(
+            &[clean, open],
+            analyzer.project().analysis_generation(),
+            &token,
+        )
+        .expect("aggregate");
+        let Merged::Incomplete(merged) = merged else {
+            panic!("the open header's gap survives the merge");
+        };
+        assert!(matches!(
+            &merged.forward_completeness,
+            EdgeCompleteness::Incomplete { reasons }
+                if reasons.contains(&EdgeIncompleteReason::ForwardResolutionIncomplete)
+        ));
+    }
+
+    /// A scoped graph reads the impl headers of every file it has a node in,
+    /// not only its callers' files: a callee declared in another file keeps its
+    /// trait-method and self-type endpoints, as in an unscoped graph.
+    #[test]
+    fn a_scoped_graph_keeps_the_trait_endpoints_of_a_callee_in_another_file() {
+        use crate::analyzer::rust::native_graph::{
+            RustNativeWorkspaceGraphOutcome, build_rust_native_workspace_graph_for_files,
+        };
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"sc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Run { fn run(&self); }\nmod callee;\nmod caller;\n",
+            ),
+            (
+                "src/callee.rs",
+                "use crate::Run;\npub struct S;\nimpl Run for S { fn run(&self) {} }\n",
+            ),
+            (
+                "src/caller.rs",
+                "pub fn go(s: &crate::callee::S) { crate::callee::S::run(s); }\n",
+            ),
+        ]);
+        let file = |name: &str| {
+            analyzer
+                .get_analyzed_files()
+                .into_iter()
+                .find(|file| file.rel_path().ends_with(name))
+                .expect("analyzed file")
+        };
+        let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let graph =
+            build_rust_native_workspace_graph_for_files(&analyzer, &[file("caller.rs")], 8, &token)
+                .expect("projection");
+        let (RustNativeWorkspaceGraphOutcome::Complete(graph)
+        | RustNativeWorkspaceGraphOutcome::Incomplete(graph)) = graph
+        else {
+            panic!("the scoped graph projects");
+        };
+        let names = graph
+            .nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.primary
+                        .source()
+                        .rel_path()
+                        .to_string_lossy()
+                        .into_owned(),
+                    node.primary.short_name().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for expected in [("src/callee.rs", "S"), ("src/lib.rs", "Run.run")] {
+            assert!(
+                names
+                    .iter()
+                    .any(|(file, name)| file.ends_with(expected.0) && name == expected.1),
+                "{expected:?} is a node of the scoped graph: {names:?}"
+            );
+        }
+    }
+
+    /// Both header entry points resolve an aliased trait under an active operation.
+    #[test]
+    fn borrowed_header_reads_use_active_operation_route_frame() {
+        use crate::analyzer::rust::impl_trait_header::{HierarchyContext, header_of_impl_node};
+        use crate::analyzer::rust::native_points::RustDefinitionOperationFactory;
+        use crate::analyzer::rust::std_types::model_proof_resolver;
+        use brokk_bifrost_rust::graph_support::{
+            HierarchyReadContext, MountMemo, RustImplTraitHeader,
+        };
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
+            SelectedOperationOpenOutcome, rust_selected_operation_active,
+        };
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"frame_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Contract {} use self::Contract as Named; pub struct Item; impl Named for Item {}",
+            ),
+        ]);
+        let asked = definition(&analyzer, "frame_test.Contract");
+        let file = asked.source().clone();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let parsed = analyzer.prepared_syntax(scope.token(), &file).unwrap();
+        let facts = analyzer
+            .canonical_rust_hierarchy_source_facts(&file, &|| true)
+            .unwrap();
+        let declaration = facts.items.impls[0].declaration;
+        let (start, end) = facts.impl_spans[&declaration];
+        let node = parsed
+            .tree()
+            .root_node()
+            .descendant_for_byte_range(start, end)
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let factory = RustDefinitionOperationFactory::new(&analyzer, &cancellation).unwrap();
+        let mut operation = match factory.open(&cancellation).unwrap() {
+            SelectedOperationOpenOutcome::Ready(operation) => operation,
+            other => panic!("selected operation: {other:?}"),
+        };
+        assert!(rust_selected_operation_active());
+        let resolver =
+            model_proof_resolver(&analyzer, &factory, &mut *operation, Some(&cancellation))
+                .unwrap();
+        let mut headers = HierarchyContext::borrowing(&analyzer, &*resolver, &|| true);
+        let answers = headers.read(&file, &facts, &[declaration]).unwrap();
+        assert_eq!(answers, vec![RustImplTraitHeader::Workspace(asked.clone())]);
+        let answer = header_of_impl_node(
+            &analyzer,
+            &*resolver,
+            &file,
+            &parsed,
+            node,
+            &mut MountMemo::default(),
+        )
+        .unwrap();
+        assert_eq!(answer, RustImplTraitHeader::Workspace(asked));
+    }
+
+    /// Trait applicability asks a workspace trait of the native header: a
+    /// header that is open (a cfg-hidden import, another mount, a same-named
+    /// non-trait) may apply and is never an exclusion, and only a proved other
+    /// trait excludes. Model identities keep `resolve_trait` (#20575).
+    type HeaderCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str, &'a str);
+
+    #[test]
+    fn workspace_trait_applicability_reads_the_native_header() {
+        use crate::analyzer::rust::impl_trait_header::header_of_impl_node;
+        use brokk_bifrost_rust::graph_support::{RustImplHeaderOpen as Open, RustImplTraitHeader};
+        use brokk_bifrost_rust::header_evidence::Implements;
+        let manifest = "[package]\nname = \"ap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n";
+        let two_targets = "[package]\nname = \"ap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/lib.rs\"\n[[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n";
+        let cases: Vec<HeaderCase<'_>> = vec![
+            (
+                "plain",
+                vec![
+                    ("Cargo.toml", manifest),
+                    (
+                        "src/lib.rs",
+                        "pub trait Run {}\npub struct S;\nimpl Run for S {}\n",
+                    ),
+                ],
+                "src/lib.rs",
+                "ap.Run",
+            ),
+            (
+                "cfg-hidden alternative",
+                vec![
+                    ("Cargo.toml", manifest),
+                    (
+                        "src/lib.rs",
+                        "pub mod a { pub trait Run {} }\npub mod b { pub trait Run {} }\n#[cfg(feature = \"one\")] use a::Run;\n#[cfg(not(feature = \"one\"))] use b::Run;\npub struct S;\n#[cfg(not(feature = \"one\"))] impl Run for S {}\n",
+                    ),
+                ],
+                "src/lib.rs",
+                "ap.b.Run",
+            ),
+            (
+                "multi-mounted file",
+                vec![
+                    ("Cargo.toml", two_targets),
+                    (
+                        "src/lib.rs",
+                        "pub trait Runner {}\n#[path = \"shared.rs\"] pub mod lib_inner;\n",
+                    ),
+                    (
+                        "src/main.rs",
+                        "#[path = \"shared.rs\"] mod bin_inner; fn main() {}\n",
+                    ),
+                    (
+                        "src/shared.rs",
+                        "use super::Runner; pub struct Service; impl Runner for Service {}\n",
+                    ),
+                ],
+                "src/shared.rs",
+                "ap.Runner",
+            ),
+            (
+                "same-named non-trait",
+                vec![
+                    ("Cargo.toml", manifest),
+                    ("src/lib.rs", "pub trait Run {}\nmod other;\n"),
+                    (
+                        "src/other.rs",
+                        "pub struct Run;\npub struct S;\nimpl Run for S {}\n",
+                    ),
+                ],
+                "src/other.rs",
+                "ap.Run",
+            ),
+        ];
+        for (label, files, impl_file, asked_name) in cases {
+            let (_fixture, analyzer) = analyzer_with_files(&files);
+            let asked = definition(&analyzer, asked_name);
+            let file = analyzer
+                .get_analyzed_files()
+                .into_iter()
+                .find(|file| file.rel_path().ends_with(impl_file))
+                .expect("impl file");
+            let _scope = AnalyzerQueryScope::new(&analyzer);
+            let parsed = analyzer
+                .prepared_syntax(_scope.token(), &file)
+                .expect("syntax");
+            let mut pending = vec![parsed.tree().root_node()];
+            let mut impl_node = None;
+            while let Some(node) = pending.pop() {
+                if node.kind() == "impl_item" {
+                    impl_node = Some(node);
+                    break;
+                }
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+            let proof = crate::analyzer::rust::std_types::RustTypeProof::new(&analyzer).unwrap();
+            brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test();
+            let header = header_of_impl_node(
+                &analyzer,
+                proof.resolver(),
+                &file,
+                &parsed,
+                impl_node.expect("an impl item"),
+                &mut brokk_bifrost_rust::graph_support::MountMemo::default(),
+            )
+            .unwrap();
+            // The applicability path opens at most the resolver's own one
+            // operation, and none for a header a gate answers before it.
+            let opens = brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test();
+            let gated = matches!(label, "cfg-hidden alternative" | "multi-mounted file");
+            assert_eq!(opens, usize::from(!gated), "{label}: operation opens");
+            match label {
+                "plain" => {
+                    assert_eq!(
+                        header,
+                        RustImplTraitHeader::Workspace(asked.clone()),
+                        "{label}"
+                    );
+                    assert_eq!(header.implements(&asked), Implements::Proved);
+                }
+                "cfg-hidden alternative" => {
+                    assert_eq!(
+                        header,
+                        RustImplTraitHeader::Open(Open::Incomplete),
+                        "{label}"
+                    );
+                    assert!(matches!(header.implements(&asked), Implements::Gap(_)));
+                }
+                "multi-mounted file" => {
+                    assert_eq!(
+                        header,
+                        RustImplTraitHeader::Open(Open::MultiMounted),
+                        "{label}"
+                    );
+                    assert!(matches!(header.implements(&asked), Implements::Gap(_)));
+                }
+                _ => {
+                    assert!(
+                        matches!(header, RustImplTraitHeader::Open(_)),
+                        "{label}: a same-named non-trait is not a workspace trait: {header:?}"
+                    );
+                    assert!(
+                        matches!(header.implements(&asked), Implements::Gap(_)),
+                        "{label}: never an exclusion of the workspace trait"
+                    );
+                }
+            }
+        }
+    }
+
+    /// No memo holds an answer derived from an operational header gap without
+    /// its stop: a second owner-selection request recomputes (it is not
+    /// admitted), so it reads the header again and the stop is recorded again,
+    /// once per request. A structural gap is content and is memoized.
+    #[test]
+    fn an_operational_header_gap_is_never_memoized_without_its_stop() {
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        use brokk_bifrost_rust::graph_support::{
+            RustImplHeaderOpen as Open, RustImplTraitHeader as H,
+        };
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"mm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Contract { fn run(&self); }\npub struct Item;\n#[cfg(feature = \"one\")]\nimpl Contract for Item { fn run(&self) {} }\n",
+            ),
+        ]);
+        let member = definition(&analyzer, "mm.Contract.run");
+        let file = member.source().clone();
+        let key = {
+            let _scope = AnalyzerQueryScope::new(&analyzer);
+            let facts = analyzer
+                .canonical_rust_hierarchy_source_facts(&file, &|| true)
+                .unwrap();
+            (file.clone(), facts.items.impls[0].declaration.get())
+        };
+        let site = SourceLocationRequest {
+            file,
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        let stops = |reasons: &[brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete]| {
+            reasons
+                .iter()
+                .filter(|reason| {
+                    matches!(
+                        reason,
+                        brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped { .. }
+                    )
+                })
+                .count()
+        };
+        for (label, header, expected_stops) in [
+            ("structural", H::Open(Open::Incomplete), 0),
+            ("operational", H::Open(Open::Unavailable), 1),
+        ] {
+            let guard = analyzer.force_impl_headers_for_test([(key.clone(), header)]);
+            // Every request carries the stop of the operational gap it read
+            // or replayed, exactly once: the memo (if it serves the second
+            // request) replays it, and nothing records it a second time.
+            for request in 0..2 {
+                let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+                analyzer.member_owner_selections(&member, CalleeTypeShape::ImplTrait, None, &site);
+                assert_eq!(
+                    stops(&scope.captured_read_incompleteness()),
+                    expected_stops,
+                    "{label} request {request}"
+                );
+            }
+            drop(guard);
+        }
+    }
+
+    /// An owner-selection request shares one header context between its family
+    /// lookup and its owner pass: a residual impl (`impl Contract for u8` has no
+    /// row) is resolved natively in both passes through one selected operation.
+    #[test]
+    fn an_owner_selection_request_opens_one_selected_operation() {
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Contract { fn run(&self); }\nimpl Contract for u8 { fn run(&self) {} }\n",
+            ),
+        ]);
+        let member = definition(&analyzer, "one.Contract.run");
+        let site = SourceLocationRequest {
+            file: member.source().clone(),
+            line: None,
+            column: None,
+            start_byte: None,
+            end_byte: None,
+        };
+        crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test();
+        analyzer.member_owner_selections(&member, CalleeTypeShape::ImplTrait, None, &site);
+        let reads = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let opens = brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test();
+        assert!(reads >= 1, "the residual header is read natively: {reads}");
+        assert_eq!(opens, 1, "family and owner passes share one operation");
+    }
+
+    /// A definition answer that is `Complete` yet carries a typed execution
+    /// cause (here a provider failure in the selected declaration lookup) is
+    /// the operational gap with that cause, not a structural `Incomplete`; the
+    /// reader then records its typed stop once, however many headers share it.
+    #[test]
+    fn a_complete_answer_with_an_execution_cause_is_an_operational_gap() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupEvidence, DefinitionLookupReason, DefinitionLookupStatus, cancelled,
+        };
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause as Cause;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            ProofStop, ProviderProofStop, QueryReadIncomplete,
+        };
+        use brokk_bifrost_resolution::resolution::ResolutionCompletion;
+        use brokk_bifrost_rust::graph_support::{
+            RustImplHeaderOpen as Open, RustImplTraitHeader as H,
+        };
+        use brokk_bifrost_rust::header_evidence::{HeaderGap, HeaderGapClass};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"ex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub trait Run {}\n"),
+        ]);
+        let answer = |cause: Cause| {
+            let mut outcome = cancelled("execution cause");
+            outcome.status = DefinitionLookupStatus::Unavailable;
+            outcome.incomplete_evidence = Some(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::Complete,
+                reasons: vec![DefinitionLookupReason::Execution(cause)],
+                snapshot_stops: Vec::new(),
+                frozen_reasons: Vec::new(),
+            });
+            outcome
+        };
+        let classify = |cause| {
+            crate::analyzer::rust::impl_trait_header::classify(&analyzer, answer(cause)).unwrap()
+        };
+        assert!(matches!(
+            crate::analyzer::rust::impl_trait_header::classify(&analyzer, answer(Cause::Cancelled)),
+            Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled)
+        ));
+        assert_eq!(classify(Cause::Provider), H::Open(Open::Unavailable));
+        assert_eq!(classify(Cause::Budget), H::Open(Open::BudgetExceeded));
+        assert_eq!(classify(Cause::Snapshot), H::Open(Open::StaleSource));
+        for header in [classify(Cause::Provider), classify(Cause::Budget)] {
+            let H::Open(cause) = header else {
+                unreachable!()
+            };
+            assert_eq!(HeaderGap { cause }.class(), HeaderGapClass::Operational);
+        }
+        // The one recorder records the typed stop once for two headers.
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let headers = [classify(Cause::Provider), classify(Cause::Provider)];
+        crate::analyzer::rust::impl_trait_header::HeaderStopRecorder::default()
+            .record(&analyzer, &headers);
+        let stops = capture
+            .captured_read_incompleteness()
+            .into_iter()
+            .filter_map(|reason| match reason {
+                QueryReadIncomplete::ProofStopped { stop, .. } => Some(stop),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stops,
+            vec![ProofStop::Provider(
+                ProviderProofStop::RustHierarchyEvidenceUnavailable
+            )]
+        );
+    }
+
+    /// Only a byte mismatch is a stale snapshot. An operation that failed to
+    /// open on unchanged source is an unavailable header, and its one typed
+    /// stop is the provider's (recorded once by the reader), never
+    /// `snapshot_stale`.
+    #[test]
+    fn a_failed_open_on_unchanged_source_is_unavailable_not_stale() {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            ProofStop, ProviderProofStop, QueryReadIncomplete,
+        };
+        use brokk_bifrost_rust::graph_support::{
+            RustImplHeaderOpen as Open, RustImplTraitHeader as H,
+        };
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Run {}\npub struct S;\nimpl Run for S {}\n",
+            ),
+        ]);
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let keep_going = || true;
+        let mut context = brokk_bifrost_rust::graph_support::RustFactSource::hierarchy_read_context(
+            &analyzer,
+            &keep_going,
+        );
+        let run = |context: &mut dyn brokk_bifrost_rust::graph_support::HierarchyReadContext<'_>| {
+            header_answers(&analyzer, context, "src/lib.rs")
+        };
+        crate::analyzer::rust::native_points::FORCED_SOURCE_SELECTION.with(|slot| {
+            slot.set(Some(
+                crate::analyzer::rust::native_points::SourceSelection::Unavailable,
+            ))
+        });
+        let unavailable = run(&mut *context);
+        crate::analyzer::rust::native_points::FORCED_SOURCE_SELECTION.with(|slot| {
+            slot.set(Some(
+                crate::analyzer::rust::native_points::SourceSelection::Mismatch,
+            ))
+        });
+        let mismatch = run(&mut *context);
+        crate::analyzer::rust::native_points::FORCED_SOURCE_SELECTION.with(|slot| slot.set(None));
+        assert_eq!(unavailable[0].1, H::Open(Open::Unavailable));
+        assert_eq!(mismatch[0].1, H::Open(Open::StaleSource));
+        let stops: Vec<_> = capture
+            .captured_read_incompleteness()
+            .into_iter()
+            .filter_map(|reason| match reason {
+                QueryReadIncomplete::ProofStopped { stop, .. } => Some(stop),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop
+                    == ProofStop::Provider(ProviderProofStop::RustHierarchyEvidenceUnavailable))
+                .count(),
+            1,
+            "one provider stop for the failed open: {stops:?}"
+        );
+        assert_eq!(
+            stops
+                .iter()
+                .filter(|stop| **stop == ProofStop::Snapshot("snapshot_stale"))
+                .count(),
+            1,
+            "snapshot_stale only for the real mismatch: {stops:?}"
+        );
+    }
+
+    /// The graph publishes its header reasons, and adds its endpoints, in a
+    /// stable order: identical code and inputs give identical answers.
+    #[test]
+    fn graph_header_reasons_are_published_in_a_stable_order() {
+        use crate::analyzer::rust::native_graph::{
+            RustNativeWorkspaceGraphOutcome, build_rust_native_workspace_graph_for_files,
+        };
+        use brokk_bifrost_rust::graph_support::{
+            RustImplHeaderOpen as Open, RustImplTraitHeader as H,
+        };
+        let mut files = vec![
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname = \"so\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_owned(),
+            ),
+            (
+                "src/lib.rs".to_owned(),
+                "pub trait Run { fn run(&self); }\nmod a;\nmod b;\nmod c;\nmod d;\n".to_owned(),
+            ),
+        ];
+        for name in ["a", "b", "c", "d"] {
+            files.push((
+                format!("src/{name}.rs"),
+                format!("use crate::Run;\npub struct T{name};\nimpl Run for T{name} {{ fn run(&self) {{}} }}\n"),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (_fixture, analyzer) = analyzer_with_files(&borrowed);
+        let rust_files = analyzer
+            .get_analyzed_files()
+            .into_iter()
+            .filter(|file| file.rel_path().to_string_lossy().ends_with(".rs"))
+            .collect::<Vec<_>>();
+        let mut forced = Vec::new();
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        for (name, header) in [
+            ("a", H::Open(Open::BudgetExceeded)),
+            ("b", H::Open(Open::Incomplete)),
+            ("c", H::Open(Open::BudgetExceeded)),
+            ("d", H::Open(Open::Unavailable)),
+        ] {
+            let file = rust_files
+                .iter()
+                .find(|file| file.rel_path().ends_with(format!("{name}.rs")))
+                .unwrap()
+                .clone();
+            let facts = analyzer
+                .canonical_rust_hierarchy_source_facts(&file, &|| true)
+                .unwrap();
+            forced.push(((file, facts.items.impls[0].declaration.get()), header));
+        }
+        let guard = analyzer.force_impl_headers_for_test(forced);
+        let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let RustNativeWorkspaceGraphOutcome::Incomplete(graph) =
+                build_rust_native_workspace_graph_for_files(&analyzer, &rust_files, 8, &token)
+                    .expect("projection")
+            else {
+                panic!("unproved headers make the graph incomplete");
+            };
+            let reasons = match &graph.forward_completeness {
+                brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeCompleteness::Incomplete { reasons } => {
+                    reasons.iter().map(|reason| reason.label()).collect::<Vec<_>>()
+                }
+                other => panic!("{other:?}"),
+            };
+            let nodes: Vec<_> = graph
+                .nodes
+                .iter()
+                .map(|node| node.primary.fq_name())
+                .collect();
+            seen.push((reasons, nodes));
+        }
+        drop(guard);
+        assert!(seen.windows(2).all(|pair| pair[0] == pair[1]), "{seen:#?}");
+        let reasons = &seen[0].0;
+        let position = |label: &str| reasons.iter().position(|reason| *reason == label);
+        assert!(
+            position("forward_resolution_incomplete") < position("time_budget"),
+            "header reasons are sorted by label: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn facts_of_an_older_blob_never_attribute_a_same_length_header_rename() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_rust::graph_support::{
+            RustFactSource, RustImplHeaderOpen as Open, RustImplTraitHeader as H,
+        };
+        let before = "pub trait Alpha { fn run(&self); }\n\
+                      pub trait Omega { fn run(&self); }\n\
+                      pub struct S;\n\
+                      impl Alpha for S { fn run(&self) {} }\n";
+        let after = before.replace("impl Alpha", "impl Omega");
+        assert_eq!(before.len(), after.len());
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"race\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", before)
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let old = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let file = project.file("src/lib.rs");
+        let old_facts = {
+            let _scope = AnalyzerQueryScope::new(old);
+            old.canonical_rust_hierarchy_source_facts(&file, &|| true)
+                .unwrap()
+        };
+        let impls: Vec<_> = old_facts
+            .items
+            .impls
+            .iter()
+            .filter(|fact| fact.trait_type.is_some())
+            .map(|fact| fact.declaration)
+            .collect();
+        assert_eq!(impls.len(), 1);
+        file.write(&after).unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
+        let new = resolve_analyzer::<RustAnalyzer>(updated.analyzer()).unwrap();
+        let _scope = AnalyzerQueryScope::new(new);
+        // The newer analyzer's own facts for the new blob describe the rename.
+        let new_facts = new
+            .canonical_rust_hierarchy_source_facts(&file, &|| true)
+            .unwrap();
+        let mut reader = new.hierarchy_read_context(&|| true);
+        let current = reader.read(&file, new_facts.as_ref(), &impls).unwrap();
+        let omega = definition(new, "race.Omega");
+        assert_eq!(current, vec![H::Workspace(omega)], "control");
+        // Facts of the older blob keep the same impl span, but the bytes under
+        // it now name another trait: neither path may apply them.
+        let stale = reader.read(&file, old_facts.as_ref(), &impls).unwrap();
+        assert_eq!(stale, vec![H::Open(Open::StaleSource)]);
+        let conditional = reader
+            .cfg_conditional(&file, old_facts.as_ref(), &impls)
+            .unwrap();
+        assert_eq!(conditional.len(), impls.len(), "{conditional:?}");
+        assert!(
+            reader
+                .cfg_conditional(&file, new_facts.as_ref(), &impls)
+                .unwrap()
+                .is_empty(),
+            "control: the current facts' impl is not cfg-conditional"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#20419: the legacy hierarchy resolver returned no trait for impl headers in a bin target whose root file is in a subdirectory"
+    )]
+    fn impl_headers_in_a_bin_target_rooted_in_a_subdirectory_resolve() {
+        use brokk_bifrost_rust::hierarchy::{
+            RustImplMemberTrait, RustMemberImplements, rust_impl_member_trait,
+            rust_implicit_impl_callers_for_file, rust_member_implements_of,
+        };
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"rgx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"rgx\"\npath = \"app/main.rs\"\n",
+            ),
+            ("app/main.rs", "mod flags; fn main() {}"),
+            (
+                "app/flags/mod.rs",
+                "pub trait Flag { fn name(&self) -> &'static str; } mod defs;",
+            ),
+            (
+                "app/flags/defs.rs",
+                "use crate::flags::Flag; struct Case; impl Flag for Case { fn name(&self) -> &'static str { \"case\" } }",
+            ),
+        ]);
+        let member = definition(&analyzer, "rgx.flags.defs.Case.name");
+        let flag = definition(&analyzer, "rgx.flags.Flag");
+        assert_eq!(
+            rust_impl_member_trait(&analyzer, &member).unwrap(),
+            RustImplMemberTrait::Workspace(flag.clone())
+        );
+        assert!(matches!(
+            rust_member_implements_of(&analyzer, &member).unwrap(),
+            RustMemberImplements::Proven(_)
+        ));
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let file = member.source().clone();
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let mut headers = analyzer.hierarchy_read_context(&|| true);
+        let callers =
+            rust_implicit_impl_callers_for_file(&analyzer, &mut *headers, scope.token(), &file)
+                .unwrap();
+        let [caller] = callers.as_slice() else {
+            panic!("one impl method")
+        };
+        assert_eq!(
+            caller.implements.as_ref().map(|unit| unit.identifier()),
+            Some("name")
+        );
+        assert_eq!(caller.trait_header_open, None);
+    }
+
+    #[test]
+    fn trait_member_implementations_report_unproved_spelled_headers_only() {
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"spelled\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Run { fn run(&self); }\npub struct A; pub struct B; pub struct C;\n\
+             impl Run for A { fn run(&self) {} }\n\
+             impl Missing for B { fn run(&self) {} }\n\
+             impl Run for C { fn run(&self) {} }\n\
+             mod inner { pub struct D; impl Run for D { fn run(&self) {} } }\n",
+            ),
+        ]);
+        let run = definition(&analyzer, "spelled.Run.run");
+        let found = trait_member_implementations_for_test(&analyzer, &run, &|owner| {
+            Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]))
+        })
+        .unwrap()
+        .unwrap();
+        // `impl Missing` is unproved but not spelled as `Run`: no gap. `impl
+        // Run for D` in a module without the import is an unresolved `Run`:
+        // spelled as the trait, so it is a typed gap and not a silent drop.
+        assert_eq!(
+            found.implementations.len(),
+            2,
+            "{:?}",
+            found.implementations
+        );
+        assert_eq!(found.header_gaps.len(), 1, "{:?}", found.header_gaps);
+        assert_eq!(
+            found.header_gaps[0].cause,
+            brokk_bifrost_rust::graph_support::RustImplHeaderOpen::Unresolved
+        );
+    }
+
+    #[test]
+    fn multi_mounted_headers_are_open_in_owner_selection_and_trait_member_implementations() {
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"asymmetric\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/lib.rs\"\n[[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub trait Runner { fn run(&self); } #[path = \"shared.rs\"] pub mod lib_inner;",
+            ),
+            (
+                "src/main.rs",
+                "#[path = \"shared.rs\"] mod bin_inner; fn main() {}",
+            ),
+            (
+                "src/shared.rs",
+                "use super::Runner; pub struct Service; impl Runner for Service { fn run(&self) {} }",
+            ),
+        ]);
+        let run = definition(&analyzer, "asymmetric.Runner.run");
+        // Graph support: no anchor, and a row cannot name a mount either, so
+        // neither mount's `Service.run` is claimed and the gap is typed.
+        let found = trait_member_implementations_for_test(&analyzer, &run, &|owner| {
+            Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(
+            found.implementations.is_empty(),
+            "{:?}",
+            found.implementations
+        );
+        assert_eq!(
+            found
+                .header_gaps
+                .iter()
+                .map(|gap| gap.cause)
+                .collect::<Vec<_>>(),
+            vec![brokk_bifrost_rust::graph_support::RustImplHeaderOpen::MultiMounted]
+        );
+        // Owner selection: the same file's impl is never bound to the trait
+        // through a row, so the enumeration is incomplete and lists no owner.
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let keep_going = || true;
+        let mut context = brokk_bifrost_rust::graph_support::RustFactSource::hierarchy_read_context(
+            &analyzer,
+            &keep_going,
+        );
+        let selection = brokk_bifrost_rust::hierarchy::rust_member_owner_selections(
+            &analyzer,
+            &mut *context,
+            scope.token(),
+            &run,
+            &|owner, _| Ok(SpellingSet::complete(vec![owner.identifier().to_owned()])),
+            &analyzer._retention_budget,
+        )
+        .unwrap()
+        .expect("the trait member has a contract");
+        assert!(!selection.complete);
+        assert!(selection.owners.is_empty(), "{:?}", selection.owners);
+    }
+
+    #[test]
+    fn trait_member_implementations_track_added_and_renamed_impls() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='tmi'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub trait Run { fn run(&self); } pub mod one; pub mod two;",
+            )
+            .file(
+                "src/one.rs",
+                "use crate::Run; pub struct One; impl Run for One { fn run(&self) {} }",
+            )
+            .file("src/two.rs", "pub struct Two;")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let snapshot = |analyzer: &RustAnalyzer| {
+            crate::analyzer::rust::test_support::prepare_rust_for_test(analyzer);
+            let member = definition(analyzer, "tmi.Run.run");
+            format!(
+                "{:?}",
+                trait_member_implementations_for_test(analyzer, &member, &|owner| {
+                    Ok(SpellingSet::complete(vec![
+                        owner.identifier().to_owned(),
+                        "Renamed".to_owned(),
+                    ]))
+                })
+                .unwrap()
+            )
+        };
+        let initial = snapshot(resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap());
+        let two = project.file("src/two.rs");
+        two.write(
+            "use crate::Run as Renamed; pub struct Two; impl Renamed for Two { fn run(&self) {} }",
+        )
+        .unwrap();
+        let added = workspace.update(&std::collections::BTreeSet::from([two.clone()]));
+        let incremental = snapshot(resolve_analyzer::<RustAnalyzer>(added.analyzer()).unwrap());
+        let fresh = project.certified_workspace_analyzer(Default::default());
+        assert_eq!(
+            incremental,
+            snapshot(resolve_analyzer::<RustAnalyzer>(fresh.analyzer()).unwrap())
+        );
+        assert_ne!(initial, incremental, "the added impl must appear");
+        // Rename the trait the impl names: the impl stops implementing it.
+        two.write("pub struct Two; impl Run for Two { fn run(&self) {} }")
+            .unwrap();
+        let renamed = added.update(&std::collections::BTreeSet::from([two]));
+        let incremental_rename =
+            snapshot(resolve_analyzer::<RustAnalyzer>(renamed.analyzer()).unwrap());
+        let fresh_rename = project.certified_workspace_analyzer(Default::default());
+        assert_eq!(
+            incremental_rename,
+            snapshot(resolve_analyzer::<RustAnalyzer>(fresh_rename.analyzer()).unwrap())
+        );
+        assert_ne!(incremental, incremental_rename);
+    }
+
+    #[test]
+    fn bound_impls_of_a_many_impl_trait_need_no_header_read() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::MemberFamilyProvider;
+        let modules: String = (0..32).map(|i| format!("pub mod i{i};\n")).collect();
+        let mut files = vec![
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname='g1_cost_32'\nversion='0.1.0'\nedition='2021'\n".to_owned(),
+            ),
+            (
+                "src/lib.rs".to_owned(),
+                format!("pub trait CostTrait {{ fn cost_method(&self); }}\n{modules}"),
+            ),
+        ];
+        for i in 0..32 {
+            files.push((
+                format!("src/i{i}.rs"),
+                format!("use crate::CostTrait; pub struct Item{i}; impl CostTrait for Item{i} {{ fn cost_method(&self) {{}} }}\n"),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (_fixture, analyzer) = analyzer_with_files(&borrowed);
+        let member = definition(&analyzer, "g1_cost_32.CostTrait.cost_method");
+        let reads = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test;
+        reads();
+        let family = analyzer.member_family(&member, None);
+        assert_eq!(family.edges.len(), 32, "{family:?}");
+        assert_eq!(
+            reads(),
+            0,
+            "the family walk reads no header: every impl is bound"
+        );
+        let found = trait_member_implementations_for_test(&analyzer, &member, &|owner| {
+            Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.implementations.len(), 32);
+        assert_eq!(reads(), 0, "trait-member implementations read no header");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let keep_going = || true;
+        let mut context = brokk_bifrost_rust::graph_support::RustFactSource::hierarchy_read_context(
+            &analyzer,
+            &keep_going,
+        );
+        let selection = brokk_bifrost_rust::hierarchy::rust_member_owner_selections(
+            &analyzer,
+            &mut *context,
+            scope.token(),
+            &member,
+            &|owner, _| Ok(SpellingSet::complete(vec![owner.identifier().to_owned()])),
+            &analyzer._retention_budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(selection.owners.len(), 32);
+        assert_eq!(reads(), 0, "owner selection reads no header");
+        let impl_member = definition(&analyzer, "g1_cost_32.i0.Item0.cost_method");
+        let _ = brokk_bifrost_rust::hierarchy::rust_member_family_of(
+            &analyzer,
+            scope.token(),
+            &impl_member,
+            &|owner, _| Ok(SpellingSet::complete(vec![owner.identifier().to_owned()])),
+        )
+        .unwrap();
+        assert_eq!(
+            reads(),
+            0,
+            "an impl member's owning trait comes from its row"
+        );
+    }
+
+    #[test]
+    fn a_pack_declared_trait_is_never_a_workspace_header() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
+            SemanticModelRuntimeOutcome, SemanticPackCatalog, SessionPackSource,
+            SessionPackSourceKind, SourceFormat, compile_source,
+        };
+        use brokk_bifrost_rust::graph_support::{RustFactSource, RustImplTraitHeader as H};
+        let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[(
+                "src/lib.rs",
+                // The workspace has its own `CopySensitive`; the header names
+                // the pack's through the `fixture` crate path.
+                "pub trait CopySensitive {}\npub struct S;\nimpl fixture::CopySensitive for S {}\nimpl CopySensitive for S {}\n",
+            )],
+        );
+        let (workspace, analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(&fixture.project_root());
+        let pack = super::declaration_facts_pack::build(
+            super::declaration_facts_pack::DeclarationFactsPack {
+                pack_id: "test.header-pin",
+                version: "1.0.0",
+                producer_name: "test-only",
+                language: "rust",
+                ecosystem: "cargo",
+                toolchains: serde_json::json!([]),
+                completeness: "complete",
+                shard_id: "test.header-pin.declarations",
+                activation: serde_json::json!([
+                    { "targets": ["test-only-5272"], "configurations": [] }
+                ]),
+                types: serde_json::json!([{
+                    "id": "test.type.fixture.copy-sensitive",
+                    "name": "fixture.CopySensitive",
+                    "type_kind": "trait",
+                    "visibility": "public",
+                    "locator": {
+                        "kind": "artifact",
+                        "path": "test-only/traits.rs",
+                        "symbol": "fixture.CopySensitive"
+                    }
+                }]),
+                members: serde_json::json!([]),
+            },
+        );
+        let model = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&pack).expect("serialize the test-only trait pack"),
+            &CompilerOptions::default(),
+        )
+        .expect("test-only trait pack compiles");
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &model,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:header-pin".into(),
+                },
+            )
+            .unwrap();
+        let (outcome, read) =
+            brokk_bifrost_analysis::test_support::activate_semantic_model_fixture_with_read(
+                workspace.analyzer(),
+                &catalog,
+                "test:header-pin",
+                SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "rust".into(),
+                    ecosystem: "cargo".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: Some("test-only-5272".into()),
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                },
+            );
+        assert!(matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }));
+        let _model_scope =
+            AnalyzerQueryScope::with_semantic_model_activation_read(workspace.analyzer(), read);
+        let mut reader = analyzer.hierarchy_read_context(&|| true);
+        let answers = header_answers(&analyzer, &mut *reader, "src/lib.rs");
+        let local = definition(&analyzer, "CopySensitive");
+        assert_ne!(
+            answers[0].1,
+            H::Workspace(local.clone()),
+            "a pack trait never reads as the workspace trait of the same name: {answers:?}"
+        );
+        assert!(
+            !matches!(answers[0].1, H::Workspace(_)),
+            "no pack-declared trait classifies Workspace: {answers:?}"
+        );
+        assert_eq!(answers[1].1, H::Workspace(local), "{answers:?}");
+    }
+
+    #[test]
+    fn a_cfg_conditional_impl_is_never_attributed_through_a_row() {
+        use brokk_bifrost_analysis::analyzer::usages::member_family::MemberFamilyProvider;
+        use brokk_bifrost_rust::graph_support::RustImplHeaderOpen;
+        use brokk_bifrost_rust::hierarchy::{RustImplMemberTrait, rust_impl_member_trait};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"cfgw\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a { pub trait Run { fn run(&self); } }\n\
+                 pub mod b { pub trait Run { fn run(&self); } }\n\
+                 #[cfg(feature = \"one\")] use a::Run;\n\
+                 #[cfg(not(feature = \"one\"))] use b::Run;\n\
+                 pub struct S;\n\
+                 #[cfg(feature = \"one\")] impl Run for S { fn run(&self) {} }\n\
+                 #[cfg(not(feature = \"one\"))] impl Run for S { fn run(&self) {} }\n",
+            ),
+        ]);
+        let a_run = definition(&analyzer, "cfgw.a.Run.run");
+        let b_run = definition(&analyzer, "cfgw.b.Run.run");
+        let s_run = definition(&analyzer, "cfgw.S.run");
+        let spell =
+            |owner: &CodeUnit| Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]));
+        // The disabled alternative names a::Run in a world where feature `one`
+        // is off. No consumer may attribute S.run to a::Run: neither the
+        // reverse implementations nor the family.
+        let a_impls = trait_member_implementations_for_test(&analyzer, &a_run, &spell)
+            .unwrap()
+            .unwrap();
+        assert!(a_impls.implementations.is_empty(), "{a_impls:?}");
+        assert!(
+            a_impls
+                .header_gaps
+                .iter()
+                .all(|gap| gap.cause == RustImplHeaderOpen::Incomplete)
+                && !a_impls.header_gaps.is_empty(),
+            "the disabled impl is a typed gap: {a_impls:?}"
+        );
+        let a_family = analyzer.member_family(&a_run, None);
+        assert!(
+            !a_family
+                .edges
+                .iter()
+                .any(|edge| edge.target == s_run || edge.owner == s_run),
+            "{a_family:?}"
+        );
+        // The alternatives disagree about which trait S.run implements: open,
+        // never either trait's Workspace.
+        assert!(matches!(
+            rust_impl_member_trait(&analyzer, &s_run).unwrap(),
+            RustImplMemberTrait::Open(_)
+        ));
+        let b_impls = trait_member_implementations_for_test(&analyzer, &b_run, &spell)
+            .unwrap()
+            .unwrap();
+        // The world's own alternative is conditional too: open, never a claim.
+        assert!(b_impls.implementations.is_empty(), "{b_impls:?}");
+        assert!(!b_impls.header_gaps.is_empty(), "{b_impls:?}");
+    }
+
+    #[test]
+    fn headers_of_a_file_reachable_from_no_crate_root_are_open() {
+        use brokk_bifrost_rust::graph_support::{RustFactSource, RustImplTraitHeader as H};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"unrooted\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub trait Tr { fn t(&self); } pub struct X;"),
+            (
+                "src/orphan.rs",
+                "use crate::Tr; pub struct Y; impl Tr for Y { fn t(&self) {} } impl Nothing for Y {}",
+            ),
+        ]);
+        let mut reader = analyzer.hierarchy_read_context(&|| true);
+        let answers = header_answers(&analyzer, &mut *reader, "src/orphan.rs");
+        assert_eq!(answers.len(), 2);
+        for (text, answer) in &answers {
+            assert_eq!(
+                *answer,
+                H::Open(brokk_bifrost_rust::graph_support::RustImplHeaderOpen::Incomplete),
+                "never Absent, never Workspace for an unrooted file: {text}"
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn declaration_navigation_of_an_impl_associated_type_pins_its_header_operation_opens() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, resolve_navigation_batch_with_source,
+        };
+        use brokk_bifrost_analysis::navigation::NavigationOperation;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::take_nested_rust_selected_operation_opens_for_test;
+        let source = "trait Runner { type Output; } struct Service; impl Runner for Service { type Output = i32; }";
+        let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
+        let file = definition(&analyzer, "Service").source().clone();
+        let start = source.rfind("Output").unwrap();
+        crate::analyzer::rust::native_points::reset_rust_definition_operation_open_count_for_test();
+        take_nested_rust_selected_operation_opens_for_test();
+        let outcomes = resolve_navigation_batch_with_source(
+            &analyzer,
+            vec![DefinitionLookupRequest {
+                file: file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(start),
+                end_byte: Some(start + "Output".len()),
+            }],
+            file,
+            std::sync::Arc::from(source),
+            NavigationOperation::Declaration,
+        );
+        let outcome = &outcomes[0];
+        // The hook cannot reach the batch's operation, so the reader opens
+        // one of its own: pinned at one extra open (two in all), none of them
+        // nested, and the navigation target is the trait's declaration.
+        assert_eq!(
+            outcome
+                .targets
+                .iter()
+                .map(|target| target.code_unit.fq_name().to_string())
+                .collect::<Vec<_>>(),
+            vec!["Runner.Output".to_owned()]
+        );
+        assert_eq!(
+            crate::analyzer::rust::native_points::rust_definition_operation_open_count_for_test(),
+            2
+        );
+        assert_eq!(take_nested_rust_selected_operation_opens_for_test(), 0);
+    }
 
     #[test]
     fn member_owner_selections_read_exact_impl_tables() {
@@ -1286,6 +3399,26 @@ mod tests {
         assert_eq!(delegated.inventory, answer.inventory);
     }
 
+    /// The members implementing `trait_member`, read with a fresh context that
+    /// is never cancelled (tests have no request).
+    pub(in crate::analyzer::rust::hierarchy) fn trait_member_implementations_for_test(
+        analyzer: &RustAnalyzer,
+        trait_member: &CodeUnit,
+        trait_spellings: &dyn Fn(&CodeUnit) -> Result<SpellingSet, RustCargoRouteError>,
+    ) -> brokk_bifrost_rust::graph_support::ReferenceContextResult<
+        Option<brokk_bifrost_rust::graph_support::RustTraitMemberImplementations>,
+    > {
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let mut headers = analyzer.hierarchy_read_context(&|| true);
+        brokk_bifrost_rust::graph_support::rust_trait_member_implementations(
+            analyzer,
+            &mut *headers,
+            trait_member,
+            trait_spellings,
+            &|_| true,
+        )
+    }
+
     pub(in crate::analyzer::rust::hierarchy) fn analyzer_with_files(
         files: &[(&str, &str)],
     ) -> (AnalyzerFixture, RustAnalyzer) {
@@ -1471,39 +3604,11 @@ mod tests {
     }
 
     #[test]
-    fn canonical_implementer_names_do_not_cache_cancellation_as_empty() {
-        let (_fixture, analyzer) = analyzer_with_files(&[(
-            "src/lib.rs",
-            "trait Contract {} struct Item; impl Contract for Item {}",
-        )]);
-        let owner = definition(&analyzer, "Contract");
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        assert_eq!(
-            brokk_bifrost_rust::graph_support::trait_implementer_names(
-                &analyzer,
-                scope.token(),
-                &owner,
-                &[owner.identifier().to_owned()],
-                &|| false
-            ),
-            Err(RustCargoRouteError::Cancelled)
-        );
-        assert_eq!(
-            brokk_bifrost_rust::graph_support::trait_implementer_names(
-                &analyzer,
-                scope.token(),
-                &owner,
-                &[owner.identifier().to_owned()],
-                &|| true
-            )
-            .unwrap(),
-            ["Item".to_owned()].into_iter().collect::<HashSet<_>>()
-        );
-    }
-
-    #[test]
-    fn canonical_impl_member_owners_require_source_alternatives_to_agree() {
-        for (second_module, agrees) in [("source", true), ("other", false)] {
+    fn canonical_impl_member_owners_with_a_cfg_hidden_alternative_stay_open() {
+        // One alternative's header is hidden by its cfg, so the native read of
+        // that alternative is not a proof of anything. The member's trait is
+        // open whether or not the visible alternative agrees with it.
+        for second_module in ["source", "other"] {
             let source = format!(
                 r#"
 mod source;
@@ -1528,15 +3633,15 @@ mod local {{
                 ("src/other.rs", "pub trait Contract { fn run(&self); }"),
             ]);
             let scope = AnalyzerQueryScope::new(&analyzer);
-            let expected = agrees.then(|| definition(&analyzer, "source.Contract"));
-            assert_eq!(
-                brokk_bifrost_rust::hierarchy::rust_trait_for_impl_member(
-                    &analyzer,
-                    scope.token(),
-                    &definition(&analyzer, "local.Item.run")
-                )
-                .unwrap(),
-                expected,
+            assert!(
+                matches!(
+                    brokk_bifrost_rust::hierarchy::rust_impl_member_trait(
+                        &analyzer,
+                        &definition(&analyzer, "local.Item.run")
+                    )
+                    .unwrap(),
+                    brokk_bifrost_rust::hierarchy::RustImplMemberTrait::Open(_)
+                ),
                 "second module: {second_module}"
             );
             assert!(scope.store_error().is_none());
@@ -1608,44 +3713,6 @@ mod local {{
         );
     }
 
-    #[test]
-    fn canonical_implementer_names_project_structured_primary_targets() {
-        let (_fixture, analyzer) = analyzer_with_files(&[(
-            "src/lib.rs",
-            r#"
-trait Contract {}
-struct Item;
-struct Wrapper<T>(T);
-type Alias = Item;
-struct Foo;
-struct Bar;
-impl Contract for Item {}
-impl<'a> Contract for &'a Item {}
-impl Contract for Wrapper<u8> {}
-impl Contract for Alias {}
-impl Contract for (Foo, Bar) {}
-struct Negative;
-impl !Contract for Negative {}
-generate! { struct Generated; impl Contract for Generated {} }
-"#,
-        )]);
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        assert_eq!(
-            brokk_bifrost_rust::graph_support::trait_implementer_names(
-                &analyzer,
-                scope.token(),
-                &definition(&analyzer, "Contract"),
-                &["Contract".to_owned()],
-                &|| true,
-            )
-            .unwrap(),
-            ["Item", "Wrapper", "Alias"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<HashSet<_>>()
-        );
-        assert!(scope.store_error().is_none());
-    }
     #[test]
     fn canonical_file_import_binder_uses_root_even_when_first_item_is_a_module() {
         let source = concat!(
@@ -1723,63 +3790,6 @@ generate! { struct Generated; impl Contract for Generated {} }
         );
     }
     #[test]
-    fn canonical_implementer_names_use_scoped_trait_identity() {
-        let (_fixture, analyzer) = analyzer_with_files(&[
-            ("src/source.rs", "pub trait Contract<T> {}"),
-            (
-                "src/lib.rs",
-                r#"
-mod source;
-mod local {
-    use crate::source::Contract as Imported;
-    pub struct Item;
-    impl Imported<u8> for Item {}
-}
-mod other {
-    pub trait Contract<T> {}
-    pub struct Unrelated;
-    impl Contract<u8> for Unrelated {}
-}
-"#,
-            ),
-        ]);
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        assert_eq!(
-            brokk_bifrost_rust::graph_support::trait_implementer_names(
-                &analyzer,
-                scope.token(),
-                &definition(&analyzer, "source.Contract"),
-                &["Contract".to_owned()],
-                &|| true,
-            )
-            .unwrap(),
-            ["Item".to_owned()].into_iter().collect::<HashSet<_>>()
-        );
-    }
-    #[test]
-    fn canonical_implementer_names_propagate_unavailable_publication() {
-        let (_fixture, analyzer) = analyzer_with_files(&[(
-            "src/lib.rs",
-            "trait Contract {} struct Item; impl Contract for Item {}",
-        )]);
-        let owner = definition(&analyzer, "Contract");
-        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
-            analyzer.analyzer_store().as_ref(),
-        )
-        .drop_rust_modules_table_for_test();
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        assert!(
-            brokk_bifrost_rust::graph_support::trait_implementer_names(
-                &analyzer,
-                scope.token(),
-                &owner,
-                &[owner.identifier().to_owned()],
-                &|| true
-            )
-            .is_err()
-        );
-    }
-    #[test]
     fn canonical_trait_member_enumeration_uses_scoped_structured_heads() {
         let (_fixture, analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
@@ -1822,11 +3832,22 @@ struct Negative;
 impl !Contract for Negative { fn run(&self) {} }
 "#,
         )]);
-        assert_eq!(
-            analyzer
-                .rust_trait_member_implementations(&definition(&analyzer, "Contract.run"))
-                .unwrap(),
-            Some(vec![definition(&analyzer, "Item.run")])
+        // Both alternatives are cfg-conditional, so neither is attributed to
+        // the trait: the answer lists no implementation and reports one typed
+        // gap per alternative (the generated impl has no source site and is
+        // not enumerated; negative impls never implement).
+        let found = trait_member_implementations_for_test(
+            &analyzer,
+            &definition(&analyzer, "Contract.run"),
+            &|owner| Ok(SpellingSet::complete(vec![owner.identifier().to_owned()])),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(found.implementations.is_empty(), "{found:?}");
+        assert_eq!(found.header_gaps.len(), 2, "{found:?}");
+        assert!(
+            found.header_gaps.iter().all(|gap| gap.cause
+                == brokk_bifrost_rust::graph_support::RustImplHeaderOpen::Incomplete)
         );
     }
     #[test]
@@ -1861,39 +3882,35 @@ impl Contract for Item {
             "src/lib.rs",
             "trait Contract { fn run(&self); } struct Item; impl Contract for Item { fn run(&self) {} }",
         )]);
-        let owner = definition(&analyzer, "Contract");
         let member = definition(&analyzer, "Contract.run");
         let implementation = definition(&analyzer, "Item.run");
         let scope = AnalyzerQueryScope::new(&analyzer);
         assert!(analyzer.declarations(member.source()).contains(&member));
         std::fs::remove_file(member.source().abs_path()).unwrap();
         assert_eq!(
-            brokk_bifrost_rust::graph_support::trait_implementer_names(
-                &analyzer,
-                scope.token(),
-                &owner,
-                &[owner.identifier().to_owned()],
-                &|| true,
-            )
-            .unwrap(),
-            ["Item".to_owned()].into_iter().collect::<HashSet<_>>()
-        );
-        assert_eq!(
-            brokk_bifrost_rust::graph_support::rust_trait_member_implementations(
-                &analyzer,
-                scope.token(),
-                &member,
-                &|owner| vec![owner.identifier().to_owned()],
-            )
+            trait_member_implementations_for_test(&analyzer, &member, &|owner| {
+                Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]))
+            })
             .unwrap(),
             Some(
                 brokk_bifrost_rust::graph_support::RustTraitMemberImplementations {
-                    implementations: vec![implementation],
-                    gaps: vec![]
+                    implementations: vec![],
+                    gaps: vec![],
+                    completion: brokk_bifrost_rust::graph_support::RustProofCompletion::Complete,
+                    header_gaps: vec![brokk_bifrost_rust::graph_support::RustImplHeaderGap {
+                        file: member.source().clone(),
+                        start_byte: 47,
+                        end_byte: 90,
+                        cause: brokk_bifrost_rust::graph_support::RustImplHeaderOpen::Unavailable,
+                    }],
+                    census: None,
                 }
             )
         );
-        assert!(scope.store_error().is_none());
+        // The deleted source cannot be read: the bound impl's row is not
+        // trusted without its cfg, so the impl is a typed Unavailable gap.
+        assert!(scope.store_error().is_some());
+        let _ = implementation;
     }
     #[test]
     fn canonical_trait_member_enumeration_propagates_unavailable_publication() {
@@ -1909,7 +3926,7 @@ impl Contract for Item {
         assert!(analyzer.rust_trait_member_implementations(&member).is_err());
     }
     #[test]
-    fn canonical_impl_member_owners_include_nested_macro_source() {
+    fn canonical_impl_member_owners_in_nested_macro_source_stay_open() {
         let (_fixture, analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
             r#"
@@ -1924,22 +3941,26 @@ outer! { inner! {
 "#,
         )]);
         let scope = AnalyzerQueryScope::new(&analyzer);
+        // An impl a macro expands to has no syntax node and no persisted
+        // native site, so its header cannot be read natively: the member's
+        // trait is open (never absent, never another trait).
         for name in ["Item.run", "Item.LIMIT"] {
             assert_eq!(
-                brokk_bifrost_rust::hierarchy::rust_trait_for_impl_member(
+                brokk_bifrost_rust::hierarchy::rust_impl_member_trait(
                     &analyzer,
-                    scope.token(),
                     &definition(&analyzer, name)
                 )
                 .unwrap(),
-                Some(definition(&analyzer, "Contract")),
+                brokk_bifrost_rust::hierarchy::RustImplMemberTrait::Open(
+                    brokk_bifrost_rust::graph_support::RustImplHeaderOpen::NoSyntaxSite
+                ),
                 "{name}"
             );
         }
         assert!(scope.store_error().is_none());
     }
     #[test]
-    fn canonical_impl_member_owners_keep_primary_imports_for_embedded_trees() {
+    fn canonical_impl_member_owners_in_embedded_trees_stay_open() {
         let (_fixture, analyzer) = analyzer_with_files(&[
             ("src/source.rs", "pub trait Contract { fn run(&self); }"),
             ("src/other.rs", "pub trait Contract { fn run(&self); }"),
@@ -1960,38 +3981,59 @@ mod surrounding {
             ),
         ]);
         let scope = AnalyzerQueryScope::new(&analyzer);
+        // The embedded tree's own `use` is a different trait than the
+        // surrounding module's. Without a native site for the embedded impl
+        // the header is open, never the surrounding module's trait.
         assert_eq!(
-            brokk_bifrost_rust::hierarchy::rust_trait_for_impl_member(
+            brokk_bifrost_rust::hierarchy::rust_impl_member_trait(
                 &analyzer,
-                scope.token(),
                 &definition(&analyzer, "surrounding.Item.run")
             )
             .unwrap(),
-            Some(definition(&analyzer, "source.Contract"))
+            brokk_bifrost_rust::hierarchy::RustImplMemberTrait::Open(
+                brokk_bifrost_rust::graph_support::RustImplHeaderOpen::NoSyntaxSite
+            )
         );
         assert!(scope.store_error().is_none());
     }
     #[test]
-    fn canonical_impl_member_owner_does_not_reopen_source_in_frozen_query() {
-        let (_fixture, analyzer) = analyzer_with_files(&[(
-            "src/lib.rs",
-            "trait Contract { fn run(&self); } struct Item; impl Contract for Item { fn run(&self) {} }",
-        )]);
-        let member = definition(&analyzer, "Item.run");
-        let expected = definition(&analyzer, "Contract");
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        assert!(analyzer.declarations(member.source()).contains(&member));
-        std::fs::remove_file(member.source().abs_path()).unwrap();
-        assert_eq!(
-            brokk_bifrost_rust::hierarchy::rust_trait_for_impl_member(
-                &analyzer,
-                scope.token(),
-                &member
-            )
-            .unwrap(),
-            Some(expected)
-        );
-        assert!(scope.store_error().is_none());
+    fn canonical_impl_member_owner_survives_a_mid_query_delete_or_edit() {
+        use brokk_bifrost_rust::graph_support::RustImplHeaderOpen;
+        use brokk_bifrost_rust::hierarchy::{RustImplMemberTrait as T, rust_impl_member_trait};
+        for mutation in ["delete", "edit"] {
+            let (_fixture, analyzer) = analyzer_with_files(&[(
+                "src/lib.rs",
+                "trait Contract { fn run(&self); } trait Other { fn run(&self); } struct Item; impl Contract for Item { fn run(&self) {} }",
+            )]);
+            let member = definition(&analyzer, "Item.run");
+            let contract = definition(&analyzer, "Contract");
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            assert!(analyzer.declarations(member.source()).contains(&member));
+            match mutation {
+                "delete" => std::fs::remove_file(member.source().abs_path()).unwrap(),
+                // The impl now names the other trait: bytes the facts do not describe.
+                _ => std::fs::write(
+                    member.source().abs_path(),
+                    "trait Contract { fn run(&self); } trait Other { fn run(&self); } struct Item; impl Other for Item { fn run(&self) {} }",
+                )
+                .unwrap(),
+            }
+            let answer = rust_impl_member_trait(&analyzer, &member).unwrap();
+            // Never a different trait and never an absence: a deleted file is
+            // an operational Open that records the failed source read; an
+            // edited file is typed stale (the tree is not the selected blob).
+            match mutation {
+                "delete" => {
+                    assert_eq!(answer, T::Open(RustImplHeaderOpen::Unavailable));
+                    assert!(scope.store_error().is_some());
+                }
+                _ => {
+                    assert_eq!(answer, T::Open(RustImplHeaderOpen::StaleSource));
+                    assert!(scope.store_error().is_none());
+                }
+            }
+            assert_ne!(answer, T::Workspace(contract));
+        }
     }
     #[test]
     fn canonical_alias_resolution_does_not_reopen_source_in_frozen_query() {
@@ -2221,13 +4263,10 @@ mod local {
 
     #[test]
     fn workspace_hierarchy_enclosing_cancellation_is_open() {
-        let fixture = AnalyzerFixture::new_for_language(
-            Language::Rust,
-            &[(
-                "src/lib.rs",
-                "trait Runnable {} struct Worker; impl Runnable for Worker {}",
-            )],
-        );
+        let fixture = crate::analyzer::rust::test_support::ready_analyzer_fixture(&[(
+            "src/lib.rs",
+            "trait Runnable {} struct Worker; impl Runnable for Worker {}",
+        )]);
         let analyzer = fixture.analyzer.analyzer();
         let runnable = analyzer
             .get_definitions("Runnable")
@@ -2264,11 +4303,11 @@ mod local {
         ]);
         let member = definition(&analyzer, "Service.Output");
         let declaration = definition(&analyzer, "traits.First.Output");
-        let scope = AnalyzerQueryScope::new(&analyzer);
+        let _scope = AnalyzerQueryScope::new(&analyzer);
         let (result, ledger) =
             brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
                 &analyzer,
-                || rust_member_implements_of(&analyzer, scope.token(), &member).unwrap(),
+                || rust_member_implements_of(&analyzer, &member).unwrap(),
             );
         let RustMemberImplements::Proven(edges) = result else {
             panic!("expected forward edge: {result:?}")
@@ -2282,7 +4321,18 @@ mod local {
         );
         let keys = ledger.keys();
         assert!(!keys.is_empty());
-        assert!(keys.iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "src/reexport.rs")), "{keys:?}");
+        // The re-export is a dependency through the inventory of imports and
+        // re-exports naming the header's spelling, not a file read of its own.
+        assert!(
+            keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustModuleImportCandidateInventory,
+                    ..
+                }
+            )),
+            "{keys:?}"
+        );
         assert!(
             !keys.iter().any(|key| matches!(
                 key,
@@ -2298,9 +4348,12 @@ mod local {
     }
 
     #[test]
-    fn forward_associated_type_respects_asymmetric_mounts() {
-        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
-        use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
+    fn forward_associated_type_never_pairs_a_mount_with_the_others_trait() {
+        use brokk_bifrost_rust::graph_support::RustImplHeaderOpen;
+        use brokk_bifrost_rust::hierarchy::{
+            RustImplMemberTrait, RustMemberImplements, rust_impl_member_trait,
+            rust_member_implements_of,
+        };
         let (_fixture, analyzer) = analyzer_with_files(&[
             (
                 "Cargo.toml",
@@ -2323,40 +4376,19 @@ mod local {
         let b = definition(&analyzer, "asymmetric.bin_inner.Service.Output");
         assert!(a.has_multiple_rust_placements(), "{a:?}");
         assert!(b.has_multiple_rust_placements(), "{b:?}");
-        let declaration = definition(&analyzer, "asymmetric.Runner.Output");
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        let (result, ledger) =
-            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
-                &analyzer,
-                || rust_member_implements_of(&analyzer, scope.token(), &a).unwrap(),
+        // `super::Runner` names the trait under the lib mount and nothing
+        // under the bin mount. A path-level read cannot tell the mounts
+        // apart, so neither mount gets the other's answer: both are open.
+        for member in [&a, &b] {
+            assert_eq!(
+                rust_impl_member_trait(&analyzer, member).unwrap(),
+                RustImplMemberTrait::Open(RustImplHeaderOpen::MultiMounted)
             );
-        let RustMemberImplements::Proven(edges) = result else {
-            panic!("expected forward edge: {result:?}")
-        };
-        assert_eq!(
-            edges
-                .into_iter()
-                .map(|edge| edge.member)
-                .collect::<Vec<_>>(),
-            vec![declaration]
-        );
-        assert!(
-            !ledger.keys().iter().any(|key| matches!(
-                key,
-                ReadKey::Lookup {
-                    kind: LookupKind::RustBoundTraitImplInventory
-                        | LookupKind::RustUnresolvedTraitImplInventory
-                        | LookupKind::RustMacroExpansionInventory,
-                    ..
-                }
-            )),
-            "{:?}",
-            ledger.keys()
-        );
-        assert_eq!(
-            rust_member_implements_of(&analyzer, scope.token(), &b).unwrap(),
-            RustMemberImplements::NotEnumerable(Vec::new())
-        );
+            assert_eq!(
+                rust_member_implements_of(&analyzer, member).unwrap(),
+                RustMemberImplements::NotEnumerable(Vec::new())
+            );
+        }
     }
 
     #[test]
@@ -2368,8 +4400,8 @@ mod local {
         )]);
         let member = definition(&analyzer, "inner.Service.Output");
         let declaration = definition(&analyzer, "Runner.Output");
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        let result = rust_member_implements_of(&analyzer, scope.token(), &member).unwrap();
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let result = rust_member_implements_of(&analyzer, &member).unwrap();
         let RustMemberImplements::Proven(edges) = result else {
             panic!("expected forward edge: {result:?}")
         };
@@ -2383,8 +4415,7 @@ mod local {
     }
 
     #[test]
-    fn forward_associated_type_preserves_multi_mounted_trait_binding() {
-        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+    fn forward_associated_type_in_a_multi_mounted_file_is_open() {
         use brokk_bifrost_rust::hierarchy::{RustMemberImplements, rust_member_implements_of};
         let (_fixture, analyzer) = analyzer_with_files(&[
             (
@@ -2396,37 +4427,23 @@ mod local {
                 "use crate::Runner; pub struct Service; impl Runner for Service { type Output = i32; }",
             ),
         ]);
-        let member = definition(&analyzer, "a.Service.Output");
-        let declaration = definition(&analyzer, "Runner.Output");
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        let (result, ledger) =
-            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
-                &analyzer,
-                || rust_member_implements_of(&analyzer, scope.token(), &member).unwrap(),
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        // Lost positive edges (follow-up: per-placement header resolution):
+        // this test and forward_associated_type_never_pairs_a_mount_with_the_others_trait.
+        for name in ["a.Service.Output", "b.Service.Output"] {
+            let member = definition(&analyzer, name);
+            assert_eq!(
+                brokk_bifrost_rust::hierarchy::rust_impl_member_trait(&analyzer, &member).unwrap(),
+                brokk_bifrost_rust::hierarchy::RustImplMemberTrait::Open(
+                    brokk_bifrost_rust::graph_support::RustImplHeaderOpen::MultiMounted
+                ),
+                "{name}: neither mount receives the other's trait"
             );
-        let RustMemberImplements::Proven(edges) = result else {
-            panic!("expected forward edge: {result:?}")
-        };
-        assert_eq!(
-            edges
-                .into_iter()
-                .map(|edge| edge.member)
-                .collect::<Vec<_>>(),
-            vec![declaration]
-        );
-        assert!(
-            !ledger.keys().iter().any(|key| matches!(
-                key,
-                ReadKey::Lookup {
-                    kind: LookupKind::RustBoundTraitImplInventory
-                        | LookupKind::RustUnresolvedTraitImplInventory
-                        | LookupKind::RustMacroExpansionInventory,
-                    ..
-                }
-            )),
-            "{:?}",
-            ledger.keys()
-        );
+            assert_eq!(
+                rust_member_implements_of(&analyzer, &member).unwrap(),
+                RustMemberImplements::NotEnumerable(Vec::new())
+            );
+        }
     }
 
     #[test]
@@ -2443,14 +4460,13 @@ mod local {
         ]);
         let implementation = definition(&analyzer, "Service.Output");
         let declaration = definition(&analyzer, "Runner.Output");
-        let scope = AnalyzerQueryScope::new(&analyzer);
+        let _scope = AnalyzerQueryScope::new(&analyzer);
         let (edges, ledger) =
             brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
                 &analyzer,
                 || {
                     brokk_bifrost_rust::hierarchy::rust_member_implements_of(
                         &analyzer,
-                        scope.token(),
                         &implementation,
                     )
                     .unwrap()
@@ -2492,7 +4508,7 @@ mod local {
         )]);
         let member = definition(&analyzer, "Service.Output");
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        let family = rust_member_implements_of(&analyzer, scope.token(), &member).unwrap();
+        let family = rust_member_implements_of(&analyzer, &member).unwrap();
         assert!(
             matches!(family, RustMemberImplements::NotEnumerable(ref edges) if edges.len() == 1)
         );
@@ -2570,7 +4586,7 @@ mod local {
         let member = definition(&analyzer, "T.Output");
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         assert_eq!(
-            rust_member_implements_of(&analyzer, scope.token(), &member).unwrap(),
+            rust_member_implements_of(&analyzer, &member).unwrap(),
             RustMemberImplements::NotEnumerable(Vec::new())
         );
         let targets = super::super::RustSupport
@@ -2592,15 +4608,15 @@ mod local {
             "src/lib.rs",
             "struct Service; impl Missing for Service { type Output = i32; } struct Other; impl Other { type Value = i32; }",
         )]);
-        let scope = AnalyzerQueryScope::new(&analyzer);
+        let _scope = AnalyzerQueryScope::new(&analyzer);
         let unresolved = definition(&analyzer, "Service.Output");
         let inherent = definition(&analyzer, "Other.Value");
         assert_eq!(
-            rust_member_implements_of(&analyzer, scope.token(), &unresolved).unwrap(),
+            rust_member_implements_of(&analyzer, &unresolved).unwrap(),
             RustMemberImplements::NotEnumerable(Vec::new())
         );
         assert_eq!(
-            rust_member_implements_of(&analyzer, scope.token(), &inherent).unwrap(),
+            rust_member_implements_of(&analyzer, &inherent).unwrap(),
             RustMemberImplements::NotTracked
         );
     }
@@ -2616,6 +4632,7 @@ mod local {
         .unwrap();
         std::fs::write(root.join("src/lib.rs"), "mod missing;\npub trait Runnable { fn run(&self); }\npub struct Worker;\nimpl Runnable for Worker { fn run(&self) {} }\n").unwrap();
         let analyzer = crate::test_support::rust_analyzer(&root);
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let runnable = definition(&analyzer, "partial.Runnable");
         let worker = definition(&analyzer, "partial.Worker");
         let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
@@ -2693,6 +4710,7 @@ mod local {
         .unwrap();
         std::fs::write(root.join("src/other.rs"), "pub struct Other;\n").unwrap();
         let analyzer = crate::test_support::rust_analyzer(&root);
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let runnable = definition(&analyzer, "partial.Runnable");
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
@@ -2728,6 +4746,7 @@ mod local {
         )
         .unwrap();
         let analyzer = crate::test_support::rust_analyzer(&root);
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let runnable = definition(&analyzer, "partial.Runnable");
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
@@ -2780,6 +4799,7 @@ impl Runnable for Worker {}
             .file("src/contracts.rs", "pub trait Runnable { fn run(&self); }\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let member = definition(&analyzer, "contracts.Runnable.run");
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
@@ -2889,6 +4909,693 @@ mod member_family_tests {
     use crate::analyzer::rust::hierarchy::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    /// The read keys one residual-header read records, rendered for a diff.
+    fn header_read_keys(analyzer: &RustAnalyzer, suffix: &str) -> Vec<String> {
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let file = analyzer
+            .get_analyzed_files()
+            .into_iter()
+            .find(|file| file.rel_path().ends_with(suffix))
+            .expect("analyzed file");
+        let facts = analyzer
+            .canonical_rust_hierarchy_source_facts(&file, &|| true)
+            .unwrap();
+        let declarations: Vec<_> = facts
+            .items
+            .impls
+            .iter()
+            .filter(|fact| fact.trait_type.is_some())
+            .map(|fact| fact.declaration)
+            .collect();
+        let mut reader = analyzer.hierarchy_read_context(&|| true);
+        let (answers, ledger) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
+                analyzer,
+                || reader.read(&file, facts.as_ref(), &declarations).unwrap(),
+            );
+        assert!(!answers.is_empty());
+        let mut keys: Vec<String> = ledger.keys().iter().map(|key| format!("{key:?}")).collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Edit one file of a workspace and compare, incremental against fresh:
+    /// the family answers of `members`, and the reads one header read of
+    /// `header_file` records. Returns the read keys that differ across the
+    /// edit (what would invalidate a unit that consumed the header).
+    fn header_edit_scenario(
+        files: &[(&str, &str)],
+        header_file: &str,
+        edit_path: &str,
+        edit_text: &str,
+        members: &[&str],
+    ) -> Vec<String> {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let mut project = crate::inline_project::InlineTestProject::with_language(Language::Rust);
+        for (path, text) in files {
+            project = project.file(*path, *text);
+        }
+        let project = project.build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let snapshot = |analyzer: &RustAnalyzer| {
+            crate::analyzer::rust::test_support::prepare_rust_for_test(analyzer);
+            members
+                .iter()
+                .map(|name| {
+                    format!(
+                        "{:?}",
+                        analyzer.member_family(&definition(analyzer, name), None)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let before_analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let family_before = snapshot(before_analyzer);
+        let keys_before = header_read_keys(before_analyzer, header_file);
+        let edited = project.file(edit_path);
+        edited.write(edit_text).unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([edited]));
+        let incremental = resolve_analyzer::<RustAnalyzer>(updated.analyzer()).unwrap();
+        let family_incremental = snapshot(incremental);
+        let keys_after = header_read_keys(incremental, header_file);
+        let fresh_workspace = project.certified_workspace_analyzer(Default::default());
+        let fresh = resolve_analyzer::<RustAnalyzer>(fresh_workspace.analyzer()).unwrap();
+        assert_eq!(family_incremental, snapshot(fresh), "fresh == incremental");
+        assert_eq!(keys_after, header_read_keys(fresh, header_file));
+        assert_ne!(
+            family_before, family_incremental,
+            "the edit changes a family"
+        );
+        // A unit that consumed the header before the edit is invalidated only
+        // if a key it recorded (same question) now answers with a different
+        // digest. A key that merely appears or disappears proves nothing: the
+        // old unit would still verify against every key it holds.
+        let question = |key: &str| {
+            key.split(", identity:")
+                .next()
+                .and_then(|head| head.split(", digest:").next())
+                .unwrap()
+                .to_owned()
+        };
+        let mut invalidating: Vec<String> = keys_before
+            .iter()
+            .filter(|key| !keys_after.contains(key))
+            .filter(|key| {
+                keys_after
+                    .iter()
+                    .any(|after| question(after) == question(key))
+            })
+            .map(|key| question(key))
+            .collect();
+        invalidating.sort();
+        invalidating.dedup();
+        invalidating
+    }
+
+    const HOP_FILES: &[(&str, &str)] = &[
+        (
+            "Cargo.toml",
+            "[package]\nname='hops'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub trait First { fn run(&self); } pub trait Second { fn run(&self); } pub mod mid; pub mod outer; pub mod blanket; pub mod keep_a; pub mod keep_b;",
+        ),
+        ("src/mid.rs", "pub use crate::First as Mid;"),
+        ("src/outer.rs", "pub use crate::mid::Mid as Runner;"),
+        (
+            "src/blanket.rs",
+            "use crate::outer::Runner; impl<T> Runner for T { fn run(&self) {} }",
+        ),
+        // `Runner` stays a spelling of both traits whichever way the hop goes.
+        ("src/keep_a.rs", "pub use crate::First as Runner;"),
+        ("src/keep_b.rs", "pub use crate::Second as Runner;"),
+    ];
+
+    #[test]
+    fn header_reads_track_a_multi_hop_reexport_retarget() {
+        let differing = header_edit_scenario(
+            HOP_FILES,
+            "src/blanket.rs",
+            "src/mid.rs",
+            "pub use crate::Second as Mid;",
+            &["First.run", "Second.run"]
+                .map(|n| Box::leak(format!("hops.{n}").into_boxed_str()) as &str),
+        );
+        // Among the keys a unit that consumed this header holds, the edit
+        // changes the Rust language scope (the point answer records no
+        // per-file read of its own); a route derivation may move with it.
+        assert!(
+            differing.contains(&"Scope { languages: [Rust]".to_owned()),
+            "{differing:?}: the inner hop"
+        );
+    }
+
+    #[test]
+    fn header_reads_track_a_reexported_module_in_a_qualified_header() {
+        let differing = header_edit_scenario(
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='qual'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod a; pub mod m1; pub mod m2; pub mod user;",
+                ),
+                ("src/a.rs", "pub use crate::m1 as b;"),
+                ("src/m1.rs", "pub trait Tr { fn t(&self); }"),
+                ("src/m2.rs", "pub trait Tr { fn t(&self); }"),
+                (
+                    "src/user.rs",
+                    "use crate::a; impl<T> a::b::Tr for T { fn t(&self) {} }",
+                ),
+            ],
+            "src/user.rs",
+            "src/a.rs",
+            "pub use crate::m2 as b;",
+            &["qual.m1.Tr.t", "qual.m2.Tr.t"],
+        );
+        // Among the keys a unit that consumed this header holds, the edit
+        // changes the Rust language scope (the point answer records no
+        // per-file read of its own); a route derivation may move with it.
+        assert!(
+            differing.contains(&"Scope { languages: [Rust]".to_owned()),
+            "{differing:?}: module b"
+        );
+    }
+
+    #[test]
+    fn header_reads_track_a_glob_reexport_on_the_route() {
+        let differing = header_edit_scenario(
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='globs'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod g; pub mod t; pub mod u; pub mod user;",
+                ),
+                ("src/g.rs", "pub struct Placeholder;"),
+                ("src/t.rs", "pub trait Tr { fn t(&self); }"),
+                ("src/u.rs", "pub trait Tr { fn t(&self); }"),
+                (
+                    "src/user.rs",
+                    "use crate::g::*; use crate::u::Tr as Other; impl<T> Tr for T { fn t(&self) {} }",
+                ),
+            ],
+            "src/user.rs",
+            "src/g.rs",
+            "pub use crate::t::*; pub struct Placeholder;",
+            &["globs.t.Tr.t", "globs.u.Tr.t"],
+        );
+        // Among the keys a unit that consumed this header holds, the edit
+        // changes the Rust language scope (the point answer records no
+        // per-file read of its own); a route derivation may move with it.
+        assert!(
+            differing.contains(&"Scope { languages: [Rust]".to_owned()),
+            "{differing:?}: the glob"
+        );
+    }
+
+    #[test]
+    fn the_rust_scope_key_is_recorded_only_for_residual_headers() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let scope_keys = |files: &[(&str, &str)], member: &str| -> Vec<String> {
+            let mut project =
+                crate::inline_project::InlineTestProject::with_language(Language::Rust);
+            for (path, text) in files {
+                project = project.file(*path, *text);
+            }
+            let project = project.build();
+            let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+            let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let member = definition(analyzer, member);
+            let (_answer, ledger) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred(
+                    analyzer,
+                    || analyzer.member_family(&member, None),
+                );
+            ledger
+                .keys()
+                .iter()
+                .map(|key| format!("{key:?}"))
+                .filter(|key| key.starts_with("Scope"))
+                .collect()
+        };
+        // Every impl bound by a row: a body-only edit elsewhere in Rust
+        // leaves the request's reads valid (no language-wide key).
+        let bound = scope_keys(
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='bound'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub trait Tr { fn t(&self); } pub struct A; impl Tr for A { fn t(&self) {} }",
+                ),
+            ],
+            "bound.Tr.t",
+        );
+        assert!(bound.is_empty(), "{bound:?}");
+        // A residual (blanket) header: the language scope is recorded.
+        let residual = scope_keys(HOP_FILES, "hops.First.run");
+        assert_eq!(residual.len(), 1, "{residual:?}");
+    }
+
+    #[test]
+    fn the_rust_scope_key_moves_with_a_body_edit_and_a_manifest_feature_edit() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='scope'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub mod other; pub fn f() {}")
+            .file("src/other.rs", "pub fn g() {}")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let key = |workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer| {
+            let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+            format!("{:?}", analyzer.workspace_scope_read_key(&[Language::Rust]))
+        };
+        let initial = key(&workspace);
+        let other = project.file("src/other.rs");
+        other.write("pub fn g() { let _ = 1; }").unwrap();
+        let body = workspace.update(&std::collections::BTreeSet::from([other]));
+        let after_body = key(&body);
+        let manifest = project.file("Cargo.toml");
+        manifest
+            .write("[package]\nname='scope'\nversion='0.1.0'\nedition='2021'\n[features]\none=[]\n")
+            .unwrap();
+        let featured = body.update(&std::collections::BTreeSet::from([manifest]));
+        let after_manifest = key(&featured);
+        // Cost and coverage of the coarse key: a body-only edit in an unrelated
+        // Rust file moves it (so a unit that consumed a residual header is not
+        // reused), and so does a manifest feature edit.
+        assert_ne!(initial, after_body);
+        assert_ne!(after_body, after_manifest);
+    }
+
+    #[test]
+    fn residual_header_family_memo_tracks_reexport_retarget_and_new_impl() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='residual'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub trait First { fn run(&self); } pub trait Second { fn run(&self); } pub mod reexport; pub mod blanket; pub mod late;",
+            )
+            .file("src/reexport.rs", "pub use crate::First as Runner;")
+            .file(
+                "src/blanket.rs",
+                "use crate::reexport::Runner; impl<T> Runner for T { fn run(&self) {} }",
+            )
+            .file("src/late.rs", "pub struct Placeholder;")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let snapshot = |analyzer: &RustAnalyzer| {
+            crate::analyzer::rust::test_support::prepare_rust_for_test(analyzer);
+            ["First.run", "Second.run"]
+                .map(|name| {
+                    let member = definition(analyzer, &format!("residual.{name}"));
+                    format!("{:?}", analyzer.member_family(&member, None))
+                })
+                .join("\n")
+        };
+        let initial = snapshot(resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap());
+        // Retarget the re-export: the header `Runner` now names `Second`, with
+        // neither the impl file nor the trait files changing.
+        let reexport = project.file("src/reexport.rs");
+        reexport.write("pub use crate::Second as Runner;").unwrap();
+        let retargeted = workspace.update(&std::collections::BTreeSet::from([reexport.clone()]));
+        let incremental =
+            snapshot(resolve_analyzer::<RustAnalyzer>(retargeted.analyzer()).unwrap());
+        let fresh = project.certified_workspace_analyzer(Default::default());
+        assert_eq!(
+            incremental,
+            snapshot(resolve_analyzer::<RustAnalyzer>(fresh.analyzer()).unwrap()),
+            "retargeting the re-export"
+        );
+        assert_ne!(initial, incremental, "the retarget must change a family");
+        // A new residual impl of the trait appears in a file nothing nominated
+        // before.
+        let late = project.file("src/late.rs");
+        late.write("use crate::reexport::Runner; pub struct Placeholder; impl Runner for Placeholder { fn run(&self) {} }")
+            .unwrap();
+        let added = retargeted.update(&std::collections::BTreeSet::from([late]));
+        let incremental_add = snapshot(resolve_analyzer::<RustAnalyzer>(added.analyzer()).unwrap());
+        let fresh_add = project.certified_workspace_analyzer(Default::default());
+        assert_eq!(
+            incremental_add,
+            snapshot(resolve_analyzer::<RustAnalyzer>(fresh_add.analyzer()).unwrap()),
+            "adding an impl"
+        );
+        assert_ne!(
+            incremental, incremental_add,
+            "the new impl must change a family"
+        );
+    }
+
+    #[test]
+    #[hardwon("#20333: alias-written blanket impl must invalidate a memoized family")]
+    fn alias_blanket_family_memo_tracks_add_and_remove() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::usages::member_family::with_member_owner_selection_batch;
+        use brokk_bifrost_core::analyzer::structural::callable::CalleeTypeShape;
+        use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='alias-family'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub trait Contract { fn run(&self); } pub mod blanket;",
+            )
+            .file("src/blanket.rs", "pub struct Placeholder;")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let snapshot = |analyzer: &RustAnalyzer| {
+            crate::analyzer::rust::test_support::prepare_rust_for_test(analyzer);
+            let member = definition(analyzer, "alias_family.Contract.run");
+            let site = SourceLocationRequest {
+                file: member.source().clone(),
+                line: None,
+                column: None,
+                start_byte: None,
+                end_byte: None,
+            };
+            with_member_owner_selection_batch(analyzer, &member, None, || {
+                let first = analyzer.member_owner_selections(
+                    &member,
+                    CalleeTypeShape::DynTrait,
+                    None,
+                    &site,
+                );
+                let count = OWNER_SELECTION_FILLS.with(|v| v.get());
+                let second = analyzer.member_owner_selections(
+                    &member,
+                    CalleeTypeShape::DynTrait,
+                    None,
+                    &site,
+                );
+                assert_eq!(
+                    OWNER_SELECTION_FILLS.with(|v| v.get()),
+                    count,
+                    "second request must hit the family dependent memo"
+                );
+                assert_eq!(format!("{first:?}"), format!("{second:?}"));
+                format!("{second:?}")
+            })
+        };
+        let initial = snapshot(resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap());
+        let file = project.file("src/blanket.rs");
+        file.write("use crate::Contract as Renamed; impl<T> Renamed for T { fn run(&self) {} }")
+            .unwrap();
+        let added = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        let incremental_add = snapshot(resolve_analyzer::<RustAnalyzer>(added.analyzer()).unwrap());
+        let fresh_add = project.certified_workspace_analyzer(Default::default());
+        assert_eq!(
+            incremental_add,
+            snapshot(resolve_analyzer::<RustAnalyzer>(fresh_add.analyzer()).unwrap())
+        );
+        assert_ne!(
+            initial, incremental_add,
+            "adding the alias and blanket impl must change the family"
+        );
+        file.write("impl<T> Renamed for T { fn run(&self) {} }")
+            .unwrap();
+        let removed = added.update(&std::collections::BTreeSet::from([file]));
+        let incremental_remove =
+            snapshot(resolve_analyzer::<RustAnalyzer>(removed.analyzer()).unwrap());
+        let fresh_remove = project.certified_workspace_analyzer(Default::default());
+        assert_eq!(
+            incremental_remove,
+            snapshot(resolve_analyzer::<RustAnalyzer>(fresh_remove.analyzer()).unwrap())
+        );
+        assert_ne!(
+            incremental_add, incremental_remove,
+            "removing the alias must change the family"
+        );
+    }
+
+    #[test]
+    #[hardwon("#20333: alias-only macro invocation was omitted from reverse trait candidates")]
+    fn alias_only_macro_is_a_reverse_trait_candidate() {
+        use brokk_bifrost_rust::graph_support::{RustFactSource, impl_files_of_trait_proof};
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub trait Contract { fn run(&self); } mod macro_case;",
+            ),
+            (
+                "src/macro_case.rs",
+                "use crate::Contract as Renamed; m!(Renamed, Subject);",
+            ),
+        ]);
+        let owner = definition(&analyzer, "Contract");
+        assert!(
+            analyzer
+                .rust_unresolved_trait_impl_files("Renamed")
+                .unwrap()
+                .is_empty()
+        );
+        let original = impl_files_of_trait_proof(
+            &analyzer,
+            &owner,
+            &SpellingSet::complete(vec!["Contract".into()]),
+        )
+        .unwrap();
+        let aliases = impl_files_of_trait_proof(
+            &analyzer,
+            &owner,
+            &SpellingSet::complete(vec!["Contract".into(), "Renamed".into()]),
+        )
+        .unwrap();
+        assert!(
+            !original
+                .value
+                .iter()
+                .any(|file| file.to_string().ends_with("macro_case.rs")),
+            "{original:?}"
+        );
+        assert!(
+            aliases
+                .value
+                .iter()
+                .any(|file| file.to_string().ends_with("macro_case.rs")),
+            "{aliases:?}"
+        );
+    }
+
+    #[test]
+    fn unavailable_trait_spellings_open_family_and_query_own_name() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { fn run(&self); } impl<T> Contract for T { fn run(&self) {} }",
+        )]);
+        let member = definition(&analyzer, "Contract.run");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let (result, reads) =
+            brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, || {
+                let keep_going = || true;
+                let mut context =
+                    brokk_bifrost_rust::graph_support::RustFactSource::hierarchy_read_context(
+                        &analyzer,
+                        &keep_going,
+                    );
+                brokk_bifrost_rust::hierarchy::rust_member_family_and_setup_of_while(
+                    &analyzer,
+                    &mut *context,
+                    scope.token(),
+                    &member,
+                    &|_, _| Err(RustCargoRouteError::Unavailable),
+                )
+            });
+        let (family, unavailable) = result.unwrap();
+        assert!(
+            unavailable,
+            "the unavailable spelling census must be reported"
+        );
+        assert!(
+            matches!(family, RustMemberFamily::NotEnumerable { .. }),
+            "{family:?}"
+        );
+        assert!(
+            reads.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustUnresolvedTraitImplInventory,
+                    ..
+                }
+            )),
+            "the own-name unresolved inventory must run"
+        );
+    }
+
+    #[test]
+    #[hardwon("#20333: an unresolved alias-written impl must leave the trait family open")]
+    fn unresolved_alias_impl_keeps_family_incomplete() {
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub trait Contract { fn run(&self); } pub mod aliases; pub mod impls;",
+            ),
+            ("src/aliases.rs", "use crate::Contract as Renamed;"),
+            (
+                "src/impls.rs",
+                "pub struct Item; impl Renamed for Item { fn run(&self) {} }",
+            ),
+        ]);
+        let owner = definition(&analyzer, "Contract");
+        assert!(
+            analyzer
+                .workspace_trait_spellings(&owner)
+                .unwrap()
+                .iter()
+                .any(|name| name == "Renamed")
+        );
+        assert!(
+            !analyzer
+                .rust_unresolved_trait_impl_files("Renamed")
+                .unwrap()
+                .is_empty(),
+            "the impl must be nominated by its unresolved alias"
+        );
+        let member = definition(&analyzer, "Contract.run");
+        let answer = analyzer.member_family(&member, None);
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#20333: a refused source cannot certify a partial alias inventory")]
+    fn refused_source_keeps_alias_inventory_and_family_open() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
+        use brokk_bifrost_analysis::analyzer::store::rust_inventory::RustInventoryRows;
+        let refused = format!("//{}\npub struct Refused;", "x".repeat(16_100));
+        let (_fixture, analyzer) = analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub trait Contract { fn run(&self); } use crate::Contract as Renamed; pub mod refused;",
+            ),
+            ("src/refused.rs", &refused),
+        ]);
+        let question = LookupQuestion::Name {
+            language: Some(Language::Rust),
+            name: "Contract".into(),
+        };
+        let (result, reads) =
+            brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, || {
+                analyzer.recorded_rust_inventory_question_with_completeness(
+                    LookupKind::RustModuleImportCandidateInventory,
+                    question,
+                )
+            });
+        let (rows, complete) = result.unwrap();
+        assert!(
+            matches!(rows, RustInventoryRows::ImportCandidates { ref aliases, .. } if aliases.iter().any(|alias| alias == "Renamed")),
+            "the partial inventory must retain the alias"
+        );
+        assert!(
+            !complete,
+            "the refused source must make the inventory incomplete"
+        );
+        assert!(
+            reads.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustModuleImportCandidateInventory,
+                    ..
+                }
+            )),
+            "the inventory receipt must survive the gap"
+        );
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let (adapter, adapter_reads) =
+            brokk_bifrost_analysis::analyzer::capture_query_reads(&analyzer, || {
+                analyzer.rust_module_import_candidate_aliases("Contract")
+            });
+        assert!(matches!(adapter, Err(RustCargoRouteError::Unavailable)));
+        assert!(
+            adapter_reads.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    kind: LookupKind::RustModuleImportCandidateInventory,
+                    ..
+                }
+            )),
+            "the unavailable adapter must retain the lookup receipt"
+        );
+        let member = definition(&analyzer, "Contract.run");
+        let answer = analyzer.member_family(&member, None);
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#20333: a cancelled spelling census must stop before another inventory read")]
+    fn spelling_census_cancels_between_inventory_reads() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey, ReadLedger};
+        use std::sync::Arc;
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "pub trait Contract { fn run(&self); } use crate::Contract as First; use First as Second;",
+        )]);
+        let member = definition(&analyzer, "Contract.run");
+        for (kind, use_builder) in [
+            (LookupKind::RustModuleImportCandidateInventory, true),
+            (LookupKind::RustUnresolvedTraitImplInventory, false),
+        ] {
+            let ledger = Arc::new(ReadLedger::new());
+            let scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+            let count = || {
+                ledger.keys().iter().filter(|key| matches!(key, ReadKey::Lookup { kind: actual, .. } if *actual == kind)).count()
+            };
+            let result = brokk_bifrost_rust::hierarchy::rust_member_family_of_while(
+                &analyzer,
+                scope.token(),
+                &member,
+                &|owner, keep_going| {
+                    if use_builder {
+                        analyzer.workspace_trait_spellings_while(owner, keep_going)
+                    } else {
+                        Ok(SpellingSet::complete(vec!["First".into(), "Second".into()]))
+                    }
+                },
+                &|| count() == 0,
+            );
+            assert!(
+                matches!(result, Err(RustCargoRouteError::Cancelled)),
+                "{kind:?}: {result:?}"
+            );
+            assert_eq!(
+                count(),
+                1,
+                "{kind:?}: cancellation must stop after the first read"
+            );
+        }
+    }
+
     const CONTRACTS: &str = r#"
 pub trait Greeter {
     fn greet(&self) -> String;
@@ -2940,6 +5647,10 @@ impl Shouter for Robot {
         RustAnalyzer,
     ) {
         analyzer_with_files(&[
+            (
+                "src/lib.rs",
+                "pub mod contracts;\npub mod person;\npub mod robot;\n",
+            ),
             ("src/contracts.rs", CONTRACTS),
             ("src/person.rs", PERSON),
             ("src/robot.rs", ROBOT),
@@ -3063,6 +5774,7 @@ impl<T> Contract for T { fn run(&self) {} }
             &analyzer,
             scope.token(),
             &member,
+            &|owner, keep_going| analyzer.workspace_trait_spellings_while(owner, keep_going),
             &|| {
                 checks.set(checks.get() + 1);
                 checks.get() < 4
@@ -3193,15 +5905,24 @@ impl<T> Contract for T { fn run(&self) {} }
         // only the trait's own file contributes. The macro inventory failing,
         // or the unresolved-impl read failing after the bound rows read,
         // leaves every row-named file readable.
-        for (kind, expected) in [
-            (LookupKind::RustBoundTraitImplInventory, vec![first.clone()]),
+        for (kind, expected, reason) in [
+            // The injected store fault also reaches the native header read of
+            // the trait's own file, so that impl is open rather than resolved:
+            // an operational gap, so the family reason is the provider's.
+            (
+                LookupKind::RustBoundTraitImplInventory,
+                Vec::new(),
+                MemberFamilyReason::ProviderUnavailable,
+            ),
             (
                 LookupKind::RustMacroExpansionInventory,
                 vec![first.clone(), last.clone()],
+                MemberFamilyReason::HierarchyTruncated,
             ),
             (
                 LookupKind::RustUnresolvedTraitImplInventory,
                 vec![first.clone(), last.clone()],
+                MemberFamilyReason::HierarchyTruncated,
             ),
         ] {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
@@ -3214,7 +5935,7 @@ impl<T> Contract for T { fn run(&self) {} }
                 MemberFamilyOutcome::Incomplete,
                 "{kind:?}: {answer:?}"
             );
-            assert_eq!(answer.reason, Some(MemberFamilyReason::HierarchyTruncated));
+            assert_eq!(answer.reason, Some(reason), "{kind:?}");
             assert!(answer.roots.is_empty(), "{kind:?}: {answer:?}");
             assert_eq!(
                 established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
@@ -3305,12 +6026,18 @@ impl<T> Contract for T { fn run(&self) {} }
             MemberFamilyOutcome::Incomplete,
             "{answer:?}"
         );
+        // The injected store fault reaches the native header reads too, so the
+        // residual impls are open and no edge is established from them; the
+        // fault stays recorded beside the empty list.
         assert_eq!(
             established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
-            vec![
-                "impl MiniOp for Far::fn name(&self) -> u32 { ... }".to_string(),
-                "impl MiniOp for Near::fn name(&self) -> u32 { ... }".to_string(),
-            ]
+            Vec::<String>::new()
+        );
+        // The fault reaches the header reads as an operational gap.
+        assert_eq!(answer.reason, Some(MemberFamilyReason::ProviderUnavailable));
+        assert!(
+            scope.store_error().is_some(),
+            "the injected fault is recorded"
         );
         assert!(
             scope.captured_read_incompleteness().iter().any(|cause| matches!(
@@ -3418,6 +6145,9 @@ impl<T> Contract for T { fn run(&self) {} }
                     &analyzer,
                     scope.token(),
                     &member,
+                    &|owner, keep_going| {
+                        analyzer.workspace_trait_spellings_while(owner, keep_going)
+                    },
                 )
             });
             assert!(hits > 0, "{kind:?}: the injected inventory read must run");
@@ -4047,6 +6777,9 @@ impl<T> Contract for T { fn run(&self) {} }
                             &analyzer,
                             scope.token(),
                             &member,
+                            &|owner, keep_going| {
+                                analyzer.workspace_trait_spellings_while(owner, keep_going)
+                            },
                             &|| true,
                         )
                     },
@@ -4142,6 +6875,7 @@ impl<T> Contract for T { fn run(&self) {} }
                 &analyzer,
                 scope.token(),
                 &member,
+                &|owner, keep_going| analyzer.workspace_trait_spellings_while(owner, keep_going),
                 &|| true,
             );
             assert!(warm.is_ok(), "{warm:?}");
@@ -4150,6 +6884,7 @@ impl<T> Contract for T { fn run(&self) {} }
                 &analyzer,
                 scope.token(),
                 &member,
+                &|owner, keep_going| analyzer.workspace_trait_spellings_while(owner, keep_going),
                 &|| {
                     checks.set(checks.get() + 1);
                     true
@@ -4170,6 +6905,7 @@ impl<T> Contract for T { fn run(&self) {} }
                 &analyzer,
                 scope.token(),
                 &member,
+                &|owner, keep_going| analyzer.workspace_trait_spellings_while(owner, keep_going),
                 &|| {
                     checks.set(checks.get() + 1);
                     checks.get() < cutoff
@@ -4185,6 +6921,261 @@ impl<T> Contract for T { fn run(&self) {} }
             );
             assert!(scope.store_error().is_none());
         }
+    }
+
+    #[test]
+    #[hardwon("#20992: inherent member queries walked unrelated trait-impl headers")]
+    fn inherent_member_skips_unrelated_open_trait_headers() {
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Contract { fn valid(&self); } struct Item; struct Other; \
+             impl Item { fn inherent(&self) {} } \
+             impl Contract for Item { fn valid(&self) {} } \
+             impl Missing for Other { fn unresolved(&self) {} }",
+        )]);
+        let inherent = definition(&analyzer, "Item.inherent");
+        let missing = CodeUnit::new(
+            inherent.source().clone(),
+            inherent.kind(),
+            inherent.package_name(),
+            "Item.missing",
+        );
+        assert!(is_rust_trait_impl_member_declaration(&analyzer, &missing).is_err());
+        assert_ne!(
+            analyzer.member_family(&missing, None).outcome,
+            MemberFamilyOutcome::NoFamily
+        );
+        let _ = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let answer = analyzer.member_family(&inherent, None);
+        assert_eq!(answer.outcome, MemberFamilyOutcome::NoFamily, "{answer:?}");
+        assert_eq!(answer.reason, Some(MemberFamilyReason::NotAMethod));
+        assert_eq!(
+            crate::analyzer::rust::impl_trait_header::take_header_reads_for_test(),
+            0
+        );
+
+        let unresolved = definition(&analyzer, "Other.unresolved");
+        let answer = analyzer.member_family(&unresolved, None);
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert!(crate::analyzer::rust::impl_trait_header::take_header_reads_for_test() > 0);
+    }
+
+    #[test]
+    #[hardwon("#20992: unrelated header stops made inherent member families incomplete")]
+    fn inherent_member_avoids_a_walk_that_captures_incompleteness() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId;
+        use brokk_bifrost_core::hash::HashSet;
+        use brokk_bifrost_rust::graph_support::{
+            HierarchyReadContext, RustImplTraitHeader, UnavailableHierarchyContext,
+        };
+        use brokk_bifrost_rust::header_evidence::HeaderGap;
+        use brokk_bifrost_rust::hierarchy::RustHierarchySourceFacts;
+
+        struct StoppingHeaders<'a> {
+            analyzer: &'a RustAnalyzer,
+            inner: UnavailableHierarchyContext<'a>,
+            reads: usize,
+        }
+        impl<'a> HierarchyReadContext<'a> for StoppingHeaders<'a> {
+            fn keep_going(&self) -> &'a (dyn Fn() -> bool + 'a) {
+                self.inner.keep_going()
+            }
+            fn operational_gap(&self) -> Option<HeaderGap> {
+                None
+            }
+            fn cfg_conditional(
+                &mut self,
+                file: &ProjectFile,
+                facts: &RustHierarchySourceFacts,
+                ids: &[SourceDeclarationId],
+            ) -> Result<HashSet<SourceDeclarationId>, RustCargoRouteError> {
+                self.inner.cfg_conditional(file, facts, ids)
+            }
+            fn read(
+                &mut self,
+                file: &ProjectFile,
+                facts: &RustHierarchySourceFacts,
+                ids: &[SourceDeclarationId],
+            ) -> Result<Vec<RustImplTraitHeader>, RustCargoRouteError> {
+                self.reads += 1;
+                self.analyzer.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                        file.clone(),
+                    ),
+                );
+                self.inner.read(file, facts, ids)
+            }
+        }
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Contract { fn run(&self); } struct Item; impl Item { fn inherent(&self) {} } impl Contract for Item { fn run(&self) {} }",
+        )]);
+        let inherent = definition(&analyzer, "Item.inherent");
+        let keep_going = || true;
+        {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let mut headers = StoppingHeaders {
+                analyzer: &analyzer,
+                inner: UnavailableHierarchyContext(&keep_going),
+                reads: 0,
+            };
+            let walk = brokk_bifrost_rust::hierarchy::rust_member_family_and_setup_of_while(
+                &analyzer,
+                &mut headers,
+                scope.token(),
+                &inherent,
+                &|owner, go| analyzer.workspace_trait_spellings_while(owner, go),
+            )
+            .unwrap();
+            assert!(matches!(walk.0, RustMemberFamily::NotTracked));
+            assert!(headers.reads > 0);
+            assert!(!scope.captured_read_incompleteness().is_empty());
+        }
+        let mut headers = StoppingHeaders {
+            analyzer: &analyzer,
+            inner: UnavailableHierarchyContext(&keep_going),
+            reads: 0,
+        };
+        let answer = rust_member_family_in(&analyzer, &inherent, None, &mut headers);
+        assert_eq!(answer.outcome, MemberFamilyOutcome::NoFamily, "{answer:?}");
+        assert_eq!(answer.reason, Some(MemberFamilyReason::NotAMethod));
+        assert_eq!(headers.reads, 0);
+    }
+
+    #[test]
+    fn trait_family_guard_keeps_trait_members_and_checks_nested_publication() {
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Contract { fn run(&self); } struct Item; \
+             impl Contract for Item { fn run(&self) { fn nested() {} nested(); } }",
+        )]);
+        for name in ["Contract.run", "Item.run"] {
+            let answer = analyzer.member_family(&definition(&analyzer, name), None);
+            assert!(answer.is_proven(), "{name}: {answer:?}");
+        }
+        let trait_member = definition(&analyzer, "Contract.run");
+        assert!(matches!(
+            is_rust_trait_impl_member_declaration(&analyzer, &trait_member),
+            Ok(false)
+        ));
+        let parent = analyzer.parent_of(&trait_member).unwrap();
+        assert!(matches!(
+            is_rust_trait_declaration(&analyzer, &parent),
+            Ok(true)
+        ));
+        let answer = analyzer.member_family(&trait_member, None);
+        assert_eq!(answer.outcome, MemberFamilyOutcome::Proven);
+        assert_eq!(answer.reason, None);
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            vec!["impl Contract for Item::fn run(&self) { ... }".to_string()]
+        );
+        assert!(analyzer.get_definitions("Item.run.nested").is_empty());
+        let run = definition(&analyzer, "Item.run");
+        let properties = analyzer
+            .declaration_source_properties(run.source(), &|| true)
+            .unwrap();
+        assert!(
+            properties
+                .keys()
+                .all(|key| key.as_unit().terminal_name() != "nested")
+        );
+        // The conservative Ok(true) guard for a nested function applies if a
+        // future analyzer publishes a declaration for it.
+    }
+
+    #[test]
+    fn absent_source_during_associated_guard_is_incomplete() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        let (fixture, analyzer) =
+            analyzer_with_files(&[("src/lib.rs", "struct Item; impl Item { fn run(&self) {} }")]);
+        let actual = definition(&analyzer, "Item.run");
+        let absent = CodeUnit::new(
+            ProjectFile::new(fixture.project_root(), "src/absent.rs"),
+            actual.kind(),
+            "",
+            "absent",
+        );
+        let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        assert!(is_rust_trait_impl_member_declaration(&analyzer, &absent).is_err());
+        assert!(!capture.captured_read_incompleteness().is_empty());
+        let answer = analyzer.member_family(&absent, None);
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(answer.reason, Some(MemberFamilyReason::HierarchyTruncated));
+    }
+
+    #[test]
+    #[hardwon(
+        "#20992: an inherent member's negative family must invalidate when it becomes a trait member"
+    )]
+    fn inherent_family_negative_invalidates_after_trait_impl_edit() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname='member_edit'\nversion='0.1.0'\nedition='2021'\n")
+            .file("src/lib.rs", "pub trait Contract { fn run(&self); } pub struct Item; impl Item { pub fn run(&self) {} }")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let before = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(before);
+        let answer = before.member_family(&definition(before, "member_edit.Item.run"), None);
+        assert_eq!(answer.outcome, MemberFamilyOutcome::NoFamily, "{answer:?}");
+        assert_eq!(answer.reason, Some(MemberFamilyReason::NotAMethod));
+        let file = project.file("src/lib.rs");
+        file.write("pub trait Contract { fn run(&self); } pub struct Item; impl Contract for Item { fn run(&self) {} }").unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([file]));
+        let after = resolve_analyzer::<RustAnalyzer>(updated.analyzer()).unwrap();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(after);
+        let answer = after.member_family(&definition(after, "member_edit.Item.run"), None);
+        assert!(answer.is_proven(), "{answer:?}");
+        assert!(
+            answer
+                .edges
+                .iter()
+                .any(|edge| edge.relation == MethodFamilyRelation::Implements)
+        );
+    }
+
+    #[test]
+    fn macro_generated_trait_impl_guard_or_walk_excludes_the_member() {
+        let (_fixture, analyzer) = analyzer_with_files(&[(
+            "src/lib.rs",
+            "trait Contract { fn run(&self); } struct Item; \
+             macro_rules! keep { ($($item:item)*) => { $($item)* }; } \
+             keep! { impl Contract for Item { fn run(&self) {} } }",
+        )]);
+        let member = definition(&analyzer, "Item.run");
+        let associated = (|| {
+            if let Some(parent) = analyzer.parent_of(&member)
+                && brokk_bifrost_rust::graph_support::is_trait_owner(&analyzer, &parent)?
+            {
+                return Ok(true);
+            }
+            is_rust_trait_impl_member_declaration(&analyzer, &member)
+        })();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        let mut headers = analyzer.hierarchy_read_context(&|| true);
+        let walk = brokk_bifrost_rust::hierarchy::rust_member_family_and_setup_of_while(
+            &analyzer,
+            &mut *headers,
+            scope.token(),
+            &member,
+            &|owner, keep_going| analyzer.workspace_trait_spellings_while(owner, keep_going),
+        )
+        .unwrap();
+        assert!(
+            matches!(associated, Ok(true)) || matches!(walk.0, RustMemberFamily::NotTracked),
+            "guard={associated:?} walk={walk:?}"
+        );
     }
 
     #[test]
@@ -4525,6 +7516,232 @@ mini_op!(Abs);
         let member = member_in_impl(&analyzer, "math.Real.name", "impl MiniOp for Real");
         assert!(!analyzer.member_family(&member, None).is_proven());
     }
+    fn assert_generated_type_ancestors(attribute: &str, expected_open: bool) {
+        let source =
+            format!("pub trait Trait {{}}\n{attribute} pub struct X;\nimpl Trait for X {{}}\n");
+        let (_fixture, analyzer) =
+            analyzer_with_files(&[("src/lib.rs", "pub mod cls;"), ("src/cls.rs", &source)]);
+        let x = definition(&analyzer, "cls.X");
+        let known = definition(&analyzer, "cls.Trait");
+        let answer = analyzer.get_direct_ancestors(&x);
+        assert_eq!(
+            !answer.open.is_empty(),
+            expected_open,
+            "{attribute}: {answer:?}"
+        );
+        assert!(answer.edges.contains(&known), "{attribute}: {answer:?}");
+    }
+
+    #[test]
+    #[hardwon("#21121: custom derive may add a trait implementation")]
+    fn custom_derive_opens_ancestors() {
+        assert_generated_type_ancestors("#[derive(Custom)]", true);
+    }
+
+    #[test]
+    #[hardwon("#21121: type attribute macro may add a trait implementation")]
+    fn type_attribute_opens_ancestors() {
+        assert_generated_type_ancestors("#[custom_attribute]", true);
+    }
+
+    #[test]
+    #[hardwon("#21121: cfg_attr may add a custom derive")]
+    fn conditional_derive_opens_ancestors() {
+        assert_generated_type_ancestors("#[cfg_attr(feature = \"extra\", derive(Custom))]", true);
+    }
+
+    #[test]
+    #[hardwon("#21121: built-in-only derives retain the existing ancestor answer")]
+    fn builtin_derives_keep_complete_ancestors() {
+        assert_generated_type_ancestors("#[derive(Clone, Debug)]", false);
+    }
+
+    #[test]
+    #[hardwon("#21121: an ordinary type retains complete ancestors")]
+    fn ordinary_type_keeps_complete_ancestors() {
+        assert_generated_type_ancestors("", false);
+    }
+
+    #[test]
+    #[hardwon("#21121: a generated union can gain a workspace trait implementation")]
+    fn generated_and_plain_union_ancestors_stay_open() {
+        use brokk_bifrost_rust::graph_support::{RustProofCause, RustProofCompletion};
+        use brokk_bifrost_rust::hierarchy::{rust_direct_ancestors, rust_direct_ancestors_answer};
+        for attribute in ["#[derive(Custom)]", ""] {
+            let source = format!(
+                "pub trait Trait {{}} {attribute} pub union X {{ value: u32 }} impl Trait for X {{}}"
+            );
+            let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", &source)]);
+            let unit = definition(&analyzer, "X");
+            let known = definition(&analyzer, "Trait");
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let proof =
+                rust_direct_ancestors_answer(&analyzer, scope.token(), &unit, &|| true).unwrap();
+            assert!(
+                matches!(
+                    proof.completion,
+                    RustProofCompletion::Open {
+                        first: RustProofCause::UnsupportedUnionRoot,
+                        ..
+                    }
+                ),
+                "{attribute}: {proof:?}"
+            );
+            assert!(proof.value.value.contains(&known), "{attribute}: {proof:?}");
+            assert!(rust_direct_ancestors(&analyzer, scope.token(), &unit, &|| true).is_err());
+            let answer = analyzer.get_direct_ancestors(&unit);
+            assert!(!answer.open.is_empty(), "{attribute}: {answer:?}");
+            assert!(answer.edges.contains(&known), "{attribute}: {answer:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#21121: union alias chains cannot be reported complete without their trait")]
+    fn union_alias_chain_cannot_hide_trait_ancestor() {
+        let source =
+            "trait Trait {} union U { value: u32 } type A = U; type B = A; impl Trait for B {}";
+        let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
+        let answer = analyzer.get_direct_ancestors(&definition(&analyzer, "U"));
+        assert!(!answer.open.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[hardwon("#21121: a union alternative keeps mixed-kind ancestors open")]
+    fn mixed_struct_union_alternatives_open_ancestors() {
+        use brokk_bifrost_rust::graph_support::{RustProofCause, RustProofCompletion};
+        use brokk_bifrost_rust::hierarchy::rust_direct_ancestors_answer;
+        let source = "#[cfg(feature = \"one\")] struct X; #[cfg(not(feature = \"one\"))] union X { value: u32 }";
+        let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
+        let unit = definition(&analyzer, "X");
+        let properties = analyzer
+            .declaration_source_properties(unit.source(), &|| true)
+            .unwrap();
+        assert_eq!(
+            properties
+                .get(&unit.physical_declaration_key())
+                .unwrap()
+                .len(),
+            2
+        );
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let proof =
+            rust_direct_ancestors_answer(&analyzer, scope.token(), &unit, &|| true).unwrap();
+        assert!(
+            matches!(
+                proof.completion,
+                RustProofCompletion::Open {
+                    first: RustProofCause::UnsupportedUnionRoot,
+                    ..
+                }
+            ),
+            "{proof:?}"
+        );
+        assert!(!analyzer.get_direct_ancestors(&unit).open.is_empty());
+    }
+
+    #[test]
+    #[hardwon("#21121: struct and enum cfg alternatives have ambiguous ancestor eligibility")]
+    fn mixed_struct_enum_alternatives_open_ancestors() {
+        let source =
+            "#[cfg(feature = \"one\")] struct X; #[cfg(not(feature = \"one\"))] enum X { V }";
+        let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
+        let x = definition(&analyzer, "X");
+        let properties = analyzer
+            .declaration_source_properties(x.source(), &|| true)
+            .unwrap();
+        let rows = properties.get(&x.physical_declaration_key()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.generated_surface));
+        let answer = analyzer.get_direct_ancestors(&x);
+        assert!(!answer.open.is_empty(), "{answer:?}");
+    }
+
+    #[test]
+    #[hardwon("#21121: all linked cfg declarations must contribute generated surface facts")]
+    fn cfg_alternatives_preserve_edges_and_check_every_property() {
+        use brokk_bifrost_rust::graph_support::RustGeneratedSurfaceReason;
+        use brokk_bifrost_rust::hierarchy::generated_surface_reasons;
+        for (first, second, open) in [
+            ("", "", false),
+            ("#[derive(Custom)]", "", true),
+            ("", "#[derive(Custom)]", true),
+        ] {
+            let source = format!(
+                "pub trait Trait {{}}\n#[cfg(feature = \"one\")] {first} pub struct Choice;\n#[cfg(not(feature = \"one\"))] {second} pub struct Choice;\nimpl Trait for Choice {{}}\n"
+            );
+            let (_fixture, analyzer) = analyzer_with_files(&[
+                ("src/lib.rs", "pub mod cls; pub mod other;"),
+                ("src/cls.rs", &source),
+                ("src/other.rs", "#[derive(Custom)] pub struct Choice;"),
+            ]);
+            let x = definition(&analyzer, "cls.Choice");
+            let properties = analyzer
+                .declaration_source_properties(x.source(), &|| true)
+                .unwrap();
+            let rows = properties.get(&x.physical_declaration_key()).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_ne!(rows[0].declaration, rows[1].declaration);
+            let reasons = generated_surface_reasons(&analyzer, &x, &|| true).unwrap();
+            assert_eq!(
+                reasons.contains(&RustGeneratedSurfaceReason::GeneratedSurface),
+                open
+            );
+            let answer = analyzer.get_direct_ancestors(&x);
+            assert_eq!(!answer.open.is_empty(), open, "{answer:?}");
+            assert_eq!(answer.edges, vec![definition(&analyzer, "cls.Trait")]);
+            let other = definition(&analyzer, "other.Choice");
+            assert!(!analyzer.get_direct_ancestors(&other).open.is_empty());
+        }
+    }
+
+    #[test]
+    #[hardwon("#21121: mixed trait and type alternatives cannot hide generated implementations")]
+    fn mixed_kind_ancestor_eligibility_stays_open() {
+        use brokk_bifrost_rust::graph_support::RustGeneratedSurfaceReason;
+        use brokk_bifrost_rust::hierarchy::generated_surface_reasons;
+        for alternative in ["trait Choice {}", "type Choice = u8;"] {
+            let source = format!(
+                "#[cfg(feature = \"one\")] {alternative} #[cfg(not(feature = \"one\"))] #[derive(Custom)] struct Choice;"
+            );
+            let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", &source)]);
+            let x = definition(&analyzer, "Choice");
+            let reasons = generated_surface_reasons(&analyzer, &x, &|| true).unwrap();
+            assert!(
+                reasons.contains(&RustGeneratedSurfaceReason::AmbiguousDeclarationKind),
+                "{alternative}: {reasons:?}"
+            );
+            let answer = analyzer.get_direct_ancestors(&x);
+            assert!(!answer.open.is_empty(), "{alternative}: {answer:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21121: missing or unavailable declaration properties cannot prove ancestors complete"
+    )]
+    fn missing_generated_surface_properties_stay_open() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_rust::graph_support::{RustCargoRouteError, RustGeneratedSurfaceReason};
+        use brokk_bifrost_rust::hierarchy::generated_surface_reasons;
+        let (fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", "pub struct X;")]);
+        let x = definition(&analyzer, "X");
+        let missing = CodeUnit::new(x.source().clone(), x.kind(), "", "Missing");
+        assert_eq!(
+            generated_surface_reasons(&analyzer, &missing, &|| true).unwrap(),
+            vec![RustGeneratedSurfaceReason::MissingProperty]
+        );
+        let absent = CodeUnit::new(
+            ProjectFile::new(fixture.project_root(), "src/absent.rs"),
+            x.kind(),
+            "",
+            "Missing",
+        );
+        assert!(matches!(
+            generated_surface_reasons(&analyzer, &absent, &|| true),
+            Err(RustCargoRouteError::Unavailable)
+        ));
+    }
+
     #[test]
     #[hardwon("22d50c49f717: a macro invoked where the trait is never named answers unproven")]
     fn a_macro_invoked_where_the_trait_is_never_named_answers_unproven() {
@@ -4742,7 +7959,7 @@ macro_rules! mini_op {
         assert!(embedded.is_proven(), "{embedded:?}");
     }
     #[test]
-    fn canonical_macro_hierarchy_does_not_reopen_source_in_frozen_query() {
+    fn canonical_macro_hierarchy_survives_a_mid_query_delete() {
         let (_fixture, analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
             "trait Contract { fn run(&self); } struct Item;\n\
@@ -4761,8 +7978,11 @@ macro_rules! mini_op {
             &files,
         )
         .unwrap();
-        assert_eq!(index.direct_ancestors.get(&target), Some(&vec![trait_unit]));
-        assert!(scope.store_error().is_none());
+        // The deleted file's impl header is open (unavailable syntax): no
+        // edge is claimed for it, and the failed source read is recorded.
+        assert_eq!(index.direct_ancestors.get(&target), None);
+        assert!(scope.store_error().is_some());
+        assert_ne!(trait_unit, target);
     }
     #[test]
     #[hardwon("30fd8a5b0c4e: a trait impl inside a macro makes that trait unproven")]
@@ -4911,8 +8131,13 @@ wrap! {
             .expect("embedded trait method remains a source declaration");
         let scope = AnalyzerQueryScope::new(&analyzer);
         assert!(matches!(
-            brokk_bifrost_rust::hierarchy::rust_member_family_of(&analyzer, scope.token(), &hidden)
-                .expect("published fixture hierarchy"),
+            brokk_bifrost_rust::hierarchy::rust_member_family_of(
+                &analyzer,
+                scope.token(),
+                &hidden,
+                &|owner, keep_going| analyzer.workspace_trait_spellings_while(owner, keep_going)
+            )
+            .expect("published fixture hierarchy"),
             brokk_bifrost_rust::hierarchy::RustMemberFamily::NotTracked
         ));
     }

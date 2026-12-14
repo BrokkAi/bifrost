@@ -1,13 +1,22 @@
 import { unified } from '@astrojs/markdown-remark';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
-import rehypeBasePathLinks from './rehype-base-path-links.mjs';
+import rehypeBasePathLinks, { normalizeBase, prefixBasePath } from './rehype-base-path-links.mjs';
 
 const site = process.env.PUBLIC_DOCS_SITE ?? 'https://bifrost.slopcop.com';
 const productionBase = process.env.PUBLIC_DOCS_BASE ?? '/';
 const isDev = process.argv.includes('dev');
+const base = isDev ? '/' : normalizeBase(productionBase);
+const redirectTargets = {
+  '/lsp/': '/choose-bifrost/',
+  '/vscode/': '/choose-bifrost/',
+  '/rql-vscode/': '/rune-query-language/',
+  '/zed-lsp/': '/zed-mcp/',
+  '/neovim/': '/choose-bifrost/',
+  '/helix/': '/choose-bifrost/',
+};
 const socialCardPath = [
-  productionBase.replace(/^\/+|\/+$/g, ''),
+  base.replace(/^\/+|\/+$/g, ''),
   'bifrost-social-card.png',
 ]
   .filter(Boolean)
@@ -16,18 +25,13 @@ const socialCardUrl = new URL(`/${socialCardPath}`, site).href;
 
 export default defineConfig({
   site,
-  base: isDev ? '/' : productionBase,
-  redirects: {
-    '/lsp/': '/choose-bifrost/',
-    '/vscode/': '/choose-bifrost/',
-    '/rql-vscode/': '/rune-query-language/',
-    '/zed-lsp/': '/zed-mcp/',
-    '/neovim/': '/choose-bifrost/',
-    '/helix/': '/choose-bifrost/',
-  },
+  base,
+  redirects: Object.fromEntries(
+    Object.entries(redirectTargets).map(([source, target]) => [source, prefixBasePath(target, base)]),
+  ),
   markdown: {
     processor: unified({
-      rehypePlugins: [[rehypeBasePathLinks, { base: isDev ? '/' : productionBase }]],
+      rehypePlugins: [[rehypeBasePathLinks, { base }]],
     }),
   },
   integrations: [

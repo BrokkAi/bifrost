@@ -17,6 +17,573 @@ use brokk_bifrost_test_macros::hardwon;
 use semver::Version;
 
 #[test]
+#[hardwon("#21117: occurrence-target diagnostics must not group sites across files")]
+fn occurrence_target_diagnostics_are_grouped_per_file() {
+    use crate::structural::search::{
+        CodeQueryExecutionScope, execute_code_query_unit, merge_unit_rows,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for path in ["a.py", "b.py"] {
+        // #21178/#21307: the nested write is not an admitted receiver write,
+        // so the annotation-only field stays runtime-unbound and the
+        // occurrence target stays undecided.
+        ProjectFile::new(root.clone(), path)
+            .write("class Box:\n    field: object\n    def __init__(self):\n        def assign():\n            self.field = None\n        assign()\n")
+            .unwrap();
+    }
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let query = CodeQuery::from_sexp("(occurrence-target (occurrences-in :class reference :role member_position (language python (assignment :left (field_access :object (identifier (name \"self\")))))))").unwrap();
+    let result = execute_internal(
+        &analyzer,
+        None,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        None,
+        false,
+    );
+    let diagnostics: Vec<_> = result
+        .result
+        .diagnostics
+        .semantic()
+        .iter()
+        .filter(|d| d.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial)
+        .collect();
+    assert_eq!(diagnostics.len(), 2, "{result:#?}");
+    let paths: BTreeSet<_> = diagnostics
+        .iter()
+        .map(|d| d.source.as_ref().unwrap().path.as_str())
+        .collect();
+    assert_eq!(paths, BTreeSet::from(["a.py", "b.py"]));
+    for diagnostic in diagnostics {
+        assert_eq!(
+            diagnostic.origin_paths,
+            DiagnosticOriginPaths::single_portable_path(&diagnostic.source.as_ref().unwrap().path)
+        );
+    }
+    let files = analyzer.analyzed_files();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let run = |scope| {
+        execute_code_query_unit(
+            &analyzer,
+            &flow,
+            None,
+            &query,
+            Default::default(),
+            None,
+            scope,
+        )
+    };
+    let whole = run(CodeQueryExecutionScope::whole_workspace());
+    let units: Vec<_> = files
+        .iter()
+        .map(|file| {
+            run(CodeQueryExecutionScope::for_seed_files(
+                std::slice::from_ref(file),
+                &files,
+            ))
+        })
+        .collect();
+    let sliced = merge_unit_rows(&query, units);
+    let canonical = |diagnostics: &[CodeQueryDiagnostic]| {
+        let mut result: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial)
+            .map(|d| serde_json::to_string(d).unwrap())
+            .collect();
+        result.sort();
+        result
+    };
+    assert_eq!(
+        canonical(&whole.diagnostics),
+        canonical(&sliced.diagnostics)
+    );
+    let whole_sites = whole.gap_sites.select(32);
+    assert_eq!(whole_sites.0.len(), 2, "{whole_sites:#?}");
+    assert_eq!(whole_sites.1, 0);
+    assert!(whole_sites.0.iter().all(|site| site.occurrences == 1));
+    assert_eq!(whole_sites, sliced.gap_sites.select(32));
+}
+
+#[test]
+#[hardwon("#21117: operational occurrence-target gaps must retain global attribution")]
+fn occurrence_target_operational_gap_is_global() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "a.py");
+    file.write("x = 1\n").unwrap();
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let mut groups = pipeline::OccurrenceTargetGroups::new();
+    for cause in [None, Some(DerivationExecutionCause::Budget)] {
+        groups
+            .entry((file.clone(), "incomplete", cause))
+            .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity)
+            .record(
+                Some((
+                    0,
+                    1,
+                    CodeQueryRange {
+                        start_line: 1,
+                        start_column: 1,
+                        end_line: 1,
+                        end_column: 2,
+                    },
+                )),
+                "x",
+            );
+    }
+    groups
+        .get_mut(&(file, "incomplete", None))
+        .unwrap()
+        .record(None, "unplaced");
+    let mut diagnostics = Vec::new();
+    let mut reuse = ReuseVerdict::Content;
+    pipeline::flush_occurrence_target_sites(&mut groups, &analyzer, &mut diagnostics, &mut reuse);
+    assert_eq!(diagnostics.len(), 2);
+    assert!(diagnostics[0].message.contains("unplaced"));
+    assert_eq!(diagnostics[0].incompleteness, Incompleteness::Content);
+    assert_eq!(
+        diagnostics[0].origin_paths,
+        DiagnosticOriginPaths::single_portable_path("a.py")
+    );
+    assert_eq!(
+        diagnostics[1].incompleteness,
+        Incompleteness::Operational(DerivationExecutionCause::Budget)
+    );
+    assert_eq!(diagnostics[1].origin_paths, DiagnosticOriginPaths::Global);
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#21117: non-UTF-8 occurrence paths must not become lossy file attribution")]
+fn occurrence_target_non_utf8_path_has_global_origin() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(
+        root.clone(),
+        std::ffi::OsString::from_vec(b"bad\xff.py".to_vec()),
+    );
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let mut groups = pipeline::OccurrenceTargetGroups::new();
+    groups
+        .entry((file, "incomplete", None))
+        .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity)
+        .record(None, "missing");
+    let mut diagnostics = Vec::new();
+    let mut reuse = ReuseVerdict::Content;
+    pipeline::flush_occurrence_target_sites(&mut groups, &analyzer, &mut diagnostics, &mut reuse);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].origin_paths, DiagnosticOriginPaths::Global);
+    assert!(diagnostics[0].source.is_none());
+    assert!(diagnostics[0].message.contains("missing"));
+}
+
+#[test]
+#[hardwon(
+    "#21117: occurrence columns and duplicate gap observations must survive bounded sampling"
+)]
+fn occurrence_target_columns_and_duplicate_observations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = ProjectFile::new(root.clone(), "main.py");
+    let long = "a".repeat(300);
+    let source = format!(
+        "# \u{e9}\r\nclass Box:\r    {long}: object\n    def run(self):\r\n        self.{long} = self.{long}\n"
+    );
+    file.write(&source).unwrap();
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let rows = crate::analyzer::structural::occurrence_rows::occurrences_for_file(
+        &analyzer,
+        &file,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(!rows.rows.is_empty());
+    let starts = brokk_bifrost_core::text_utils::compute_line_starts(&source);
+    for row in &rows.rows {
+        assert_eq!(
+            row.start_column,
+            brokk_bifrost_core::text_utils::line_column_for_offset(
+                &source,
+                &starts,
+                row.range.start_byte
+            )
+            .1
+        );
+        assert_eq!(
+            row.end_column,
+            brokk_bifrost_core::text_utils::line_column_for_offset(
+                &source,
+                &starts,
+                row.range.end_byte
+            )
+            .1
+        );
+    }
+    let query =
+        CodeQuery::from_sexp("(occurrence-target (occurrences :role [member_position]))").unwrap();
+    let result = execute_internal(
+        &analyzer,
+        None,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        None,
+        false,
+    );
+    let (sites, _) = result.gap_sites.select(32);
+    let same_line: Vec<_> = sites.iter().filter(|site| {
+        matches!(&site.site, GapSite::Site { location: Some(location), .. } if location.start_line == Some(5))
+    }).collect();
+    assert_eq!(same_line.len(), 2, "{sites:#?}");
+
+    let run = |reverse: bool| {
+        let capture = GapSiteCapture::enter();
+        let mut groups = pipeline::OccurrenceTargetGroups::new();
+        let mut indices: Vec<_> = (0..20).collect();
+        indices.extend([0, 19]);
+        if reverse {
+            indices.reverse();
+        }
+        for i in indices {
+            let range = CodeQueryRange {
+                start_line: 1,
+                start_column: i + 1,
+                end_line: 1,
+                end_column: i + 2,
+            };
+            let spelling = format!("name{i}");
+            let group = groups
+                .entry((file.clone(), "incomplete", None))
+                .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity);
+            GapCapture::record_gap_site(
+                CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                pipeline::occurrence_target_gap_site(
+                    &file,
+                    "incomplete",
+                    i,
+                    i + 1,
+                    &spelling,
+                    &range,
+                ),
+            );
+            group.record(Some((i, i + 1, range)), &spelling);
+        }
+        let mut diagnostics = Vec::new();
+        let mut reuse = ReuseVerdict::Content;
+        pipeline::flush_occurrence_target_sites(
+            &mut groups,
+            &analyzer,
+            &mut diagnostics,
+            &mut reuse,
+        );
+        assert_eq!(diagnostics[0].source.as_ref().unwrap().start_byte, 0);
+        assert!(diagnostics[0].message.contains("22 observations"));
+        let result = capture.finish().select(32);
+        assert_eq!(result.0.len(), 20);
+        assert_eq!(result.1, 0);
+        assert_eq!(
+            result.0.iter().filter(|site| site.occurrences == 2).count(),
+            2
+        );
+        result
+    };
+    assert_eq!(run(false), run(true));
+
+    // A primary occurrence reached by two branches with different companions
+    // must keep the same stable per-site cause and combine observations.
+    let capture = GapSiteCapture::enter();
+    let range_for = |i: usize| CodeQueryRange {
+        start_line: 1,
+        start_column: i + 1,
+        end_line: 1,
+        end_column: i + 2,
+    };
+    for companion in [None, Some(1usize)] {
+        let mut groups = pipeline::OccurrenceTargetGroups::new();
+        let group = groups
+            .entry((file.clone(), "incomplete", None))
+            .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity);
+        GapCapture::record_gap_site(
+            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            pipeline::occurrence_target_gap_site(&file, "incomplete", 0, 1, "name0", &range_for(0)),
+        );
+        group.record(Some((0, 1, range_for(0))), "name0");
+        if let Some(other) = companion {
+            let spelling = format!("name{other}");
+            GapCapture::record_gap_site(
+                CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                pipeline::occurrence_target_gap_site(
+                    &file,
+                    "incomplete",
+                    other,
+                    other + 1,
+                    &spelling,
+                    &range_for(other),
+                ),
+            );
+            group.record(Some((other, other + 1, range_for(other))), &spelling);
+        }
+        let mut diagnostics = Vec::new();
+        let mut reuse = ReuseVerdict::Content;
+        pipeline::flush_occurrence_target_sites(
+            &mut groups,
+            &analyzer,
+            &mut diagnostics,
+            &mut reuse,
+        );
+        assert!(diagnostics[0].source.is_some());
+    }
+    let (merged_sites, omitted) = capture.finish().select(32);
+    assert_eq!(omitted, 0);
+    assert_eq!(merged_sites.len(), 2, "{merged_sites:#?}");
+    assert_eq!(merged_sites[0].occurrences, 2, "{merged_sites:#?}");
+    assert_eq!(merged_sites[1].occurrences, 1, "{merged_sites:#?}");
+}
+
+#[test]
+#[hardwon(
+    "#21117: admitted occurrence groups must accept late long spellings without refusing while new-group refusal flushes and marks execution-dependent"
+)]
+fn occurrence_target_tight_budget_admitted_group_and_new_group_refusal() {
+    use crate::analyzer::structural::occurrence_rows::{OccurrenceTarget, occurrences_for_file};
+    use crate::analyzer::usages::get_definition::DefinitionLookupStatus;
+    use crate::structural::search::{CodeQueryExecutionScope, execute_code_query_unit};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let main_file = ProjectFile::new(root.clone(), "main.py");
+    let other_file = ProjectFile::new(root.clone(), "other.py");
+    let prefix = "z".repeat(300);
+    let annotations = (0..25)
+        .map(|i| format!("    {prefix}_{i:02}: object\n"))
+        .collect::<String>();
+    let writes = (0..25)
+        // #21178/#21307: nested writes are not admitted receiver writes.
+        .map(|i| format!("            self.{prefix}_{i:02} = None\n"))
+        .collect::<String>();
+    main_file
+        .write(format!(
+            "def helper():\n    return 1\n\nclass Box:\n{annotations}    def __init__(self):\n        def assign():\n{writes}        assign()\ndef call_helper():\n    return helper()\n"
+        ))
+        .unwrap();
+    other_file.write("x = 1\n").unwrap();
+    let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+    let query = CodeQuery::from_sexp("(occurrence-target (occurrences))").unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let unlimited = execute_code_query_unit(
+        &analyzer,
+        &flow,
+        None,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    let has_helper = |rows: &[UnitRow]| {
+        rows.iter().any(|row| {
+            matches!(
+                row.item.terminal.as_ref(),
+                Some(UnitRowItemTerminal::Declaration { fq_name, .. })
+                    if fq_name.as_ref() == "main.helper"
+            )
+        })
+    };
+    assert!(
+        has_helper(&unlimited.rows),
+        "resolved target must be returned: {:#?}",
+        unlimited.rows
+    );
+    let tight_budget = ExecutionMemoryBudget::new(unlimited.budgeted_work.peak_tracked_bytes, None);
+    let tight = execute_code_query_unit(
+        &analyzer,
+        &flow,
+        None,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(tight_budget),
+    );
+    assert!(
+        !tight
+            .diagnostics
+            .iter()
+            .any(|d| d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted),
+        "{:#?}",
+        tight.diagnostics
+    );
+    assert!(
+        has_helper(&tight.rows),
+        "resolved target must survive tight budget: {:#?}",
+        tight.rows
+    );
+    let partial = tight
+        .diagnostics
+        .iter()
+        .find(|d| d.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial)
+        .unwrap();
+    assert!(partial.source.is_some());
+    assert!(partial.message.contains("observations"), "{partial:#?}");
+
+    // Directly prove zero additional reservation for 25 late 1,000-byte spellings
+    // inside an admitted group, followed by genuine new-group refusal on other.py.
+    let template = occurrences_for_file(&analyzer, &main_file, &CancellationToken::default())
+        .unwrap()
+        .rows
+        .into_iter()
+        .next()
+        .unwrap();
+    let make_row = |file: &ProjectFile, start_byte: usize, spelling: String| {
+        let mut row = template.clone();
+        row.file = file.clone();
+        row.range.start_byte = start_byte;
+        row.range.end_byte = start_byte + 4;
+        row.range.start_line = 1;
+        row.range.end_line = 1;
+        row.start_column = start_byte + 1;
+        row.end_column = start_byte + 5;
+        row.raw_spelling = spelling;
+        row.decoded_spelling = None;
+        row.target = OccurrenceTarget::Unresolved(DefinitionLookupStatus::Incomplete);
+        row.resolution_incompleteness = None;
+        row
+    };
+    let mut groups = pipeline::OccurrenceTargetGroups::new();
+    let one_group_bytes = pipeline::occurrence_target_group_bytes(&groups, &main_file);
+    let budget = ExecutionMemoryBudget::new(one_group_bytes, None);
+    let mut seed_cache = SeedMemo::default();
+    let mut diagnostics = Vec::new();
+    let mut reuse = ReuseVerdict::Content;
+    let capture = GapSiteCapture::enter();
+
+    let first = make_row(&main_file, 0, "first_site".to_owned());
+    assert!(pipeline::record_occurrence_target_undecided(
+        &mut groups,
+        &budget,
+        &mut seed_cache,
+        &first,
+        &analyzer,
+        &mut diagnostics,
+        &mut reuse,
+    ));
+    assert_eq!(budget.local_live_bytes(), one_group_bytes);
+    for i in 1..=25usize {
+        let late = make_row(&main_file, i * 10, format!("{}_{i}", "x".repeat(1_000)));
+        assert!(pipeline::record_occurrence_target_undecided(
+            &mut groups,
+            &budget,
+            &mut seed_cache,
+            &late,
+            &analyzer,
+            &mut diagnostics,
+            &mut reuse,
+        ));
+    }
+    assert_eq!(budget.local_live_bytes(), one_group_bytes);
+    assert!(diagnostics.is_empty());
+    assert_eq!(reuse, ReuseVerdict::Content);
+
+    let second_file_row = make_row(&other_file, 0, "other_site".to_owned());
+    assert!(!pipeline::record_occurrence_target_undecided(
+        &mut groups,
+        &budget,
+        &mut seed_cache,
+        &second_file_row,
+        &analyzer,
+        &mut diagnostics,
+        &mut reuse,
+    ));
+    assert!(groups.is_empty());
+    assert_eq!(reuse, EXECUTION_DEPENDENT);
+    assert!(
+        budget.local_live_bytes() > 0 && budget.local_live_bytes() <= one_group_bytes,
+        "retained occurrence diagnostic must remain charged while live: {} vs {}",
+        budget.local_live_bytes(),
+        one_group_bytes
+    );
+    assert!(
+        diagnostics.iter().any(|d| {
+            d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted
+                && d.exhausted_roots
+                    .iter()
+                    .any(|root| root.stage.as_deref() == Some("pipeline_occurrence_target_sites"))
+        }),
+        "{diagnostics:#?}"
+    );
+    let flushed = diagnostics
+        .iter()
+        .find(|d| d.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial)
+        .unwrap();
+    assert_eq!(flushed.source.as_ref().unwrap().path, "main.py");
+    assert!(flushed.message.contains("26 observations"), "{flushed:#?}");
+    drop(diagnostics);
+    assert_eq!(
+        budget.local_live_bytes(),
+        0,
+        "dropping flushed occurrence diagnostics must release their retained charge"
+    );
+    let (sites, omitted) = capture.finish().select(32);
+    assert_eq!(sites.len(), 27, "{sites:#?}");
+    assert_eq!(omitted, 0);
+    assert!(
+        sites.iter().any(
+            |site| matches!(&site.site, GapSite::Site { file, .. } if file.as_str() == "other.py")
+        ),
+        "refusing row must still be recorded in GapCapture: {sites:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#21117: occurrence-target gaps retain sites beyond diagnostic related locations")]
+fn occurrence_target_gap_sites_are_independent_of_related_limit() {
+    for count in [1usize, 20, 35] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let annotations = (0..count)
+            .map(|i| format!("    value_{i}: object\n"))
+            .collect::<String>();
+        let writes = (0..count)
+            // #21178/#21307: nested writes are not admitted receiver writes.
+            .map(|i| format!("            self.value_{i} = None\n"))
+            .collect::<String>();
+        ProjectFile::new(root.clone(), "main.py")
+            .write(format!(
+                "class Box:\n{annotations}    def __init__(self):\n        def assign():\n{writes}        assign()\n"
+            ))
+            .unwrap();
+        let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+        let query = CodeQuery::from_sexp("(occurrence-target (occurrences-in :class reference :role member_position (language python (assignment :left (field_access :object (identifier (name \"self\")))))))").unwrap();
+        let result = execute_internal(
+            &analyzer,
+            None,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+        );
+        let diagnostics: Vec<_> = result
+            .result
+            .diagnostics
+            .semantic()
+            .iter()
+            .filter(|d| d.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial)
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "{result:#?}");
+        assert!(diagnostics[0].related.is_empty());
+        assert!(diagnostics[0].source.is_some());
+        let (sites, omitted) = result.gap_sites.select(32);
+        assert_eq!(sites.len(), count.min(32), "{sites:#?}");
+        assert!(sites.iter().all(|site| site.occurrences == 1), "{sites:#?}");
+        assert_eq!(omitted, count.saturating_sub(32) as u64);
+    }
+}
+
+#[test]
 #[hardwon(
     "73e64410abdd: successful set retry retained the discarded attempt's reached depth status"
 )]
@@ -149,6 +716,56 @@ fn call_depth_status_uses_minimal_set_depth_without_changing_bounded_rows() {
         );
         assert_eq!(result.completion(), CodeQueryCompletion::Complete);
     }
+}
+
+#[test]
+fn rust_module_decorator_query_selects_test_modules() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "src/lib.rs",
+            "#[cfg(test)] mod fixtures;\n#[cfg(test)] mod inline { fn helper() {} }\nmod prod;\n",
+        )
+        .file("src/fixtures.rs", "pub fn fixture_helper() {}\n")
+        .file("src/prod.rs", "pub fn production_helper() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        r#"(language rust (module :decorators [(decorator (text/regex "^cfg\\(\\s*test\\s*\\)$"))]))"#,
+    )
+    .expect("Rust module decorator query");
+
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(!result.truncated, "{result:#?}");
+    assert!(result.diagnostics.is_empty(), "{result:#?}");
+    let mut modules = result
+        .results
+        .iter()
+        .map(|item| match &item.value {
+            CodeQueryResultValue::StructuralMatch { value } => {
+                assert_eq!(value.kind, "module", "{item:#?}");
+                value.text.clone()
+            }
+            other => panic!("expected a structural module match, got {other:#?}"),
+        })
+        .collect::<Vec<_>>();
+    modules.sort();
+    assert_eq!(modules.len(), 2, "{result:#?}");
+    assert!(
+        modules.iter().any(|text| text.contains("fixtures")),
+        "{modules:#?}"
+    );
+    assert!(
+        modules.iter().any(|text| text.contains("inline")),
+        "{modules:#?}"
+    );
+    assert!(
+        modules.iter().all(|text| !text.contains("prod")),
+        "{modules:#?}"
+    );
 }
 
 #[test]
@@ -861,6 +1478,152 @@ fn activate_java_result_obligation_workspace(
         ),
         "JDK source binding and pack activation: {activation:#?}"
     );
+}
+
+#[test]
+#[hardwon("#20935: an empty dispatch arm must not hide a partial result summary")]
+fn java_result_contract_partial_multi_arm_order() {
+    for modeled_owner in ["Left", "Right"] {
+        let (project, workspace) = java_result_obligation_workspace();
+        let file = project.file("src/Virtual.java");
+        let source = std::fs::read_to_string(project.root().join("src/Virtual.java"))
+            .expect("virtual source");
+        let start = source.find("value.trim()").expect("virtual call");
+        let range = Range {
+            start_byte: start,
+            end_byte: start + "value.trim()".len(),
+            start_line: 1,
+            end_line: 1,
+        };
+        let mut semantic =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let (dispatch, _) = semantic.dispatch_at_source_with_cause(&file, range);
+        let targets = dispatch
+            .arms
+            .iter()
+            .map(|arm| {
+                arm.target_unit
+                    .as_ref()
+                    .map(|unit| unit.fq_name().to_string())
+            })
+            .collect::<Vec<_>>();
+        let left = targets
+            .iter()
+            .position(|name| name.as_ref().is_some_and(|name| name.contains("Left")))
+            .expect("dispatch includes Left");
+        let right = targets
+            .iter()
+            .position(|name| name.as_ref().is_some_and(|name| name.contains("Right")))
+            .expect("dispatch includes Right");
+        assert!(left < right, "dispatch order: {targets:?}");
+        let target = workspace
+            .analyzer()
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| {
+                unit.identifier() == "trim"
+                    && unit.owner_is_type_scope()
+                    && unit.fq_name().to_string().contains(modeled_owner)
+            })
+            .expect("concrete virtual trim target");
+        // Lightweight call resolution selects the interface declaration, while
+        // semantic dispatch expands it to concrete implementations.
+        let interface = workspace
+            .analyzer()
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| {
+                unit.identifier() == "trim"
+                    && unit.owner_is_type_scope()
+                    && unit.fq_name().to_string().contains("Trimmer")
+            })
+            .expect("interface trim target");
+        let source = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 27, "pack_id": "test.java.partial-contract", "version": "1.0.0",
+            "producer": { "name": "test", "version": "1.0.0" },
+            "language": "java", "ecosystem": "jdk", "compatibility": { "toolchains": [] },
+            "provenance": { "source": "test:partial-contract", "revision": "reviewed" },
+            "license": "Apache-2.0", "completeness": "complete",
+            "safety": { "generated_code_only": false, "review_required": false },
+            "shards": [{ "id": "partial", "activation": [{}], "payload": {
+                "kind": "procedure_summaries", "summaries": [{ "id": "trim",
+                    "target": { "path": "src/Virtual.java", "symbol": format!("{}()", target.fq_name()),
+                        "has_receiver": true, "parameter_count": 0 },
+                    "completeness": "partial", "normal_result_count": 1,
+                    "transfers": [], "effects": [], "result_contracts": [{
+                        "result_ordinal": 0, "result_success_predicate": "non_null", "member_contracts": []
+                    }]
+                }]
+            }}]
+        })).unwrap();
+        let pack = compile_source(SourceFormat::Json, &source, &CompilerOptions::default())
+            .unwrap_or_else(|diagnostics| panic!("pack: {diagnostics:#?}"));
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:java-partial-contract".to_owned(),
+                },
+            )
+            .unwrap();
+        activate_java_result_obligation_workspace(&workspace, &catalog);
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        for op in ["call-result-contracts", "result-contract-calls"] {
+            if op == "result-contract-calls" {
+                // Activate this only after the concrete-arm assertion above:
+                // lightweight resolution selects the interface declaration.
+                let mut interface_source: serde_json::Value =
+                    serde_json::from_slice(&source).unwrap();
+                interface_source["pack_id"] = "test.java.partial-interface".into();
+                interface_source["shards"][0]["payload"]["summaries"][0]["target"]["symbol"] =
+                    format!("{}()", interface.fq_name()).into();
+                let interface_source = serde_json::to_vec(&interface_source).unwrap();
+                let interface_pack = compile_source(
+                    SourceFormat::Json,
+                    &interface_source,
+                    &CompilerOptions::default(),
+                )
+                .unwrap();
+                catalog
+                    .register_session_pack(
+                        &interface_pack,
+                        &SessionPackSource {
+                            kind: SessionPackSourceKind::Embedded,
+                            source_id: "test:java-partial-interface".to_owned(),
+                        },
+                    )
+                    .unwrap();
+                activate_java_result_obligation_workspace(&workspace, &catalog);
+            }
+            let query = CodeQuery::from_source(&format!(
+                "({op} (call-shape (where \"src/Virtual.java\" (language java (call :callee \"trim\")))))"
+            )).unwrap();
+            let result = execute_workspace(&workspace, &flow, &query);
+            assert!(
+                matches!(result.completion(), CodeQueryCompletion::Incomplete { ref codes }
+                if codes.contains(&CodeQueryDiagnosticCode::ResultContractDerivationIncomplete)),
+                "{modeled_owner} {op}: {result:#?}"
+            );
+            if op == "result-contract-calls" {
+                assert!(result.results.is_empty(), "{modeled_owner}: {result:#?}");
+            } else {
+                let [item] = result.results.as_slice() else {
+                    panic!("{modeled_owner}: {result:#?}")
+                };
+                let row = call_result_contract_value(&item.value);
+                assert!(row.arm_count >= 2, "{modeled_owner}: {row:#?}");
+                assert_eq!(row.coverage, "open", "{modeled_owner}: {row:#?}");
+                assert_eq!(
+                    row.reason,
+                    Some("model_summary_incomplete"),
+                    "{modeled_owner}: {row:#?}"
+                );
+                assert!(row.result_ordinal.is_none(), "{modeled_owner}: {row:#?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -12918,6 +13681,17 @@ fn qualifying_type_nonexistent_type_slots_are_proven_nonmatches() {
             .file("src/lib.rs", source)
             .build();
         let analyzer = RustAnalyzer::from_project(project.project().clone());
+        let token = CancellationToken::new();
+        let prepared =
+            crate::analyzer::IAnalyzer::ensure_resolution_for_tool(&analyzer, &token, &token)
+                .unwrap();
+        assert!(
+            matches!(
+                prepared,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{prepared:?}"
+        );
         let owner = analyzer
             .all_declarations()
             .find(|unit| unit.terminal_name() == name)
@@ -13340,7 +14114,9 @@ fn qualifying_union_preserves_other_file_gap_in_whole_and_sliced_runs() {
         if limited {
             let broken = files
                 .iter()
-                .position(|file| file.rel_path().to_str() == Some("src/b.rs"))
+                .position(|file| {
+                    brokk_bifrost_core::path_utils::rel_path_string(file) == "src/b.rs"
+                })
                 .unwrap();
             assert!(units[broken].gap_receipt.is_unknown());
             assert!(

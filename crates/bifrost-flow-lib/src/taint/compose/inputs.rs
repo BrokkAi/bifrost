@@ -298,6 +298,10 @@ impl<Function> CallModel<Function> {
             visit_function(&transfer.function, heap);
         }
         with_artifacts(heap, |visitor| {
+            visitor.owned_slice(&self.absent_returned_variants);
+            for absent in &self.absent_returned_variants {
+                port(visitor, absent);
+            }
             vector(visitor, &self.transfers);
             for transfer in &self.transfers {
                 port(visitor, &transfer.actual);
@@ -1301,6 +1305,7 @@ mod capture_tests {
     fn generic_model_census_visits_unit_and_policy_functions() {
         fn model<F>(function: F) -> CallModel<F> {
             CallModel {
+                absent_returned_variants: Box::default(),
                 transfers: vec![ModelTransfer {
                     actual: PartialFlowPort::Parameter { ordinal: 0 },
                     output: PartialFlowPort::NormalReturn,

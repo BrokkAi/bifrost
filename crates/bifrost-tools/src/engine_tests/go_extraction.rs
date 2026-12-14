@@ -7274,6 +7274,178 @@ type Item struct{ Decoy bool }
         }
 
         #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#20473: unrelated imports must not exhaust a local selector's namespace projection"
+        )]
+        fn go_local_namespace_projection_cost_ignores_unrelated_imports() {
+            let measure = |count: usize| {
+                let imports = (0..count)
+                    .map(|index| format!("import p{index} \"unrelated/provider{index}\"\n"))
+                    .collect::<String>();
+                let source = format!(
+                    "package consumer\n{imports}func f() {{ local := struct{{ Field int }}{{}}; _ = local.Field }}\n"
+                );
+                let fixture = GoRootResolutionOperationFixture::with_consumer(&source);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                let cancellation = CancellationToken::new();
+                let mut operation = fixture.open_ready(&cancellation);
+                let GoPreparedImportContextOutcome::Ready(prepared) = operation
+                    .go_file_import_context(context, GO_ROOT_CONSUMER_PATH, &cancellation)
+                    .unwrap()
+                else {
+                    panic!("context must prepare")
+                };
+                let at = source.rfind("local.Field").unwrap();
+                let locator = SelectedSemanticLocator::for_reference_range(
+                    "go",
+                    GO_ROOT_CONSUMER_PATH,
+                    at,
+                    at + "local".len(),
+                );
+                let mut artifacts = brokk_bifrost_analysis::analyzer::resolution::batch::ForwardCandidateArtifactCache::default();
+                let selected = operation
+                    .resolve_native_reference_units_bounded_for_go_request(
+                        (*prepared).clone(),
+                        None,
+                        &locator,
+                        ReceiverAnalysisBudget::default(),
+                        &cancellation,
+                        &mut SelectedResolutionContextMetrics,
+                        &mut artifacts,
+                        &mut ResolutionBatchMetrics::default(),
+                    )
+                    .unwrap()
+                    .value;
+                let BoundedResolution::Complete {
+                    value:
+                        SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
+                            answer,
+                        )),
+                    ..
+                } = selected
+                else {
+                    panic!("local selector receiver must resolve: {selected:?}")
+                };
+                assert_eq!(
+                    answer.answer.binding().targets().len(),
+                    1,
+                    "the local binder is selected"
+                );
+                let session = ResolutionSession::unbounded();
+                assert!(
+                    prepared
+                        .selected_import_namespace(&answer.answer, &session)
+                        .is_none()
+                );
+                session.scope_step_calls()
+            };
+            let empty = measure(0);
+            let many = measure(64);
+            assert_eq!(
+                empty, many,
+                "unrelated imports must not increase the lookup cost"
+            );
+            assert_eq!(empty, 1);
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#20473: a selected non-import binder must not become an unindexed import"
+        )]
+        fn go_unindexed_import_projection_ignores_non_import_binder() {
+            let source = "package consumer\nvar Thing int\nfunc f() { _ = Thing }\n";
+            let fixture = GoRootResolutionOperationFixture::with_consumer(source);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            let cancellation = CancellationToken::new();
+            let mut operation = fixture.open_ready(&cancellation);
+            let GoPreparedImportContextOutcome::Ready(prepared) = operation
+                .go_file_import_context(context, GO_ROOT_CONSUMER_PATH, &cancellation)
+                .unwrap()
+            else {
+                panic!("context must prepare")
+            };
+            let at = source.rfind("Thing").unwrap();
+            let locator = SelectedSemanticLocator::for_reference_range(
+                "go",
+                GO_ROOT_CONSUMER_PATH,
+                at,
+                at + "Thing".len(),
+            );
+            let mut artifacts = brokk_bifrost_analysis::analyzer::resolution::batch::ForwardCandidateArtifactCache::default();
+            let selected = operation
+                .resolve_native_reference_units_bounded_for_go_request(
+                    (*prepared).clone(),
+                    None,
+                    &locator,
+                    ReceiverAnalysisBudget::default(),
+                    &cancellation,
+                    &mut SelectedResolutionContextMetrics,
+                    &mut artifacts,
+                    &mut ResolutionBatchMetrics::default(),
+                )
+                .unwrap()
+                .value;
+            let BoundedResolution::Complete {
+                value:
+                    SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(answer)),
+                ..
+            } = selected
+            else {
+                panic!("non-import reference must resolve: {selected:?}")
+            };
+            assert_eq!(
+                answer.answer.binding().targets().len(),
+                1,
+                "a real binder must be selected"
+            );
+            let result = operation
+                .resolve_go_unindexed_import_bounded(
+                    *prepared,
+                    &locator,
+                    ReceiverAnalysisBudget::default(),
+                    &cancellation,
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    result,
+                    BoundedResolution::Complete {
+                        value: SelectedResolutionOperationOutcome::Native(
+                            SelectedResolutionLocated::Found(None)
+                        ),
+                        ..
+                    }
+                ),
+                "non-import binder must remain a complete miss: {result:?}"
+            );
+        }
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#20473: indexed Go import evidence must not force every slot to run each round"
+        )]
+        fn indexed_go_import_multi_round_cost() {
+            let fixture = GoRootResolutionOperationFixture::with_consumer(
+                "package consumer\nimport provider \"example.test/root/provider\"\nvar Use *provider.Item\n",
+            );
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            let measurement =
+                measure_production_go_point_sql(&fixture, context, ProductionGoPointKind::Type);
+            eprintln!(
+                "indexed import cost: work={:?}, statements={}, rows={}",
+                measurement.work,
+                measurement.search.statement_count(),
+                measurement.search.decoded_rows
+            );
+            // Untouched merge base 834d62a4ea0: the indexed named import
+            // settled in 12 rounds with 432 scope nodes and 232 statements.
+            assert_eq!(measurement.work.resolution_rounds, 12);
+            assert_eq!(measurement.work.scope_nodes, 432);
+            assert_eq!(measurement.search.statement_count(), 232);
+        }
+
+        #[test]
         fn production_go_point_statement_decoded_row_and_engine_work_is_repeatable() {
             let measurements = [
         ProductionGoPointKind::Definition,
@@ -8570,8 +8742,11 @@ type Item struct{ Decoy bool }
                 fn external_inventory_providers(
                     &self,
                     _: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
-                ) -> Vec<String> {
-                    Vec::new()
+                ) -> std::result::Result<
+                    Vec<String>,
+                    brokk_bifrost_analysis::analyzer::operation::services::ExternalInventoryStop,
+                > {
+                    Ok(Vec::new())
                 }
                 fn active_models(&self) -> Option<std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels>>{
                     self.0.active_semantic_models()
@@ -9318,6 +9493,170 @@ verified_raw_artifacts: Vec::new(),
                 }
             }
         }
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#20473: Go import evidence must remain owned by its selected context"
+        )]
+        fn go_import_frontiers_follow_selected_context_in_a_shared_request() {
+            use brokk_bifrost_analysis::analyzer::resolution::{
+                ResolutionIdentityDigestKey, model::ResolutionIncompleteReason,
+            };
+            let source = "package consumer; import renamed \"example.test/root/strange\"; var Use renamed.Item";
+            let fixture = GoRootResolutionOperationFixture::with_consumer(source);
+            let spelling = "example.test/root/strange";
+            let mut contexts = Vec::new();
+            for (index, indexed, unknown) in [
+                (1_u8, false, false),
+                (2, false, false),
+                (3, true, false),
+                (4, false, true),
+            ] {
+                let context = publish_go_root_fixture_context(&fixture, spelling);
+                let package = fixture.store.conn.execute(move |conn| {
+                    conn.execute("UPDATE go_context_selections SET base_profile_digest=?1 WHERE selection_id=(SELECT selection_id FROM go_context_publications WHERE context_id=?2)", rusqlite::params![[index; 32].as_slice(), context]).unwrap();
+                    let package: i64 = conn.query_row("SELECT target_package_id FROM go_package_imports WHERE context_id=?1 AND source_spelling=?2", rusqlite::params![context, spelling], |row| row.get(0)).unwrap();
+                    if !indexed {
+                        conn.execute("DELETE FROM go_package_files WHERE package_id=?1", [package]).unwrap();
+                        conn.execute("UPDATE go_package_instances SET package_name='' WHERE package_id=?1", [package]).unwrap();
+                    }
+                    if unknown {
+                        conn.execute("UPDATE go_package_imports SET target_package_id=NULL WHERE context_id=?1 AND source_spelling=?2", rusqlite::params![context, spelling]).unwrap();
+                    }
+                    package
+                });
+                contexts.push((context, (!indexed && !unknown).then_some(package), indexed));
+            }
+            let cancellation = CancellationToken::new();
+            let at = source.rfind("renamed").unwrap();
+            let locator = SelectedSemanticLocator::for_reference_range(
+                "go",
+                GO_ROOT_CONSUMER_PATH,
+                at,
+                at + "renamed".len(),
+            );
+            let mut completions = std::collections::HashMap::new();
+            let mut source_binder = None;
+            for order in [
+                &[0_usize][..],
+                &[1],
+                &[0, 1, 0],
+                &[1, 0, 1],
+                &[2, 1, 2, 3, 0],
+            ] {
+                let mut operation = fixture.open_ready(&cancellation);
+                let mut artifacts: [brokk_bifrost_analysis::analyzer::resolution::batch::ForwardCandidateArtifactCache; 4] = std::array::from_fn(|_| Default::default());
+                let mut request_completions = std::collections::HashMap::new();
+                for &index in order {
+                    let (context, package, indexed) = contexts[index];
+                    let GoPreparedImportContextOutcome::Ready(prepared) = operation
+                        .go_file_import_context(context, GO_ROOT_CONSUMER_PATH, &cancellation)
+                        .unwrap()
+                    else {
+                        panic!("context {index} must prepare")
+                    };
+                    let result = operation
+                        .resolve_native_reference_types_bounded_for_go_request(
+                            *prepared,
+                            None,
+                            None,
+                            &locator,
+                            None,
+                            ReceiverAnalysisBudget::default(),
+                            &cancellation,
+                            &mut SelectedResolutionContextMetrics,
+                            &mut artifacts[index],
+                            &mut ResolutionBatchMetrics::default(),
+                        )
+                        .unwrap();
+                    let BoundedResolution::Complete {
+                        value:
+                            SelectedResolutionOperationOutcome::Native(
+                                SelectedResolutionLocated::Found(answer),
+                            ),
+                        ..
+                    } = result
+                    else {
+                        panic!("context {index}: native type resolution must complete")
+                    };
+                    let [binder] = answer.answer.binding().targets() else {
+                        panic!(
+                            "context {index} must select one source binder: {:?}",
+                            answer.answer
+                        )
+                    };
+                    if let Some(previous) = source_binder.replace(*binder) {
+                        assert_eq!(*binder, previous, "the source binder must remain stable");
+                    }
+                    let frontiers = answer
+                        .answer
+                        .projected_frontiers()
+                        .iter()
+                        .flat_map(|state| state.unindexed_external().iter().cloned())
+                        .collect::<Vec<_>>();
+                    if indexed {
+                        assert!(frontiers.is_empty(), "indexed context: {frontiers:?}");
+                        assert_ne!(
+                            answer.answer.binding().completion(),
+                            &ResolutionCompletion::Complete,
+                            "an incomplete indexed binding must retain its completion"
+                        );
+                    } else {
+                        assert_eq!(frontiers.len(), 1, "context {index}: {:?}", answer.answer);
+                        assert_eq!(frontiers[0].provider_path.as_ref(), spelling);
+                        assert_eq!(frontiers[0].provider_package_id, package);
+                    }
+                    let raw_completion = answer.answer.completion().clone();
+                    if let Some(previous) =
+                        request_completions.insert(index, raw_completion.clone())
+                    {
+                        assert_eq!(
+                            raw_completion, previous,
+                            "same-request completion for context {index}"
+                        );
+                    }
+                    // Context-local aliases are allocated in encounter order. Compare
+                    // their exact canonical digests and rendered reasons across requests.
+                    let completion = match &raw_completion {
+                        ResolutionCompletion::Complete => None,
+                        ResolutionCompletion::Incomplete(reasons) => {
+                            let mut canonical = reasons.iter().map(|reason| match reason {
+                                ResolutionIncompleteReason::UnsupportedSemantic(id) if id.is_context_local() => {
+                                    let number = ResolutionIdentityDigestKey::from(*id).context_number().unwrap();
+                                    let digest = operation.ready.context_identities.content_digest(number).expect("context reason digest");
+                                    let (name, evidence) = operation.ready.context_identities.named_reason(*id).expect("context reason name");
+                                    format!("UnsupportedSemantic({digest:?}, {name:?}, {evidence:?})")
+                                }
+                                other => format!("{other:?}"),
+                            }).collect::<Vec<_>>();
+                            canonical.sort_unstable();
+                            Some(canonical)
+                        }
+                    };
+                    if let Some(previous) = completions.insert(index, completion.clone()) {
+                        assert_eq!(
+                            completion, previous,
+                            "canonical completion for context {index}"
+                        );
+                    }
+                }
+            }
+            let operation = fixture.open_ready(&cancellation);
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            assert!(matches!(
+                operation
+                    .go_file_import_context(contexts[0].0, GO_ROOT_CONSUMER_PATH, &cancelled)
+                    .unwrap(),
+                GoPreparedImportContextOutcome::Cancelled
+            ));
+            assert!(matches!(
+                operation
+                    .go_file_import_context(contexts[0].0, GO_ROOT_CONSUMER_PATH, &cancellation)
+                    .unwrap(),
+                GoPreparedImportContextOutcome::Ready(_)
+            ));
+        }
+
         #[test]
         fn go_namespace_provider_classifies_import_binder() {
             use brokk_bifrost_analysis::analyzer::resolution::SelectedTypedFactSource;

@@ -12,6 +12,7 @@ use crate::analyzer::rust::RustAnalyzer;
 use crate::analyzer::rust::native_points::{
     RustIncompleteReasonClass, classify_rust_incomplete_reason,
 };
+use brokk_bifrost_analysis::analyzer::store_bridge::{SelectedStop, open_selected_from_overlays};
 use brokk_bifrost_analysis::analyzer::usages::call_relations::{
     CallRelationDiagnosticPayload, CallRelationFailure, LocatedCallRelationDiagnostic,
 };
@@ -33,15 +34,11 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResol
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionLocated;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
-
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustDefinitionSemanticOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustFileContextOutcome;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
@@ -232,48 +229,30 @@ fn outgoing_inner(
                 )
             })?;
         let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
-        let (masks, content_mounts) = match rust
+        let overlays = rust
             .inner
-            .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?
-        {
-            SelectedResolutionOverlayInputsOutcome::Ready {
-                masks,
-                content_mounts,
-            } => (masks, content_mounts),
-            SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
+            .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?;
+        let operation: Box<dyn RustSelectedOperation<'_> + '_> = match open_selected_from_overlays(
+            &rust.inner,
+            overlays,
+            snapshots.as_ref(),
+            &languages,
+            cancellation,
+            |input| rust.with_selected_rust_services(input),
+        )? {
+            Ok(operation) => operation,
+            Err(SelectedStop::Unavailable(reason)) => {
                 return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
             }
-            SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
+            Err(SelectedStop::Stale(reason)) => {
                 return Ok(SelectedResolutionOperationOutcome::Stale(reason));
             }
-            SelectedResolutionOverlayInputsOutcome::Cancelled => {
+            Err(SelectedStop::Cancelled) => {
                 return Ok(SelectedResolutionOperationOutcome::Cancelled(
                     ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
                 ));
             }
         };
-        let input = rust
-            .selected_resolution_operation_input(snapshots.as_ref(), &languages, &masks)
-            .with_content_mounts(content_mounts);
-        let operation: Box<dyn RustSelectedOperation<'_> + '_> =
-            match rust
-                .inner
-                .analyzer_store()
-                .open_selected_operation(input, cancellation)?
-            {
-                SelectedOperationOpenOutcome::Ready(operation) => operation,
-                SelectedOperationOpenOutcome::Unavailable(reason) => {
-                    return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
-                }
-                SelectedOperationOpenOutcome::Stale(reason) => {
-                    return Ok(SelectedResolutionOperationOutcome::Stale(reason));
-                }
-                SelectedOperationOpenOutcome::Cancelled => {
-                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                        ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
-                    ));
-                }
-            };
         let (caller_context, caller_crate_keys) =
             match operation.rust_context_for_file(caller.source().rel_path(), cancellation)? {
                 SelectedRustFileContextOutcome::Ready {
@@ -288,7 +267,8 @@ fn outgoing_inner(
             };
         let caller_semantic = match operation.locate_rust_definition(caller, cancellation)? {
             SelectedRustDefinitionSemanticOutcome::Found(semantic) => semantic,
-            SelectedRustDefinitionSemanticOutcome::Missing => {
+            SelectedRustDefinitionSemanticOutcome::Missing
+            | SelectedRustDefinitionSemanticOutcome::Unavailable => {
                 return Ok(SelectedResolutionOperationOutcome::Unavailable(
                     SelectedResolutionUnavailable::MissingDefinitionUnit {
                         reason: brokk_bifrost_analysis::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
@@ -604,6 +584,7 @@ fn outgoing_inner(
                         );
                     }
                     let site_start = result.sites.len();
+                    let call_wide_positions = shape.call_wide_positions();
                     for callee in definitions.into_iter().take(limits.max_candidates) {
                         if !session.scope_step() || cancellation.is_cancelled() {
                             break;
@@ -628,14 +609,12 @@ fn outgoing_inner(
                         let arguments = shape
                             .arguments
                             .iter()
-                            .map(|argument| CallArgument {
+                            .zip(&call_wide_positions)
+                            .map(|(argument, &(position, written_position))| CallArgument {
                                 range: argument.range,
                                 name: argument.name.clone(),
-                                position: argument
-                                    .name
-                                    .is_none()
-                                    .then_some(argument.argument_index),
-                                written_position: argument.position,
+                                position,
+                                written_position,
                                 formal_index: None,
                                 formal_name: None,
                                 variadic: false,
@@ -777,6 +756,7 @@ mod tests {
             .file("src/hidden.rs", "pub fn opaque() { unknown_macro! { mod generated; } }\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         (fixture, rust)
     }
 
@@ -866,6 +846,7 @@ mod tests {
             reads: AtomicUsize::new(0),
         });
         let rust = RustAnalyzer::new(project.clone());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let caller = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1026,6 +1007,7 @@ mod tests {
             .file("src/lib.rs", "pub fn caller() { anyhow::Error::msg(\"failure\"); }\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let caller = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1155,6 +1137,7 @@ mod tests {
             .file("src/lib.rs", "mod left { pub fn target() {} }\nmod right { pub fn target() {} }\nuse left::*;\nuse right::*;\npub fn caller() { target(); }\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let caller = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1274,6 +1257,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let declarations = rust.declarations(&fixture.file("src/lib.rs"));
         let caller = declarations
             .iter()

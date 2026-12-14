@@ -2640,3 +2640,22 @@ fn usage_reference_kind(facets: ReferenceFacets) -> (UsageReferenceKind, bool) {
                 .all(|kind| kind == projection),
     )
 }
+
+#[cfg(test)]
+mod convention_facet_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::usages::model::{
+        ReferenceSpelling, reference_facets_for_spelling,
+    };
+
+    #[test]
+    fn implied_call_keeps_kind_projection_complete() {
+        let facets = reference_facets_for_spelling(ReferenceSpelling::Implied, || {
+            panic!("implied anchor must not be classified")
+        })
+        .expect("implied call facets");
+        let (kind, kind_projection_complete) = usage_reference_kind(facets);
+        assert_eq!(kind, UsageReferenceKind::Call);
+        assert!(kind_projection_complete);
+    }
+}

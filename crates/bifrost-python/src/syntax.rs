@@ -125,22 +125,6 @@ pub fn leftmost_identifier(mut node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-pub(crate) fn attribute_chain<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, Vec<Node<'tree>>)> {
-    let mut attributes = Vec::new();
-    let mut current = node;
-    loop {
-        if current.kind() != "attribute" {
-            return None;
-        }
-        attributes.push(current.child_by_field_name("attribute")?);
-        current = current.child_by_field_name("object")?;
-        if current.kind() == "identifier" {
-            attributes.reverse();
-            return Some((current, attributes));
-        }
-    }
-}
-
 pub fn python_reference_is_deferred_function_body(node: Node<'_>) -> bool {
     python_reference_is_deferred_function_body_bounded(node, || true)
         .expect("unbounded deferred-context lookup completes")

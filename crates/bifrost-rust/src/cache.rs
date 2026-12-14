@@ -32,11 +32,11 @@ fn path_bytes(file: &ProjectFile) -> usize {
     file.allocated_heap_bytes()
 }
 
-fn module_heap(module: &crate::usage::ModuleKey) -> usize {
-    module.weight_bytes() - size_of::<crate::usage::ModuleKey>()
+fn module_heap(module: &crate::rust_paths::ModuleKey) -> usize {
+    module.weight_bytes() - size_of::<crate::rust_paths::ModuleKey>()
 }
-fn domain_heap(domain: &crate::usage::Domain) -> usize {
-    domain.weight_bytes() - size_of::<crate::usage::Domain>()
+fn domain_heap(domain: &crate::rust_paths::Domain) -> usize {
+    domain.weight_bytes() - size_of::<crate::rust_paths::Domain>()
 }
 fn vector_bytes<T>(values: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
     size_of::<Vec<T>>() + vec_buffer_bytes(values) + values.iter().map(heap).sum::<usize>()
@@ -49,17 +49,18 @@ fn map_bytes<K, V>(values: &HashMap<K, V>, heap: impl Fn((&K, &V)) -> usize) -> 
 
 pub fn weight_declaration_facts(
     _key: &ProjectFile,
-    value: &Arc<crate::usage_queries::RustDeclarationFacts>,
+    value: &Arc<crate::declaration_rows::RustDeclarationFacts>,
 ) -> u32 {
-    let identity = |i: &crate::usage::RustSymbolIdentity| {
-        weight_identity(i) - size_of::<crate::usage::RustSymbolIdentity>()
+    let identity = |i: &crate::rust_paths::RustSymbolIdentity| {
+        weight_identity(i) - size_of::<crate::rust_paths::RustSymbolIdentity>()
     };
-    let pairs = |items: &Vec<(CodeUnit, crate::usage::RustSymbolIdentity)>| {
+    let pairs = |items: &Vec<(CodeUnit, crate::rust_paths::RustSymbolIdentity)>| {
         vector_bytes(items, |(unit, i)| {
             unit.allocated_bytes() - size_of::<CodeUnit>() + identity(i)
         })
     };
-    let bytes = size_of::<crate::usage_queries::RustDeclarationFacts>() + pairs(&value.identities)
+    let bytes = size_of::<crate::declaration_rows::RustDeclarationFacts>()
+        + pairs(&value.identities)
         - size_of_val(&value.identities)
         + pairs(&value.value_constructors)
         - size_of_val(&value.value_constructors)
@@ -180,8 +181,8 @@ pub fn weight_module_probe(key: &PathBuf, value: &Vec<ProjectFile>) -> u32 {
 /// Byte weight of one module's effective visibility domains. A `None` value is
 /// the answer "no file declares this module", which costs only its key.
 pub fn weight_module_domains(
-    key: &crate::usage::ModuleKey,
-    value: &Option<Vec<crate::usage::Domain>>,
+    key: &crate::rust_paths::ModuleKey,
+    value: &Option<Vec<crate::rust_paths::Domain>>,
 ) -> u32 {
     let _ = key;
     let bytes = size_of_val(value)
@@ -195,8 +196,8 @@ pub fn weight_module_domains(
 /// target module key, and a domain.
 #[allow(clippy::ptr_arg)]
 pub fn weight_alias_routes(
-    key: &crate::usage::ModuleKey,
-    value: &Vec<crate::usage::RustModuleAliasRoute>,
+    key: &crate::rust_paths::ModuleKey,
+    value: &Vec<crate::rust_paths::RustModuleAliasRoute>,
 ) -> u32 {
     let _ = key;
     vector_bytes(value, |r| {
@@ -210,7 +211,7 @@ pub fn weight_alias_routes(
 #[allow(clippy::ptr_arg)]
 pub fn weight_forward_import_edges(
     _key: &ProjectFile,
-    value: &Vec<crate::usage::RustImportEdge>,
+    value: &Vec<crate::rust_paths::RustImportEdge>,
 ) -> u32 {
     weight_import_edges(value).min(u32::MAX as usize) as u32
 }
@@ -218,18 +219,18 @@ pub fn weight_forward_import_edges(
 /// Byte weight of the import edges that bind one symbol identity.
 #[allow(clippy::ptr_arg)]
 pub fn weight_binding_edges(
-    key: &crate::usage::RustSymbolIdentity,
-    value: &Vec<crate::usage::RustImportEdge>,
+    key: &crate::rust_paths::RustSymbolIdentity,
+    value: &Vec<crate::rust_paths::RustImportEdge>,
 ) -> u32 {
     let _ = key;
     weight_import_edges(value).min(u32::MAX as usize) as u32
 }
 
-pub(crate) fn weight_import_edges(edges: &Vec<crate::usage::RustImportEdge>) -> usize {
+pub(crate) fn weight_import_edges(edges: &Vec<crate::rust_paths::RustImportEdge>) -> usize {
     vector_bytes(edges, |edge| weight_import_edge(edge) - size_of_val(edge))
 }
 
-fn weight_import_edge(edge: &crate::usage::RustImportEdge) -> usize {
+fn weight_import_edge(edge: &crate::rust_paths::RustImportEdge) -> usize {
     size_of_val(edge)
         + path_bytes(&edge.importer)
         + path_bytes(&edge.target_file)
@@ -238,16 +239,18 @@ fn weight_import_edge(edge: &crate::usage::RustImportEdge) -> usize {
         + vector_bytes(&edge.source_path, string_bytes)
         - size_of_val(&edge.source_path)
         + match &edge.kind {
-            crate::usage::RustImportEdgeKind::Named {
+            crate::rust_paths::RustImportEdgeKind::Named {
                 imported_name,
                 local_name,
             } => string_bytes(imported_name) + string_bytes(local_name),
-            crate::usage::RustImportEdgeKind::Unnamed { imported_name } => {
+            crate::rust_paths::RustImportEdgeKind::Unnamed { imported_name } => {
                 string_bytes(imported_name)
             }
-            crate::usage::RustImportEdgeKind::Namespace { local_name } => string_bytes(local_name),
-            crate::usage::RustImportEdgeKind::Glob => 0,
-            crate::usage::RustImportEdgeKind::Qualified(path) => {
+            crate::rust_paths::RustImportEdgeKind::Namespace { local_name } => {
+                string_bytes(local_name)
+            }
+            crate::rust_paths::RustImportEdgeKind::Glob => 0,
+            crate::rust_paths::RustImportEdgeKind::Qualified(path) => {
                 vector_bytes(path, string_bytes) - size_of_val(path)
             }
         }
@@ -255,7 +258,7 @@ fn weight_import_edge(edge: &crate::usage::RustImportEdge) -> usize {
         + edge.cfg_condition.allocated_retained_bytes()
 }
 
-fn weight_identity(identity: &crate::usage::RustSymbolIdentity) -> usize {
+fn weight_identity(identity: &crate::rust_paths::RustSymbolIdentity) -> usize {
     size_of_val(identity)
         + string_bytes(&identity.name)
         + module_heap(&identity.module)
@@ -266,7 +269,7 @@ fn weight_identity(identity: &crate::usage::RustSymbolIdentity) -> usize {
 #[allow(clippy::ptr_arg)]
 pub fn weight_module_bindings<K>(
     key: &K,
-    value: &Vec<crate::usage_walks::RustModuleBinding>,
+    value: &Vec<crate::route_cache::RustModuleBinding>,
 ) -> u32 {
     let _ = key;
     vector_bytes(value, |b| {
@@ -281,7 +284,7 @@ pub fn weight_module_bindings<K>(
 /// Byte weight of one file's origin routes, bucketed by first path segment.
 pub fn weight_origin_routes(
     _key: &ProjectFile,
-    value: &HashMap<String, Vec<crate::usage::RustOriginRoute>>,
+    value: &HashMap<String, Vec<crate::rust_paths::RustOriginRoute>>,
 ) -> u32 {
     map_bytes(value, |(segment, routes)| {
         string_bytes(segment)
@@ -304,7 +307,7 @@ pub fn weight_origin_routes(
 #[allow(clippy::ptr_arg)]
 pub fn weight_macro_scope_edges(
     _key: &ProjectFile,
-    value: &Vec<crate::usage::RustMacroScopeEdge>,
+    value: &Vec<crate::rust_paths::RustMacroScopeEdge>,
 ) -> u32 {
     vector_bytes(value, |e| {
         module_heap(&e.parent.module)
@@ -318,7 +321,7 @@ pub fn weight_macro_scope_edges(
 /// Byte weight of one macro's visible ranges, per scope.
 pub fn weight_macro_visible_ranges(
     key: &CodeUnit,
-    value: &crate::usage::RustMacroScopeRanges,
+    value: &crate::rust_paths::RustMacroScopeRanges,
 ) -> u32 {
     let _ = key;
     map_bytes(value, |(scope, ranges)| {
@@ -333,7 +336,7 @@ pub fn weight_macro_visible_ranges(
 #[allow(clippy::ptr_arg)]
 pub fn weight_include_routes(
     _key: &ProjectFile,
-    value: &Vec<crate::usage_includes::RustIncludeRoute>,
+    value: &Vec<crate::route_cache::RustIncludeRoute>,
 ) -> u32 {
     vector_bytes(value, |r| {
         path_bytes(&r.root_file)
@@ -371,8 +374,8 @@ pub fn weight_module_declarations(key: &String, value: &HashMap<String, Vec<Proj
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub fn check_allocated_fact_regions() {
-    use crate::usage::{Domain, ModuleKey, RustSymbolIdentity, RustSymbolNamespace};
-    use crate::usage_queries::RustDeclarationFacts;
+    use crate::declaration_rows::RustDeclarationFacts;
+    use crate::rust_paths::{Domain, ModuleKey, RustSymbolIdentity, RustSymbolNamespace};
     use brokk_bifrost_core::allocation_size::counting::check_region;
     use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
     use brokk_bifrost_core::retention_budget::{RetainedBytes, RetentionBudget};

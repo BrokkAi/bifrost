@@ -6944,7 +6944,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.session.add_target_edge(builder, decision, unmatched)?;
                 }
                 self.session.add_target_edge(builder, decision, matched)?;
-                self.record_guard(
+                self.session.add_guard_for_targets(
                     builder,
                     decision,
                     if irrefutable {
@@ -7043,7 +7043,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         (predicate, subject)
                     }
                 };
-                self.record_guard(
+                self.session.add_guard_for_targets(
                     builder,
                     decision,
                     predicate,
@@ -7336,13 +7336,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             let constant =
                 self.expression_value(builder, constant, expression_value_kind(source, constant))?;
-            let relation = match operator.kind() {
-                "<" => Some(IntegerComparison::LessThan),
-                "<=" => Some(IntegerComparison::LessThanOrEqual),
-                ">" => Some(IntegerComparison::GreaterThan),
-                ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-                _ => None,
-            };
+            let relation = IntegerComparison::from_operator(operator.kind());
             match (relation, equal_on_true) {
                 (Some(relation), _) => GuardPredicate::OrderedIntegerComparison {
                     relation: if reversed {
@@ -7361,25 +7355,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let subject = self.expression_value(builder, subject, SemanticValueKind::Temporary)?;
         Ok(Some((predicate, subject)))
-    }
-
-    /// Publish one guard fact for a decision this lowerer just made.
-    ///
-    /// Arms must already have been added as edges; the IR validator enforces
-    /// that. Conditions this adapter cannot normalize remain opaque.
-    #[allow(clippy::too_many_arguments)]
-    fn record_guard(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        predicate: GuardPredicate,
-        subject: Option<ValueId>,
-        when_true: Option<EdgeTarget>,
-        when_false: Option<EdgeTarget>,
-    ) -> Result<(), CSharpLoweringError> {
-        self.session
-            .add_guard_for_targets(builder, point, predicate, subject, when_true, when_false)
-            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]

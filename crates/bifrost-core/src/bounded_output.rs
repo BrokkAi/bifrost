@@ -278,13 +278,103 @@ fn write_truncated_context(output: &mut String, context: fmt::Arguments<'_>) {
         ..
     } = writer;
     let digest = crate::analyzer::canonical_hash::finish_sha256(hasher);
-    output.push_str("... (context_bytes=");
-    write!(output, "{total_bytes}, context_digest=").expect("string formatting");
-    for byte in &digest[..8] {
-        write!(output, "{byte:02x}").expect("string formatting");
-    }
-    output.push(')');
+    write_context_marker(output, total_bytes, &digest).expect("string formatting");
     debug_assert!(output.len() - context_start <= MAX_DIAGNOSTIC_CONTEXT_BYTES);
+}
+
+fn write_context_marker(
+    output: &mut impl fmt::Write,
+    total_bytes: u64,
+    digest: &[u8],
+) -> fmt::Result {
+    write!(output, "... (context_bytes={total_bytes}, context_digest=")?;
+    for byte in &digest[..8] {
+        write!(output, "{byte:02x}")?;
+    }
+    output.write_char(')')
+}
+
+/// Bound a diagnostic context to [`MAX_DIAGNOSTIC_CONTEXT_BYTES`].
+///
+/// A fitting context is returned exactly. An overlong context keeps the
+/// longest whole-character prefix that leaves room for the marker and records
+/// the exact original byte length and a digest of every byte, so two contexts
+/// that differ only past the prefix stay distinct.
+pub fn bounded_diagnostic_context(context: fmt::Arguments<'_>) -> BoundedProse {
+    let mut output = String::new();
+    let complete = {
+        let mut writer = CapacityWriter {
+            output: &mut output,
+            max_len: MAX_DIAGNOSTIC_CONTEXT_BYTES,
+            rejected: false,
+        };
+        fmt::write(&mut writer, context).is_ok() && !writer.rejected
+    };
+    if complete {
+        assert!(output.len() <= MAX_DIAGNOSTIC_CONTEXT_BYTES);
+        return BoundedProse(output);
+    }
+    output.clear();
+    write_truncated_context(&mut output, context);
+    assert!(output.len() <= MAX_DIAGNOSTIC_CONTEXT_BYTES);
+    BoundedProse(output)
+}
+
+/// Write bounded single-line text, retaining the length and digest of the original.
+pub fn write_bounded_single_line(
+    output: &mut impl fmt::Write,
+    text: &str,
+    max_bytes: usize,
+) -> fmt::Result {
+    use crate::analyzer::canonical_hash::Digest as _;
+    // Unicode line and paragraph separators are not `is_control`, but they
+    // still break lines in renderers that honor them.
+    fn escapes(c: char) -> bool {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+    }
+    fn escaped_len(c: char) -> usize {
+        if escapes(c) {
+            c.escape_debug().map(char::len_utf8).sum()
+        } else {
+            c.len_utf8()
+        }
+    }
+    let truncated = text.chars().map(escaped_len).sum::<usize>() > max_bytes;
+    let limit = if truncated {
+        max_bytes.saturating_sub(CONTEXT_TRUNCATION_MARKER_RESERVE)
+    } else {
+        max_bytes
+    };
+    let mut written = 0;
+    for c in text.chars() {
+        let len = escaped_len(c);
+        if written + len > limit {
+            break;
+        }
+        if escapes(c) {
+            for escaped in c.escape_debug() {
+                output.write_char(escaped)?;
+            }
+        } else {
+            output.write_char(c)?;
+        }
+        written += len;
+    }
+    if truncated {
+        let mut hasher = crate::analyzer::canonical_hash::Sha256::default();
+        crate::analyzer::canonical_hash::write_length_prefixed(
+            &mut hasher,
+            b"bifrost-diagnostic-context:v1",
+        );
+        hasher.update(text.as_bytes());
+        let digest = crate::analyzer::canonical_hash::finish_sha256(hasher);
+        write_context_marker(
+            output,
+            u64::try_from(text.len()).expect("usize fits u64"),
+            &digest,
+        )?;
+    }
+    Ok(())
 }
 
 /// Preserve a complete diagnostic when it fits; otherwise retain whole items
@@ -739,6 +829,28 @@ mod bounded_output_properties {
             ),
             BoundedProse::fixed("complete")
         );
+    }
+
+    #[test]
+    fn bounded_context_is_exact_or_truncated_with_distinguishing_digest() {
+        use super::{MAX_DIAGNOSTIC_CONTEXT_BYTES, bounded_diagnostic_context};
+
+        let short = "module=jinja2 publication=Acquired";
+        let exact = bounded_diagnostic_context(format_args!("{short}"));
+        assert_eq!(&*exact, short);
+
+        let shared = "x".repeat(2_000);
+        let left = bounded_diagnostic_context(format_args!("{shared}left"));
+        let right = bounded_diagnostic_context(format_args!("{shared}right"));
+        for message in [&left, &right] {
+            assert!(message.len() <= MAX_DIAGNOSTIC_CONTEXT_BYTES);
+            assert!(message.starts_with(&shared[..256]));
+            assert!(
+                message.contains("... (context_bytes=") && message.contains(", context_digest="),
+                "{message}"
+            );
+        }
+        assert_ne!(left, right);
     }
 
     /// Large enough for the longest marker plus its trailing newlines.

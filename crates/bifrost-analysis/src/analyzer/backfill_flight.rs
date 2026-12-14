@@ -192,10 +192,9 @@ pub(super) fn handle_worker_panic(
     StoreError::new(format!("{context} panicked: {message}"))
 }
 
-/// The writer's maximum payload batch: the process-wide ceiling for
-/// lowered-but-unpublished IR products.
+/// Process-wide headroom for a publishing batch, an accumulating batch, and workers.
 pub(super) const PENDING_PREPARED_BYTES_LIMIT: usize =
-    PersistBatchTargets::PRODUCTION.max_payload_bytes;
+    PersistBatchTargets::PRODUCTION.max_payload_bytes * 4;
 
 pub(super) struct PendingBytesGate {
     current: Mutex<usize>,
@@ -370,11 +369,11 @@ where
     T: FlightOutcome,
     W: Send + 'static,
     L: Send + 'static,
-    P: 'static,
+    P: Send + 'static,
     Worker: Fn(W, &CancellationToken) -> Result<L, StoreError> + Send + Sync + 'static,
     Size: Fn(&L) -> usize + Send + Sync + 'static,
     Accept: FnMut(L) -> Result<PipelineItem<P, T>, StoreError>,
-    Publish: FnMut(Vec<P>, &CancellationToken) -> Result<Option<T>, StoreError>,
+    Publish: FnMut(Vec<P>, &CancellationToken) -> Result<Option<T>, StoreError> + Send,
 {
     run_bounded_pipeline_on_pool(
         crate::analyzer::tree_sitter_analyzer::parse_pool(),
@@ -409,11 +408,11 @@ where
     T: FlightOutcome,
     W: Send + 'static,
     L: Send + 'static,
-    P: 'static,
+    P: Send + 'static,
     Worker: Fn(W, &CancellationToken) -> Result<L, StoreError> + Send + Sync + 'static,
     Size: Fn(&L) -> usize + Send + Sync + 'static,
     Accept: FnMut(L) -> Result<PipelineItem<P, T>, StoreError>,
-    Publish: FnMut(Vec<P>, &CancellationToken) -> Result<Option<T>, StoreError>,
+    Publish: FnMut(Vec<P>, &CancellationToken) -> Result<Option<T>, StoreError> + Send,
 {
     use crate::analyzer::i_analyzer::ReadAttribution;
     use brokk_bifrost_core::analyzer::carried_context::CarriedContext;
@@ -424,25 +423,30 @@ where
         .expect("backfill flight poisoned")
         .flight_cancellation
         .clone();
-    let worker_stop = cancel.child();
+    let pipeline_stop = cancel.child();
     let width = pool.current_num_threads().max(1);
     let context = CarriedContext::current();
     let worker = Arc::new(worker);
     let size = Arc::new(size);
-    let (tx, rx) = mpsc::channel::<(Result<L, StoreError>, PendingPreparedBytesGuard)>();
+    enum PipelineEvent<L, T> {
+        Worker(Result<L, StoreError>, PendingPreparedBytesGuard),
+        Published(Result<Option<T>, StoreError>),
+    }
+    let (tx, rx) = mpsc::channel::<PipelineEvent<L, T>>();
     let mut pending = Vec::new();
     let mut guards = Vec::new();
     let mut rows = 0usize;
     let mut bytes = 0usize;
     let mut completed = 0usize;
     let mut in_flight = 0usize;
+    let mut writer_busy = false;
     let mut next = None;
     let spawn = |item, mut guard: PendingPreparedBytesGuard| {
         guard.track(&tracker);
         let worker = worker.clone();
         let size = size.clone();
         let context = context.clone();
-        let stop = worker_stop.clone();
+        let stop = pipeline_stop.clone();
         let tx = tx.clone();
         pool.spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -453,97 +457,131 @@ where
             }))
             .unwrap_or_else(|panic| Err(handle_worker_panic(phase, panic)));
             guard.update(result.as_ref().map_or(0, |result| size(result)));
-            drop(tx.send((result, guard)));
+            drop(tx.send(PipelineEvent::Worker(result, guard)));
         });
     };
-    let result = (|| {
-        loop {
-            sync(flight);
-            if cancel.is_cancelled() {
-                return Ok(Some(T::cancelled()));
-            }
-            let mut receive = |(result, guard): (
-                Result<L, StoreError>,
-                PendingPreparedBytesGuard,
-            )|
-             -> Result<Option<T>, StoreError> {
-                in_flight -= 1;
-                completed = completed.saturating_add(1);
-                match accept(result?)? {
-                    PipelineItem::Prepared(item, item_rows, item_bytes) => {
-                        rows = rows.saturating_add(item_rows);
-                        bytes = bytes.saturating_add(item_bytes);
-                        pending.push(item);
-                        guards.push(guard);
+    std::thread::scope(|scope| {
+        let (pub_tx, pub_rx) = mpsc::channel::<(Vec<P>, Vec<PendingPreparedBytesGuard>, usize)>();
+        let publisher_context = context.clone();
+        let publisher_cancel = pipeline_stop.clone();
+        let publisher_tx = tx.clone();
+        scope.spawn(move || {
+            publisher_context.run(|| {
+                let _attribution = ReadAttribution::for_build_phase().install();
+                while let Ok((batch, batch_guards, batch_completed)) = pub_rx.recv() {
+                    let outcome = if publisher_cancel.is_cancelled() {
+                        Ok(Some(T::cancelled()))
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            publish(batch, &publisher_cancel)
+                        }))
+                        .unwrap_or_else(|panic| Err(handle_worker_panic(phase, panic)))
+                    };
+                    drop(batch_guards);
+                    if matches!(outcome, Ok(None)) {
+                        flight.0.lock().expect("backfill flight poisoned").completed +=
+                            batch_completed;
                     }
-                    PipelineItem::Skipped => {}
-                    PipelineItem::Stop(outcome) => return Ok(Some(outcome)),
-                }
-                Ok(None)
-            };
-            while let Some(item) = next.take().or_else(|| rx.try_recv().ok()) {
-                if let Some(outcome) = receive(item)? {
-                    return Ok(Some(outcome));
-                }
-            }
-            drop(receive);
-            let full = pending.len() >= limits.max_blobs
-                || rows >= limits.max_rows
-                || bytes >= limits.max_payload_bytes;
-            if !full {
-                while !work.is_empty() && in_flight < width {
-                    let Some(guard) = gate.try_acquire(work.front().unwrap().1) else {
+                    if publisher_tx
+                        .send(PipelineEvent::Published(outcome))
+                        .is_err()
+                    {
                         break;
+                    }
+                }
+            });
+        });
+        let result = (|| {
+            loop {
+                sync(flight);
+                if cancel.is_cancelled() {
+                    return Ok(Some(T::cancelled()));
+                }
+                while let Some(event) = next.take().or_else(|| rx.try_recv().ok()) {
+                    match event {
+                        PipelineEvent::Worker(result, guard) => {
+                            in_flight -= 1;
+                            completed = completed.saturating_add(1);
+                            match accept(result?)? {
+                                PipelineItem::Prepared(item, item_rows, item_bytes) => {
+                                    rows = rows.saturating_add(item_rows);
+                                    bytes = bytes.saturating_add(item_bytes);
+                                    pending.push(item);
+                                    guards.push(guard);
+                                }
+                                PipelineItem::Skipped => {}
+                                PipelineItem::Stop(outcome) => return Ok(Some(outcome)),
+                            }
+                        }
+                        PipelineEvent::Published(outcome) => {
+                            writer_busy = false;
+                            if let Some(outcome) = outcome? {
+                                return Ok(Some(outcome));
+                            }
+                        }
+                    }
+                }
+                let full = pending.len() >= limits.max_blobs
+                    || rows >= limits.max_rows
+                    || bytes >= limits.max_payload_bytes;
+                let mut budget_blocked = false;
+                if !full {
+                    while !work.is_empty() && in_flight < width {
+                        let Some(guard) = gate.try_acquire(work.front().unwrap().1) else {
+                            budget_blocked = true;
+                            break;
+                        };
+                        spawn(work.pop_front().unwrap().0, guard);
+                        in_flight += 1;
+                    }
+                }
+                if !writer_busy && !pending.is_empty() && (full || in_flight == 0 || budget_blocked)
+                {
+                    sync(flight);
+                    if cancel.is_cancelled() {
+                        return Ok(Some(T::cancelled()));
+                    }
+                    pub_tx
+                        .send((
+                            std::mem::take(&mut pending),
+                            std::mem::take(&mut guards),
+                            std::mem::take(&mut completed),
+                        ))
+                        .expect("backfill publisher exited unexpectedly");
+                    writer_busy = true;
+                    rows = 0;
+                    bytes = 0;
+                    continue;
+                }
+                if work.is_empty() && in_flight == 0 && !writer_busy {
+                    flight.0.lock().expect("backfill flight poisoned").completed += completed;
+                    break;
+                }
+                if in_flight > 0 || writer_busy {
+                    match rx.recv_timeout(WAIT_POLL) {
+                        Ok(event) => next = Some(event),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            unreachable!("sender retained")
+                        }
+                    }
+                } else {
+                    let Some(guard) = gate.acquire(work.front().unwrap().1, &pipeline_stop) else {
+                        return Ok(Some(T::cancelled()));
                     };
                     spawn(work.pop_front().unwrap().0, guard);
                     in_flight += 1;
                 }
             }
-            if full
-                || (!pending.is_empty()
-                    && (in_flight == 0 || (!work.is_empty() && in_flight < width)))
-            {
-                sync(flight);
-                if cancel.is_cancelled() {
-                    return Ok(Some(T::cancelled()));
-                }
-                let outcome = publish(std::mem::take(&mut pending), &cancel);
-                drop(std::mem::take(&mut guards));
-                flight.0.lock().expect("backfill flight poisoned").completed +=
-                    std::mem::take(&mut completed);
-                if let Some(outcome) = outcome? {
-                    return Ok(Some(outcome));
-                }
-                rows = 0;
-                bytes = 0;
-                continue;
-            }
-            if work.is_empty() && in_flight == 0 {
-                flight.0.lock().expect("backfill flight poisoned").completed += completed;
-                break;
-            }
-            if in_flight > 0 {
-                match rx.recv_timeout(WAIT_POLL) {
-                    Ok(item) => next = Some(item),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => unreachable!("sender retained"),
-                }
-            } else {
-                let Some(guard) = gate.acquire(work.front().unwrap().1, &worker_stop) else {
-                    return Ok(Some(T::cancelled()));
-                };
-                spawn(work.pop_front().unwrap().0, guard);
-                in_flight += 1;
-            }
-        }
-        Ok(None)
-    })();
-    worker_stop.cancel();
-    drop(pending);
-    drop(guards);
-    drop(rx);
-    drop(tx);
-    result
+            Ok(None)
+        })();
+        pipeline_stop.cancel();
+        drop(pending);
+        drop(guards);
+        drop(pub_tx);
+        drop(rx);
+        result
+    })
 }
 
 #[cfg(test)]
@@ -559,6 +597,167 @@ mod pipeline_tests {
         fn preparing(_: usize, _: usize) -> Self {
             Self
         }
+    }
+
+    #[test]
+    fn backfill_workers_overlap_publisher_and_cancel_joins_without_reservations() {
+        static GATE: PendingBytesGate = PendingBytesGate::new(4096);
+        let flight = new_flight::<Outcome>(2);
+        let cancel = flight.0.lock().unwrap().flight_cancellation.clone();
+        let reserved = Arc::new(AtomicUsize::new(0));
+        let tracker = ReservationTracker {
+            bytes: Some(reserved.clone()),
+        };
+        let (publisher_started_tx, publisher_started_rx) = mpsc::channel();
+        let (publisher_release_tx, publisher_release_rx) = mpsc::channel();
+        let (worker_release_tx, worker_release_rx) = mpsc::channel();
+        let worker_release_rx = Arc::new(Mutex::new(worker_release_rx));
+        let (worker_done_tx, worker_done_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let limits = PersistBatchTargets {
+                max_blobs: 1,
+                ..PersistBatchTargets::PRODUCTION
+            };
+            let result = run_bounded_pipeline_on_pool(
+                &pool,
+                &GATE,
+                &flight,
+                [(0, 1024), (1, 1024)].into(),
+                limits,
+                "overlap test",
+                tracker,
+                move |item, _| {
+                    if item == 1 {
+                        worker_release_rx.lock().unwrap().recv().unwrap();
+                    }
+                    Ok(item)
+                },
+                |_| 1024,
+                move |item| {
+                    if item == 1 {
+                        worker_done_tx.send(()).unwrap();
+                    }
+                    Ok(PipelineItem::Prepared(item, 1, 1024))
+                },
+                move |_, _| {
+                    publisher_started_tx.send(()).unwrap();
+                    publisher_release_rx.recv().unwrap();
+                    Ok(None)
+                },
+            );
+            finished_tx.send(()).unwrap();
+            result
+        });
+        publisher_started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        worker_release_tx.send(()).unwrap();
+        worker_done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        cancel.cancel();
+        assert!(
+            finished_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "cancellation must join the blocked publisher"
+        );
+        publisher_release_tx.send(()).unwrap();
+        assert!(runner.join().unwrap().unwrap().is_some());
+        assert_eq!(reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(*GATE.current.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn backfill_publisher_error_releases_reservations() {
+        static GATE: PendingBytesGate = PendingBytesGate::new(4096);
+        let flight = new_flight::<Outcome>(1);
+        let reserved = Arc::new(AtomicUsize::new(0));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let result = run_bounded_pipeline_on_pool(
+            &pool,
+            &GATE,
+            &flight,
+            [(0, 1024)].into(),
+            PersistBatchTargets::PRODUCTION,
+            "publisher error test",
+            ReservationTracker {
+                bytes: Some(reserved.clone()),
+            },
+            |item, _| Ok(item),
+            |_| 1024,
+            |item| Ok(PipelineItem::Prepared(item, 1, 1024)),
+            |_, _| Err(StoreError::new("publisher error test")),
+        );
+        assert!(result.is_err());
+        assert_eq!(reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(*GATE.current.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn worker_error_cancels_and_joins_publisher() {
+        static GATE: PendingBytesGate = PendingBytesGate::new(4096);
+        let flight = new_flight::<Outcome>(2);
+        let reserved = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = cancelled.clone();
+        let (publisher_started, worker_wait) = mpsc::channel();
+        let worker_wait = Arc::new(Mutex::new(worker_wait));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let limits = PersistBatchTargets {
+            max_blobs: 1,
+            ..PersistBatchTargets::PRODUCTION
+        };
+        let result = run_bounded_pipeline_on_pool(
+            &pool,
+            &GATE,
+            &flight,
+            [(0, 1024), (1, 1024)].into(),
+            limits,
+            "worker error test",
+            ReservationTracker {
+                bytes: Some(reserved.clone()),
+            },
+            move |item, _| {
+                if item == 1 {
+                    worker_wait.lock().unwrap().recv().unwrap();
+                    Err(StoreError::new("worker error sentinel"))
+                } else {
+                    Ok(item)
+                }
+            },
+            |_| 1024,
+            |item| Ok(PipelineItem::Prepared(item, 1, 1024)),
+            move |_, cancel| {
+                publisher_started.send(()).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !cancel.is_cancelled() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                observed.store(cancel.is_cancelled(), Ordering::SeqCst);
+                Ok(None)
+            },
+        );
+        assert!(
+            format!("{:?}", result.expect_err("worker error")).contains("worker error sentinel")
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "publisher was not cancelled"
+        );
+        assert_eq!(reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(*GATE.current.lock().unwrap(), 0);
     }
 
     #[test]

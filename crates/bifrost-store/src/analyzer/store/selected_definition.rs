@@ -1,5 +1,6 @@
 //! Exact selected projection from native definition semantics to parsed units.
 
+use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
 
 use crate::hash::HashSet;
@@ -30,6 +31,7 @@ pub enum SelectedDefinitionUnitReadOutcome {
 pub(crate) enum SelectedDefinitionSemanticReadOutcome {
     Ready(Box<[(ResolutionLocalKey, HydratedCandidateRow)]>),
     Cancelled,
+    Unavailable,
 }
 
 /// One source declaration behind a native definition semantic.
@@ -256,6 +258,9 @@ pub(super) static SELECTED_MACRO_ITEM_UNIT_SQL: std::sync::LazyLock<String> =
     });
 
 #[cfg(any(test, feature = "test-support"))]
+type DefinitionAvailabilityHook = (Option<i64>, Box<dyn FnOnce()>);
+
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static SELECTED_DEFINITION_UNIT_SQL_WORK: std::cell::Cell<(u64, u64)> = const {
         std::cell::Cell::new((0, 0))
@@ -263,6 +268,27 @@ thread_local! {
     static SELECTED_LEXICAL_DEFINITION_SQL_EXECUTIONS: std::cell::Cell<u64> = const {
         std::cell::Cell::new(0)
     };
+    static AFTER_DEFINITION_AVAILABILITY_FOR_TEST: std::cell::RefCell<Option<DefinitionAvailabilityHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn after_definition_availability_for_test(hook: impl FnOnce() + 'static) {
+    AFTER_DEFINITION_AVAILABILITY_FOR_TEST
+        .with(|slot| assert!(slot.borrow_mut().replace((None, Box::new(hook))).is_none()));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn after_definition_availability_for_blob_for_test(blob: i64, hook: impl FnOnce() + 'static) {
+    AFTER_DEFINITION_AVAILABILITY_FOR_TEST.with(|slot| {
+        assert!(
+            slot.borrow_mut()
+                .replace((Some(blob), Box::new(hook)))
+                .is_none()
+        );
+    });
 }
 
 /// Executions and VM steps of the unit hydration statements only, excluding
@@ -304,13 +330,13 @@ static HIERARCHY_DEFINITION_SEMANTICS_SQL: std::sync::LazyLock<String> = std::sy
      JOIN main.code_units AS units ON units.blob_id=interior.blob_id AND units.unit_key=definition.unit_key
      JOIN main.blobs AS keys ON keys.id=units.blob_id
      JOIN main.blob_meta AS meta ON meta.blob_id=units.blob_id
-     WHERE interior.blob_id=?1 AND interior.{} AND units.in_declarations=1 AND {}
+     WHERE interior.blob_id=?1 AND interior.{} AND interior.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang=interior.lang) AND units.in_declarations=1 AND {}
      ORDER BY definition.semantic_key", super::publication::IS_COMPLETE, super::PARSED_BLOB_COMPLETE_CONDITION)
     },
 );
 
-pub(super) static DEFINITION_SEMANTICS_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
+pub(super) static DEFINITION_SEMANTICS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(
+    || {
         format!(
             "SELECT {SELECTED_UNIT_COLUMNS},
                             crosswalk.definition_semantic_key
@@ -325,12 +351,21 @@ pub(super) static DEFINITION_SEMANTICS_SQL: std::sync::LazyLock<String> =
                      JOIN main.blob_meta AS meta
                        ON meta.blob_id = units.blob_id
                      WHERE interior.blob_id = ?1 AND interior.publication_state = 'complete'
+                       AND interior.producer_epoch = (SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang=interior.lang)
                        AND units.in_declarations = 1
                        AND {}
                      ORDER BY crosswalk.definition_semantic_key",
             super::PARSED_BLOB_COMPLETE_CONDITION,
         )
-    });
+    },
+);
+
+pub(super) fn masked_blob_has_complete_interior(
+    conn: &rusqlite::Connection,
+    blob: i64,
+) -> Result<bool> {
+    Ok(conn.prepare_cached("SELECT 1 FROM main.resolution_fragment_interiors interior WHERE interior.blob_id=?1 AND interior.publication_state='complete' AND interior.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang=interior.lang)")?.exists([blob])?)
+}
 
 impl SelectedResolutionMountInventory<'_> {
     #[doc(hidden)]
@@ -504,11 +539,23 @@ impl SelectedResolutionMountInventory<'_> {
         mount: SelectedResolutionMountOrdinal,
         cancellation: &CancellationToken,
     ) -> Result<SelectedDefinitionSemanticReadOutcome> {
-        let blob: i64 = self
+        if cancellation.is_cancelled() {
+            return Ok(SelectedDefinitionSemanticReadOutcome::Cancelled);
+        }
+        let _snapshot = self.source_fact_read_lease()?;
+        let Some(blob) = self
             .connection()
             .prepare_cached(SELECTED_DEFINITION_BLOB_SQL)?
-            .query_row([i64::from(mount.get())], |row| row.get(0))?;
-        self.definition_semantics_for_blob(blob, cancellation)
+            .query_row([i64::from(mount.get())], |row| row.get::<_, i64>(0))
+            .optional()?
+        else {
+            return Ok(if cancellation.is_cancelled() {
+                SelectedDefinitionSemanticReadOutcome::Cancelled
+            } else {
+                SelectedDefinitionSemanticReadOutcome::Unavailable
+            });
+        };
+        self.read_definition_semantics(blob, &DEFINITION_SEMANTICS_SQL, cancellation)
     }
 
     /// Hydrate one immutable blob's declaration crosswalk. An overlay reader
@@ -519,10 +566,22 @@ impl SelectedResolutionMountInventory<'_> {
         mount: SelectedResolutionMountOrdinal,
         cancellation: &CancellationToken,
     ) -> Result<SelectedDefinitionSemanticReadOutcome> {
-        let blob: i64 = self
+        if cancellation.is_cancelled() {
+            return Ok(SelectedDefinitionSemanticReadOutcome::Cancelled);
+        }
+        let _snapshot = self.source_fact_read_lease()?;
+        let Some(blob) = self
             .connection()
             .prepare_cached(SELECTED_DEFINITION_BLOB_SQL)?
-            .query_row([i64::from(mount.get())], |row| row.get(0))?;
+            .query_row([i64::from(mount.get())], |row| row.get::<_, i64>(0))
+            .optional()?
+        else {
+            return Ok(if cancellation.is_cancelled() {
+                SelectedDefinitionSemanticReadOutcome::Cancelled
+            } else {
+                SelectedDefinitionSemanticReadOutcome::Unavailable
+            });
+        };
         self.read_definition_semantics(blob, &HIERARCHY_DEFINITION_SEMANTICS_SQL, cancellation)
     }
 
@@ -544,8 +603,23 @@ impl SelectedResolutionMountInventory<'_> {
         if cancellation.is_cancelled() {
             return Ok(SelectedDefinitionSemanticReadOutcome::Cancelled);
         }
+        let _snapshot = self.source_fact_read_lease()?;
         let result =
-            with_resolution_read_progress_handler(self.connection(), cancellation, |conn| {
+            match with_resolution_read_progress_handler(self.connection(), cancellation, |conn| {
+                if !masked_blob_has_complete_interior(conn, blob)? {
+                    return Ok(None);
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                AFTER_DEFINITION_AVAILABILITY_FOR_TEST.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if slot
+                        .as_ref()
+                        .is_some_and(|(target, _)| target.is_none_or(|expected| expected == blob))
+                        && let Some((_, hook)) = slot.take()
+                    {
+                        hook();
+                    }
+                });
                 let mut statement = conn.prepare_cached(sql)?;
                 let rows = statement
                     .query_map([blob], |row| {
@@ -556,8 +630,21 @@ impl SelectedResolutionMountInventory<'_> {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 drop(statement);
-                hydrate_candidate_rows(conn, rows, Some(cancellation))
-            })?;
+                hydrate_candidate_rows(conn, rows, Some(cancellation)).map(Some)
+            }) {
+                Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
+                    return Ok(SelectedDefinitionSemanticReadOutcome::Cancelled);
+                }
+                Err(error) => return Err(error),
+                Ok(result) => result,
+            };
+        let Some(result) = result else {
+            return Ok(if cancellation.is_cancelled() {
+                SelectedDefinitionSemanticReadOutcome::Cancelled
+            } else {
+                SelectedDefinitionSemanticReadOutcome::Unavailable
+            });
+        };
         let Some(rows) = result else {
             return Ok(SelectedDefinitionSemanticReadOutcome::Cancelled);
         };
@@ -789,5 +876,31 @@ impl SelectedResolutionMountInventory<'_> {
         Ok(SelectedDefinitionUnitReadOutcome::Ready(
             rows.into_boxed_slice(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod masked_base_tests {
+    use super::*;
+
+    #[test]
+    fn masked_base_requires_a_complete_current_interior_even_when_empty() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE resolution_producer_epochs(lang TEXT PRIMARY KEY, producer_epoch TEXT); CREATE TABLE resolution_fragment_interiors(blob_id INTEGER, lang TEXT, producer_epoch TEXT, publication_state TEXT); INSERT INTO resolution_producer_epochs VALUES('rust','current');").unwrap();
+        assert!(!masked_blob_has_complete_interior(&conn, 1).unwrap());
+        conn.execute(
+            "INSERT INTO resolution_fragment_interiors VALUES(1,'rust','current','incomplete')",
+            [],
+        )
+        .unwrap();
+        assert!(!masked_blob_has_complete_interior(&conn, 1).unwrap());
+        conn.execute("UPDATE resolution_fragment_interiors SET publication_state='complete', producer_epoch='old'", []).unwrap();
+        assert!(!masked_blob_has_complete_interior(&conn, 1).unwrap());
+        conn.execute(
+            "UPDATE resolution_fragment_interiors SET producer_epoch='current'",
+            [],
+        )
+        .unwrap();
+        assert!(masked_blob_has_complete_interior(&conn, 1).unwrap());
     }
 }

@@ -869,9 +869,23 @@ impl brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedAnal
     fn external_inventory_providers(
         &self,
         models: &brokk_bifrost_analysis::analyzer::store::active_models::ResolvedActiveSemanticModels,
-    ) -> Vec<String> {
+    ) -> std::result::Result<
+        Vec<String>,
+        brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+    > {
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services(self)
             .external_inventory_providers(models)
+    }
+    fn jvm_acquisition(
+        &self,
+        models: Option<
+            &brokk_bifrost_analysis::analyzer::store::active_models::ResolvedActiveSemanticModels,
+        >,
+        source: brokk_bifrost_resolution::operation::services::SelectedJvmSourceSet,
+        cancellation: &CancellationToken,
+    ) -> brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead {
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(self)
+            .jvm_acquisition(models, source, cancellation)
     }
     fn active_models(
         &self,

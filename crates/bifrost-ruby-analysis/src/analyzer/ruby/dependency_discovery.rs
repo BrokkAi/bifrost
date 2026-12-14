@@ -232,6 +232,7 @@ fn bundler_lock_activation_rows(
         project,
         "Bundler",
         "ruby",
+        |_| true,
         |path| {
             brokk_bifrost_analysis::analyzer::semantic_model::DependencyResolver::is_discovery_candidate(
                 &crate::analyzer::ruby::dependency_packs::RubyDependencyResolver,

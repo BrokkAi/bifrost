@@ -934,7 +934,9 @@ mod tests {
                 observer_published.store(true, std::sync::atomic::Ordering::Release);
             }));
         });
-        let acquired = java.external_declaration_acquisition();
+        let acquired = java
+            .external_declaration_acquisition()
+            .expect("external provider available");
         assert!(
             published.load(std::sync::atomic::Ordering::Acquire),
             "expected ACQUISITION_SELECTION_OBSERVER hook to run during acquisition"
@@ -943,7 +945,12 @@ mod tests {
             acquired.inputs.is_some(),
             "one request must keep its owned acquisition after publication"
         );
-        assert!(java.external_declaration_acquisition().inputs.is_some());
+        assert!(
+            java.external_declaration_acquisition()
+                .expect("external provider available")
+                .inputs
+                .is_some()
+        );
         assert!(Arc::ptr_eq(
             &pinned,
             &java.inner().request_workspace_snapshots().unwrap()
@@ -981,7 +988,11 @@ mod tests {
         let ((fresh, first_request), fresh_reads) =
             capture_query_reads(workspace.analyzer(), || {
                 let request = current_outer_request().expect("fresh producer request");
-                (java.external_declaration_acquisition(), request)
+                (
+                    java.external_declaration_acquisition()
+                        .expect("external provider available"),
+                    request,
+                )
             });
         assert!(
             first_request.is_closed(),
@@ -1031,6 +1042,7 @@ mod tests {
             assert!(!request.is_closed());
             let (consumed, reads) = capture_query_reads(workspace.analyzer(), || {
                 java.external_declaration_acquisition()
+                    .expect("external provider available")
             });
             assert!(Arc::ptr_eq(&fresh.index, &consumed.index));
             assert!(Arc::ptr_eq(
@@ -1091,6 +1103,7 @@ mod tests {
                     java.inner().analyzer_store().as_ref(),
                 ),
             )
+            .expect("external provider available")
         };
         let first = acquire();
         let witness = first
@@ -1132,8 +1145,16 @@ mod tests {
         let scala = resolve_analyzer::<crate::analyzer::scala::ScalaAnalyzer>(workspace.analyzer())
             .unwrap();
         for witness in [
-            kotlin.external_declaration_acquisition().inputs.unwrap(),
-            scala.external_declaration_acquisition().inputs.unwrap(),
+            kotlin
+                .external_declaration_acquisition()
+                .expect("external provider available")
+                .inputs
+                .unwrap(),
+            scala
+                .external_declaration_acquisition()
+                .expect("external provider available")
+                .inputs
+                .unwrap(),
         ] {
             assert!(
                 witness.current(workspace.analyzer()),
@@ -1205,7 +1226,8 @@ mod tests {
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 java.inner().analyzer_store().as_ref(),
             ),
-        );
+        )
+        .expect("external provider available");
         acquired.inputs.expect("registered witness");
         let receipt = java
             .external_index
@@ -1276,7 +1298,8 @@ mod tests {
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                     java.inner().analyzer_store().as_ref(),
                 ),
-            );
+            )
+            .expect("external provider available");
             let witness = acquired.inputs.expect("registered witness");
             assert!(witness.current(workspace.analyzer()));
             project.file(path).write(after).unwrap();
@@ -1426,7 +1449,9 @@ mod tests {
             assert!(scope.read_completion().is_err(), "missing dependency gap");
             drop(scope);
             let _inspection_scope = AnalyzerQueryScope::new(analyzer);
-            let acquired = java.external_declaration_acquisition();
+            let acquired = java
+                .external_declaration_acquisition()
+                .expect("external provider available");
             let witness = acquired.inputs.expect("registered acquisition");
             let receipt = java
                 .external_index
@@ -1754,7 +1779,10 @@ mod tests {
                 let before = store_budget.accounted_bytes();
                 let _scope = AnalyzerQueryScope::new(analyzer);
                 assert!(
-                    java.external_declaration_acquisition().inputs.is_none(),
+                    java.external_declaration_acquisition()
+                        .expect("external provider available")
+                        .inputs
+                        .is_none(),
                     "0-byte budget must refuse retaining a JVM gap witness"
                 );
                 assert!(!java.external_index.is_built());
@@ -1766,6 +1794,7 @@ mod tests {
                 std::sync::Arc::downgrade(
                     &java
                         .external_declaration_acquisition()
+                        .expect("external provider available")
                         .inputs
                         .expect("registered JVM gap witness"),
                 )
@@ -1893,7 +1922,9 @@ mod tests {
         assert!(scope.read_completion().is_err(), "missing dependency gap");
         drop(scope);
         let _inspection_scope = AnalyzerQueryScope::new(analyzer);
-        let acquired = java.external_declaration_acquisition();
+        let acquired = java
+            .external_declaration_acquisition()
+            .expect("external provider available");
         let witness = acquired.inputs.expect("registered acquisition");
         let receipt = java
             .external_index
@@ -2017,10 +2048,14 @@ mod tests {
             crate::analyzer::java::JavaAnalyzer,
         >(base.analyzer())
         .unwrap();
-        let (first, reads) =
-            capture_query_reads(base.analyzer(), || java.external_declaration_index());
-        let (second, warm) =
-            capture_query_reads(base.analyzer(), || java.external_declaration_index());
+        let (first, reads) = capture_query_reads(base.analyzer(), || {
+            java.external_declaration_index()
+                .expect("external provider available")
+        });
+        let (second, warm) = capture_query_reads(base.analyzer(), || {
+            java.external_declaration_index()
+                .expect("external provider available")
+        });
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
             "external index rebuilt"
@@ -2083,15 +2118,18 @@ mod tests {
         match language {
             Language::Java => resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer)
                 .unwrap()
-                .external_declaration_index(),
+                .external_declaration_index()
+                .expect("external provider available"),
             Language::Kotlin => {
                 resolve_analyzer::<crate::analyzer::kotlin::KotlinAnalyzer>(analyzer)
                     .unwrap()
                     .external_declaration_index()
+                    .expect("external provider available")
             }
             Language::Scala => resolve_analyzer::<crate::analyzer::scala::ScalaAnalyzer>(analyzer)
                 .unwrap()
-                .external_declaration_index(),
+                .external_declaration_index()
+                .expect("external provider available"),
             _ => unreachable!(),
         }
     }
@@ -2378,7 +2416,7 @@ mod tests {
                 "optional probe generated StoreFailure"
             );
             assert!(!reads.is_bounded());
-            assert!(acquired.inputs.is_none());
+            assert!(acquired.expect("acquisition completes").inputs.is_none());
         }
     }
 
@@ -2447,7 +2485,7 @@ mod tests {
                 "optional probe generated StoreFailure"
             );
             assert!(!reads.is_bounded());
-            assert!(acquired.inputs.is_none());
+            assert!(acquired.expect("acquisition completes").inputs.is_none());
         }
     }
 
@@ -2470,6 +2508,7 @@ mod tests {
             root.path(),
             [PathBuf::from("Example.java")],
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::from("pom.xml"),
                 reason: WorkspaceFileOmissionReason::Unknown,
@@ -2488,7 +2527,8 @@ mod tests {
         for _ in 0..2 {
             let _scope = AnalyzerQueryScope::new(analyzer);
             assert!(!analyzer.read_ledger_attached());
-            java.external_declaration_acquisition();
+            java.external_declaration_acquisition()
+                .expect("acquisition completes");
             assert!(
                 java.external_index.is_built(),
                 "fixture must retain the index"
@@ -2666,7 +2706,7 @@ mod tests {
             "unbounded fill must not be retained"
         );
         assert!(
-            acquired.inputs.is_none(),
+            acquired.expect("acquisition completes").inputs.is_none(),
             "unavailable wrapper must not produce a reusable witness"
         );
         assert!(
@@ -3277,6 +3317,7 @@ mod tests {
                         >(base.analyzer())
                         .unwrap();
                     java.external_declaration_index()
+                        .expect("external provider available")
                         .dispatch_behavior_identity()
                 }
                 Language::Kotlin => {
@@ -3287,6 +3328,7 @@ mod tests {
                         .unwrap();
                     kotlin
                         .external_declaration_index()
+                        .expect("external provider available")
                         .dispatch_behavior_identity()
                 }
                 Language::Scala => {
@@ -3297,6 +3339,7 @@ mod tests {
                         .unwrap();
                     scala
                         .external_declaration_index()
+                        .expect("external provider available")
                         .dispatch_behavior_identity()
                 }
                 _ => unreachable!(),
@@ -3443,9 +3486,13 @@ mod failed_input_tests {
             .file("App.scala", "class App")
             .build();
         let scala = ScalaAnalyzer::new(project.project_arc());
-        scala.external_declaration_index();
+        scala
+            .external_declaration_index()
+            .expect("external provider available");
         let (_, reads) = capture_query_reads(&scala, || {
-            scala.external_declaration_index();
+            scala
+                .external_declaration_index()
+                .expect("external provider available");
         });
         assert_eq!(reads.unattributed_reads(), 0, "{reads:?}");
         assert!(
@@ -3477,10 +3524,14 @@ mod failed_input_tests {
             .build();
         std::fs::create_dir(project.root().join("pom.xml")).unwrap();
         let scala = ScalaAnalyzer::new(project.project_arc());
-        scala.external_declaration_index();
+        scala
+            .external_declaration_index()
+            .expect("external provider available");
         for _ in 0..2 {
             let (_, reads) = capture_query_reads(&scala, || {
-                scala.external_declaration_index();
+                scala
+                    .external_declaration_index()
+                    .expect("external provider available");
             });
             assert!(
                 reads.unattributed_reads() > 0,

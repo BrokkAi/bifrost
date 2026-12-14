@@ -25,6 +25,7 @@ fn workspace_selection_tool_sql_is_deterministic_across_unrelated_commit() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
             .unwrap();
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );

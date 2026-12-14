@@ -65,6 +65,7 @@ pub fn python_lock_activation_rows(
         project,
         "Python",
         "python",
+        |_| true,
         |path| {
             is_python_lock_activation_input(path)
                 || path.file_name().and_then(|name| name.to_str()) == Some("pyproject.toml")

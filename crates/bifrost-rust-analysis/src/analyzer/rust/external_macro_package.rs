@@ -5525,7 +5525,7 @@ mod tests {
         node: tree_sitter::Node<'_>,
         source: &str,
     ) -> Result<&'static str, brokk_bifrost_rust::graph_support::RustCargoRouteError> {
-        use brokk_bifrost_rust::usage::RustReferenceNamespace;
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace;
         let Some(module) = walks.queries().module_at_byte(file, node.start_byte())? else {
             return Ok("module_unavailable");
         };
@@ -5828,7 +5828,7 @@ mod tests {
     ) -> std::collections::BTreeSet<String> {
         use brokk_bifrost_rust::graph_support::{RustGlobNameAbsence, RustGlobNamespace};
         use brokk_bifrost_rust::imports::RustImportOwner;
-        use brokk_bifrost_rust::usage::{RustImportExtent, RustRouteProvenance};
+        use brokk_bifrost_rust::rust_paths::{RustImportExtent, RustRouteProvenance};
         let mut reasons = std::collections::BTreeSet::new();
         let Ok(Some(module)) = walks.queries().module_at_byte(file, node.start_byte()) else {
             reasons.insert("module_unavailable".to_owned());

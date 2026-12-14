@@ -115,6 +115,7 @@ mod tests {
             .file("good/src/lib.rs", "pub fn healthy() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let snapshots = analyzer.inner.selected_workspace_snapshots();
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
@@ -235,6 +236,7 @@ mod tests {
             .file("app/src/main.rs", "fn main() { app::run(); }\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
         let operation = match analyzer
             .open_selected_rust_operation_for_test(&cancellation)
@@ -342,6 +344,7 @@ mod tests {
             .file("consumer/src/lib.rs", "pub fn consumer() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let normal_states: Vec<(String,bool,bool)> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).read_conn().unwrap().prepare("SELECT c.crate_name,c.broad_complete,c.inventory_complete FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY c.crate_name").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
         let listing_failures: Vec<(String, String)> =
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -494,6 +497,7 @@ mod tests {
         let analyzer = analyzer.update(&std::collections::BTreeSet::from([
             fixture.file("shared.rs")
         ]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let child = fixture.file("child.rs");
         let diagnostic = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         let routes = <RustAnalyzer as RustSource>::file_routes(&analyzer, &child, None)
@@ -509,6 +513,7 @@ mod tests {
         assert!(routes.target_roots(&child).is_empty());
         let incremental_child_owners = detached_owners(&analyzer, &child);
         let fresh = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&fresh);
         let fresh_routes = <RustAnalyzer as RustSource>::file_routes(&fresh, &child, None).unwrap();
         assert_eq!(routes.is_complete(), fresh_routes.is_complete());
         assert_eq!(
@@ -532,6 +537,7 @@ mod tests {
             fixture.file("outside/Cargo.toml"),
             fixture.file("outside/src/lib.rs"),
         ]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let released = fixture.file("outside/unowned.rs");
         let routes = <RustAnalyzer as RustSource>::file_routes(&analyzer, &released, None).unwrap();
         assert!(routes.is_complete());
@@ -631,6 +637,7 @@ mod tests {
             .file("esc/src/main.rs", "fn main() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
         let operation = match analyzer
             .open_selected_rust_operation_for_test(&cancellation)
@@ -735,6 +742,7 @@ edition='2021'
                 )
                 .build();
             let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             let previous_snapshots = analyzer.inner.selected_workspace_snapshots();
             let previous = previous_snapshots["rust"].clone();
             let manifest = if repair {
@@ -749,6 +757,7 @@ path='src/repaired.rs'
             };
             write(fixture.root(), "pkg/Cargo.toml", &manifest);
             let fresh = RustAnalyzer::new(fixture.certified_project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&fresh);
             let cargo_keys = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(fresh.analyzer_store().as_ref()).execute_selection_publication(|conn| {
                 conn.prepare("SELECT version.unit_key FROM resolution_unit_summary_versions version JOIN rust_resolution_unit_summary_versions attachment USING(workspace_id,lang,generation,unit_key,profile_digest,valid_from,summary_id) JOIN rust_resolution_unit_summary_contexts context USING(summary_id) JOIN workspace_file_versions manifest ON manifest.file_version_id=attachment.manifest_file_version_id WHERE version.lang='rust' AND version.valid_until IS NULL AND context.target_kind<>'detached' AND manifest.rel_path='pkg/Cargo.toml'").unwrap().query_map([],|row|row.get::<_,[u8;32]>(0)).unwrap().collect::<rusqlite::Result<std::collections::HashSet<_>>>().unwrap()
             });
@@ -843,6 +852,7 @@ path='src/repaired.rs'
             .file("shared.rs", "pub fn shared() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let previous = analyzer.inner.selected_workspace_snapshots();
         let healthy = fixture.file("good/src/lib.rs");
         assert!(
@@ -864,6 +874,7 @@ path='src/repaired.rs'
             fixture.file("good/Cargo.toml"),
             fixture.file("bad/Cargo.toml"),
         ]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let current = updated.inner.selected_workspace_snapshots();
         assert!(current["rust"].revision > previous["rust"].revision);
         let mut publications = Vec::new();
@@ -989,6 +1000,7 @@ edition='2021'
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer.analyzer_store().as_ref()).execute_selection_publication(|conn| {
             conn.execute_batch("CREATE TEMP TABLE package_route_writes(operation TEXT NOT NULL);
                 CREATE TEMP TRIGGER observe_route_insert AFTER INSERT ON main.rust_package_route_versions WHEN NEW.manifest_path='a/Cargo.toml' BEGIN INSERT INTO package_route_writes VALUES('insert'); END;
@@ -1003,6 +1015,7 @@ edition='2021'
 ",
         );
         let updated = analyzer.update(&std::collections::BTreeSet::from([new_file]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let writes: i64 = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.analyzer_store().as_ref(),
         )
@@ -1108,6 +1121,7 @@ edition='2021'
             .file("src/lib.rs", "pub fn item() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let host = analyzer.inner.derivations().expect("derivation host");
         host.register(OuterRouteWithUnpersistedChild {
             inner: AnalyzerDerivations::without_declared_recipes(
@@ -1234,6 +1248,7 @@ edition='2021'
             .file("src/lib.rs", "pub fn item() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let host = analyzer.inner.derivations().expect("derivation host");
         host.register(RefusingNestedRoute {
             analyzer: analyzer.clone(),
@@ -1265,6 +1280,7 @@ edition='2021'
             .file("src/lib.rs", "pub fn item() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let ledger = std::sync::Arc::new(brokk_bifrost_analysis::analyzer::ReadLedger::new());
         let scope = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
         <RustAnalyzer as RustSource>::file_routes(&analyzer, &fixture.file("src/lib.rs"), None)
@@ -1394,6 +1410,7 @@ edition='2021'
             .file("other/src/lib.rs", "pub fn body() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let app = fixture.file("app/src/lib.rs");
         let other = fixture.file("other/src/lib.rs");
         let ledger = std::sync::Arc::new(brokk_bifrost_analysis::analyzer::ReadLedger::new());
@@ -1436,6 +1453,7 @@ edition='2021'
             "pub fn body() { let _value = 1; }\n",
         );
         let analyzer = analyzer.update(&BTreeSet::from([other]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_eq!(
             replay_in_query(&replay, &analyzer, kind, &question),
             expected,
@@ -1445,6 +1463,7 @@ edition='2021'
         write(app.root(), "app/src/missing.rs", "pub struct Found;\n");
         let added = fixture.file("app/src/missing.rs");
         let analyzer = analyzer.update(&BTreeSet::from([added]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let resolved = replay_in_query(&replay, &analyzer, kind, &question);
         assert!(matches!(resolved, ReplayResult::Identity(_)));
         assert_ne!(
@@ -1455,6 +1474,7 @@ edition='2021'
         write(app.root(), "app/src/lib.rs", "mod missing;\nmod extra;\n");
         write(app.root(), "app/src/extra.rs", "pub struct Extra;\n");
         let analyzer = analyzer.update(&BTreeSet::from([app, fixture.file("app/src/extra.rs")]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let expanded = replay_in_query(&replay, &analyzer, kind, &question);
         assert!(matches!(expanded, ReplayResult::Identity(_)));
         assert_ne!(
@@ -1484,6 +1504,7 @@ edition='2021'
             .file("src/a.rs", "pub struct Item;\n")
             .build();
         let analyzer = RustAnalyzer::new(unresolved.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = unresolved.file("src/a.rs");
         let incomplete_exports: i64 = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(analyzer
             .analyzer_store().as_ref())
@@ -1527,6 +1548,7 @@ edition='2021'
             .file("src/lib.rs", "mod missing;\n")
             .build();
         let analyzer = RustAnalyzer::new(missing.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert!(
             <RustAnalyzer as RustSource>::file_routes(&analyzer, &missing.file("src/lib.rs"), None)
                 .is_ok()
@@ -1540,6 +1562,7 @@ edition='2021'
             .file("app/src/lib.rs", "pub use dep::Item;\n")
             .build();
         let analyzer = RustAnalyzer::new(dependency.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert!(
             <RustAnalyzer as RustSource>::file_routes(
                 &analyzer,
@@ -1588,6 +1611,7 @@ edition='2021'
         for complete in [false, true] {
             let project = fixture(complete);
             let analyzer = RustAnalyzer::new(project.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             let app = project.file("app/src/lib.rs");
             let dep = project.file("dep/src/only.rs");
             let app_routes =
@@ -1635,6 +1659,7 @@ edition='2021'
             .file("src/second.rs", "pub fn two() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let first = fixture.file("src/first.rs");
         let second = fixture.file("src/second.rs");
         let read = |file: &ProjectFile| {
@@ -1725,6 +1750,7 @@ edition='2021'
             .file("src/lib.rs", "mod missing;\n")
             .build();
         let analyzer = RustAnalyzer::new(project.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = project.file("src/lib.rs");
         let _request = AnalyzerQueryScope::new(&analyzer);
         with_usage_read_frame(&analyzer, || {
@@ -1760,6 +1786,7 @@ edition='2021'
             .file("src/lib.rs", "mod missing;\n")
             .build();
         let analyzer = RustAnalyzer::new(project.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = project.file("src/lib.rs");
         let keys = |memo: &RustRouteRequestMemo| {
             (
@@ -1892,6 +1919,7 @@ edition='2021'
             .file("src/lib.rs", "pub fn f() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(project.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = project.file("src/lib.rs");
         let _request = AnalyzerQueryScope::new(&analyzer);
         // An unrelated earlier read of the request stops operationally. The
@@ -1924,6 +1952,7 @@ edition='2021'
         let workspace = fixture.certified_workspace_analyzer(
             brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
         );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
         )
@@ -1944,7 +1973,7 @@ edition='2021'
         let memo = PoolSafeMemo::new();
         let scope = AnalyzerQueryScope::new(analyzer);
         let demanded = std::cell::Cell::new(false);
-        let result = analyzer.memoized_route_index(&memo, &|| true, || {
+        let result = analyzer.memoized_index(&memo, &|| true, || {
             analyzer.with_selected_route_demands(None, |inventory| {
                 match host.demand::<RustUnitRoutes>(analyzer, inventory, &unit) {
                     Demanded::Unavailable(cause @ UnavailableCause::Failed(_)) => {
@@ -1982,6 +2011,7 @@ edition='2021'
         let workspace = fixture.certified_workspace_analyzer(
             brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
         );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
         )
@@ -2017,7 +2047,7 @@ edition='2021'
             let _reads = AnalyzerQueryScope::with_read_ledger(analyzer, ledger.clone());
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
             // Exercise the production refusal at the active-operation guard.
-            let result = analyzer.memoized_route_index(&memo, &|| true, || {
+            let result = analyzer.memoized_index(&memo, &|| true, || {
                 analyzer.with_selected_route_demands(None, |_| Ok(()))
             });
             assert!(matches!(result, Err(RustCargoRouteError::Unavailable)));
@@ -2065,7 +2095,7 @@ edition='2021'
                 .expect("operation frame");
             assert!(
                 analyzer
-                    .memoized_route_index(&memo, &|| true, || {
+                    .memoized_index(&memo, &|| true, || {
                         analyzer.with_selected_route_demands(None, |_| Ok(()))
                     })
                     .is_ok()
@@ -2083,6 +2113,7 @@ edition='2021'
         let workspace = fixture.certified_workspace_analyzer(
             brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
         );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
         )
@@ -2165,6 +2196,7 @@ edition='2021'
             .file("src/tests.rs", "pub fn t() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let scope = AnalyzerQueryScope::new(&analyzer);
         let token = scope.token();
         for path in ["src/caller.rs", "src/caller/nested.rs"] {
@@ -2230,6 +2262,7 @@ edition='2021'
             .file("src/shared.rs", "pub fn t() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let shared = fixture.file("src/shared.rs");
         assert!(
             analyzer.file_is_test_only(&shared).expect("classified"),
@@ -2284,6 +2317,7 @@ edition='2021'
 
         let fixture = shared_declared_twice(Some("any()"));
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let shared = fixture.file("src/shared.rs");
         assert!(
             analyzer.file_is_test_only(&shared).expect("classified"),
@@ -2298,6 +2332,7 @@ edition='2021'
 
         let fixture = shared_declared_twice(None);
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert!(
             !analyzer
                 .file_is_test_only(&fixture.file("src/shared.rs"))
@@ -2336,6 +2371,7 @@ edition='2021'
 
         let fixture = shared_through_a_maybe_module("undecided_build_script_cfg");
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let shared = fixture.file("src/shared.rs");
         assert!(
             matches!(
@@ -2356,6 +2392,7 @@ edition='2021'
 
         let fixture = shared_through_a_maybe_module("any()");
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert!(
             analyzer
                 .file_is_test_only(&fixture.file("src/shared.rs"))
@@ -2391,6 +2428,7 @@ edition='2021'
             .file("common/shared.rs", "pub fn t() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let shared = fixture.file("common/shared.rs");
         assert!(
             matches!(
@@ -2422,6 +2460,7 @@ edition='2021'
     fn incomplete_live_blob_is_not_filtered_out_of_route_readiness() {
         let fixture = readiness_fixture();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/part.rs");
         let oid = analyzer
             .live_path_snapshot()
@@ -2444,6 +2483,7 @@ edition='2021'
         }
         analyzer.warm_usage_facts();
         assert!(analyzer.rust_usage_facts_ready());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let routes = analyzer
             .file_routes(&fixture.file("src/lib.rs"), Some(&|| true))
             .expect("repaired live publication");
@@ -2454,6 +2494,7 @@ edition='2021'
     fn cancelled_route_read_can_be_retried() {
         let fixture = readiness_fixture();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert!(matches!(
             analyzer.file_routes(&fixture.file("src/lib.rs"), Some(&|| false)),
             Err(RustCargoRouteError::Cancelled)
@@ -2477,6 +2518,7 @@ edition='2021'
             .build();
         let file = fixture.file("tests/ui/rust-macro.rs");
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let scope = AnalyzerQueryScope::new(&analyzer);
 
         let routes = analyzer
@@ -2562,6 +2604,7 @@ edition='2021'
             .file("src/part.rs", "pub fn target() {\0}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let malformed = fixture.file("src/part.rs");
         let oid = analyzer
             .live_path_snapshot()
@@ -2624,6 +2667,7 @@ edition='2021'
             .file("src/part.rs", "pub fn target() {\0}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let malformed = fixture.file("src/part.rs");
         let oid = analyzer
             .live_path_snapshot()
@@ -2682,6 +2726,7 @@ edition='2021'
             .build();
         let file = fixture.file("tests/ui/rust-macro.rs");
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let scope = AnalyzerQueryScope::new(&analyzer);
 
         let routes = analyzer
@@ -2709,6 +2754,7 @@ edition='2021'
             .file("src/lib.rs", "pub struct Duplicate;\nstruct Duplicate;\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let scope = AnalyzerQueryScope::new(&analyzer);
 
         analyzer
@@ -2835,6 +2881,7 @@ inline_only! { mod escaped_inline; }
                 brokk_bifrost_core::analyzer::model::Language::Rust,
             ),
         );
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         // `feature_items` decorates each item with `#[$meta]`, which can be
         // any attribute: the crate does not decide its invocations
         // (`source_rust_item_macros.decoration_cfg` is NULL), so the route
@@ -3066,6 +3113,7 @@ inline_only! { mod escaped_inline; }
     fn missing_canonical_routes_are_unavailable_and_retry_after_preparation() {
         let fixture = readiness_fixture();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_eq!(analyzer.get_analyzed_files().len(), 2);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
@@ -3088,6 +3136,7 @@ inline_only! { mod escaped_inline; }
         assert!(!analyzer.rust_usage_facts_ready());
         analyzer.warm_usage_facts();
         assert!(analyzer.rust_usage_facts_ready());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let routes = analyzer
             .file_routes(&fixture.file("src/lib.rs"), Some(&|| true))
             .expect("retry after canonical preparation");
@@ -3101,6 +3150,7 @@ inline_only! { mod escaped_inline; }
     fn failed_canonical_route_read_never_publishes_a_partial_index() {
         let fixture = readiness_fixture();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_eq!(analyzer.get_analyzed_files().len(), 2);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
@@ -3127,6 +3177,7 @@ inline_only! { mod escaped_inline; }
             .file("src/lib.rs", "pub fn target() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let routes = analyzer
             .file_routes(&fixture.file("src/lib.rs"), Some(&|| true))
             .expect("no manifest is not missing publication");
@@ -3143,6 +3194,7 @@ inline_only! { mod escaped_inline; }
                 brokk_bifrost_core::analyzer::model::Language::Rust,
             ),
         );
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         // Analysis is what writes the fact rows. A freshly analyzed workspace
         // does not need the catch-up that repairs a live blob analysis did not
         // reach.

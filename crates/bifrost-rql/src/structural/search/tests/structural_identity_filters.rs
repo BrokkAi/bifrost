@@ -973,6 +973,11 @@ fn rust_inline_module_macro_import_boundaries() {
             .file("main.rs", source)
             .build();
         let analyzer = RustAnalyzer::from_project(project.project().clone());
+        let token = CancellationToken::new();
+        assert!(matches!(
+            analyzer.ensure_resolution_for_tool(&token, &token).unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let env = environment_for_file(&analyzer, &project.file("main.rs"));
         assert!(
             !env.bindings_named("m").is_empty(),
@@ -1013,4 +1018,292 @@ fn rust_inline_module_macro_glob_boundary() {
         !env.lookup_ancestry(scope, Some(Namespace::Macro))
             .contains(&glob.declaring_scope)
     );
+}
+
+#[test]
+#[hardwon("#21152: cold Rust package placement was reported as complete")]
+fn rust_lexical_environment_reports_unpublished_placement() {
+    use brokk_bifrost_analysis::analyzer::structural::lexical_environment::{
+        EnvironmentCompleteness, EnvironmentIncompleteReason, environment_for_file,
+    };
+    use brokk_bifrost_analysis::analyzer::structural::resolution::EnvironmentAxis;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"audit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", "pub fn audit_fn() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(Default::default());
+    let file = project.file("src/lib.rs");
+    let outer =
+        crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let cold = environment_for_file(workspace.analyzer(), &file);
+    assert!(
+        outer.captured_rust_placement_stop().is_some(),
+        "nested producer must forward the stop"
+    );
+    drop(outer);
+    assert!(
+        !cold.completeness.covers(EnvironmentAxis::PackageClause),
+        "{cold:?}"
+    );
+    assert!(
+        matches!(&cold.completeness, EnvironmentCompleteness::Incomplete { reasons, .. } if reasons.contains(&EnvironmentIncompleteReason::PlacementUnpublished(ProviderProofStop::RustPlacementUnpublished)))
+    );
+    // dec_c56c233c1f33bd017e47df3c920fbc21 deliberately makes the whole result incomplete.
+    for &axis in
+        brokk_bifrost_analysis::analyzer::structural::lexical_environment::ENVIRONMENT_PRODUCER_AXES
+    {
+        assert!(!cold.completeness.covers(axis), "{axis:?}");
+    }
+    let cancellation = CancellationToken::new();
+    workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+        .unwrap();
+    let ready = environment_for_file(workspace.analyzer(), &file);
+    assert!(
+        ready.completeness.covers(EnvironmentAxis::PackageClause),
+        "{ready:?}"
+    );
+    assert!(ready.package.package_fq.is_some());
+}
+
+#[test]
+#[hardwon("#21152: cold Rust route coverage omitted alias and nested owner relations")]
+fn rust_route_placement_repro() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::structural::identity_routes::{
+        RouteRelationCompleteness, RouteRelationIncompleteReason, route_relations_for_file,
+    };
+    use brokk_bifrost_analysis::analyzer::structural::routes::RouteHopKind;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"audit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub struct S; pub type Alias = S; impl S { pub fn method(&self) {} }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(Default::default());
+    let file = project.file("src/lib.rs");
+    let cancellation = CancellationToken::new();
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let cold = route_relations_for_file(workspace.analyzer(), &file, &cancellation).unwrap();
+    let stopped = scope.captured_rust_placement_stop().is_some();
+    drop(scope);
+    workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+        .unwrap();
+    let ready = route_relations_for_file(workspace.analyzer(), &file, &cancellation).unwrap();
+    eprintln!(
+        "ROUTE_REPRO stop={stopped} cold={:?} ready={:?}",
+        cold, ready
+    );
+    assert!(stopped);
+    assert!(
+        matches!(&cold.completeness, RouteRelationCompleteness::Incomplete { reasons, .. } if reasons.contains(&RouteRelationIncompleteReason::PlacementUnpublished(ProviderProofStop::RustPlacementUnpublished)))
+    );
+    for &kind in brokk_bifrost_analysis::analyzer::structural::ALL_ROUTE_HOP_KINDS {
+        assert!(!cold.completeness.covers(kind), "{kind:?}");
+    }
+    for kind in [RouteHopKind::Alias, RouteHopKind::NestedOwner] {
+        assert!(!cold.completeness.covers(kind));
+        assert!(ready.completeness.covers(kind));
+        assert!(ready.rows.iter().any(|row| row.kind == kind));
+    }
+}
+
+#[test]
+#[hardwon("#21152: cold Rust occurrence rows claimed complete enclosing declarations")]
+fn rust_occurrence_and_unused_imports_placement_repro() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::occurrences_for_file;
+    use brokk_bifrost_tools::code_quality::unused_imports_for_file;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"audit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "use std::fmt::Debug; pub fn f<T: Debug>(v: T) { let _ = v; }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(Default::default());
+    let file = project.file("src/lib.rs");
+    let cancellation = CancellationToken::new();
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let cold_occurrences =
+        occurrences_for_file(workspace.analyzer(), &file, &cancellation).unwrap();
+    let occurrence_stop = scope.captured_rust_placement_stop().is_some();
+    drop(scope);
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let cold_unused = unused_imports_for_file(workspace.analyzer(), &file);
+    let unused_stop = scope.captured_rust_placement_stop().is_some();
+    drop(scope);
+    workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+        .unwrap();
+    let ready_occurrences =
+        occurrences_for_file(workspace.analyzer(), &file, &cancellation).unwrap();
+    let ready_unused = unused_imports_for_file(workspace.analyzer(), &file);
+    use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::{
+        OccurrenceCompleteness, OccurrenceIncompleteReason,
+    };
+    use brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop;
+    use brokk_bifrost_rql::{DiagnosticExecutionCause, Incompleteness, OccurrenceFilter};
+    assert!(occurrence_stop && unused_stop);
+    assert!(
+        matches!(&cold_occurrences.completeness, OccurrenceCompleteness::Incomplete { reasons, .. } if reasons.contains(&OccurrenceIncompleteReason::PlacementUnpublished(ProviderProofStop::RustPlacementUnpublished)))
+    );
+    assert!(
+        cold_occurrences
+            .rows
+            .iter()
+            .all(|row| row.enclosing.is_none())
+    );
+    for &role in brokk_bifrost_analysis::analyzer::structural::ALL_OCCURRENCE_ROLES {
+        assert!(!cold_occurrences.completeness.covers(role), "{role:?}");
+    }
+    let ready_row = ready_occurrences
+        .rows
+        .iter()
+        .find(|row| row.enclosing.is_some() && ready_occurrences.completeness.covers(row.role))
+        .expect("prepared row with supported role");
+    assert!(!cold_occurrences.completeness.covers(ready_row.role));
+    assert!(ready_occurrences.completeness.covers(ready_row.role));
+    let mut diagnostics = Vec::new();
+    let mut cache = OccurrenceTraversalCache::default();
+    cache.report_completeness(
+        &file,
+        &cold_occurrences,
+        &OccurrenceFilter::default(),
+        &mut diagnostics,
+    );
+    // A transient placement stop must not be admitted as content.
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.incompleteness
+                == Incompleteness::Operational(DiagnosticExecutionCause::Provider))
+    );
+    assert!(!cold_unused.completeness.is_complete());
+    assert!(ready_unused.completeness.is_complete());
+}
+
+#[test]
+#[hardwon("#21152: cold Rust enclosing index claimed its declaration projection was complete")]
+fn rust_enclosing_index_placement_repro() {
+    use crate::structural::search::relations::EnclosingDeclarationIndex;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"audit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub struct S; impl S { pub fn method(&self) {} }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(Default::default());
+    let file = project.file("src/lib.rs");
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let cold = EnclosingDeclarationIndex::for_file(workspace.analyzer(), &file);
+    assert!(scope.captured_rust_placement_stop().is_some());
+    drop(scope);
+    let cancellation = CancellationToken::new();
+    workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+        .unwrap();
+    let ready = EnclosingDeclarationIndex::for_file(workspace.analyzer(), &file);
+    eprintln!(
+        "CENSUS_INDEX cold={} omitted={} ready={} omitted={}",
+        cold.exact.len(),
+        cold.projection_omitted,
+        ready.exact.len(),
+        ready.projection_omitted
+    );
+    assert!(cold.exact.is_empty());
+    assert!(cold.projection_omitted);
+    assert_eq!(cold.placement_stop, Some(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished));
+    assert!(!ready.exact.is_empty());
+    assert!(!ready.projection_omitted);
+    assert_eq!(ready.placement_stop, None);
+}
+
+#[test]
+#[hardwon("#21152: a cold Rust Implementation traversal was not reported incomplete")]
+fn rust_cold_implementation_traversal_is_incomplete() {
+    use brokk_bifrost_analysis::analyzer::structural::identity_routes::{
+        RouteEndpoint, identity_routes_from, route_relations_for_file,
+    };
+    use brokk_bifrost_analysis::analyzer::structural::routes::{RouteHopKind, RouteTermination};
+    use brokk_bifrost_analysis::analyzer::{CodeUnit, CodeUnitType, FqName};
+    use brokk_bifrost_core::analyzer::fq_name::{SegmentKind, segment_interner};
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"audit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub trait T { fn f(&self); } pub struct S; impl T for S { fn f(&self) {} }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(Default::default());
+    let file = project.file("src/lib.rs");
+    let token = CancellationToken::new();
+    let mut name = FqName::new();
+    name.push(segment_interner().intern("T", SegmentKind::Type));
+    let start = RouteEndpoint::Declaration(CodeUnit::from_fq(
+        file.clone(),
+        CodeUnitType::Class,
+        name,
+        0,
+        None,
+        false,
+    ));
+    let cold = route_relations_for_file(workspace.analyzer(), &file, &token).unwrap();
+    assert!(!cold.completeness.covers(RouteHopKind::Implementation));
+    let routes = identity_routes_from(
+        workspace.analyzer(),
+        &start,
+        Some(&[RouteHopKind::Implementation]),
+        &token,
+    )
+    .unwrap();
+    assert!(
+        routes
+            .iter()
+            .any(|route| route.termination == RouteTermination::Incomplete)
+    );
+    workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+        .unwrap();
+    let ready = route_relations_for_file(workspace.analyzer(), &file, &token).unwrap();
+    assert!(ready.completeness.covers(RouteHopKind::Implementation));
+    let row = ready
+        .rows
+        .iter()
+        .find(|row| row.kind == RouteHopKind::Implementation)
+        .expect("prepared implementation hop");
+    let routes = identity_routes_from(
+        workspace.analyzer(),
+        &row.from,
+        Some(&[RouteHopKind::Implementation]),
+        &token,
+    )
+    .unwrap();
+    assert!(routes.iter().any(|route| {
+        route
+            .hops
+            .iter()
+            .any(|hop| hop.kind == RouteHopKind::Implementation)
+    }));
 }

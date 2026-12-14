@@ -2927,6 +2927,8 @@ pub(super) fn report_unproven_enclosing_owner(
 pub(super) struct EnclosingDeclarationIndex {
     pub(super) exact: Vec<DeclarationValue>,
     pub(super) projection_omitted: bool,
+    pub(super) placement_stop:
+        Option<brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop>,
     completeness_gap: Option<(&'static str, Incompleteness)>,
     omission_reported: bool,
     ambiguities_reported: HashSet<Vec<usize>>,
@@ -2940,9 +2942,14 @@ enum EnclosingDeclaration {
 
 impl EnclosingDeclarationIndex {
     pub(super) fn for_file(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> Self {
+        let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
         let mut declarations = Self::default();
         for unit in analyzer.get_declarations(file) {
             declarations.retain(unit.clone(), analyzer.ranges_of(&unit));
+        }
+        if let Some(stop) = scope.captured_rust_placement_stop() {
+            declarations.placement_stop = Some(stop);
+            declarations.projection_omitted = true;
         }
         declarations.sort();
         declarations
@@ -3751,6 +3758,12 @@ pub(super) fn enclosing_declaration_gap(
     file: &ProjectFile,
     index: &EnclosingDeclarationIndex,
 ) -> Option<(&'static str, Incompleteness)> {
+    if index.placement_stop.is_some() {
+        return Some((
+            "Rust declaration placement is unpublished",
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+        ));
+    }
     if index.projection_omitted {
         return Some((
             "a real declaration in the row's file had no exact indexed range",

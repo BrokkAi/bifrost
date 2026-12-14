@@ -188,6 +188,7 @@ mod tests {
         ReferenceEdgeRow {
             dispatch_extensibility: None,
             site: EdgeSite {
+                site_kind: None,
                 file: file.clone(),
                 range,
                 ast_id: None,

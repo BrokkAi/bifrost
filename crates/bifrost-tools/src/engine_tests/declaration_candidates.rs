@@ -97,10 +97,9 @@ fn rust_analyzer(files: &[(&str, &str)]) -> (tempfile::TempDir, TreeSitterAnalyz
         file.write(source).expect("write Rust source");
     }
     let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
-    (
-        temp,
-        TreeSitterAnalyzer::new(project, RustAdapter::for_tests()),
-    )
+    let rust = brokk_bifrost_rust_analysis::RustAnalyzer::new(project);
+    crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+    (temp, rust.inner)
 }
 
 fn named(units: &[CodeUnit], kind: CodeUnitType, name: &str) -> Vec<CodeUnit> {

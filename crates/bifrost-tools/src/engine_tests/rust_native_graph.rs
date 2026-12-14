@@ -61,6 +61,7 @@ mod tests {
             .file("src/b.rs", "pub fn b() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let _scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -631,6 +632,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let file = fixture.file("src/lib.rs");
         assert_eq!(
             rust.declarations(&file).len(),
@@ -742,6 +744,7 @@ mod tests {
 
         let fixture = preflight_workspace(2);
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let kept = fixture.file("part0/src/lib.rs");
         let dropped = fixture.file("part1/src/lib.rs");
         assert_eq!(rust.declarations(&kept).len(), 2);
@@ -1024,6 +1027,7 @@ mod tests {
             .file("src/second.rs", second)
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(_workspace.analyzer());
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 _workspace.analyzer(),
@@ -1223,6 +1227,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         rust.test_hooks()
             .reset_full_declaration_scan_count_for_test();
         let rooted = match RustNativeWorkspaceGraphProvider
@@ -1296,6 +1301,7 @@ mod tests {
             .file("src/api.rs", "include!(\"generated.rs\");\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let (complete, rooted) = graph(
             build_rust_native_workspace_graph_for_files(
                 &rust,
@@ -1325,6 +1331,7 @@ mod tests {
             .file("src/caller.rs", "pub fn caller() {}\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&disk);
         let rust = disk.with_saved_edits(saved_project_with_edits(
             fixture.root(),
             &[(
@@ -1332,6 +1339,7 @@ mod tests {
                 "pub fn caller() { crate::api::target(); }\ninclude!(\"generated.rs\");\n",
             )],
         ));
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         assert!(!rust.declarations(&fixture.file("src/caller.rs")).is_empty());
         let files = [fixture.file("src/caller.rs")];
         let (complete, rooted) = graph(
@@ -1390,6 +1398,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let (_, graph) = graph(
             build_rust_native_workspace_graph_for_files(
                 &rust,
@@ -1436,6 +1445,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let (_, graph) = graph(
             build_rust_native_workspace_graph_for_files(
                 &rust,
@@ -1481,6 +1491,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let (complete, graph) = graph(
             build_rust_native_workspace_graph_for_files(
                 &rust,
@@ -1535,6 +1546,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let (complete, graph) = graph(
             build_rust_native_workspace_graph_for_files(
                 &rust,
@@ -1586,6 +1598,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let (complete, graph) = graph(
             build_rust_native_workspace_graph_for_files(
                 &rust,
@@ -1623,6 +1636,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let (complete, graph) = graph(
             build_rust_native_workspace_graph_for_files(
                 &rust,
@@ -1712,6 +1726,7 @@ mod tests {
             }
             let fixture = builder.build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
             let mut root_files = vec![fixture.file("provider/src/lib.rs")];
             root_files.extend(
                 (0..consumers).map(|index| fixture.file(format!("consumer{index}/src/lib.rs"))),
@@ -1798,6 +1813,7 @@ mod tests {
                 )
                 .build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
             let (complete, _) = graph(
                 build_rust_native_workspace_graph_for_files(
                     &rust,
@@ -1891,6 +1907,7 @@ mod tests {
             }
             let fixture = builder.build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
             let outcome = build_rust_native_workspace_graph_for_files(
                 &rust,
                 &[fixture.file("provider/src/lib.rs")],

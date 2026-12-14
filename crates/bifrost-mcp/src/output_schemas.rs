@@ -11,7 +11,7 @@
 use brokk_bifrost_policy_api::BuiltInPolicyCatalogManifest;
 use brokk_bifrost_tools::blast_radius::{BlastRadiusResult, MissingTestsResult};
 use brokk_bifrost_tools::code_quality::{
-    ReportStructuralCloneSmellsResult, ReportTestAssertionSmellsResult,
+    ComplexityResult, ReportStructuralCloneSmellsResult, ReportTestAssertionSmellsResult,
 };
 use brokk_bifrost_tools::cyclomatic_complexity_diff::CyclomaticComplexityDiffResult;
 use brokk_bifrost_tools::searchtools::{
@@ -69,6 +69,10 @@ const OUTPUT_SCHEMAS: &[(&str, OutputSchemaSource)] = &[
     ),
     ("blast_radius", generate_output_schema::<BlastRadiusResult>),
     (
+        "file_graph",
+        generate_output_schema::<brokk_bifrost_tools::file_graph::FileGraphResult>,
+    ),
+    (
         "cyclomatic_complexity",
         generate_output_schema::<CyclomaticComplexityDiffResult>,
     ),
@@ -99,6 +103,14 @@ const OUTPUT_SCHEMAS: &[(&str, OutputSchemaSource)] = &[
     (
         "get_definitions_by_location",
         generate_output_schema::<GetDefinitionResult>,
+    ),
+    (
+        "compute_cyclomatic_complexity",
+        generate_output_schema::<ComplexityResult>,
+    ),
+    (
+        "compute_cognitive_complexity",
+        generate_output_schema::<ComplexityResult>,
     ),
 ];
 
@@ -167,6 +179,42 @@ mod tests {
         }
 
         assert_eq!(generate_output_schema::<SkipProbe>().get("required"), None);
+    }
+
+    #[test]
+    fn file_graph_schema_requires_core_fields_only() {
+        let schema = output_schema_for("file_graph").expect("file_graph schema");
+        let properties = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("file_graph properties missing: {schema}"));
+        for field in ["files", "edges", "complete"] {
+            assert!(properties.contains_key(field), "{schema}");
+        }
+        // Omitted-when-empty fields must not be advertised as required, or a
+        // complete graph (which omits them) would fail its own schema.
+        let required = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for field in ["incomplete", "session_subset"] {
+            assert!(!required.iter().any(|entry| entry == field), "{schema}");
+        }
+        assert!(properties.contains_key("incomplete"), "{schema}");
+        // A complete result serializes without the optional fields and must
+        // validate against the advertised schema.
+        let result = brokk_bifrost_tools::file_graph::FileGraphResult {
+            files: vec!["src/lib.rs".to_string()],
+            edges: Vec::new(),
+            complete: true,
+            incomplete: Vec::new(),
+            session_subset: None,
+        };
+        let wire = serde_json::to_value(&result).expect("result serializes");
+        assert!(wire.get("incomplete").is_none(), "{wire}");
+        let validator = jsonschema::draft202012::new(&schema).expect("file_graph schema compiles");
+        assert!(validator.is_valid(&wire), "{wire}");
     }
 
     #[test]

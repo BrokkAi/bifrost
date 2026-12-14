@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 /// Terminal preparation outcomes only. Cancellation and unattempted work are
 /// deliberately absent: neither establishes a dependency-scoped failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DependencyPreparationFailureCause {
     Rejected,
     PackUnavailable,
@@ -10,7 +10,7 @@ pub enum DependencyPreparationFailureCause {
 }
 
 /// The operation a coordinate resolution applied to a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JvmProbeOperation {
     Canonicalize,
     List,
@@ -21,14 +21,14 @@ pub enum JvmProbeOperation {
 /// absence is recorded here: a probe that failed for another reason is an
 /// unreadable probe, which never makes a gap replayable. The path is a host
 /// path and never reaches rendered output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JvmAbsentProbe {
     pub path: PathBuf,
     pub operation: JvmProbeOperation,
 }
 
 /// In-process reasons for incomplete JVM dependency coverage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JvmDependencyGapCause {
     MissingRevisionBuildAuthority,
     PreparationFailure(DependencyPreparationFailureCause),
@@ -73,7 +73,7 @@ pub enum JvmDependencyGapCause {
 }
 
 /// A dependency whose content is unknown to a JVM selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JvmDependencyGap {
     pub dependency_id: String,
     pub cause: JvmDependencyGapCause,

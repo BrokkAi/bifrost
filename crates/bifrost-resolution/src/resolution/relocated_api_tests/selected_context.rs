@@ -98,7 +98,10 @@ mod tests {
             let SelectedResolutionContextValidationOutcome::Ready(inputs) = validated else {
                 panic!("live context validation must complete")
             };
-            assert_eq!(inputs.contextual_reverse_inventory_completion(), &completion);
+            assert_eq!(
+                inputs.contextual_reverse_inventory_completion(),
+                &completion
+            );
             // This test isolates metadata ownership; SQL path publication and
             // token liveness are covered by the actual operation adapter tests.
             let (_, inventory, access, reasons, _, packages, imports, boundaries) =
@@ -112,6 +115,7 @@ mod tests {
                     context_digest: [0; 32],
                     callable_static_import_boundaries: Box::new([]),
                     contextual_reverse_inventory_completion: inventory,
+                    go_unindexed_imports: Default::default(),
                     go_package_inventory_complete: None,
                     go_package_inventory_fragments: HashMap::default(),
                     declaration_access_source: access,

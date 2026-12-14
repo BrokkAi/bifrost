@@ -222,6 +222,7 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&warm);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         warm.store().unwrap().as_ref(),
     );
@@ -404,6 +405,7 @@ fn sealed_walk_receipts_rebuild_the_raw_digest_and_census() {
         .write("pub enum Shade { Dark, Light }\npub enum Weight { Heavy }\npub(super) enum Restricted { One }\n")
         .unwrap();
     let edited = warm.update(&BTreeSet::from([colors]));
+    prepare_rust_for_test(&edited);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         edited.store().unwrap().as_ref(),
     );
@@ -447,8 +449,11 @@ fn walk_receipts_follow_summary_reuse_and_fail_closed() {
         )
         .unwrap()
     };
-    drop(open());
+    let initial = open();
+    prepare_rust_for_test(&initial);
+    drop(initial);
     let reopened = open();
+    prepare_rust_for_test(&reopened);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         reopened.store().unwrap().as_ref(),
     );
@@ -636,6 +641,7 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&warm);
     let attested = walk_receipts(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             warm.store().unwrap().as_ref(),
@@ -668,6 +674,7 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
         .unwrap();
     std::fs::rename(old.abs_path(), new.abs_path()).unwrap();
     let updated = warm.update(&BTreeSet::from([lib, old, new]));
+    prepare_rust_for_test(&updated);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         updated.store().unwrap().as_ref(),
     );
@@ -702,6 +709,7 @@ fn a_summary_written_after_a_rejected_nomination_has_no_receipt() {
         "the staged export seals a receipt on the new consumer summary"
     );
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     crate::engine_tests::rust_unit_summaries::tests::assert_walk_receipts_agree(
         "moved-dependency-export",
         &updated,
@@ -740,6 +748,7 @@ fn an_unmapped_include_invocation_seals_no_receipt() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&warm);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         warm.store().unwrap().as_ref(),
     );
@@ -805,11 +814,13 @@ fn a_nested_cargo_owner_reuses_its_unchanged_summary() {
         )
         .build();
     let open = || {
-        WorkspaceAnalyzer::build_persisted(
+        let workspace = WorkspaceAnalyzer::build_persisted(
             project.certified_project_dyn(),
             AnalyzerConfig::default(),
         )
-        .unwrap()
+        .unwrap();
+        prepare_rust_for_test(&workspace);
+        workspace
     };
     drop(open());
     let reopened = open();
@@ -865,6 +876,7 @@ fn a_directory_symlink_at_a_naming_probe_moves_its_recorded_answer() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&warm);
     let answer = |store: &ConcreteAnalyzerStore| {
         let summary = current_summaries(store)["probe:lib"];
         rows_of(
@@ -885,7 +897,9 @@ fn a_directory_symlink_at_a_naming_probe_moves_its_recorded_answer() {
     let probe = project.file("tests/foo/main.rs");
     std::os::unix::fs::symlink(project.file("elsewhere").abs_path(), probe.abs_path()).unwrap();
     let updated = warm.update(&BTreeSet::from([probe]));
+    prepare_rust_for_test(&updated);
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         answer(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -925,6 +939,7 @@ fn a_directory_symlink_at_an_unrelated_path_preserves_attested_hit() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&warm);
     let reads_of = |store: &ConcreteAnalyzerStore| {
         let summary = current_summaries(store)["probe:lib"];
         rows_of(
@@ -955,6 +970,7 @@ fn a_directory_symlink_at_an_unrelated_path_preserves_attested_hit() {
         ),
     );
     let updated = warm.update(&BTreeSet::from([unrelated]));
+    prepare_rust_for_test(&updated);
     let events = take_s1_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.store().unwrap().as_ref(),
@@ -1046,8 +1062,11 @@ fn an_attested_hit_restores_a_dropped_receipt_once() {
         )
         .unwrap()
     };
-    drop(open());
+    let initial = open();
+    prepare_rust_for_test(&initial);
+    drop(initial);
     let reopened = open();
+    prepare_rust_for_test(&reopened);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         reopened.store().unwrap().as_ref(),
     );
@@ -1114,6 +1133,7 @@ fn an_attested_hit_restores_a_dropped_receipt_once() {
         "the restored receipt is the sealed one"
     );
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     crate::engine_tests::rust_unit_summaries::tests::assert_walk_receipts_agree(
         "restored", &reopened, &fresh,
     );
@@ -1178,6 +1198,7 @@ fn a_restored_receipt_answers_naming_probes_like_a_fresh_build() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&warm);
     old_writer_header_update(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             warm.store().unwrap().as_ref(),
@@ -1186,7 +1207,9 @@ fn a_restored_receipt_answers_naming_probes_like_a_fresh_build() {
     let probe = project.file("tests/foo/main.rs");
     std::os::unix::fs::symlink(project.file("elsewhere").abs_path(), probe.abs_path()).unwrap();
     let updated = warm.update(&BTreeSet::from([probe]));
+    prepare_rust_for_test(&updated);
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     assert!(
         walk_receipts(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -1249,6 +1272,7 @@ fn exponentially_many_include_occurrences_record_no_receipt() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -1274,6 +1298,7 @@ fn bounded_receipt_counts(project: InlineTestProject) -> Option<Vec<i64>> {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -1740,6 +1765,7 @@ pub fn host() -> u32 {
             AnalyzerConfig::default(),
         )
         .unwrap();
+    prepare_rust_for_test(&warm);
         let before_fp = surface_fp(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 warm.store().unwrap().as_ref(),
@@ -1753,6 +1779,7 @@ pub fn host() -> u32 {
             ),
         );
         let updated = warm.update(&BTreeSet::from([lib]));
+        prepare_rust_for_test(&updated);
         let events = take_s1_events_for_test(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 updated.store().unwrap().as_ref(),
@@ -1781,6 +1808,7 @@ pub fn host() -> u32 {
             );
         }
         let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             summary_snapshot(
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -1880,6 +1908,7 @@ fn fold_bucket_results_are_deduplicated_across_owners_and_joinable_by_key() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -1943,6 +1972,7 @@ fn rust_manifest_set_existing_summary_parity_and_idle_reopen_seed() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -2058,6 +2088,7 @@ fn collided_module_receipt_uses_published_admission() {
         .file("src/enum.rs", "pub enum collision { Variant }\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );

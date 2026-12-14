@@ -1,5 +1,6 @@
 use crate::analyzer::scala::*;
 use brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer;
+use brokk_bifrost_core::analyzer::structural::resolution::HierarchyRelation;
 
 use brokk_bifrost_core::analyzer::model::ImportInfo;
 
@@ -152,7 +153,7 @@ type ScalaLandingModels = Option<brokk_bifrost_analysis::analyzer::semantic::Sta
 
 pub(crate) type ScalaSupertypeLandingMemo = crate::analyzer::jvm::hierarchy::DerivedMemo<
     (ScalaLandingModels, CodeUnit),
-    ScalaSupertypeLandings,
+    Result<ScalaSupertypeLandings, brokk_bifrost_jvm::ExternalDataStop>,
 >;
 
 impl ScalaAnalyzer {
@@ -765,7 +766,15 @@ impl ScalaAnalyzer {
                 overlay.active_model_set_hash(),
             )
         });
-        let external = self.external_declarations(packs.clone());
+        let external = match self.external_declarations(packs.clone()) {
+            Ok(external) => external,
+            Err(_) => {
+                return ExternalMemberFamilyAnswer::stopped(
+                    crate::analyzer::jvm::hierarchy::provider_stop_family_status(cancellation),
+                    visited,
+                );
+            }
+        };
         let recorder = QueryGapRecorder::new(self);
         let query_scope = AnalyzerQueryScope::new(self);
         let token = query_scope.token();
@@ -799,9 +808,9 @@ impl ScalaAnalyzer {
             }
             visited += context.supertype_lookup_paths.len();
             let landings = self.supertype_landings(token, &packs, models, template);
-            let Some(landings) = (**landings).as_ref() else {
-                return ExternalMemberFamilyAnswer::incomplete(
-                    ExternalMemberFamilyIncompleteReason::HierarchyFactsUnavailable,
+            let Ok(Some(landings)) = (**landings).as_ref() else {
+                return ExternalMemberFamilyAnswer::stopped(
+                    crate::analyzer::jvm::hierarchy::provider_stop_family_status(cancellation),
                     visited,
                 );
             };
@@ -923,7 +932,11 @@ impl ScalaAnalyzer {
         packs: &crate::analyzer::jvm::external::ConsumedJvmModels,
         models: ScalaLandingModels,
         template: &CodeUnit,
-    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<ScalaSupertypeLandings>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            Result<ScalaSupertypeLandings, brokk_bifrost_jvm::ExternalDataStop>,
+        >,
+    > {
         crate::analyzer::jvm::hierarchy::derived_read(
             &self.supertype_landings,
             self,
@@ -938,7 +951,10 @@ impl ScalaAnalyzer {
                     )
                     .unwrap_or(usize::MAX)
                     + landings
-                        .iter()
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .into_iter()
                         .flatten()
                         .map(ScalaSupertypeLanding::retained_bytes)
                         .sum::<usize>();
@@ -952,15 +968,19 @@ impl ScalaAnalyzer {
         token: QueryToken<'_>,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         template: &CodeUnit,
-    ) -> ScalaSupertypeLandings {
+    ) -> Result<ScalaSupertypeLandings, brokk_bifrost_jvm::ExternalDataStop> {
         // Read the template's own context and the project types inside the
         // retained fill, as the ancestor memo does, so the entry's receipt
         // names every input of its landings.
-        let state = self.inner.fetch_file_state(template.source())?;
-        let context = hierarchy_owner_context_from_state(&state, template)?;
+        let Some(state) = self.inner.fetch_file_state(template.source()) else {
+            return Ok(None);
+        };
+        let Some(context) = hierarchy_owner_context_from_state(&state, template) else {
+            return Ok(None);
+        };
         let types = self.project_types();
-        let external = self.external_declarations(packs);
-        Some(
+        let external = self.external_declarations(packs)?;
+        Ok(Some(
             context
                 .supertype_lookup_paths
                 .iter()
@@ -994,7 +1014,7 @@ impl ScalaAnalyzer {
                     }
                 })
                 .collect(),
-        )
+        ))
     }
 
     /// The external type one written supertype of `template` names once the
@@ -1343,6 +1363,25 @@ impl ScalaAnalyzer {
     }
 }
 
+/// The edge a Scala supertype declaration states, as far as the analyzer's own
+/// indexed facts distinguish it.
+///
+/// This applies the rule Scala's hierarchy layer already applies
+/// (`ScalaAnalyzer::relation_kind`): a supertype is a trait implementation when
+/// the trait is mixed into something that is not itself a trait; a trait
+/// extending a trait, or a class extending a class, is ordinary inheritance.
+pub(crate) fn scala_hierarchy_relation(
+    scala: &ScalaAnalyzer,
+    owner: &CodeUnit,
+    ancestor: &CodeUnit,
+) -> HierarchyRelation {
+    if !scala.is_scala_trait_declaration(owner) && scala.is_scala_trait_declaration(ancestor) {
+        HierarchyRelation::TraitImpl
+    } else {
+        HierarchyRelation::Extends
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1679,7 +1718,11 @@ class Shadow extends InputStream { override def close(): Unit = () }
                     None,
                     &via_alias,
                 );
-                let landings = (**landings).as_ref().expect("landings available");
+                let landings = (**landings)
+                    .as_ref()
+                    .expect("provider available")
+                    .as_ref()
+                    .expect("landings available");
                 assert!(
                     landings.iter().any(
                         |landing| matches!(landing, ScalaSupertypeLanding::Unsettled(fqn) if fqn == "app.AliasBase")

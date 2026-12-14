@@ -1335,6 +1335,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let cancellation = CancellationToken::default();
         let factory = RustDefinitionOperationFactory::new(&rust, &cancellation).unwrap();
         let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =
@@ -1558,6 +1559,7 @@ fn run(flag: bool, alias: AliasBool, lookalike: Bool, state: State,
             .file("src/lib.rs", source)
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let cancellation = CancellationToken::default();
         let factory = RustDefinitionOperationFactory::new(&rust, &cancellation).unwrap();
         let SelectedResolutionOperationOpenOutcome::Ready(mut operation) =

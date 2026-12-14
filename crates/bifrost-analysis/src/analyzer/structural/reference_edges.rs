@@ -125,17 +125,25 @@ pub fn reference_hit_for_target(
     target: CodeUnit,
     proof: UsageProof,
 ) -> ReferenceHit {
-    let mut kind = classify_reference_facets(
-        analyzer,
-        &hit.file,
-        hit.start_offset,
-        hit.end_offset,
-        &target,
-    );
+    use brokk_bifrost_core::analyzer::usages::model::{
+        ReferenceSpelling, reference_facets_for_spelling,
+    };
+    let mut kind = reference_facets_for_spelling(hit.spelling, || {
+        Some(classify_reference_facets(
+            analyzer,
+            &hit.file,
+            hit.start_offset,
+            hit.end_offset,
+            &target,
+        ))
+    })
+    .expect("reference classification supplies facets");
     // A legacy hit's label is usable only where it agrees with the new facet
     // meaning. In particular old field and static labels were heuristic.
     for facet in hit.reference_kind.known().iter() {
-        if matches!(facet, ReferenceKind::SelfTypeAlias) {
+        if hit.spelling == ReferenceSpelling::Spelled
+            && matches!(facet, ReferenceKind::SelfTypeAlias)
+        {
             kind = kind.with_present(facet);
         }
     }
@@ -149,6 +157,7 @@ pub fn reference_hit_for_target(
         },
         enclosing_unit: hit.enclosing,
         kind,
+        spelling: hit.spelling,
         resolved: target,
         confidence: (hit.confidence.clamp(0.0, 1.0) * 1_000_000.0) as u32,
         usage_kind: hit.kind,
@@ -2115,6 +2124,10 @@ pub(crate) fn edge_rows_from_reference_hits(
             ReferenceEdgeRow {
                 dispatch_extensibility: None,
                 site: EdgeSite {
+                    // Implied spelling is produced only by ConventionReference sites.
+                    site_kind: hit.spelling.is_implied().then_some(
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ConventionReference,
+                    ),
                     file: hit.file,
                     range,
                     ast_id,
@@ -2600,6 +2613,7 @@ pub fn forward_edges_from_occurrences(
             edges.push(ReferenceEdgeRow {
                 dispatch_extensibility: None,
                 site: EdgeSite {
+                    site_kind: None,
                     file: file.clone(),
                     range: row.range,
                     ast_id: Some(row.ast_id()),
@@ -2997,6 +3011,50 @@ class Child extends Base {
         }
     }
 
+    #[test]
+    fn implied_usage_survives_inverse_edge_projection() {
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind;
+        use brokk_bifrost_core::analyzer::usages::model::{
+            ReferenceKindSet, ReferenceSpelling, Truth,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let analyzer = super::super::identity_routes::tests::MetadataAnalyzer::new(temp.path());
+        let file = ProjectFile::new(temp.path(), "example.scala");
+        let target = CodeUnit::new(
+            file.clone(),
+            crate::analyzer::CodeUnitType::Function,
+            "p.Foo",
+            "apply",
+        );
+        let hit = UsageHit::new(file, 1, 10, 17, target.clone(), 1.0, "xs(apply)")
+            .with_spelling(ReferenceSpelling::Implied);
+        let result = FuzzyResult::success(target.clone(), [hit].into_iter().collect());
+        let (hits, truncated) =
+            reference_hits_from_fuzzy_result(&analyzer, result, std::slice::from_ref(&target));
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].spelling, ReferenceSpelling::Implied);
+        let edges = edge_rows_from_reference_hits(&analyzer, hits, 0, None);
+        let [edge] = edges.as_slice() else {
+            panic!("expected one inverse edge: {edges:?}")
+        };
+        assert_eq!(
+            edge.site.site_kind,
+            Some(ResolutionSiteKind::ConventionReference)
+        );
+        assert_eq!(
+            edge.reference_kind
+                .matches(ReferenceKindSet::from_kinds([ReferenceKind::MethodCall])),
+            Truth::True
+        );
+        assert_eq!(
+            edge.reference_kind
+                .matches(ReferenceKindSet::from_kinds([ReferenceKind::FieldRead])),
+            Truth::False
+        );
+    }
+
     #[cfg(test)]
     fn site_edge(file: ProjectFile, start: usize) -> ReferenceEdgeRow {
         ReferenceEdgeRow {
@@ -3008,6 +3066,7 @@ class Child extends Base {
                 "f",
             ),
             site: EdgeSite {
+                site_kind: None,
                 file,
                 range: Range {
                     start_byte: start,
@@ -3280,5 +3339,5 @@ pub mod test_support;
 
 pub use brokk_bifrost_store_api::reference_vocabulary::{
     EDGE_PRODUCER_AXES, EdgeCompleteness, EdgeIncompleteReason, EdgeSite, OpenInventorySite,
-    ReferenceEdgeRow, is_same_owner_member_reference,
+    ReferenceEdgeRow, WithheldCallee, WithheldReferenceReason, is_same_owner_member_reference,
 };

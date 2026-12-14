@@ -694,7 +694,7 @@ pub fn analyze_diff_at_root(
     retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<DiffAnalysisResult, String> {
     let endpoint_params = DiffEndpointParams::from(&params);
-    let mut prepared = if params.call_edges == DiffCallEdges::Omit {
+    let prepared = if params.call_edges == DiffCallEdges::Omit {
         PreparedDiff::at_root_without_cache(
             root,
             endpoint_params,
@@ -712,17 +712,6 @@ pub fn analyze_diff_at_root(
         )?
     };
     if params.call_edges == DiffCallEdges::Omit {
-        let needs_fallback_cache = prepared
-            .file_changes
-            .iter()
-            .flat_map(|change| change.old_path.iter().chain(change.path.iter()))
-            .any(|path| {
-                let language = path_language(Path::new(path));
-                language != Language::None && !light_symbol_language(language)
-            });
-        if needs_fallback_cache {
-            prepared.open_shared_cache(root, cancellation)?;
-        }
         let (symbols, imports, incomplete) =
             analyze_prepared_omit(&prepared, params.include_tests)?;
         return Ok(DiffAnalysisResult {
@@ -1505,7 +1494,11 @@ fn analyze_prepared_symbol_changes_from_images(
     let (before, mut incomplete) = {
         let _scope = profiling::scope("diff_symbols.snapshot_base");
         let query = AnalyzerQueryScope::new(base_analyzer.analyzer());
-        let symbols = symbol_snapshot_map(base_analyzer.analyzer(), include_tests);
+        let symbols = symbol_snapshot_map_with_cancellation(
+            base_analyzer.analyzer(),
+            include_tests,
+            Some(&prepared.cancellation),
+        );
         (
             symbols,
             crate::result_incomplete::query_read_incomplete(&query),
@@ -1514,7 +1507,11 @@ fn analyze_prepared_symbol_changes_from_images(
     let (after, after_incomplete) = {
         let _scope = profiling::scope("diff_symbols.snapshot_target");
         let query = AnalyzerQueryScope::new(target_analyzer.analyzer());
-        let symbols = symbol_snapshot_map(target_analyzer.analyzer(), include_tests);
+        let symbols = symbol_snapshot_map_with_cancellation(
+            target_analyzer.analyzer(),
+            include_tests,
+            Some(&prepared.cancellation),
+        );
         (
             symbols,
             crate::result_incomplete::query_read_incomplete(&query),
@@ -2116,6 +2113,16 @@ fn diff_metadata(
                 .map_err(|err| format!("diff failed: {err}"))
         }
         Snapshot::Worktree => {
+            // A bare repository has no worktree endpoint. Validate it before the
+            // skip-worktree guard reads the workdir: the guard's generic
+            // no-working-directory error otherwise replaces the documented
+            // `target` guidance.
+            worktree_root(repo)?;
+            // Bundled libgit2 ignores `SKIP_WORKTREE` when diffing the worktree,
+            // which would emit absent sparse entries as deletions. Certify before
+            // and after diff generation (before rename detection) until the
+            // follow-up `base -> index` synthesis lands (#13089).
+            let guard = brokk_bifrost_core::gitblob::SkipWorktreeDiffGuard::capture(repo)?;
             // `git diff <base>` semantics: staged and unstaged changes combined,
             // plus brand-new files as `added` (ignored files stay excluded).
             // `show_untracked_content` is what makes an untracked file's lines
@@ -2123,11 +2130,13 @@ fn diff_metadata(
             opts.include_untracked(true)
                 .recurse_untracked_dirs(true)
                 .show_untracked_content(true);
-            brokk_bifrost_core::gitblob::diff_tree_to_workdir_with_index(
+            let diff = brokk_bifrost_core::gitblob::diff_tree_to_workdir_with_index(
                 repo,
                 Some(&base_tree),
                 Some(&mut opts),
-            )
+            )?;
+            guard.verify(repo, &diff)?;
+            Ok(diff)
         }
     }?;
     let _ = diff.find_similar(None);
@@ -2354,6 +2363,7 @@ pub fn worktree_revision_project_for_test(root: &Path) -> Result<Arc<dyn Project
 /// The listing omission of an image that cannot say what it left out.
 fn root_unknown_omissions() -> Vec<WorkspaceFileOmission> {
     vec![WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::Unknown,
@@ -2477,6 +2487,7 @@ fn bounded_tree_omissions(
     };
     match bounded_listing::GitTreeResolver::open(Arc::clone(objects), sets) {
         Ok(resolver) => vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -2488,7 +2499,8 @@ fn bounded_tree_omissions(
 
 fn worktree_root(repo: &Repository) -> Result<PathBuf, String> {
     repo.workdir().map(Path::to_path_buf).ok_or_else(|| {
-        "repository has no working tree; pass an explicit `target` commit".to_string()
+        "repository has no working tree (a bare repository has none); pass an explicit `target` commit"
+            .to_string()
     })
 }
 
@@ -4117,7 +4129,6 @@ fn ensure_omit_not_cancelled(cancellation: &CancellationToken) -> Result<(), Str
 fn omit_endpoint(
     image: &RevisionImage,
     include_tests: bool,
-    cache: Option<&SharedAnalyzerCache>,
     cancellation: &CancellationToken,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<OmitEndpoint, String> {
@@ -4287,17 +4298,20 @@ fn omit_endpoint(
         symbols.insert(snapshot.key.clone(), snapshot);
     }
     if !fallback.is_empty() {
-        let analyzer = RevisionAnalyzer::build_with_budget(
-            image,
-            cache,
-            Some(&fallback),
-            budget,
-            cancellation,
-        )
-        .map_err(|error| format!("Failed to build diff endpoint analyzer: {error}"))?;
+        // The ephemeral store avoids a background workspace build lock while
+        // retaining Rust module placement (#21034, #19098). Its temp directory
+        // drops on success, error and cancellation; reuse is tracked in #21065.
+        let analyzer =
+            RevisionAnalyzer::build_with_budget(image, None, Some(&fallback), budget, cancellation)
+                .map_err(|error| format!("Failed to build diff endpoint analyzer: {error}"))?;
         ensure_omit_not_cancelled(cancellation)?;
         let query = AnalyzerQueryScope::new(analyzer.analyzer());
-        symbols.extend(symbol_snapshot_map(analyzer.analyzer(), include_tests));
+        symbols.extend(symbol_snapshot_map_with_cancellation(
+            analyzer.analyzer(),
+            include_tests,
+            Some(cancellation),
+        ));
+        ensure_omit_not_cancelled(cancellation)?;
         for path in image.files() {
             ensure_omit_not_cancelled(cancellation)?;
             if fallback.contains(&path_language(path)) {
@@ -4354,7 +4368,6 @@ fn analyze_prepared_omit(
         omit_endpoint(
             &base_image,
             include_tests,
-            prepared.shared_cache(),
             &prepared.cancellation,
             &prepared.retention_budget,
         )?
@@ -4367,7 +4380,6 @@ fn analyze_prepared_omit(
         omit_endpoint(
             &target_image,
             include_tests,
-            prepared.shared_cache(),
             &prepared.cancellation,
             &prepared.retention_budget,
         )?
@@ -4397,7 +4409,33 @@ fn analyze_prepared_omit(
     Ok((symbols, imports, incomplete))
 }
 
+#[cfg(test)]
 fn symbol_snapshot_map(
+    analyzer: &dyn IAnalyzer,
+    include_tests: bool,
+) -> BTreeMap<SymbolKey, SymbolSnapshot> {
+    symbol_snapshot_map_with_cancellation(analyzer, include_tests, None)
+}
+
+fn symbol_snapshot_map_with_cancellation(
+    analyzer: &dyn IAnalyzer,
+    include_tests: bool,
+    cancellation: Option<&CancellationToken>,
+) -> BTreeMap<SymbolKey, SymbolSnapshot> {
+    // File-local declarations can still name cancelled scans without starting
+    // a Rust placement flight or suppressing their source-only symbols.
+    if !analyzer.languages().contains(&Language::Rust) {
+        return symbol_snapshot_map_once(analyzer, include_tests);
+    }
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        cancellation,
+        || symbol_snapshot_map_once(analyzer, include_tests),
+        |_, _| {},
+    )
+}
+
+fn symbol_snapshot_map_once(
     analyzer: &dyn IAnalyzer,
     include_tests: bool,
 ) -> BTreeMap<SymbolKey, SymbolSnapshot> {
@@ -5580,16 +5618,28 @@ pub fn correspond_revisions(
     };
     let base_analyzer = build(&base_export)?;
     let target_analyzer = build(&target_export)?;
-    let base = builder.acquire(
+    let acquire = |analyzer: &dyn IAnalyzer, endpoint: RevisionEndpoint| {
+        crate::result_incomplete::retry_rust_placement(
+            analyzer,
+            Some(&cancellation),
+            || {
+                Ok(builder.acquire(
+                    analyzer,
+                    endpoint.clone(),
+                    WorkspaceScope::whole_workspace(),
+                ))
+            },
+            |answer, detail| *answer = Err(detail),
+        )
+    };
+    let base = acquire(
         base_analyzer.workspace().analyzer(),
         commit_endpoint(base_export.commit_id())?,
-        WorkspaceScope::whole_workspace(),
-    );
-    let target = builder.acquire(
+    )?;
+    let target = acquire(
         target_analyzer.workspace().analyzer(),
         commit_endpoint(target_export.commit_id())?,
-        WorkspaceScope::whole_workspace(),
-    );
+    )?;
     Ok(builder.build(base, target))
 }
 
@@ -5946,7 +5996,6 @@ mod tests {
         let before = crate::diff_analysis::omit_endpoint(
             &full.context._base_image,
             true,
-            prepared.shared_cache(),
             &prepared.cancellation,
             &prepared.retention_budget,
         )
@@ -5954,7 +6003,6 @@ mod tests {
         let after = crate::diff_analysis::omit_endpoint(
             &full.context._target_image,
             true,
-            prepared.shared_cache(),
             &prepared.cancellation,
             &prepared.retention_budget,
         )
@@ -6003,7 +6051,6 @@ mod tests {
             crate::diff_analysis::omit_endpoint(
                 &full.context._base_image,
                 false,
-                prepared.shared_cache(),
                 &prepared.cancellation,
                 &prepared.retention_budget,
             )
@@ -6016,7 +6063,6 @@ mod tests {
             crate::diff_analysis::omit_endpoint(
                 &full.context._target_image,
                 false,
-                prepared.shared_cache(),
                 &prepared.cancellation,
                 &prepared.retention_budget,
             )
@@ -6112,72 +6158,179 @@ mod tests {
     }
 
     #[test]
-    fn omit_rust_diff_requires_shared_analyzer_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo::init_repo(dir.path());
-        fs::write(dir.path().join("a.rs"), "pub fn answer() -> u32 { 1 }\n").unwrap();
-        test_repo::commit_all(&repo, "base");
-        fs::write(dir.path().join("a.rs"), "pub fn answer() -> u32 { 2 }\n").unwrap();
-        test_repo::commit_all(&repo, "target");
-        let blocked_cache =
-            brokk_bifrost_analysis::test_support::block_shared_analyzer_cache(dir.path());
-        let error = analyze_diff_at_root(
-            dir.path(),
-            AnalyzeDiffParams {
-                base: Some("HEAD~1".into()),
-                target: Some("HEAD".into()),
-                include_tests: true,
-                call_edges: crate::diff_analysis::DiffCallEdges::Omit,
-            },
-            &DiffAnalysisOptions::default(),
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+    #[hardwon("#21034: Rust omit diffs must not block on the shared cache build lock")]
+    fn omit_rust_diff_avoids_shared_cache_and_held_build_lock() {
+        fn fixture() -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = test_repo::init_repo(dir.path());
+            fs::create_dir_all(dir.path().join("src")).unwrap();
+            fs::write(dir.path().join(".gitignore"), ".bifrost/\n").unwrap();
+            fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"mount_test\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("src/lib.rs"),
+                "#[path = \"odd.rs\"] mod actual;\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("src/odd.rs"),
+                "pub fn example() -> i32 { 1 }\n",
+            )
+            .unwrap();
+            test_repo::commit_all(&repo, "base");
+            fs::write(
+                dir.path().join("src/lib.rs"),
+                "#[path = \"odd.rs\"] mod actual;\n// target\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("src/odd.rs"),
+                "pub fn example() -> i32 { 2 }\n",
+            )
+            .unwrap();
+            test_repo::commit_all(&repo, "target");
+            fs::write(
+                dir.path().join("src/lib.rs"),
+                "#[path = \"odd.rs\"] mod actual;\n// worktree\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("src/odd.rs"),
+                "pub fn example() -> i32 { 3 }\n",
+            )
+            .unwrap();
+            dir
+        }
+        fn run(root: &Path) -> Vec<serde_json::Value> {
+            [("HEAD~1", Some("HEAD")), ("HEAD", None)]
+                .into_iter()
+                .map(|(base, target)| {
+                    let result = analyze_diff_at_root(
+                        root,
+                        AnalyzeDiffParams {
+                            base: Some(base.into()),
+                            target: target.map(str::to_owned),
+                            include_tests: true,
+                            call_edges: crate::diff_analysis::DiffCallEdges::Omit,
+                        },
+                        &DiffAnalysisOptions::default(),
+                        &CancellationToken::default(),
+                        &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+                    )
+                    .unwrap();
+                    assert!(
+                        result
+                            .patch_symbols
+                            .edited
+                            .iter()
+                            .any(|pair| pair.after.fqn == "mount_test.actual.example"),
+                        "{result:?}"
+                    );
+                    serde_json::to_value(result).unwrap()
+                })
+                .collect()
+        }
+        let dir = fixture();
+        let expected = run(dir.path());
+        assert!(!dir.path().join(".bifrost").exists());
+        let db = brokk_bifrost_store::analyzer::store::analyzer_db_path(dir.path());
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let lock = brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire(
+            &db,
+            "held by background build",
         )
-        .expect_err("a Rust diff must open the shared analyzer cache");
-        brokk_bifrost_analysis::test_support::assert_shared_analyzer_cache_error(
-            &error,
-            &blocked_cache,
+        .unwrap();
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || tx.send(run(&root)));
+        let observed = rx.recv_timeout(std::time::Duration::from_secs(120));
+        drop(lock);
+        worker
+            .join()
+            .expect("diff thread panicked")
+            .expect("test receives diff");
+        assert_eq!(
+            observed.expect("omit diff blocked on the workspace build lock"),
+            expected
         );
+        for (index, (base, target)) in [("HEAD~1", Some("HEAD")), ("HEAD", None)]
+            .into_iter()
+            .enumerate()
+        {
+            let cancellation = CancellationToken::default();
+            let retention = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+            let prepared = PreparedDiff::at_root(
+                dir.path(),
+                DiffEndpointParams {
+                    base: Some(base.into()),
+                    target: target.map(str::to_owned),
+                },
+                &DiffAnalysisOptions::default(),
+                &cancellation,
+                &retention,
+            )
+            .unwrap();
+            let full = analyze_prepared_symbol_changes(&prepared, true).unwrap();
+            let mut incomplete = Vec::new();
+            for entry in full.incomplete() {
+                if !incomplete.contains(entry) {
+                    incomplete.push(entry.clone());
+                }
+            }
+            let (old, new) = full.endpoint_analyzers();
+            let import_changes =
+                crate::diff_analysis::import_changes(old, new, &full.context.changed_paths);
+            let full_result = crate::diff_analysis::DiffAnalysisResult {
+                incomplete,
+                call_analysis: crate::diff_analysis::DiffCallAnalysis::omitted(),
+                endpoints: crate::diff_analysis::DiffEndpoints {
+                    base: prepared.base.label(),
+                    target: prepared.target.label(),
+                },
+                file_changes: prepared.file_changes.clone(),
+                patch_symbols: full.into_symbol_changes().into_patch_symbols(),
+                dependency_symbols: Vec::new(),
+                import_changes,
+                unattributed_call_edge_changes: Vec::new(),
+                large_callsite_symbols: Vec::new(),
+            };
+            assert_eq!(serde_json::to_value(full_result).unwrap(), expected[index]);
+        }
+        let blocked = fixture();
+        let _blocked_cache =
+            brokk_bifrost_analysis::test_support::block_shared_analyzer_cache(blocked.path());
+        let blocked_results = run(blocked.path());
+        assert_eq!(blocked_results.len(), 2);
     }
 
     #[test]
-    fn omit_python_diff_opens_and_uses_shared_analyzer_cache() {
+    fn omit_python_diff_uses_ephemeral_fallback_without_shared_cache() {
         let dir = tempfile::tempdir().unwrap();
         let repo = test_repo::init_repo(dir.path());
         fs::write(dir.path().join("a.py"), "def answer():\n    return 1\n").unwrap();
         test_repo::commit_all(&repo, "base");
         fs::write(dir.path().join("a.py"), "def answer():\n    return 2\n").unwrap();
         test_repo::commit_all(&repo, "target");
-        let blocked_cache =
-            brokk_bifrost_analysis::test_support::block_shared_analyzer_cache(dir.path());
         let params = AnalyzeDiffParams {
             base: Some("HEAD~1".into()),
             target: Some("HEAD".into()),
             include_tests: true,
             call_edges: crate::diff_analysis::DiffCallEdges::Omit,
         };
-
-        let error = analyze_diff_at_root(
-            dir.path(),
-            params.clone(),
-            &DiffAnalysisOptions::default(),
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
-        )
-        .expect_err("a Python diff must open the shared analyzer cache");
-        brokk_bifrost_analysis::test_support::assert_shared_analyzer_cache_error(
-            &error,
-            &blocked_cache,
-        );
-        fs::remove_dir(&blocked_cache).unwrap();
-        let result = analyze_diff_at_root(
-            dir.path(),
-            params,
-            &DiffAnalysisOptions::default(),
-            &brokk_bifrost_core::cancellation::CancellationToken::default(),
-            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
-        )
-        .unwrap();
+        let run = || {
+            analyze_diff_at_root(
+                dir.path(),
+                params.clone(),
+                &DiffAnalysisOptions::default(),
+                &CancellationToken::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        };
+        let result = run();
         assert!(
             result
                 .patch_symbols
@@ -6185,7 +6338,21 @@ mod tests {
                 .iter()
                 .any(|pair| pair.after.name == "answer")
         );
-        assert!(cache_row_count(dir.path(), "blobs") > 0);
+        assert!(!dir.path().join(".bifrost").exists());
+        let _blocked_cache =
+            brokk_bifrost_analysis::test_support::block_shared_analyzer_cache(dir.path());
+        let blocked = run();
+        assert!(
+            blocked
+                .patch_symbols
+                .edited
+                .iter()
+                .any(|pair| pair.after.name == "answer")
+        );
+        assert_eq!(
+            serde_json::to_value(blocked).unwrap(),
+            serde_json::to_value(result).unwrap()
+        );
     }
 
     #[test]
@@ -6261,7 +6428,6 @@ mod tests {
         let endpoint = crate::diff_analysis::omit_endpoint(
             &image,
             true,
-            None,
             &brokk_bifrost_core::cancellation::CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
@@ -8705,6 +8871,135 @@ mod tests {
     }
 
     #[test]
+    fn rust_symbol_diff_prepares_distinct_endpoints_inside_outer_retry() {
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname='diff_owner'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn changed() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        test_repo::commit_all(&repo, "base");
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn changed() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        test_repo::commit_all(&repo, "target");
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let token = CancellationToken::new();
+        let prepared = PreparedDiff::at_root_without_cache(
+            dir.path(),
+            DiffEndpointParams {
+                base: Some("HEAD~1".into()),
+                target: Some("HEAD".into()),
+            },
+            &DiffAnalysisOptions::default(),
+            &token,
+            &budget,
+        )
+        .unwrap();
+        let live = build_analyzer(
+            dir.path(),
+            &[PathBuf::from("src/lib.rs"), PathBuf::from("Cargo.toml")],
+            &budget,
+        )
+        .unwrap();
+        let standalone = analyze_prepared_symbol_changes(&prepared, true).unwrap();
+        let result = run_with_rust_placement_retry(
+            live.analyzer(),
+            None,
+            || analyze_prepared_symbol_changes(&prepared, true).unwrap(),
+            || -> Result<ResolutionEnsureOutcome, String> {
+                panic!("endpoint work must not prepare the live workspace")
+            },
+            |_, _| panic!("live workspace should not refuse"),
+        );
+        assert_eq!(
+            result.incomplete(),
+            standalone.incomplete(),
+            "outer retry must preserve the standalone endpoint completeness"
+        );
+        assert!(
+            result.incomplete().iter().all(|entry| !entry
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("rust_placement_unpublished"))),
+            "{:?}",
+            result.incomplete()
+        );
+        assert!(
+            result
+                .symbol_changes()
+                .edited
+                .iter()
+                .any(|pair| pair.after.name == "changed")
+        );
+        let (base, target) = result.endpoint_analyzers();
+        assert_ne!(
+            base.rust_placement_retry_owner(),
+            target.rust_placement_retry_owner()
+        );
+        assert_ne!(
+            base.rust_placement_retry_owner(),
+            live.analyzer().rust_placement_retry_owner()
+        );
+    }
+
+    #[test]
+    fn cancelled_rust_symbol_diff_stops_without_waiting_for_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname='diff_cancel'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn changed() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        test_repo::commit_all(&repo, "base");
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn changed() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        let token = CancellationToken::new();
+        let prepared = PreparedDiff::at_root_without_cache(
+            dir.path(),
+            DiffEndpointParams {
+                base: Some("HEAD".into()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            &token,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        token.cancel();
+        let started = std::time::Instant::now();
+        match analyze_prepared_symbol_changes(&prepared, true) {
+            Ok(result) => assert!(
+                !result.incomplete().is_empty(),
+                "cancelled result must report incompleteness"
+            ),
+            Err(error) => assert!(error.to_lowercase().contains("cancel"), "{error}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn full_diff_composes_exact_calls_after_standalone_symbol_pairing() {
         let dir = tempfile::tempdir().unwrap();
         let repo = test_repo::init_repo(dir.path());
@@ -8849,6 +9144,132 @@ mod tests {
             blobs, 2,
             "the child's and the parent's later writes survive"
         );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: refuse worktree diff when a skip-worktree entry is absent instead of emitting fake deletions"
+    )]
+    #[test]
+    fn worktree_diff_rejects_absent_skip_worktree_and_allows_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = test_repo::init_repo(&root);
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("a.txt"), "base\n").unwrap();
+        fs::write(root.join("docs/lock.json"), "{}\n").unwrap();
+        test_repo::commit_all(&repo, "base");
+        let head = repo.head().unwrap().peel_to_commit().unwrap().id();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["update-index", "--skip-worktree", "docs/lock.json"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.join("notes.txt"), "untracked\n").unwrap();
+        let (present_changes, _, _) = crate::diff_analysis::diff_metadata(
+            &repo,
+            crate::diff_analysis::Snapshot::Commit(head),
+            crate::diff_analysis::Snapshot::Worktree,
+        )
+        .unwrap();
+        assert_eq!(
+            present_changes
+                .iter()
+                .filter_map(|change| change.path.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["notes.txt"]
+        );
+        fs::remove_file(root.join("docs/lock.json")).unwrap();
+        let err = crate::diff_analysis::diff_metadata(
+            &repo,
+            crate::diff_analysis::Snapshot::Commit(head),
+            crate::diff_analysis::Snapshot::Worktree,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("absent skip-worktree entry `docs/lock.json`"),
+            "{err}"
+        );
+        let (commit_changes, _, _) = crate::diff_analysis::diff_metadata(
+            &repo,
+            crate::diff_analysis::Snapshot::Commit(head),
+            crate::diff_analysis::Snapshot::Commit(head),
+        )
+        .unwrap();
+        assert!(commit_changes.is_empty());
+
+        // Removing a materialized skip-worktree file between preflight capture
+        // and diff generation must still be rejected, even if restored right after.
+        fs::write(root.join("docs/lock.json"), "{}\n").unwrap();
+        let base_tree = repo.find_commit(head).unwrap().tree().unwrap();
+        let guard = brokk_bifrost_core::gitblob::SkipWorktreeDiffGuard::capture(&repo).unwrap();
+        fs::remove_file(root.join("docs/lock.json")).unwrap();
+        let mut opts = git2::DiffOptions::new();
+        let raced_diff = brokk_bifrost_core::gitblob::diff_tree_to_workdir_with_index(
+            &repo,
+            Some(&base_tree),
+            Some(&mut opts),
+        )
+        .unwrap();
+        fs::write(root.join("docs/lock.json"), "{}\n").unwrap();
+        let race_err = guard.verify(&repo, &raced_diff).unwrap_err();
+        assert!(
+            race_err.contains("absent skip-worktree entry `docs/lock.json`"),
+            "{race_err}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw_name = OsStr::from_bytes(b"docs/raw-\xff.bin");
+            let raw_path = root.join(raw_name);
+            fs::write(&raw_path, b"raw").unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new(raw_name)).unwrap();
+            index.write().unwrap();
+            test_repo::commit_all(&repo, "add raw path");
+            let raw_head = repo.head().unwrap().peel_to_commit().unwrap().id();
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .arg("update-index")
+                    .arg("--skip-worktree")
+                    .arg(raw_name)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            fs::write(root.join("utf8.txt"), "ok\n").unwrap();
+            let (raw_changes, _, _) = crate::diff_analysis::diff_metadata(
+                &repo,
+                crate::diff_analysis::Snapshot::Commit(raw_head),
+                crate::diff_analysis::Snapshot::Worktree,
+            )
+            .unwrap();
+            assert_eq!(
+                raw_changes
+                    .iter()
+                    .filter_map(|change| change.path.as_deref())
+                    .collect::<Vec<_>>(),
+                vec!["utf8.txt"]
+            );
+            fs::remove_file(&raw_path).unwrap();
+            let raw_err = crate::diff_analysis::diff_metadata(
+                &repo,
+                crate::diff_analysis::Snapshot::Commit(raw_head),
+                crate::diff_analysis::Snapshot::Worktree,
+            )
+            .unwrap_err();
+            assert!(
+                raw_err.contains("absent skip-worktree entry `docs/raw-"),
+                "{raw_err}"
+            );
+        }
     }
 
     #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
@@ -9257,6 +9678,7 @@ mod tests {
             )
             .unwrap();
             let omission = WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -9481,6 +9903,7 @@ mod tests {
                 root.to_path_buf(),
                 entries,
                 vec![WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: PathBuf::new(),
                     reason: WorkspaceFileOmissionReason::BoundedTree,

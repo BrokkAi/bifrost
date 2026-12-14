@@ -113,7 +113,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     pub(super) fn loop_history_irrelevant(
         &self,
         region_index: usize,
-        event_index: usize,
+        target_point: ProgramPointId,
         path: &LocalPath,
         guards: &[GuardRead],
         event_reads: &[(ProgramPointId, ValueId)],
@@ -121,7 +121,6 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     ) -> bool {
         let analysis = self.analysis;
         let sem = analysis.sem;
-        let event = &analysis.events[event_index];
         let region = &analysis.regions.regions[region_index];
         let in_region =
             |point: ProgramPointId| analysis.region_of[point.index()] == Some(region_index);
@@ -139,7 +138,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             return !folded;
         }
         // An event inside the region is executed again by a later iteration.
-        if in_region(event.point) {
+        if in_region(target_point) {
             return false;
         }
         if analysis.reaching_skipped.is_some() {

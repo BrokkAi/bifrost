@@ -8,8 +8,8 @@ pub use brokk_bifrost_core::path_utils::contains_glob_syntax;
 pub use brokk_bifrost_core::path_utils::selector_has_glob_syntax;
 pub(crate) use brokk_bifrost_core::path_utils::workspace_rel_path;
 pub use brokk_bifrost_core::path_utils::{
-    compare_rel_path_strings, is_windows_absolute_path, normalize_pattern, percent_decode,
-    rel_path_string, workspace_relative_slash_path,
+    compare_rel_path_strings, is_windows_absolute_path, is_windows_alternate_data_stream_path,
+    normalize_pattern, percent_decode, rel_path_string, workspace_relative_slash_path,
 };
 
 use crate::analyzer::read_ledger::{FactSubject, WorkspaceFactFamily};
@@ -247,6 +247,14 @@ impl<'a> WorkspaceFileResolver<'a> {
         let Some(rel) = workspace_rel_path(trimmed) else {
             return ResolvedFileInput::NotFound(trimmed.to_string());
         };
+
+        // Win32 cannot represent a colon inside a file name; the spelling names
+        // an NTFS alternate data stream. Such a literal can never name source,
+        // and a `::`-qualified symbol spelling must still reach symbol
+        // resolution, so report it absent and never refuse it as a path.
+        if is_windows_alternate_data_stream_path(&rel) {
+            return ResolvedFileInput::NotFound(trimmed.to_string());
+        }
 
         // An analyzer-owned coordinate is not source, so it never resolves to a
         // file. Report its lexical class before any listing or kind dispatch;

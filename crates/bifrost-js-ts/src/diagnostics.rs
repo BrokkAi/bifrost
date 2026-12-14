@@ -18,7 +18,7 @@
 //!   for those through [`JsTsExternalSurfaceEvidence`].
 
 use crate::imports::{
-    js_ts_module_identity, require_call_module_specifier, resolve_js_ts_module_specifier,
+    js_ts_module_identity, require_call_module_specifier, try_resolve_js_ts_module_specifier,
 };
 use crate::parse::{
     FLOW_UNSUPPORTED_DETAIL, flow_dialect_blocks_extraction, js_ts_tree_sitter_language_for_file,
@@ -255,7 +255,7 @@ impl ExternalModuleClassifier<'_> {
         let Some(specifier) = module_specifier_text(source_node, self.source) else {
             return;
         };
-        let Some(specifier) = self.external_specifier(specifier) else {
+        let Some(specifier) = self.external_specifier(specifier, source_node, report) else {
             return;
         };
         let mut clauses = 0;
@@ -301,7 +301,7 @@ impl ExternalModuleClassifier<'_> {
         let Some(specifier) = module_specifier_text(source_node, self.source) else {
             return;
         };
-        let Some(specifier) = self.external_specifier(specifier) else {
+        let Some(specifier) = self.external_specifier(specifier, source_node, report) else {
             return;
         };
         let mut named = 0;
@@ -334,10 +334,10 @@ impl ExternalModuleClassifier<'_> {
             let Some(specifier) = require_call_module_specifier(value, self.source) else {
                 continue;
             };
-            let Some(specifier) = self.external_specifier(&specifier) else {
+            let anchor = declarator.child_by_field_name("name").unwrap_or(declarator);
+            let Some(specifier) = self.external_specifier(&specifier, anchor, report) else {
                 continue;
             };
-            let anchor = declarator.child_by_field_name("name").unwrap_or(declarator);
             // A `require` binding reads a CommonJS module object, whose shape a
             // TypeScript declaration surface describes only indirectly. Judge
             // the module, never one name destructured off it.
@@ -351,20 +351,36 @@ impl ExternalModuleClassifier<'_> {
     /// Every downstream judgement keys on what this returns, so the `node:`
     /// scheme is folded here once: `node:fs` and `fs` ask one question about
     /// one module (#2609).
-    fn external_specifier<'s>(&self, specifier: &'s str) -> Option<&'s str> {
+    fn external_specifier<'s>(
+        &self,
+        specifier: &'s str,
+        anchor: Node<'_>,
+        report: &mut SemanticDiagnosticReport,
+    ) -> Option<&'s str> {
         let module = js_ts_module_identity(specifier)?;
-        if !resolve_js_ts_module_specifier(
+        match try_resolve_js_ts_module_specifier(
             self.aliases.project(),
             self.file,
             specifier,
             self.language,
             Some(self.aliases),
-        )
-        .is_empty()
-        {
-            return None;
+        ) {
+            Ok(files) if !files.is_empty() => None,
+            Ok(_) => Some(module.specifier),
+            Err(()) => {
+                report.push_incomplete(
+                    Some(node_range(anchor, self.line_starts)),
+                    vec![
+                        SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
+                            detail: format!(
+                                "module resolution inputs for `{specifier}` are unavailable"
+                            ),
+                        },
+                    ],
+                );
+                None
+            }
         }
-        Some(module.specifier)
     }
 
     fn push_exported_name(
@@ -1076,6 +1092,78 @@ mod report_boundary_tests {
                 _ => panic!("unexpected module {specifier}"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20900: refused config extends must not produce an external diagnostic"
+    )]
+    fn refused_extends_does_not_claim_an_external_module() {
+        use brokk_bifrost_core::analyzer::model::SemanticDiagnosticReportStatus;
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, FilesystemProject};
+        use std::path::PathBuf;
+        struct PackageSurface;
+        impl JsTsExternalSurfaceEvidence for PackageSurface {
+            fn classify_exported_name(&self, _: &str, _: &str) -> JsTsExportedNameEvidence {
+                JsTsExportedNameEvidence::AbsentFromCompleteSurface
+            }
+            fn classify_module(&self, _: &str) -> JsTsModuleEvidence {
+                JsTsModuleEvidence::Indexed
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/base.json"), "{}").unwrap();
+        std::fs::write(root.join("src/local.ts"), "export const present = 1;").unwrap();
+        let source = "import { missing } from 'pkg'; const x = require('pkg');\n";
+        std::fs::write(root.join("src/main.ts"), source).unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./link/base.json","compilerOptions":{"paths":{"pkg":["./src/local.ts"]}}}"#).unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let live = Arc::new(FilesystemProject::new(root).unwrap());
+        let listing = live.all_files_with_omissions().unwrap();
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        let scoped = Arc::new(
+            FileSetProject::new(
+                root,
+                ["src/main.ts", "src/local.ts", "tsconfig.json"].map(PathBuf::from),
+            )
+            .with_omissions(listing.omissions().clone())
+            .with_project_build(live),
+        );
+        let aliases = AliasResolver::new(scoped.clone());
+        let index = LocalIndex(TestProject::new(root, Language::TypeScript));
+        let report = collect_js_ts_semantic_diagnostics(
+            &index,
+            &PackageSurface,
+            &ProjectFile::new(root, "src/main.ts"),
+            source,
+            Language::TypeScript,
+            TYPESCRIPT_SEMANTIC_DIAGNOSTIC_SOURCE,
+            &aliases,
+        );
+        assert_eq!(report.status(), SemanticDiagnosticReportStatus::Incomplete);
+        assert!(report.outcomes().iter().any(|o| matches!(o, SemanticDiagnosticOutcome::Incomplete { reasons, .. } if reasons.iter().any(|r| matches!(r, SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable { .. })))));
+        assert!(!report.outcomes().iter().any(|o| matches!(
+            o,
+            SemanticDiagnosticOutcome::Resolved {
+                boundary: BoundaryStatus::ExternalIndexed,
+                ..
+            }
+        )));
+        assert!(
+            !report
+                .diagnostics()
+                .iter()
+                .any(|d| d.kind == JS_TS_MISSING_MODULE_EXPORT)
+        );
     }
 
     #[test]

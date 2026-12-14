@@ -36,6 +36,112 @@ use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCo
 
 use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
 
+pub(crate) trait ProviderStopValue: Sized {
+    fn stopped(self, work: ReceiverAnalysisWork) -> BoundedResolution<Self>;
+}
+
+#[cfg(test)]
+impl ProviderStopValue for () {
+    fn stopped(self, work: ReceiverAnalysisWork) -> BoundedResolution<Self> {
+        BoundedResolution::Unavailable {
+            reason: "JVM external provider is not prepared",
+            work,
+        }
+    }
+}
+
+fn stopped_definition(
+    value: &mut DefinitionLookupOutcome,
+) -> Option<brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit> {
+    value.selected_sites.clear();
+    value.modeled_definitions.clear();
+    value.definitions.clear();
+    value.lexical_definition = None;
+    if let DefinitionLookupStatus::ExceededBudget(limit) = value.status {
+        Some(limit)
+    } else {
+        None
+    }
+}
+
+impl ProviderStopValue for DefinitionLookupOutcome {
+    fn stopped(mut self, work: ReceiverAnalysisWork) -> BoundedResolution<Self> {
+        let limit = stopped_definition(&mut self);
+        if let Some(limit) = limit {
+            return BoundedResolution::Exceeded { limit, work };
+        }
+        match self.status {
+            DefinitionLookupStatus::Cancelled => BoundedResolution::Cancelled { work },
+            DefinitionLookupStatus::Incomplete => BoundedResolution::Complete { value: self, work },
+            _ => BoundedResolution::Unavailable {
+                reason: "JVM external provider is not prepared",
+                work,
+            },
+        }
+    }
+}
+
+impl ProviderStopValue for (DefinitionLookupOutcome, CallEvidence) {
+    fn stopped(self, work: ReceiverAnalysisWork) -> BoundedResolution<Self> {
+        self.0
+            .stopped(work)
+            .map(|outcome| (outcome, CallEvidence::default()))
+    }
+}
+
+impl ProviderStopValue for TypeLookupOutcome {
+    fn stopped(mut self, work: ReceiverAnalysisWork) -> BoundedResolution<Self> {
+        use brokk_bifrost_analysis::analyzer::usages::get_type::TypeLookupStatus;
+        self.types.clear();
+        match self.status {
+            TypeLookupStatus::Cancelled => BoundedResolution::Cancelled { work },
+            TypeLookupStatus::ExceededBudget(limit) => BoundedResolution::Exceeded { limit, work },
+            TypeLookupStatus::Incomplete => BoundedResolution::Complete { value: self, work },
+            _ => BoundedResolution::Unavailable {
+                reason: "JVM external provider is not prepared",
+                work,
+            },
+        }
+    }
+}
+
+/// A provider stop never replaces an already terminal bounded result.
+pub(crate) fn apply_provider_stop<T: ProviderStopValue>(
+    result: BoundedResolution<T>,
+    stopped: bool,
+) -> BoundedResolution<T> {
+    if !stopped {
+        return result;
+    }
+    map_completed_preserving_terminal(result, ProviderStopValue::stopped)
+}
+
+/// Cancellation that arrives during a refused acquisition is terminal, with
+/// all work already spent retained in the result.
+pub(crate) fn apply_provider_stop_with_cancellation<T: ProviderStopValue>(
+    result: BoundedResolution<T>,
+    stopped: bool,
+    cancellation: Option<&CancellationToken>,
+) -> BoundedResolution<T> {
+    if stopped && cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return BoundedResolution::Cancelled {
+            work: result.work(),
+        };
+    }
+    apply_provider_stop(result, stopped)
+}
+
+/// Apply a refusal only to a completed value; keep terminal outcomes and work.
+pub(crate) fn map_completed_preserving_terminal<T>(
+    result: BoundedResolution<T>,
+    map: impl FnOnce(T, ReceiverAnalysisWork) -> BoundedResolution<T>,
+) -> BoundedResolution<T> {
+    match result {
+        BoundedResolution::Complete { value, work } => map(value, work),
+        other => other,
+    }
+}
+
 use brokk_bifrost_analysis::analyzer::usages::get_definition::CallEvidence;
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::ClaimSubjectRole;
@@ -222,6 +328,17 @@ impl StructuralReceiverResolver for JvmNativeRolloutPoints {
 /// the shared selected-answer projection; each language supplies only its
 /// callee test and its own outcome projections.
 fn resolve_jvm_definition_with_call_evidence(
+    query: BoundedReceiverQuery<'_>,
+) -> BoundedResolution<(DefinitionLookupOutcome, CallEvidence)> {
+    let (result, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            query.analyzer,
+            || resolve_jvm_definition_with_call_evidence_inner(query),
+        );
+    apply_provider_stop_with_cancellation(result, stopped, query.cancellation)
+}
+
+fn resolve_jvm_definition_with_call_evidence_inner(
     query: BoundedReceiverQuery<'_>,
 ) -> BoundedResolution<(DefinitionLookupOutcome, CallEvidence)> {
     let language = query_language(&query);
@@ -671,8 +788,7 @@ fn selected_external_call(
         is_static: member.is_static,
         declaration_is_abstract: member.declaration_is_abstract,
         parameter_count: member.callable_parameter_count?,
-        selected_identity: (caller == Language::Kotlin && !member.is_intrinsic)
-            .then(|| member.identity.clone()),
+        selected_identity: (!member.is_intrinsic).then(|| member.identity.clone()),
     })
 }
 
@@ -1134,102 +1250,119 @@ fn project_kotlin_external_boundary(
     } else {
         None
     };
+    let stopped = std::cell::Cell::new(None);
     let projected = if let Some(segments) = type_segments {
-        kotlin_external_type_route(kotlin, query, token, &segments).and_then(
-            |(route_name, external_target, boundary_status)| {
-                if focus.kind() == "type_identifier" {
-                    return Some((
-                        route_name,
-                        external_target,
-                        ClaimSubjectRole::Type,
-                        Some(boundary_status),
-                    ));
-                }
-                // A bare Kotlin callee can construct an imported external type
-                // even when its semantic model describes no constructors.
-                // Require a type declaration below; an imported function is not
-                // a constructor route.
-                let external_target = external_target?;
-                let surface = kotlin.external_declarations(
-                    crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
-                );
-                let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(kotlin);
-                let owner = surface.or_record_miss(
-                    &recorder,
-                    surface.resolve_qualified_name(&recorder, &external_target, ""),
-                )?;
-                let crate::analyzer::jvm::external::JvmExternalDeclarationSource::SemanticPack {
-                    declaration_id,
-                    ..
-                } = owner.source()
-                else {
+        let (route, route_stopped) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                query.analyzer,
+                || kotlin_external_type_route(kotlin, query, token, &segments),
+            );
+        if route_stopped {
+            stopped.set(Some(brokk_bifrost_jvm::ExternalDataStop::NotPrepared));
+        }
+        route.and_then(|(route_name, external_target, boundary_status)| {
+            if focus.kind() == "type_identifier" {
+                return Some((
+                    route_name,
+                    external_target,
+                    ClaimSubjectRole::Type,
+                    Some(boundary_status),
+                ));
+            }
+            // A bare Kotlin callee can construct an imported external type
+            // even when its semantic model describes no constructors.
+            // Require a type declaration below; an imported function is not
+            // a constructor route.
+            let external_target = external_target?;
+            let surface = match kotlin.external_declarations(
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+            ) {
+                Ok(surface) => surface,
+                Err(stop) => {
+                    stopped.set(Some(stop));
                     return None;
-                };
-                let active = query.analyzer.active_semantic_models()?;
-                let named = active.types_named(&external_target);
-                let owners: Vec<_> = named
-                    .records
-                    .iter()
-                    .filter(|candidate| {
-                        brokk_bifrost_core::analyzer::model::semantic_pack_realm(
-                            &candidate.shard.manifest.language,
-                        ) == "jvm"
-                            && candidate.record.id == *declaration_id
-                    })
-                    .collect();
-                // A model-only type without an extraction identity has no
-                // JVM constructor inventory to contradict its type boundary
-                // (#3453). Extracted declarations with missing or incomplete
-                // inventories must still fail closed.
-                if !owners.is_empty()
-                    && owners.iter().all(|candidate| {
-                        candidate.record.jvm_inventory.is_none()
-                            && candidate.shard.manifest.extraction.is_none()
-                    })
-                {
-                    return Some((
-                        route_name,
-                        Some(external_target),
-                        ClaimSubjectRole::Type,
-                        Some(boundary_status),
-                    ));
                 }
-                let family_unproven = owners.iter().any(|candidate| {
-                    !candidate
-                        .shard
-                        .independently_enumerates_jvm_owner(&candidate.record)
-                        || !candidate
-                            .record
-                            .jvm_inventory
-                            .as_ref()
-                            .is_some_and(|inventory| inventory.callables_complete)
-                });
-                if family_unproven {
-                    // A constructor call has callable targets. Answering the
-                    // type would be a resolved, exhaustive boundary with zero
-                    // call targets, which is never true for an unproven
-                    // family. Fail closed: claim nothing and report the gap.
-                    value.status = DefinitionLookupStatus::Incomplete;
-                    value.diagnostics.push(DefinitionLookupDiagnostic {
-                        kind: "kotlin_external_constructor_family_unproven".to_owned(),
-                        message: format!(
-                            "`{external_target}` is declared outside the indexed workspace, \
+            };
+            let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(kotlin);
+            let owner = surface.or_record_miss(
+                &recorder,
+                surface.resolve_qualified_name(&recorder, &external_target, ""),
+            )?;
+            let crate::analyzer::jvm::external::JvmExternalDeclarationSource::SemanticPack {
+                declaration_id,
+                ..
+            } = owner.source()
+            else {
+                return None;
+            };
+            let active = query.analyzer.active_semantic_models()?;
+            let named = active.types_named(&external_target);
+            let owners: Vec<_> = named
+                .records
+                .iter()
+                .filter(|candidate| {
+                    brokk_bifrost_core::analyzer::model::semantic_pack_realm(
+                        &candidate.shard.manifest.language,
+                    ) == "jvm"
+                        && candidate.record.id == *declaration_id
+                })
+                .collect();
+            // A model-only type without an extraction identity has no
+            // JVM constructor inventory to contradict its type boundary
+            // (#3453). Extracted declarations with missing or incomplete
+            // inventories must still fail closed.
+            if !owners.is_empty()
+                && owners.iter().all(|candidate| {
+                    candidate.record.jvm_inventory.is_none()
+                        && candidate.shard.manifest.extraction.is_none()
+                })
+            {
+                return Some((
+                    route_name,
+                    Some(external_target),
+                    ClaimSubjectRole::Type,
+                    Some(boundary_status),
+                ));
+            }
+            let family_unproven = owners.iter().any(|candidate| {
+                !candidate
+                    .shard
+                    .independently_enumerates_jvm_owner(&candidate.record)
+                    || !candidate
+                        .record
+                        .jvm_inventory
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.callables_complete)
+            });
+            if family_unproven {
+                // A constructor call has callable targets. Answering the
+                // type would be a resolved, exhaustive boundary with zero
+                // call targets, which is never true for an unproven
+                // family. Fail closed: claim nothing and report the gap.
+                value.status = DefinitionLookupStatus::Incomplete;
+                value.diagnostics.push(DefinitionLookupDiagnostic {
+                    kind: "kotlin_external_constructor_family_unproven".to_owned(),
+                    message: format!(
+                        "`{external_target}` is declared outside the indexed workspace, \
                              but no complete callable inventory proves its constructor family"
-                        ),
-                        claim: None,
-                    });
-                }
-                None
-            },
-        )
+                    ),
+                    claim: None,
+                });
+            }
+            None
+        })
     } else {
         // Only the shared resolver can prove absence. A known receiver type
         // does not certify complete member or extension-provider inventories.
         match kotlin_external_member_target(kotlin, query, token, focus) {
-            Some(KotlinReceiverOwner::Typed(target)) => {
+            Err(stop) => {
+                stopped.set(Some(stop));
+                None
+            }
+            Ok(Some(KotlinReceiverOwner::Typed(target))) => {
                 Some((target.clone(), Some(target), ClaimSubjectRole::Member, None))
             }
-            Some(KotlinReceiverOwner::Unproven(target)) => {
+            Ok(Some(KotlinReceiverOwner::Unproven(target))) => {
                 // External evidence declares the member, so the shared
                 // resolver has not proven it absent. The receiver is not
                 // proven to name its owner type either, so no boundary is
@@ -1248,9 +1381,17 @@ fn project_kotlin_external_boundary(
                 }
                 return BoundedResolution::Complete { value, work };
             }
-            None => None,
+            Ok(None) => None,
         }
     };
+    if stopped.get().is_some() {
+        return apply_provider_stop_with_cancellation(
+            BoundedResolution::Complete { value, work },
+            true,
+            query.cancellation,
+        );
+    }
+
     let Some((route_name, external_target, role, boundary_status)) = projected else {
         if focus.kind() == "type_identifier"
             && value.status == DefinitionLookupStatus::NoDefinition
@@ -1477,7 +1618,16 @@ fn project_scala_external_boundary(
     let scope = AnalyzerQueryScope::new(query.analyzer);
     let token = scope.token();
     let incomplete_hierarchy_names = if value.status == DefinitionLookupStatus::Incomplete {
-        scala_enclosing_external_supertype_names(query, token, focus)
+        match scala_enclosing_external_supertype_names(query, token, focus) {
+            Ok(names) => names,
+            Err(_) => {
+                return apply_provider_stop_with_cancellation(
+                    BoundedResolution::Complete { value, work },
+                    true,
+                    query.cancellation,
+                );
+            }
+        }
     } else {
         Vec::new()
     };
@@ -1579,14 +1729,14 @@ fn scala_enclosing_external_supertype_names(
     query: BoundedReceiverQuery<'_>,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
     focus: tree_sitter::Node<'_>,
-) -> Vec<String> {
+) -> std::result::Result<Vec<String>, brokk_bifrost_jvm::ExternalDataStop> {
     let Some(tree) = query.tree else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(scala) = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
         crate::analyzer::scala::ScalaAnalyzer,
     >(query.analyzer) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let model = crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer);
     let mut names = Vec::new();
@@ -1613,7 +1763,7 @@ fn scala_enclosing_external_supertype_names(
                 {
                     let written = segments.join(".");
                     let name = scala
-                        .external_type_name(token, model.clone(), query.file, &written)
+                        .external_type_name(token, model.clone(), query.file, &written)?
                         .or_else(|| scala_imported_supertype_name(scala, &query, token, &segments))
                         .or_else(|| {
                             if segments.len() > 1 {
@@ -1641,7 +1791,7 @@ fn scala_enclosing_external_supertype_names(
     }
     names.sort_unstable();
     names.dedup();
-    names
+    Ok(names)
 }
 
 fn scala_imported_supertype_name(
@@ -2033,54 +2183,76 @@ fn kotlin_external_member_target(
     query: BoundedReceiverQuery<'_>,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
     focus: tree_sitter::Node<'_>,
-) -> Option<KotlinReceiverOwner> {
-    let navigation = kotlin_navigation_for_member_focus(focus)?;
-    let receiver = syntax::kotlin_navigation_receiver(navigation)?;
-    let receiver_owner = match kotlin_receiver_owner(receiver, query.source)? {
-        KotlinReceiverOwner::Unproven(name)
-            if kotlin_receiver_names_explicit_import(kotlin, query, token, receiver, &name) =>
-        {
-            KotlinReceiverOwner::Typed(name)
-        }
-        owner => owner,
-    };
-    let owner = match &receiver_owner {
-        KotlinReceiverOwner::Typed(owner) | KotlinReceiverOwner::Unproven(owner) => owner,
-    };
-    let definitions = AnalyzerDefinitionLookup::new(query.analyzer, Language::Kotlin);
-    let (_, owner_target) = kotlin.external_boundary_evidence_with_models(
-        token,
-        crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
-        query.file,
-        owner,
-    );
-    if owner_target
-        .as_ref()
-        .is_some_and(|target| !definitions.fqn_in_any_language(target).is_empty())
-    {
-        return None;
+) -> std::result::Result<Option<KotlinReceiverOwner>, brokk_bifrost_jvm::ExternalDataStop> {
+    let (value, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            query.analyzer,
+            || {
+                let navigation = kotlin_navigation_for_member_focus(focus)?;
+                let receiver = syntax::kotlin_navigation_receiver(navigation)?;
+                let receiver_owner = match kotlin_receiver_owner(receiver, query.source)? {
+                    KotlinReceiverOwner::Unproven(name)
+                        if kotlin_receiver_names_explicit_import(
+                            kotlin, query, token, receiver, &name,
+                        ) =>
+                    {
+                        KotlinReceiverOwner::Typed(name)
+                    }
+                    owner => owner,
+                };
+                let owner = match &receiver_owner {
+                    KotlinReceiverOwner::Typed(owner) | KotlinReceiverOwner::Unproven(owner) => {
+                        owner
+                    }
+                };
+                let definitions = AnalyzerDefinitionLookup::new(query.analyzer, Language::Kotlin);
+                let (_, owner_target) = kotlin.external_boundary_evidence_with_models(
+                    token,
+                    crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+                    query.file,
+                    owner,
+                );
+                if owner_target
+                    .as_ref()
+                    .is_some_and(|target| !definitions.fqn_in_any_language(target).is_empty())
+                {
+                    return None;
+                }
+                if owner_target.is_none()
+                    && !kotlin_explicit_external_owner_import_exists(
+                        kotlin,
+                        query,
+                        token,
+                        &definitions,
+                        owner,
+                    )
+                {
+                    return None;
+                }
+                let member_node = syntax::kotlin_navigation_member(navigation)?;
+                let member_name = kotlin_node_text(member_node, query.source)?;
+                let spelling = format!("{owner}.{member_name}");
+                let member = kotlin
+                    .resolve_member_name_with_external(
+                        token,
+                        crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+                        query.file,
+                        &spelling,
+                    )
+                    .ok()??
+                    .fqn()
+                    .to_owned();
+                Some(match receiver_owner {
+                    KotlinReceiverOwner::Typed(_) => KotlinReceiverOwner::Typed(member),
+                    KotlinReceiverOwner::Unproven(_) => KotlinReceiverOwner::Unproven(member),
+                })
+            },
+        );
+    if stopped {
+        Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared)
+    } else {
+        Ok(value)
     }
-    if owner_target.is_none()
-        && !kotlin_explicit_external_owner_import_exists(kotlin, query, token, &definitions, owner)
-    {
-        return None;
-    }
-    let member_node = syntax::kotlin_navigation_member(navigation)?;
-    let member_name = kotlin_node_text(member_node, query.source)?;
-    let spelling = format!("{owner}.{member_name}");
-    let member = kotlin
-        .resolve_member_name_with_external(
-            token,
-            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
-            query.file,
-            &spelling,
-        )?
-        .fqn()
-        .to_owned();
-    Some(match receiver_owner {
-        KotlinReceiverOwner::Typed(_) => KotlinReceiverOwner::Typed(member),
-        KotlinReceiverOwner::Unproven(_) => KotlinReceiverOwner::Unproven(member),
-    })
 }
 
 fn kotlin_explicit_external_owner_import_exists(
@@ -2440,24 +2612,31 @@ fn resolve_jvm_type_bounded(
 ) -> BoundedResolution<TypeLookupOutcome> {
     assert_eq!(inner.adapter().language(), language);
     let lookup = jvm_point_lookup(query);
-    resolve_native_type_bounded(
-        inner,
-        query,
-        |operation, path, cancellation| {
-            prepare_context(
-                inner,
-                query.analyzer,
-                operation,
-                language,
-                path,
-                cancellation,
-                lookup,
-                Some(ResolutionNamespace::Type),
-                None,
-            )
-        },
-        after_open,
-    )
+    let (result, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            query.analyzer,
+            || {
+                resolve_native_type_bounded(
+                    inner,
+                    query,
+                    |operation, path, cancellation| {
+                        prepare_context(
+                            inner,
+                            query.analyzer,
+                            operation,
+                            language,
+                            path,
+                            cancellation,
+                            lookup,
+                            Some(ResolutionNamespace::Type),
+                            None,
+                        )
+                    },
+                    after_open,
+                )
+            },
+        );
+    apply_provider_stop_with_cancellation(result, stopped, query.cancellation)
 }
 
 brokk_bifrost_core::domain_memo_set! {
@@ -2552,9 +2731,19 @@ pub(crate) fn request_base_import_context(
     ) else {
         return Ok(None);
     };
+    let key = match operation.jvm_import_context_snapshot_key(language, path)? {
+        Ok(key) => key,
+        Err(brokk_bifrost_resolution::operation::services::ExternalInventoryStop::NotPrepared) => {
+            return Ok(Some(if cancellation.is_cancelled() {
+                JvmImportContext::Cancelled
+            } else {
+                JvmImportContext::Unavailable
+            }));
+        }
+    };
     let key = RequestImportContextKey {
         request: request.id(),
-        key: operation.jvm_import_context_snapshot_key(language, path)?,
+        key,
     };
     if let Some(published) = snapshots.entries.peek(&key) {
         match operation.restore_jvm_import_context_snapshot(&published.snapshot)? {
@@ -2757,5 +2946,83 @@ fn unavailable_jvm_type(
             format!("{} analyzer is unavailable", language.config_label()),
         ),
         work: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod provider_stop_route_tests {
+    use super::*;
+    use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+    use brokk_bifrost_core::analyzer::usages::reference_site::{
+        SourceLocationRequest, resolve_reference_site,
+    };
+
+    #[test]
+    fn cancelled_provider_stop_preserves_work() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let work = ReceiverAnalysisWork {
+            resolution_rounds: 7,
+            ..Default::default()
+        };
+        let result = apply_provider_stop_with_cancellation(
+            BoundedResolution::Complete { value: (), work },
+            true,
+            Some(&cancellation),
+        );
+        assert!(matches!(result, BoundedResolution::Cancelled { work: spent } if spent == work));
+    }
+
+    #[test]
+    fn kotlin_imported_type_and_constructor_routes_stop() {
+        let source = "package app\nimport dep.Widget\nclass Use { val value: Widget = Widget() }";
+        let project = InlineTestProject::with_language(Language::Kotlin)
+            .file("Use.kt", source)
+            .build();
+        let kotlin = crate::analyzer::KotlinAnalyzer::new_with_config(
+            project.project_dyn(),
+            Default::default(),
+        );
+        let file = project.file("Use.kt");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::kotlin::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        for offset in [
+            source.find("Widget =").unwrap(),
+            source.rfind("Widget()").unwrap(),
+        ] {
+            let request = SourceLocationRequest {
+                file: file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(offset),
+                end_byte: Some(offset + 6),
+            };
+            let site = resolve_reference_site(&request, source, Some(tree.root_node())).unwrap();
+            let query = BoundedReceiverQuery {
+                analyzer: &kotlin,
+                file: &file,
+                source,
+                tree: Some(&tree),
+                site: &site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            };
+            let initial = BoundedResolution::Complete {
+                value: no_definition("test", "unresolved"),
+                work: ReceiverAnalysisWork::default(),
+            };
+            let result = with_external_data_stop_for_test(|| {
+                project_kotlin_external_boundary(&kotlin, query, initial)
+            });
+            assert!(
+                matches!(result, BoundedResolution::Unavailable { .. }),
+                "offset {offset}: {result:?}"
+            );
+        }
     }
 }

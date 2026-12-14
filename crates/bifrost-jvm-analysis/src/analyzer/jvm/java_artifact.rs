@@ -1077,6 +1077,59 @@ mod versioned_jar_selection_tests {
     }
 
     #[test]
+    fn versioned_descriptor_does_not_mask_real_or_malformed_entries() {
+        let descriptor = "META-INF/versions/9/module-info.class";
+        let mut only_descriptor = VersionedJarSelection::default();
+        assert!(!only_descriptor.observe_entry(descriptor));
+        assert!(!only_descriptor.has_versioned());
+        let mut observed = Vec::new();
+        for (entry, base) in [
+            (
+                "META-INF/versions/9/p/module-info.class",
+                "p/module-info.class",
+            ),
+            (
+                "META-INF/versions/9/notmodule-info.class",
+                "notmodule-info.class",
+            ),
+            ("META-INF/versions/9/Foo.class", "Foo.class"),
+        ] {
+            let mut selection = VersionedJarSelection::default();
+            assert!(!selection.observe_entry(descriptor));
+            assert!(selection.observe_entry(entry), "{entry}");
+            assert!(selection.has_versioned(), "{entry}");
+            observed.push((base, selection.allows_base(base)));
+            observed.push((
+                "fixture/Other.class",
+                selection.allows_base("fixture/Other.class"),
+            ));
+        }
+        for entry in [
+            "META-INF/versions/8/module-info.class",
+            "META-INF/versions/09/module-info.class",
+        ] {
+            let mut selection = VersionedJarSelection::default();
+            assert!(!selection.observe_entry(descriptor));
+            assert!(selection.observe_entry(entry), "{entry}");
+            assert!(selection.has_versioned(), "{entry}");
+            observed.push((entry, selection.allows_base("fixture/Other.class")));
+        }
+        assert_eq!(
+            observed,
+            vec![
+                ("p/module-info.class", false),
+                ("fixture/Other.class", true),
+                ("notmodule-info.class", false),
+                ("fixture/Other.class", true),
+                ("Foo.class", false),
+                ("fixture/Other.class", true),
+                ("META-INF/versions/8/module-info.class", false),
+                ("META-INF/versions/09/module-info.class", false),
+            ]
+        );
+    }
+
+    #[test]
     fn verified_enclosing_chain_fences_direct_transitive_and_missing_owners() {
         let outer = include_bytes!("fixtures/enclosing-signature/enclosing/Outer.class");
         let inner = include_bytes!("fixtures/enclosing-signature/enclosing/Outer$Inner.class");
@@ -5945,13 +5998,24 @@ mod tests {
         ));
         for (entry, expected) in [
             ("module-info.class", true),
-            ("META-INF/versions/17/module-info.class", false),
+            ("META-INF/versions/17/module-info.class", true),
+            ("META-INF/versions/9/p/module-info.class", false),
+            ("META-INF/versions/9/notmodule-info.class", false),
+            ("META-INF/versions/8/module-info.class", false),
+            ("META-INF/versions/09/module-info.class", false),
+            ("META-INF/versions/9/Foo.class", false),
             ("p/module-info.class", true),
             ("p/notmodule-info.class", true),
         ] {
             let actual = brokk_bifrost_semantic_model::analyzer::semantic_model::classfile::module_class_status(entry, &class);
             assert_eq!(matches!(actual, brokk_bifrost_semantic_model::analyzer::semantic_model::classfile::ModuleClassStatus::Descriptor), expected, "{entry}");
         }
+        assert!(matches!(
+            brokk_bifrost_semantic_model::analyzer::semantic_model::classfile::module_class_status(
+                "META-INF/versions/17/p/Foo.class", &class
+            ),
+            brokk_bifrost_semantic_model::analyzer::semantic_model::classfile::ModuleClassStatus::Invalid
+        ));
         let temp = tempfile::tempdir().unwrap();
         let jar = temp.path().join("module.jar");
         let other = include_bytes!("fixtures/enclosing-signature/enclosing/Outer.class");
@@ -5959,6 +6023,7 @@ mod tests {
             &jar,
             &[
                 ("module-info.class", module),
+                ("META-INF/versions/17/module-info.class", module),
                 ("enclosing/Outer.class", other.as_slice()),
             ],
             SimpleFileOptions::default(),
@@ -5966,6 +6031,14 @@ mod tests {
         let production = JavaJarPackProducer
             .produce_exact_artifact(&request(jar, ExternalArtifactKind::JavaClassJar), &limits);
         assert!(production.pack.is_some());
+        assert!(
+            !production
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "java.class.multi_release_unselected"),
+            "{:?}",
+            production.diagnostics
+        );
         assert!(
             !production
                 .diagnostics
@@ -6291,7 +6364,7 @@ mod tests {
     }
 
     #[test]
-    fn class_visitor_and_producer_report_versioned_module_and_wrong_path() {
+    fn class_visitor_and_producer_skip_versioned_module_and_report_wrong_path() {
         use brokk_bifrost_semantic_model::analyzer::semantic_model::classfile::{
             ClassArchiveEvent, ClassArchiveIssue, ClassArchiveLimits, visit_class_archive,
         };
@@ -6326,13 +6399,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(emitted_classes, 0);
-        assert_eq!(summary.issue_count, 2);
+        assert_eq!(summary.issue_count, 1);
         assert!(matches!(
             issues.as_slice(),
-            [
-                ClassArchiveIssue::VersionedClass { .. },
-                ClassArchiveIssue::InvalidClass { .. }
-            ]
+            [ClassArchiveIssue::InvalidClass { .. }]
         ));
         let production = JavaJarPackProducer.produce_loaded_artifact(
             &request(jar, ExternalArtifactKind::JavaClassJar),
@@ -6346,7 +6416,7 @@ mod tests {
             .map(|d| d.code.as_str())
             .collect();
         assert!(
-            codes.contains(&"java.class.multi_release_unselected"),
+            !codes.contains(&"java.class.multi_release_unselected"),
             "{codes:?}"
         );
         assert!(codes.contains(&"java.class.invalid"), "{codes:?}");
@@ -12525,6 +12595,256 @@ mod tests {
                     .losses
                     .iter()
                     .any(|loss| matches!(loss, ProductionLoss::Unscoped))
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#21134: external nested hierarchy names need referencing-class evidence")]
+    fn class_jar_external_nested_hierarchy_requires_complete_inner_chain() {
+        use crate::analyzer::jvm::external::{TestClassAccess, test_class_file_bytes_with_access};
+        use std::io::Write;
+
+        type Link<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+        fn bytes(
+            target: &str,
+            links: &[Link<'_>],
+            duplicate_interface: bool,
+            split_attributes: bool,
+        ) -> Vec<u8> {
+            let class = TestClassFile {
+                internal_name: "fixture/Child",
+                super_internal_name: "java/lang/Object",
+                methods: &[],
+                private_nested: false,
+            };
+            let interfaces = if duplicate_interface {
+                vec![target, target]
+            } else {
+                vec![target]
+            };
+            let mut bytes = test_class_file_bytes_with_access(
+                &class,
+                TestClassAccess {
+                    class: 0x0021,
+                    methods: &[],
+                    interfaces: &interfaces,
+                },
+            );
+            if links.is_empty() {
+                return bytes;
+            }
+            let count = u16::from_be_bytes([bytes[8], bytes[9]]);
+            let mut next = count;
+            let mut constants = Vec::new();
+            fn utf8(out: &mut Vec<u8>, next: &mut u16, s: &str) -> u16 {
+                let index = *next;
+                *next += 1;
+                out.push(1);
+                out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                out.extend_from_slice(s.as_bytes());
+                index
+            }
+            fn class_constant(out: &mut Vec<u8>, next: &mut u16, s: &str) -> u16 {
+                let name = utf8(out, next, s);
+                let index = *next;
+                *next += 1;
+                out.push(7);
+                out.extend_from_slice(&name.to_be_bytes());
+                index
+            }
+            let attribute = utf8(&mut constants, &mut next, "InnerClasses");
+            let records: Vec<_> = links
+                .iter()
+                .map(|(inner, outer, simple)| {
+                    let inner = class_constant(&mut constants, &mut next, inner);
+                    let outer = outer.map_or(0, |s| class_constant(&mut constants, &mut next, s));
+                    let simple = simple.map_or(0, |s| utf8(&mut constants, &mut next, s));
+                    (inner, outer, simple)
+                })
+                .collect();
+            let offset = bytes.len() - 14 - interfaces.len() * 2;
+            bytes.splice(offset..offset, constants);
+            bytes[8..10].copy_from_slice(&next.to_be_bytes());
+            let end = bytes.len();
+            let groups: Vec<&[(u16, u16, u16)]> = if split_attributes {
+                vec![&records[..1], &records[1..]]
+            } else {
+                vec![&records]
+            };
+            bytes[end - 2..].copy_from_slice(&(groups.len() as u16).to_be_bytes());
+            for group in groups {
+                bytes.extend_from_slice(&attribute.to_be_bytes());
+                bytes.extend_from_slice(&(2u32 + 8 * group.len() as u32).to_be_bytes());
+                bytes.extend_from_slice(&(group.len() as u16).to_be_bytes());
+                for &(inner, outer, simple) in group {
+                    for value in [inner, outer, simple, 1] {
+                        bytes.extend_from_slice(&value.to_be_bytes());
+                    }
+                }
+            }
+            bytes
+        }
+        let map = [("java/util/Map$Entry", Some("java/util/Map"), Some("Entry"))];
+        let chain = [
+            (
+                "org/eclipse/jetty/server/Handler$Abstract$NonBlocking",
+                Some("org/eclipse/jetty/server/Handler$Abstract"),
+                Some("NonBlocking"),
+            ),
+            (
+                "org/eclipse/jetty/server/Handler$Abstract",
+                Some("org/eclipse/jetty/server/Handler"),
+                Some("Abstract"),
+            ),
+        ];
+        let package_dollar = [
+            (
+                "com/example$api/Outer$Middle$Inner",
+                Some("com/example$api/Outer$Middle"),
+                Some("Inner"),
+            ),
+            (
+                "com/example$api/Outer$Middle",
+                Some("com/example$api/Outer"),
+                Some("Middle"),
+            ),
+        ];
+        let trailing_root = [("p/$Inner", Some("p/"), Some("Inner"))];
+        let empty_root = [("$Inner", Some(""), Some("Inner"))];
+        let dollar = [("p/Outer$A$B", Some("p/Outer"), Some("A$B"))];
+        let invalid_prefix = [("p/Outer$extra/Inner", Some("p/Outer"), Some("extra/Inner"))];
+        let invalid_middle = [("p/Outer$Inner/Name", Some("p/Outer"), Some("Inner/Name"))];
+        let local = [("p/Outer$Local", None, Some("Local"))];
+        let anonymous = [("p/Outer$1", Some("p/Outer"), None)];
+        let contradiction = [("p/Outer$Inner", Some("p/Outer"), Some("Wrong"))];
+        let duplicate = [
+            ("p/Outer$Inner", Some("p/Outer"), Some("Inner")),
+            ("p/Outer$Inner", Some("p/Outer"), Some("Inner")),
+        ];
+        let cases: &[(&str, &str, &[Link<'_>], bool, bool)] = &[
+            ("map", "java/util/Map$Entry", &map, false, true),
+            (
+                "chain",
+                "org/eclipse/jetty/server/Handler$Abstract$NonBlocking",
+                &chain,
+                false,
+                true,
+            ),
+            ("dollar_simple", "p/Outer$A$B", &dollar, false, true),
+            (
+                "dollar_package",
+                "com/example$api/Outer$Middle$Inner",
+                &package_dollar,
+                false,
+                true,
+            ),
+            (
+                "split_attributes",
+                "com/example$api/Outer$Middle$Inner",
+                &package_dollar,
+                false,
+                false,
+            ),
+            ("trailing_root", "p/$Inner", &trailing_root, false, false),
+            ("empty_root", "$Inner", &empty_root, false, false),
+            (
+                "missing_intermediate",
+                "org/eclipse/jetty/server/Handler$Abstract$NonBlocking",
+                &chain[..1],
+                false,
+                false,
+            ),
+            ("omitted", "java/util/Map$Entry", &[], false, false),
+            ("literal_dollar", "p/Literal$Name", &[], false, false),
+            (
+                "invalid_prefix",
+                "p/Outer$extra/Inner",
+                &invalid_prefix,
+                false,
+                false,
+            ),
+            (
+                "invalid_middle",
+                "p/Outer$Inner/Name",
+                &invalid_middle,
+                false,
+                false,
+            ),
+            ("local", "p/Outer$Local", &local, false, false),
+            ("anonymous", "p/Outer$1", &anonymous, false, false),
+            (
+                "contradictory",
+                "p/Outer$Inner",
+                &contradiction,
+                false,
+                false,
+            ),
+            ("duplicate", "p/Outer$Inner", &duplicate, false, false),
+            ("collision", "java/util/Map$Entry", &map, true, false),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        for (label, target, links, collision, complete) in cases {
+            let path = temp.path().join(format!("{label}.jar"));
+            let mut jar = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            jar.start_file(
+                "fixture/Child.class",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            jar.write_all(&bytes(
+                target,
+                links,
+                *collision,
+                *label == "split_attributes",
+            ))
+            .unwrap();
+            jar.finish().unwrap();
+            let production = JavaJarPackProducer.produce_exact_artifact(
+                &request(path, ExternalArtifactKind::JavaClassJar),
+                &ArtifactProducerLimits::default(),
+            );
+            if let Some(pack) = &production.pack {
+                let (types, _) = declarations(pack);
+                if let Some(owner) = types.iter().find(|fact| fact.name == "fixture.Child") {
+                    assert_eq!(
+                        owner.jvm_inventory.as_ref().unwrap().supertypes_complete,
+                        *complete,
+                        "{label}"
+                    );
+                    let expected = match *label {
+                        "map" => Some("java.util.Map.Entry"),
+                        "chain" => Some("org.eclipse.jetty.server.Handler.Abstract.NonBlocking"),
+                        "dollar_simple" => Some("p.Outer.A$B"),
+                        "dollar_package" => Some("com.example$api.Outer.Middle.Inner"),
+                        _ => None,
+                    };
+                    if let Some(expected) = expected {
+                        assert!(owner.jvm_inventory.as_ref().unwrap().supertypes.iter().any(
+                            |edge| matches!(&edge.target, TypeRef::Named { name, .. } if name == expected)
+                        ), "{label}");
+                    }
+                } else {
+                    assert!(!complete, "{label}");
+                }
+            } else {
+                assert!(!complete, "{label}");
+            }
+            if matches!(
+                *label,
+                "omitted"
+                    | "invalid_prefix"
+                    | "invalid_middle"
+                    | "split_attributes"
+                    | "trailing_root"
+                    | "empty_root"
+            ) {
+                assert_eq!(production.completeness, Completeness::Partial);
+            }
+            assert_eq!(
+                production.loss_report.exhaustive, *complete,
+                "{label}: {:?}",
+                production.diagnostics
             );
         }
     }

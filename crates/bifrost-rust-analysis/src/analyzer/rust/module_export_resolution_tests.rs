@@ -20,8 +20,7 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_rust::graph_support::{
     ReferenceContextError, ReferenceContextResult, RustCargoRouteError,
     RustDeclarationSourceProperties, RustPackageFileIndex, RustPackageFileRow, RustRoutedAnswer,
-    RustSource, forward_exported_targets_from_files, resolve_direct_import_files,
-    resolve_module_files,
+    RustSource, resolve_direct_import_files, resolve_module_files,
 };
 use brokk_bifrost_test_macros::hardwon;
 use std::collections::BTreeSet;
@@ -63,6 +62,7 @@ fn package_file_index_reads_live_summary_members_and_crate_roots() {
     let workspace = fixture.certified_workspace_analyzer(
         brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
     );
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer =
         brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
@@ -299,15 +299,6 @@ impl RustSource for ExportWalkSource {
         _file: &ProjectFile,
     ) -> Option<Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>> {
         None
-    }
-
-    fn package_file_index_while(
-        &self,
-        _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-        _keep_going: &dyn Fn() -> bool,
-    ) -> Result<Arc<brokk_bifrost_rust::graph_support::RustWholePackageIndex>, RustCargoRouteError>
-    {
-        unimplemented!("export walks use per-question membership")
     }
 
     fn unscoped_libraries(
@@ -593,12 +584,20 @@ fn rust_diamond_reexports_reuse_repeated_alias_path_frames() {
         .file("fixture/src/left.rs", "")
         .file("fixture/src/right.rs", "")
         .file("fixture/src/shared.rs", "")
+        .file("fixture/src/shared/target.rs", "")
         .build();
     let root = fixture.file("fixture/src/lib.rs");
     let left = fixture.file("fixture/src/left.rs");
     let right = fixture.file("fixture/src/right.rs");
     let shared = fixture.file("fixture/src/shared.rs");
-    let analyzed_files = vec![root.clone(), left.clone(), right.clone(), shared.clone()];
+    let target = fixture.file("fixture/src/shared/target.rs");
+    let analyzed_files = vec![
+        root.clone(),
+        left.clone(),
+        right.clone(),
+        shared.clone(),
+        target.clone(),
+    ];
 
     let mut root_exports = ExportIndex::empty();
     root_exports.reexport_stars = ["crate::left", "crate::left", "crate::right"]
@@ -619,7 +618,7 @@ fn rust_diamond_reexports_reuse_repeated_alias_path_frames() {
     shared_exports.exports_by_name.insert(
         "item".to_string(),
         ExportEntry::Local {
-            local_name: "Item".to_string(),
+            local_name: "target".to_string(),
         },
     );
     let mut export_indices = HashMap::default();
@@ -658,8 +657,8 @@ fn rust_diamond_reexports_reuse_repeated_alias_path_frames() {
         terminal_module: CodeUnit::new(
             shared.clone(),
             CodeUnitType::Module,
-            "fixture.src",
-            "shared",
+            "fixture.src.shared",
+            "target",
         ),
         module_file_resolutions: AtomicUsize::default(),
         incomplete_inline_lookup: false,
@@ -670,23 +669,21 @@ fn rust_diamond_reexports_reuse_repeated_alias_path_frames() {
     let analyzer = RustAnalyzer::new(project);
     let scope = AnalyzerQueryScope::new(&analyzer);
 
-    let targets = forward_exported_targets_from_files(
-        &source,
-        scope.token(),
-        std::slice::from_ref(&root),
-        "item",
-    )
-    .expect("the re-export diamond resolves its shared target");
+    let files = resolve_module_files(&source, scope.token(), &root, "crate::item")
+        .expect("the re-export diamond resolves its shared module");
 
-    assert_eq!(targets, BTreeSet::from([(shared, "Item".to_string())]));
-    assert_eq!(source.module_file_resolutions.load(Ordering::Relaxed), 4);
+    assert_eq!(files, vec![target]);
+    // The Files entry also counts the initial `crate::item` lookup. The
+    // duplicate `crate::left` request must reuse its completed frame; disabling
+    // completed-frame reuse makes the count 6.
+    assert_eq!(source.module_file_resolutions.load(Ordering::Relaxed), 5);
 }
 
 impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
     fn capture_walk_completion(
         &self,
         build: &mut dyn FnMut(),
-    ) -> Option<brokk_bifrost_rust::usage_walks::WalkCompletion> {
+    ) -> Option<brokk_bifrost_rust::route_cache::WalkCompletion> {
         build();
         None
     }
@@ -694,10 +691,10 @@ impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
     fn capture_leaf_completion(
         &self,
         build: &mut dyn FnMut(),
-    ) -> brokk_bifrost_rust::usage_walks::LeafCompletion {
+    ) -> brokk_bifrost_rust::route_cache::LeafCompletion {
         build();
         // Simulate a producer that returns incomplete without recording any cause.
-        brokk_bifrost_rust::usage_walks::LeafCompletion::Closed
+        brokk_bifrost_rust::route_cache::LeafCompletion::Closed
     }
 
     fn replay_route_failure(
@@ -716,7 +713,7 @@ impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
 
     fn walk_completion_is_current(
         &self,
-        _: &brokk_bifrost_rust::usage_walks::WalkCompletion,
+        _: &brokk_bifrost_rust::route_cache::WalkCompletion,
     ) -> bool {
         false
     }
@@ -761,34 +758,58 @@ impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
         unimplemented!()
     }
 
-    fn rust_traits_implemented_by(
+    fn rust_traits_implemented_by_proof(
         &self,
         _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
-    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>, RustCargoRouteError>
-    {
+    ) -> Result<
+        brokk_bifrost_rust::graph_support::RustProofAnswer<
+            Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>,
+        >,
+        RustCargoRouteError,
+    > {
         unimplemented!()
     }
 
-    fn rust_types_implementing(
+    fn rust_types_implementing_proof(
         &self,
         _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
-    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>, RustCargoRouteError>
-    {
+    ) -> Result<
+        brokk_bifrost_rust::graph_support::RustProofAnswer<
+            Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>,
+        >,
+        RustCargoRouteError,
+    > {
         unimplemented!()
     }
 
-    fn rust_trait_impl_rows(
+    fn rust_trait_impl_rows_navigation(
         &self,
         _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
     ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustTraitImplRow>, RustCargoRouteError> {
         unimplemented!()
     }
 
-    fn rust_traits_of_impl(
+    fn rust_trait_impl_rows_proof(
         &self,
         _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
-    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>, RustCargoRouteError>
-    {
+    ) -> Result<
+        brokk_bifrost_rust::graph_support::RustProofAnswer<
+            Vec<brokk_bifrost_rust::graph_support::RustTraitImplRow>,
+        >,
+        RustCargoRouteError,
+    > {
+        unimplemented!()
+    }
+
+    fn rust_traits_of_impl_proof(
+        &self,
+        _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
+    ) -> Result<
+        brokk_bifrost_rust::graph_support::RustProofAnswer<
+            Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>,
+        >,
+        RustCargoRouteError,
+    > {
         unimplemented!()
     }
 
@@ -845,7 +866,7 @@ impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
     fn rust_declaration_facts_of(
         &self,
         _: &ProjectFile,
-    ) -> Result<Arc<brokk_bifrost_rust::usage_queries::RustDeclarationFacts>, RustCargoRouteError>
+    ) -> Result<Arc<brokk_bifrost_rust::declaration_rows::RustDeclarationFacts>, RustCargoRouteError>
     {
         unimplemented!()
     }
@@ -872,7 +893,7 @@ impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
             .live_blobs()
     }
 
-    fn walk_caches(&self) -> &Arc<brokk_bifrost_rust::usage_walks::RustWalkCaches> {
+    fn walk_caches(&self) -> &Arc<brokk_bifrost_rust::route_cache::RustWalkCaches> {
         self.analyzer
             .as_ref()
             .expect("ExportWalkSource analyzer for fact-source test")

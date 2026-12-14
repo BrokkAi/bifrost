@@ -119,6 +119,7 @@ impl Project for ListingProject {
 
 fn omission(path: &str, reason: WorkspaceFileOmissionReason) -> WorkspaceFileOmission {
     WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: path.into(),
         reason,
@@ -281,6 +282,7 @@ fn persisted_absence_policy_rechecks_a_new_listing_omission() {
 
     let omitted = || {
         vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: "device.py".into(),
             reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -711,6 +713,7 @@ fn sources_projection_evaluates_its_domain_and_fails_closed_on_real_omissions() 
     };
     let selected = WorkspaceAnalyzer::build_ephemeral_footgun(
         projection(vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::NotSelected,
@@ -752,6 +755,7 @@ fn sources_projection_evaluates_its_domain_and_fails_closed_on_real_omissions() 
     // Every real omission inside the selection still fails closed.
     let refused = WorkspaceAnalyzer::build_ephemeral_footgun(
         projection(vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("keep.py"),
             reason: WorkspaceFileOmissionReason::WalkError,
@@ -776,12 +780,14 @@ fn sources_projection_evaluates_its_domain_and_fails_closed_on_real_omissions() 
     let unsupplied = WorkspaceAnalyzer::build_ephemeral_footgun(
         projection(vec![
             WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::from("ghost.py"),
                 reason: WorkspaceFileOmissionReason::NotSupplied,
                 bounded: None,
             },
             WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::NotSelected,

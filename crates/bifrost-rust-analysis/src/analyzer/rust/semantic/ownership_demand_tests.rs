@@ -2027,6 +2027,7 @@ fn ownership_glob_coverage_follows_actual_consultations() {
         )
         .unwrap();
         let workspace = workspace.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let mut previous_receipt = None;
         for _ in 0..2 {
             let evaluation = Arc::new(
@@ -2429,6 +2430,7 @@ fn ownership_standard_root_tracks_which_dependency_is_unproven() {
         root.clone(),
         "Cargo.toml",
     )]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let warm = gap(&workspace, &mut request);
     assert!(warm.contains("second") && !warm.contains("first"), "{warm}");
     let (fresh, _) = certified_analyzer(&root);
@@ -2494,11 +2496,13 @@ fn ownership_standard_root_tracks_warm_extern_flag_edits() {
             root.clone(),
             ".cargo/config.toml",
         )]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         assert_eq!(has_write(&workspace, &mut request), expected, "{config:?}");
         if config.contains("@rustc.args") {
             let file = ProjectFile::new(root.clone(), "rustc.args");
             file.write("--cfg test_flag").unwrap();
             workspace = workspace.update(&std::collections::BTreeSet::from([file]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             assert!(
                 !has_write(&workspace, &mut request),
                 "unacquired argument file stays refused after edit"
@@ -2581,6 +2585,7 @@ fn ownership_standard_root_tracks_second_unit_reaching_file() {
         root.clone(),
         "src/main.rs",
     )]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
     assert!(!selected(&updated, &mut request));
     let (fresh, _) = certified_analyzer(&root);
     let mut fresh_budget = SemanticBudget::default();
@@ -2638,6 +2643,7 @@ fn ownership_standard_root_tracks_appearing_ancestor_configuration() {
     )
     .unwrap();
     let updated = workspace.update(&std::collections::BTreeSet::new());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
     {
         let _scope = AnalyzerQueryScope::new(updated.analyzer());
         let base = materialize(&updated);
@@ -2726,6 +2732,7 @@ fn ownership_standard_root_memo_tracks_appearing_manifest() {
         root.clone(),
         "foo/Cargo.toml",
     )]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
     {
         let _scope =
             crate::analyzer::rust::test_support::model_scope(updated.analyzer(), active.clone());
@@ -2785,6 +2792,7 @@ fn ownership_standard_root_memo_tracks_appearing_manifest() {
             root.clone(),
             "foo/Cargo.toml",
         )]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
         let has_write = |workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
                          request: &mut SemanticRequest<'_>| {
             let _scope = crate::analyzer::rust::test_support::model_scope(
@@ -2881,6 +2889,7 @@ fn ownership_standard_root_patch_lock_edits_match_fresh_results() {
             root.clone(),
             "Cargo.lock",
         )]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         let (fresh, _) = certified_analyzer(&root);
         assert_eq!(has_write(&warm), expected, "warm after lock edit");
         assert_eq!(has_write(&fresh), expected, "fresh after lock edit");
@@ -3108,6 +3117,7 @@ fn ownership_standard_root_tracks_root_attribute_edits() {
         root.clone(),
         "src/lib.rs",
     )]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
     assert!(!selected(&updated, &mut request));
     let (fresh, _) = certified_analyzer(&root);
     let mut fresh_budget = SemanticBudget::default();
@@ -3431,6 +3441,7 @@ fn ownership_standard_root_alias_edits_match_fresh_results() {
             root.clone(),
             "src/lib.rs",
         )]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         let (fresh, _) = certified_analyzer(&root);
         assert_eq!(has_write(&warm), expected, "warm after alias edit");
         assert_eq!(has_write(&fresh), expected, "fresh after alias edit");
@@ -3631,7 +3642,7 @@ fn ownership_standard_write_refuses_recorded_configuration_gaps() {
 #[test]
 #[hardwon("#16133: malformed Cargo configuration may fail the shared acquired-view loader")]
 fn ownership_standard_write_malformed_configuration_fails_closed() {
-    let (temp, _) = project(&[
+    let (temp, _) = crate::analyzer::rust::test_support::lazy_project(&[
         (
             "Cargo.toml",
             "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
@@ -3643,7 +3654,11 @@ fn ownership_standard_write_malformed_configuration_fails_closed() {
         (".cargo/config.toml", "this is not TOML"),
     ]);
     let root = temp.path().canonicalize().unwrap().normalize();
-    let (workspace, _) = certified_analyzer(&root);
+    let (workspace, _) =
+        crate::analyzer::rust::test_support::certified_analyzer_attempting_resolution(
+            &root,
+            "invalid recorded Cargo configuration input",
+        );
     let _scope = AnalyzerQueryScope::new(workspace.analyzer());
     let base = materialize(&workspace);
     let omissions = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
@@ -3672,6 +3687,13 @@ fn ownership_standard_write_malformed_configuration_fails_closed() {
     // before classification. When it loads, malformed bytes are Content.
     if detail.contains("StoreFailure") {
         assert!(outcome.available_value().is_none(), "{detail}");
+        assert!(
+            reasons.iter().any(|reason| {
+                reason.execution_cause() == Some(DerivationExecutionCause::Provider)
+            }),
+            "{detail}"
+        );
+    } else if detail.contains("RustRouteUnavailable") {
         assert!(
             reasons.iter().any(|reason| {
                 reason.execution_cause() == Some(DerivationExecutionCause::Provider)
@@ -3868,6 +3890,7 @@ fn ownership_prepared_file_owner_prepares_once_across_n_procedures() {
                 &refuse_budget,
             )
             .expect("zero-retention workspace builds");
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&uncached);
         let outcome = uncached
             .ensure_semantic_ir_for_languages(
                 &[brokk_bifrost_core::analyzer::model::Language::Rust],
@@ -3938,6 +3961,7 @@ fn ownership_prepared_file_owner_prepares_once_across_n_procedures() {
         let edited = source.replace("u32", "u16");
         std::fs::write(root.join("src/lib.rs"), &edited).unwrap();
         let overlaid = workspace.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&overlaid);
         assert!(matches!(
             overlaid
                 .ensure_semantic_ir_for_languages(&[Language::Rust], &cancellation, &cancellation,)
@@ -6165,6 +6189,7 @@ fn standard_root_2015_binder_edits_match_fresh_results() {
             root.clone(),
             "src/lib.rs",
         )]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         let (fresh, _) = certified_analyzer(&root);
         assert_eq!(selected(&warm), expected, "warm: {source}");
         assert_eq!(selected(&fresh), expected, "fresh: {source}");
@@ -6221,6 +6246,7 @@ fn standard_root_edition_edits_match_fresh_results() {
         root.clone(),
         "Cargo.toml",
     )]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
     let (fresh, _) = certified_analyzer(&root);
     assert!(
         !selected(&warm),
@@ -6476,6 +6502,7 @@ fn standard_root_target_configuration_edits_match_fresh_results() {
             root.clone(),
             ".cargo/config.toml",
         )]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         let (fresh, _) = certified_analyzer(&root);
         assert_eq!(selected(&warm), expected, "warm: {config}");
         assert_eq!(selected(&fresh), expected, "fresh: {config}");
@@ -7252,6 +7279,7 @@ fn standard_root_target_edition_edits_match_fresh_results() {
         root.clone(),
         "Cargo.toml",
     )]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
     let (fresh, _) = certified_analyzer(&root);
     assert!(
         !selected(&warm),
@@ -7629,8 +7657,18 @@ fn ownership_standard_root_nonregular_config_provider_twin() {
         root.clone(),
         ".cargo/config.toml",
     )]));
+    // The unreadable configuration makes Rust preparation fail closed; the
+    // check observes the provider cause rather than a prepared context.
+    if let Err(error) =
+        crate::analyzer::rust::test_support::attempt_rust_workspace_resolution_for_test(&warm)
+    {
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
     let warm_failure = check(&warm);
-    let (fresh, _) = certified_analyzer(&root);
+    let (fresh, _) = crate::analyzer::rust::test_support::certified_analyzer_attempting_resolution(
+        &root,
+        "not a regular file",
+    );
     let fresh_failure = check(&fresh);
     assert!(
         warm_failure.0 && fresh_failure.0,
@@ -8004,6 +8042,7 @@ fn alloc_root_source_edits_match_fresh_results() {
     ] {
         std::fs::write(file.abs_path(), source).unwrap();
         warm = warm.update(&std::collections::BTreeSet::from([file.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         let (fresh, _) = certified_analyzer(&root);
         let warm_answer = selected(&warm);
         let fresh_answer = selected(&fresh);

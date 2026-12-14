@@ -50,6 +50,47 @@ pub(crate) fn collect_rust_semantic_diagnostics(
     file: &ProjectFile,
     source: &str,
 ) -> SemanticDiagnosticReport {
+    let cancellation = brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation();
+    let build = brokk_bifrost_core::CancellationToken::new();
+    let wait = cancellation.clone().unwrap_or_default();
+    brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation.as_ref(),
+        || collect_rust_semantic_diagnostics_once(analyzer, file, source),
+        || analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait),
+        |outcome, _| {
+            use brokk_bifrost_analysis::analyzer::i_analyzer::RustPlacementRetryUnready;
+            let reason = match outcome {
+                RustPlacementRetryUnready::InvalidatedAfterEnsure => SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable { detail: "Rust declaration placement became unavailable during a concurrent publication".to_owned() },
+                RustPlacementRetryUnready::Ensure(outcome) => match outcome {
+                Err(error) => {
+                    analyzer.record_query_incomplete(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::StoreFailure(error.clone()),
+                    );
+                    SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
+                        detail: error.to_string(),
+                    }
+                }
+                Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
+                    SemanticDiagnosticIncompleteReason::Cancelled
+                }
+                Ok(other) => SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
+                    detail: format!("Rust placement is unavailable: {other:?}"),
+                },
+            },
+            };
+            let mut report = SemanticDiagnosticReport::new();
+            report.push_incomplete(None, vec![reason]);
+            (report, false)
+        },
+    )
+}
+
+fn collect_rust_semantic_diagnostics_once(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+) -> SemanticDiagnosticReport {
     let Some(rust) = resolve_analyzer::<RustAnalyzer>(analyzer) else {
         let mut report = SemanticDiagnosticReport::new();
         report.push_incomplete(
@@ -229,6 +270,7 @@ fn leaked_generic(value: T) {}
             .file("src/part.rs", "pub fn target() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
         )

@@ -7,11 +7,56 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 /// One stable selected-environment assumption used by a resolution query.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryObligation {
     pub kind: String,
     pub subject: String,
     pub detail: String,
+    /// Structured Java acquisition evidence, when this is a JVM lookup.
+    pub jvm_acquisition: Option<JvmAcquisitionObligation>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JvmAcquisitionObligation {
+    pub gap: brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap,
+    pub spelling: String,
+    pub tier: JvmAcquisitionTier,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+impl fmt::Debug for JvmAcquisitionObligation {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("JvmAcquisitionObligation")
+            .field("dependency_id", &self.gap.dependency_id)
+            .field("cause", &self.gap.cause_label())
+            .field("spelling", &self.spelling)
+            .field("tier", &self.tier)
+            .field("start_byte", &self.start_byte)
+            .field("end_byte", &self.end_byte)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JvmAcquisitionTier {
+    SamePackage,
+    OnDemand,
+}
+
+impl fmt::Debug for QueryObligation {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = output.debug_struct("QueryObligation");
+        debug
+            .field("kind", &self.kind)
+            .field("subject", &self.subject)
+            .field("detail", &self.detail);
+        if let Some(jvm) = &self.jvm_acquisition {
+            debug.field("jvm_acquisition", jvm);
+        }
+        debug.finish()
+    }
 }
 
 impl QueryObligation {
@@ -24,13 +69,60 @@ impl QueryObligation {
             kind: kind.into(),
             subject: subject.into(),
             detail: detail.into(),
+            jvm_acquisition: None,
         }
+    }
+
+    pub fn with_jvm_acquisition(mut self, acquisition: JvmAcquisitionObligation) -> Self {
+        self.jvm_acquisition = Some(acquisition);
+        self
     }
 }
 
 impl fmt::Display for QueryObligation {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(output, "{}:{}:{}", self.kind, self.subject, self.detail)
+    }
+}
+
+#[cfg(test)]
+mod jvm_render_tests {
+    use super::*;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
+        JvmAbsentProbe, JvmDependencyGap, JvmDependencyGapCause, JvmProbeOperation,
+    };
+
+    #[test]
+    fn acquisition_obligation_rendering_hides_host_paths() {
+        for cause in [
+            JvmDependencyGapCause::Unresolved(vec![JvmAbsentProbe {
+                path: "/private/secret/absent.jar".into(),
+                operation: JvmProbeOperation::File,
+            }]),
+            JvmDependencyGapCause::ArtifactUnread {
+                path: "/private/secret/unreadable.jar".into(),
+                code: "unreadable".into(),
+            },
+        ] {
+            let gap = JvmDependencyGap {
+                dependency_id: "example:lib:1".into(),
+                cause,
+                partial_pack_id: None,
+            };
+            let obligation =
+                QueryObligation::new("jvm-acquisition-gap", &gap.dependency_id, gap.cause_label())
+                    .with_jvm_acquisition(JvmAcquisitionObligation {
+                        gap,
+                        spelling: "Foo".into(),
+                        tier: JvmAcquisitionTier::OnDemand,
+                        start_byte: 4,
+                        end_byte: 7,
+                    });
+            for rendered in [format!("{obligation:?}"), obligation.to_string()] {
+                assert!(!rendered.contains("/private/secret"), "{rendered}");
+                assert!(rendered.contains("example:lib:1"), "{rendered}");
+            }
+        }
     }
 }
 
@@ -432,6 +524,7 @@ impl<T> ClosedQueryValue<T> {
 pub struct PendingQueryObligation {
     pub reason: super::SemanticId,
     pub obligation: QueryObligation,
+    pub target_reference: Option<super::SemanticId>,
 }
 
 /// Test-only observations of publication paths carrying a nonempty scope.

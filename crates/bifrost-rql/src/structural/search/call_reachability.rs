@@ -1366,6 +1366,20 @@ pub(super) fn execute(
 mod selector_uncertainty_tests {
     use super::*;
 
+    fn prepare_rust_for_test(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+        let token = crate::cancellation::CancellationToken::new();
+        let outcome = workspace
+            .ensure_resolution_for_languages(&[crate::analyzer::Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#14199: path coverage lost provider causes beside a budget stop before normalization"
@@ -1478,6 +1492,7 @@ mod selector_uncertainty_tests {
             .file("src/lib.rs", "fn root() { leaf(); }\nfn leaf() {}\n")
             .build();
         let workspace = project.workspace_analyzer(Default::default());
+        prepare_rust_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let file = ProjectFile::new(project.root(), "src/lib.rs");
         let unit = analyzer

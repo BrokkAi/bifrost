@@ -2,6 +2,20 @@ use super::super::tests::inline_project::{BuiltInlineTestProject, InlineTestProj
 use super::*;
 use crate::analyzer::AnalyzerConfig;
 
+fn prepare_rust_for_test(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+    let token = crate::cancellation::CancellationToken::new();
+    let outcome = workspace
+        .ensure_resolution_for_languages(&[crate::analyzer::Language::Rust], &token, &token)
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
+}
+
 /// The rows and query-level outcome of one guarded-paths query.
 struct Run {
     store_error: Option<String>,
@@ -68,6 +82,9 @@ fn run_project_with_oracle(project: &BuiltInlineTestProject, query: &str, oracle
     LAST_REACH_VISITS.with(|count| count.set(0));
     LAST_BFS_CHECKS.with(|count| count.set(0));
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    if workspace.analyzer().languages().contains(&Language::Rust) {
+        prepare_rust_for_test(&workspace);
+    }
     let mut query = crate::structural::CodeQuery::from_sexp(query).unwrap();
     // Inspect the whole admitted family, beyond the product default display limit.
     query.limit = 10_000;
@@ -4568,13 +4585,14 @@ fn guarded_paths_reaching_refusal_disables_immutable_pruning() {
     let mut parts = Vec::new();
     let mut states = 0;
     let outcome = builder.visit_local_paths(
-        event_index,
+        traverse::WitnessTarget::Event(event_index),
         &reaches,
         &mut states,
         &mut account.semantic.borrow_mut(),
         &account,
-        |part, _bytes| {
+        |_, part, _bytes, _, _| {
             parts.push(part);
+            Ok(())
         },
     );
     assert_eq!(outcome, Truncation::None);
@@ -7059,6 +7077,7 @@ fn the_return_proof_is_affirmative_only_for_async_calls() {
         .file("src/lib.rs", source)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let _scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
     let answers = |name: &str| -> Vec<RustCallReturn> {
@@ -8724,6 +8743,7 @@ fn a_refused_memo_admission_leaves_the_never_return_answer_unchanged() {
         .file("Cargo.toml", files[1].1)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
     let file = project.file("src/lib.rs");
@@ -8851,6 +8871,7 @@ fn memo_residency_stays_reserved_across_a_window_reset_and_is_released() {
         .file("Cargo.toml", files[1].1)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
     let file = project.file("src/lib.rs");
@@ -10171,6 +10192,15 @@ fn contract_case_rows_for_kind(
     function: &str,
     kind: &str,
 ) -> Vec<CodeQueryContractCase> {
+    contract_case_rows_with(source, function, kind, "function")
+}
+
+fn contract_case_rows_with(
+    source: &str,
+    function: &str,
+    kind: &str,
+    selector: &str,
+) -> Vec<CodeQueryContractCase> {
     let project = InlineTestProject::with_language(Language::Rust)
         .file(
             "Cargo.toml",
@@ -10180,7 +10210,7 @@ fn contract_case_rows_for_kind(
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let query = crate::structural::CodeQuery::from_sexp(&format!(
-        "(contract-cases :kind {kind} :depth 0 (procedure-of (function :name \"{function}\")))"
+        "(contract-cases :kind {kind} :depth 0 (procedure-of ({selector} :name \"{function}\")))"
     ))
     .unwrap();
     let response = execute_workspace_request(
@@ -10197,6 +10227,1955 @@ fn contract_case_rows_for_kind(
             _ => None,
         })
         .collect()
+}
+
+fn value_transfer_rows(source: &str, function: &str, depth: u8) -> Vec<CodeQueryValueTransfer> {
+    value_transfer_result(source, function, depth).0
+}
+
+/// The rows and the step diagnostics of `(value-transfers ...)` over `function`.
+fn value_transfer_result(
+    source: &str,
+    function: &str,
+    depth: u8,
+) -> (Vec<CodeQueryValueTransfer>, Vec<StepDiagnostic>) {
+    value_transfer_query(
+        source,
+        &format!("(value-transfers :depth {depth} (procedure-of (function :name \"{function}\")))"),
+    )
+}
+
+/// The rows and the step diagnostics of any RQL query over `source`.
+fn value_transfer_query(
+    source: &str,
+    sexp: &str,
+) -> (Vec<CodeQueryValueTransfer>, Vec<StepDiagnostic>) {
+    value_transfer_query_with(source, sexp, CodeQueryExecutionLimits::default())
+}
+
+fn value_transfer_query_with(
+    source: &str,
+    sexp: &str,
+    limits: CodeQueryExecutionLimits,
+) -> (Vec<CodeQueryValueTransfer>, Vec<StepDiagnostic>) {
+    let (rows, diagnostics, _) = value_transfer_query_with_completion(source, sexp, limits);
+    (rows, diagnostics)
+}
+
+fn value_transfer_query_with_completion(
+    source: &str,
+    sexp: &str,
+    limits: CodeQueryExecutionLimits,
+) -> (
+    Vec<CodeQueryValueTransfer>,
+    Vec<StepDiagnostic>,
+    CodeQueryCompletion,
+) {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"transfer_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = crate::structural::CodeQuery::from_sexp(sexp).unwrap();
+    let response = execute_workspace_request_with_limits(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        limits,
+    );
+    let result = response.result().unwrap();
+    let rows = result
+        .results
+        .iter()
+        .filter_map(|item| match &item.value {
+            CodeQueryResultValue::ValueTransfer { value } => Some((**value).clone()),
+            _ => None,
+        })
+        .collect();
+    let diagnostics = result
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code(),
+                diagnostic.incompleteness(),
+                diagnostic.message().to_owned(),
+            )
+        })
+        .collect();
+    (rows, diagnostics, result.completion())
+}
+
+/// The messages of the operational budget stops among `diagnostics`.
+fn budget_stops(diagnostics: &[StepDiagnostic]) -> Vec<&str> {
+    diagnostics
+        .iter()
+        .filter(|(code, incompleteness, _)| {
+            *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                && *incompleteness == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+        })
+        .map(|(_, _, message)| message.as_str())
+        .collect()
+}
+
+/// A diagnostic's code, incompleteness and message.
+type StepDiagnostic = (CodeQueryDiagnosticCode, Incompleteness, String);
+
+/// A chain the cap cut reports an operational budget stop naming the cap that
+/// cut it, and not also a content gap for the same open.
+fn assert_cut_is_an_operational_budget_stop(diagnostics: &[StepDiagnostic], cap: usize) {
+    assert!(
+        diagnostics
+            .iter()
+            .any(|(code, incompleteness, message)| message
+                .contains(&format!("{cap}-transfer cap"))
+                && *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                && *incompleteness
+                    == Incompleteness::Operational(DiagnosticExecutionCause::Budget)),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(
+                |(_, incompleteness, message)| *incompleteness == Incompleteness::Content
+                    && message.contains("BudgetExceeded")
+            ),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn value_transfer_chain_past_the_cap_is_an_open_prefix() {
+    // A copy chain longer than the transfer cap must not be returned as a
+    // closed origin with transfers silently dropped from its middle.
+    let short = value_transfer_rows("fn f(x: i32) -> i32 { let a = x; a }", "f", 0);
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert_eq!(short[0].proof, ValueTransferProof::Closed);
+    assert_eq!(short[0].source.kind, ValueTransferEndpointKind::EntryValue);
+    let mut body = String::from("let a0 = x;");
+    for index in 1..=40 {
+        body.push_str(&format!(" let a{index} = a{};", index - 1));
+    }
+    let source = format!("fn f(x: i32) -> i32 {{ {body} a40 }}");
+    let (rows, diagnostics) = value_transfer_result(&source, "f", 0);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_cut_is_an_operational_budget_stop(&diagnostics, 32);
+    let row = &rows[0];
+    assert_eq!(row.source.kind, ValueTransferEndpointKind::Open);
+    assert_eq!(row.proof, ValueTransferProof::OpenPrefix);
+    assert!(!row.complete);
+    assert!(
+        row.open
+            .iter()
+            .any(|open| open.kind == GuardedPathOpenKind::BudgetExceeded),
+        "{:?}",
+        row.open
+    );
+    assert!(row.transfers.len() <= 32, "{}", row.transfers.len());
+    assert_connected_to_the_port(row);
+}
+
+/// A cut chain keeps the end nearest the selected port, and says it was cut.
+fn assert_connected_to_the_port(row: &CodeQueryValueTransfer) {
+    assert!(row.transfers_truncated, "{row:?}");
+    let sink = row.sink.site.as_ref().expect("the exit has a site");
+    let last = row
+        .transfers
+        .last()
+        .expect("a cut chain keeps its port end");
+    assert_eq!(
+        last.site.as_ref().and_then(|site| site.range),
+        sink.range,
+        "the last kept transfer is the one into the selected port"
+    );
+}
+
+#[test]
+fn an_untyped_closure_formal_is_a_closed_single_binding() {
+    // `|x|` is the pattern itself under `closure_parameters`, not a `parameter`
+    // node; `|(a, b)|` is a destructuring formal and stays open.
+    // A comment inside `mut y` is an extra and leaves the binder single.
+    let source =
+        "fn host() { let f = |x| x; let h = |mut /* c */ y| y; let g = |(a, b): (i32, i32)| a; }";
+    let (rows, _) = value_transfer_query(
+        source,
+        r#"(value-transfers :port input :depth 0 (procedure-of (lambda)))"#,
+    );
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|row| (row.selected_port.written_operand.clone(), row.proof.label()))
+        .collect();
+    assert!(
+        summary
+            .iter()
+            .any(|(name, proof)| name.contains('x') && *proof == "closed"),
+        "{summary:?}"
+    );
+    assert!(
+        summary
+            .iter()
+            .any(|(name, proof)| name.contains('y') && *proof == "closed"),
+        "{summary:?}"
+    );
+    assert!(
+        !summary
+            .iter()
+            .any(|(name, proof)| name.contains('a') && *proof == "closed"),
+        "{summary:?}"
+    );
+}
+
+/// A procedure with exactly `count` counted live gaps, 16 or 17: each dynamic
+/// index store is two gaps and the bitwise expression one more.
+fn indexed_stores_source(count: usize) -> String {
+    assert!(matches!(count, 16 | 17), "{count}");
+    let stores: String = (0..8).map(|i| format!("a[i{i}] = x; ")).collect();
+    let idx: String = (0..8).map(|i| format!(", i{i}: usize")).collect();
+    let extra = if count == 17 { "let _y = x & 1;" } else { "" };
+    format!("fn f(mut a: [i32; 3], x: i32{idx}) {{ {stores} {extra} }}")
+}
+
+const ONE_PAST_THE_CAP: &str = "value-transfers listed only the first 16 live semantic gaps of f at src/lib.rs:1:1: 1 more are not listed";
+
+/// One gap past the cap keeps the first 16 frontiers, adds a counted one and a
+/// content diagnostic naming the procedure; the cap is never an execution-
+/// dependent budget stop that would refuse reuse.
+#[test]
+fn counted_gaps_past_the_cap_fail_closed() {
+    let mut first_gaps = None;
+    for count in [16, 17] {
+        let (rows, diagnostics) = value_transfer_query(
+            &indexed_stores_source(count),
+            r#"(value-transfers :port write :depth 0 (procedure-of (function :name "f")))"#,
+        );
+        assert!(!rows.is_empty(), "{diagnostics:?}");
+        for row in &rows {
+            assert!(!row.complete, "{row:?}");
+            let gaps: Vec<_> = row
+                .open
+                .iter()
+                .filter(|open| open.detail.starts_with("semantic_gap:"))
+                .collect();
+            assert_eq!(gaps.len(), if count == 16 { 16 } else { 17 }, "{gaps:?}");
+            let listed: Vec<_> = gaps
+                .iter()
+                .filter(|open| open.range.is_some())
+                .map(|open| (open.detail.clone(), open.range))
+                .collect();
+            if let Some(first) = &first_gaps {
+                assert_eq!(&listed, first);
+            } else {
+                first_gaps = Some(listed);
+            }
+            assert_eq!(
+                gaps.iter()
+                    .filter(|open| open.detail.contains("1 more live gaps are not listed"))
+                    .count(),
+                count - 16,
+                "{gaps:?}"
+            );
+        }
+        let listing: Vec<_> = diagnostics
+            .iter()
+            .filter(|(_, _, message)| message.contains("listed only the first"))
+            .collect();
+        assert_eq!(listing.len(), count - 16, "{diagnostics:?}");
+        if count == 17 {
+            assert_eq!(
+                *listing[0],
+                (
+                    CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                    Incompleteness::Content,
+                    ONE_PAST_THE_CAP.to_owned()
+                )
+            );
+        }
+        assert!(
+            diagnostics.iter().all(|(code, incompleteness, _)| *code
+                != CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                && incompleteness.execution_cause().is_none()),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn counted_gaps_with_no_rows_remain_incomplete() {
+    let (rows, diagnostics, completion) = value_transfer_query_with_completion(
+        &indexed_stores_source(17),
+        r#"(value-transfers :port argument :depth 0 (procedure-of (function :name "f")))"#,
+        CodeQueryExecutionLimits::default(),
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+    // The production path ran: the listing diagnostic is there, and the empty
+    // answer is incomplete, never a proof of absence.
+    assert!(
+        diagnostics.contains(&(
+            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            Incompleteness::Content,
+            ONE_PAST_THE_CAP.to_owned()
+        )),
+        "{diagnostics:?}"
+    );
+    assert!(
+        matches!(completion, CodeQueryCompletion::Incomplete { .. }),
+        "{completion:?}"
+    );
+}
+
+/// A name that overflows the diagnostic bound keeps the cap and the omitted
+/// count in the summary, the procedure id and coordinates in the context and
+/// the file as a whole detail, so two same-named procedures stay two
+/// diagnostics that each name a file to open.
+#[test]
+fn an_overflowing_gap_cap_diagnostic_keeps_its_count_and_procedure() {
+    let name = "f".repeat(brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES + 1);
+    let stores: String = (0..8).map(|i| format!("a[i{i}] = x; ")).collect();
+    let idx: String = (0..8).map(|i| format!(", i{i}: usize")).collect();
+    let method =
+        format!("    fn {name}(mut a: [i32; 3], x: i32{idx}) {{ {stores} let _y = x & 1; }}");
+    let source = format!(
+        "struct Left;\nimpl Left {{\n{method}\n}}\nstruct Right;\nimpl Right {{\n{method}\n}}\n"
+    );
+    let (rows, diagnostics, completion) = value_transfer_query_with_completion(
+        &source,
+        // A query string cannot spell the name: it is longer than the
+        // query's own literal bound.
+        r#"(value-transfers :port argument :depth 0 (procedure-of (method :name/regex "^f")))"#,
+        CodeQueryExecutionLimits::default(),
+    );
+    assert!(rows.is_empty(), "{rows:?}");
+    let listing: Vec<_> = diagnostics
+        .iter()
+        .filter(|(_, _, message)| {
+            message.starts_with(
+                "value-transfers listed only the first 16 live semantic gaps of a procedure: 1 more are not listed; ",
+            )
+        })
+        .collect();
+    assert_eq!(listing.len(), 2, "{diagnostics:?}");
+    for ((code, incompleteness, message), line) in listing.iter().zip([3, 7]) {
+        assert_eq!(*code, CodeQueryDiagnosticCode::SemanticAnalysisPartial);
+        assert_eq!(*incompleteness, Incompleteness::Content);
+        assert!(
+            message.len() <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES,
+            "{}",
+            message.len()
+        );
+        assert!(
+            message.contains(&format!(
+                " {line}:5; total_items=2, retained_items=[\"src/lib.rs\"], omitted_items=1"
+            )),
+            "{message}"
+        );
+    }
+    assert_ne!(listing[0].2, listing[1].2);
+    assert!(
+        diagnostics.iter().all(|(code, incompleteness, _)| *code
+            != CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+            && incompleteness.execution_cause().is_none()),
+        "{diagnostics:?}"
+    );
+    assert!(
+        matches!(completion, CodeQueryCompletion::Incomplete { .. }),
+        "{completion:?}"
+    );
+}
+
+#[test]
+fn a_row_limit_keeps_a_prefix_of_the_unlimited_answer() {
+    // The `let` initializer is added after the assignments' events, and the
+    // events are put back in source order before the limit applies.
+    let source = "fn f(x: i32) { let mut y = 1; y = x; y = 2; }";
+    let query = r#"(value-transfers :port write :depth 0 (procedure-of (function :name "f")))"#;
+    let (all, _) = value_transfer_query(source, query);
+    let (one, _) = value_transfer_query_with(
+        source,
+        query,
+        CodeQueryExecutionLimits {
+            // The function and its procedure are the first two pipeline rows.
+            max_pipeline_rows: 3,
+            ..CodeQueryExecutionLimits::default()
+        },
+    );
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert_eq!(one[0].transfer_id, all[0].transfer_id);
+    assert_eq!(one[0].source.written_operand.as_deref(), Some("1"));
+}
+
+#[test]
+fn a_dropped_gap_table_leaves_every_row_open_with_a_budget_stop() {
+    // The summary's gaps cannot be retained: every row of the procedure,
+    // whichever builder made it, is open with a budget frontier.
+    let source = "fn f(x: i32, s: String) -> i32 { let moved = s; x }";
+    super::summary::REFUSE_RETENTION.with(|refuse| refuse.set(true));
+    let returns = value_transfer_result(source, "f", 0);
+    let inputs = value_transfer_query(
+        source,
+        r#"(value-transfers :port input :depth 0 (procedure-of (function :name "f")))"#,
+    );
+    super::summary::REFUSE_RETENTION.with(|refuse| refuse.set(false));
+    for (rows, diagnostics) in [&returns, &inputs] {
+        assert!(
+            diagnostics.iter().any(|(code, incompleteness, message)| {
+                *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                    && *incompleteness
+                        == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+                    && message.contains("could not retain")
+            }),
+            "{diagnostics:?}"
+        );
+        // The refused summary drops the formals; the event rows remain.
+        for row in rows {
+            assert!(!row.complete, "{row:?}");
+            assert!(
+                row.open
+                    .iter()
+                    .any(|open| open.kind == GuardedPathOpenKind::BudgetExceeded),
+                "{:?}",
+                row.open
+            );
+        }
+    }
+    assert!(!returns.0.is_empty());
+}
+
+#[test]
+fn a_callee_with_no_return_rows_keeps_its_route_open() {
+    // Nothing proves `never` never returns, so the route through the call stays
+    // open and says so; a gap in the callee's own summary is attached too,
+    // because a row-less set carries no procedure-level incompleteness itself.
+    let source = "fn never() -> i32 { loop {} }\nfn f(c: bool) -> i32 { let x = if c { 1 } else { never() }; x }";
+    let (plain, _) = value_transfer_result(source, "f", 1);
+    super::summary::FORCE_SELECTION_GAP.with(|forced| forced.set(true));
+    let (gapped, _) = value_transfer_result(source, "f", 1);
+    super::summary::FORCE_SELECTION_GAP.with(|forced| forced.set(false));
+    let details = |rows: &[CodeQueryValueTransfer]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| !row.complete)
+            .flat_map(|row| row.open.iter().map(|open| open.detail.clone()))
+            .collect()
+    };
+    let (plain_open, gapped_open) = (details(&plain), details(&gapped));
+    assert!(
+        plain_open
+            .iter()
+            .any(|d| d.contains("never yields no return rows")),
+        "{plain:?}"
+    );
+    assert!(
+        !plain_open
+            .iter()
+            .any(|d| d.contains("forced partial materialization")),
+        "{plain:?}"
+    );
+    assert!(
+        gapped_open
+            .iter()
+            .any(|d| d.contains("never yields no return rows"))
+            && gapped_open
+                .iter()
+                .any(|d| d.contains("forced partial materialization")),
+        "{gapped:?}"
+    );
+}
+
+#[test]
+fn a_selection_gap_leaves_every_port_open() {
+    // A partially materialized seed procedure: the declaration rows of the
+    // input port and the event rows of the others all carry the gap.
+    super::summary::FORCE_SELECTION_GAP.with(|forced| forced.set(true));
+    let source = "fn f(x: i32) -> i32 { x }";
+    let mut seen = Vec::new();
+    for port in ["input", "return", "argument", "write"] {
+        let (rows, _) = value_transfer_query(
+            source,
+            &format!(
+                r#"(value-transfers :port {port} :depth 0 (procedure-of (function :name "f")))"#
+            ),
+        );
+        seen.push((port, rows));
+    }
+    super::summary::FORCE_SELECTION_GAP.with(|forced| forced.set(false));
+    for (port, rows) in &seen {
+        for row in rows {
+            assert!(!row.complete, "{port}: {row:?}");
+            assert!(
+                row.open
+                    .iter()
+                    .any(|open| open.kind == GuardedPathOpenKind::SemanticGap
+                        && open.detail.contains("forced partial materialization")),
+                "{port}: {:?}",
+                row.open
+            );
+        }
+    }
+    assert!(
+        seen.iter()
+            .any(|(port, rows)| *port == "input" && !rows.is_empty())
+    );
+    assert!(
+        seen.iter()
+            .any(|(port, rows)| *port == "return" && !rows.is_empty())
+    );
+}
+
+#[test]
+fn a_cut_callee_row_set_leaves_the_composed_rows_open() {
+    // The callee has five returns and the intermediate allowance admits two: the
+    // rows composed from the cut set are open with a budget frontier, and the cut
+    // is one operational budget stop.
+    let source = "fn many(c: i32) -> i32 { if c == 0 { return 1; } if c == 1 { return 2; } if c == 2 { return 3; } if c == 3 { return 4; } 5 }\nfn f(c: i32) -> i32 { many(c) }";
+    super::value_transfers_interproc::ROW_ALLOWANCE.with(|allowance| allowance.set(2));
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+    super::value_transfers_interproc::ROW_ALLOWANCE.with(|allowance| allowance.set(1024));
+    assert!(!rows.is_empty(), "{diagnostics:?}");
+    for row in &rows {
+        assert!(!row.complete, "{row:?}");
+        assert!(
+            row.open
+                .iter()
+                .any(|open| open.kind == GuardedPathOpenKind::BudgetExceeded
+                    && open.detail.contains("cut at the row cap")),
+            "{:?}",
+            row.open
+        );
+    }
+    let stops = budget_stops(&diagnostics);
+    assert_eq!(stops.len(), 1, "{diagnostics:?}");
+    assert!(
+        stops[0].contains("cut a row set at the row cap"),
+        "{stops:?}"
+    );
+}
+
+/// The rows of `f` with the intermediate allowance at `allowance`, and whether
+/// the walk reported a budget stop.
+fn rows_under_allowance(
+    source: &str,
+    allowance: usize,
+) -> (Vec<CodeQueryValueTransfer>, Vec<String>) {
+    super::value_transfers_interproc::ROW_ALLOWANCE.with(|held| held.set(allowance));
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+    super::value_transfers_interproc::ROW_ALLOWANCE.with(|held| held.set(1024));
+    let stops = diagnostics
+        .into_iter()
+        .filter(|(code, incompleteness, _)| {
+            *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                && *incompleteness == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+        })
+        .map(|(_, _, message)| message)
+        .collect();
+    (rows, stops)
+}
+
+#[test]
+fn a_callee_with_exactly_the_allowance_of_rows_is_not_cut() {
+    // Two returns under an allowance of two fill it and ask for no third: no cut,
+    // no budget stop and complete rows. A third return is the refused attempt.
+    let two = "fn two(c: bool) -> i32 { if c { return 1; } 2 }\nfn f(c: bool) -> i32 { two(c) }";
+    let (rows, stops) = rows_under_allowance(two, 2);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row.complete), "{rows:?}");
+    assert!(stops.is_empty(), "{stops:?}");
+    let three = "fn three(c: i32) -> i32 { if c == 0 { return 1; } if c == 1 { return 2; } 3 }\nfn f(c: i32) -> i32 { three(c) }";
+    let (rows, stops) = rows_under_allowance(three, 2);
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| !row.complete),
+        "{rows:?}"
+    );
+    assert!(
+        stops.iter().any(|stop| stop.contains("at the row cap")),
+        "{stops:?}"
+    );
+}
+
+#[test]
+fn recurrence_rows_are_admitted_against_the_allowance() {
+    // Both calls of `f` reach `f` itself: each is a recurrence row, which is a
+    // new row like any composed one. One slot admits the first and refuses the
+    // second, which is the cut.
+    let source = "fn f(c: bool) -> i32 { if c { return f(c); } f(c) }";
+    let (rows, stops) = rows_under_allowance(source, 2);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(stops.is_empty(), "{stops:?}");
+    let (rows, stops) = rows_under_allowance(source, 1);
+    assert!(
+        stops
+            .iter()
+            .any(|stop| stop.contains("at the intermediate row allowance")),
+        "{rows:?} {stops:?}"
+    );
+    assert!(rows.iter().all(|row| !row.complete), "{rows:?}");
+}
+
+#[test]
+fn a_rowless_target_keeps_its_own_open_row_beside_the_other_targets_rows() {
+    // The call is entered through two targets; the summary of the first fails once,
+    // so it has no rows and a cut, and the second has its row. Each stands alone:
+    // the second's composed row is kept, and the first has an open row of its own
+    // that says why, instead of its reasons being lost in the other's rows.
+    let source = "fn g() -> i32 { 7 }\nfn f() -> i32 { g() }";
+    super::value_transfers_interproc::ENTER_TARGET_TWICE.with(|twice| twice.set(true));
+    super::exit_run::FAIL_SUMMARY_OF.with(|name| {
+        *name.borrow_mut() = Some((
+            "g".to_owned(),
+            Incompleteness::Operational(DiagnosticExecutionCause::Budget),
+        ))
+    });
+    super::exit_run::FAIL_SUMMARY_ONCE.with(|once| once.set(true));
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+    super::exit_run::FAIL_SUMMARY_ONCE.with(|once| once.set(false));
+    super::exit_run::FAIL_SUMMARY_OF.with(|name| *name.borrow_mut() = None);
+    super::value_transfers_interproc::ENTER_TARGET_TWICE.with(|twice| twice.set(false));
+    let composed: Vec<_> = rows
+        .iter()
+        .filter(|row| row.source.kind == ValueTransferEndpointKind::Literal)
+        .collect();
+    let open: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.source.kind != ValueTransferEndpointKind::Literal
+                && row.open.iter().any(|open| {
+                    open.kind == GuardedPathOpenKind::BudgetExceeded
+                        && open.detail.contains("summary could not be made")
+                })
+        })
+        .collect();
+    assert_eq!(composed.len(), 1, "{rows:?} {diagnostics:?}");
+    assert_eq!(open.len(), 1, "{rows:?} {diagnostics:?}");
+    let ids: std::collections::HashSet<_> = rows.iter().map(|row| &row.transfer_id).collect();
+    assert_eq!(ids.len(), rows.len(), "{rows:?}");
+}
+
+#[test]
+fn a_row_is_charged_for_the_cut_frontiers_it_may_still_get() {
+    // Two distinct cut frontiers of any kind, with the row's own file, grow the
+    // row's retained bytes by no more than the reserve it was charged.
+    let (rows, _) = value_transfer_result("fn f() -> i32 { 7 }", "f", 0);
+    let row = rows.first().expect("a row");
+    let reserve = super::value_transfers::cut_frontier_reserve(&row.procedure.file);
+    let before = super::value_transfers::row_bytes(row);
+    let mut worst = 0;
+    let kinds: Vec<_> = super::value_transfers::Cut::ALL
+        .into_iter()
+        .filter(|cut| !cut.is_cancellation())
+        .collect();
+    for first in kinds.iter().copied() {
+        for second in kinds.iter().copied() {
+            let mut grown = row.clone();
+            for cut in [first, second] {
+                let (kind, detail) = cut.open();
+                super::traverse::push_open(
+                    &mut grown.open,
+                    kind,
+                    detail,
+                    Some(grown.procedure.file.clone()),
+                    None,
+                );
+            }
+            worst = worst.max(super::value_transfers::row_bytes(&grown) - before);
+        }
+    }
+    assert!(worst <= reserve, "{worst} > {reserve}");
+    // The reserve is the two largest frontiers, not a loose bound.
+    assert_eq!(worst, reserve, "the reserve is exact");
+}
+
+#[test]
+fn cut_frontiers_stay_inside_the_charge_under_every_ceiling() {
+    // The cut frontier attached on the way out is covered by the row's charge
+    // (the attach asserts it), whatever the ceiling refuses; a ceiling that fits
+    // an answer fits every larger one.
+    let source = "fn many(c: i32) -> i32 { if c == 0 { return 1; } if c == 1 { return 2; } if c == 2 { return 3; } if c == 3 { return 4; } 5 }\nfn f(c: i32) -> i32 { many(c) }";
+    super::value_transfers_interproc::ROW_ALLOWANCE.with(|allowance| allowance.set(2));
+    let mut answered = false;
+    for ceiling in [25_000, 26_500, 27_000, 27_500, 30_000, 60_000] {
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(ceiling));
+        let (rows, _) = value_transfer_result(source, "f", 1);
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(usize::MAX));
+        assert!(rows.iter().all(|row| !row.complete), "{ceiling}: {rows:?}");
+        assert!(
+            !answered || !rows.is_empty(),
+            "{ceiling}: a larger ceiling lost the answer"
+        );
+        answered |= !rows.is_empty();
+    }
+    super::value_transfers_interproc::ROW_ALLOWANCE.with(|allowance| allowance.set(1024));
+    assert!(answered);
+}
+
+#[test]
+fn tracing_one_actual_does_not_enumerate_the_callers_other_calls() {
+    // `f` makes six calls besides the one whose actual is traced. The actual's
+    // summary is pinned to its own call, so a ceiling that fits that one completes;
+    // enumerating every call of the caller needs far more.
+    let calls = (0..6)
+        .map(|i| format!("u(a, a + {i}, a);"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source = format!(
+        "fn id(x: i32) -> i32 {{ x }}\nfn u(a: i32, b: i32, c: i32) {{}}\nfn f(a: i32) -> i32 {{ {calls} id(a) }}"
+    );
+    super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(170_000));
+    let (rows, diagnostics) = value_transfer_query(
+        &source,
+        r#"(value-transfers :port return :depth 1 (procedure-of (function :name "f")))"#,
+    );
+    super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(usize::MAX));
+    let stopped = diagnostics.iter().any(|(code, incompleteness, _)| {
+        *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+            && *incompleteness == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+    });
+    assert!(!stopped, "{diagnostics:?}");
+    assert!(!rows.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_draft_kept_open_is_never_lost_to_a_ceiling_that_fits_it() {
+    // The call has no workspace callee, so the caller row is the one row the call
+    // gives: it is moved and kept open, paying only for the frontier it gains.
+    // Wherever the seed row itself fits, the open row comes back, never a bare cut.
+    let source = "fn f() -> usize { \"text\".len() }";
+    let mut open_rows = 0;
+    for ceiling in (0..5).map(|step| 25_000 + step * 100) {
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(ceiling));
+        let (seed, _) = value_transfer_result(source, "f", 0);
+        let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(usize::MAX));
+        if seed.is_empty() {
+            continue;
+        }
+        assert!(
+            !rows.is_empty() && rows.iter().all(|row| !row.complete),
+            "{ceiling}: the seed row fits but its open row was lost: {rows:?} {diagnostics:?}"
+        );
+        open_rows += 1;
+    }
+    assert!(open_rows > 0);
+}
+
+#[test]
+fn a_contradiction_over_an_incomplete_set_keeps_the_caller_route_open() {
+    // `x` is 1 on the route that takes the branch and 2 on the other, so the
+    // caller route that took it contradicts the second origin: dropped while
+    // the actual's set is proven complete, kept open when it is not.
+    let source = "fn id(x: i32) -> i32 { x }\nfn f(flag: bool) -> i32 { let x; if flag { x = 1; } else { x = 2; } let r = id(x); if flag { return r; } 0 }";
+    let (plain, _) = value_transfer_result(source, "f", 1);
+    super::summary::FORCE_SELECTION_GAP.with(|forced| forced.set(true));
+    let (gapped, _) = value_transfer_result(source, "f", 1);
+    super::summary::FORCE_SELECTION_GAP.with(|forced| forced.set(false));
+    assert!(
+        plain
+            .iter()
+            .all(|row| row.source.written_operand.as_deref() != Some("2")),
+        "{plain:?}"
+    );
+    assert!(
+        gapped.iter().any(|row| {
+            !row.complete
+                && row.open.iter().any(|open| {
+                    open.detail
+                        .contains("the route sets are not proven complete")
+                })
+        }),
+        "{gapped:?}"
+    );
+}
+
+#[test]
+fn a_summary_that_fails_for_content_is_a_gap_and_never_a_budget_stop() {
+    // The callee's summary fails for a content reason: the row stays open at a
+    // semantic gap, and nothing says the budget was exhausted.
+    let source = "fn g() -> i32 { 7 }\nfn f() -> i32 { g() }";
+    super::exit_run::FAIL_SUMMARY_OF.with(|name| {
+        *name.borrow_mut() = Some(("g".to_owned(), Incompleteness::Content));
+    });
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+    super::exit_run::FAIL_SUMMARY_OF.with(|name| *name.borrow_mut() = None);
+    assert!(!rows.is_empty(), "{diagnostics:?}");
+    for row in &rows {
+        assert!(!row.complete, "{row:?}");
+        assert!(
+            row.open.iter().any(|open| {
+                open.kind == GuardedPathOpenKind::SemanticGap
+                    && open.detail.contains("summary could not be made")
+            }),
+            "{:?}",
+            row.open
+        );
+        assert!(
+            row.open
+                .iter()
+                .all(|open| open.kind != GuardedPathOpenKind::BudgetExceeded),
+            "{:?}",
+            row.open
+        );
+    }
+    assert!(
+        diagnostics
+            .iter()
+            .all(|(code, _, _)| *code != CodeQueryDiagnosticCode::ExecutionBudgetExhausted),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|(code, incompleteness, _)| {
+            *code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                && *incompleteness == Incompleteness::Content
+        }),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn the_nested_summary_cap_cuts_the_walk_with_a_budget_stop() {
+    // Three nested summaries are wanted (two callees and a third) and two are
+    // allowed: the rest are open under one operational budget stop.
+    let source = "fn a() -> i32 { 1 }\nfn b() -> i32 { 2 }\nfn c() -> i32 { 3 }\nfn f(k: i32) -> i32 { if k == 0 { return a(); } if k == 1 { return b(); } c() }";
+    super::value_transfers_interproc::NESTED_SUMMARY_CAP.with(|cap| cap.set(2));
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+    super::value_transfers_interproc::NESTED_SUMMARY_CAP.with(|cap| cap.set(256));
+    assert!(!rows.is_empty(), "{diagnostics:?}");
+    // Every row says the walk was cut, so none is complete.
+    assert!(
+        rows.iter().all(|row| {
+            !row.complete
+                && row.open.iter().any(|open| {
+                    open.kind == GuardedPathOpenKind::BudgetExceeded
+                        && open.detail.contains("at the cap of nested summaries")
+                })
+        }),
+        "{rows:?}"
+    );
+    let stops = diagnostics
+        .iter()
+        .filter(|(code, incompleteness, _)| {
+            *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                && *incompleteness == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+        })
+        .count();
+    assert_eq!(stops, 1, "{diagnostics:?}");
+}
+
+#[test]
+fn a_cancellation_in_a_callee_summary_is_reported_as_one_and_leaves_no_complete_row() {
+    // The query is cancelled while the callee's summary is read: its rows are
+    // missing, not absent, so none is composed as complete and nothing says the
+    // budget was exhausted.
+    let source = "fn g(c: i32) -> i32 { if c == 0 { return 1; } if c == 1 { return 2; } 3 }\nfn f(c: i32) -> i32 { g(c) }";
+    super::value_transfers::CANCEL_IN_SUMMARY_OF
+        .with(|name| *name.borrow_mut() = Some("g".to_owned()));
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+    super::value_transfers::CANCEL_IN_SUMMARY_OF.with(|name| *name.borrow_mut() = None);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|(code, _, _)| *code == CodeQueryDiagnosticCode::Cancelled),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|(code, _, _)| *code != CodeQueryDiagnosticCode::ExecutionBudgetExhausted),
+        "{diagnostics:?}"
+    );
+    // A cancelled query returns no rows, so none carries a cancellation as a
+    // budget frontier.
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[test]
+fn a_composed_row_keeps_the_callers_route_count() {
+    // The callee folds both arms of its branch into one row standing for two
+    // routes. The composed row does not carry that fold, so it stands for the
+    // caller's single route.
+    let callee = "fn same(flag: bool) -> i32 { if flag { opaque_macro!(); } 7 }\n";
+    let (alone, _) = value_transfer_query(
+        &format!("{callee}fn f() -> i32 {{ 0 }}"),
+        r#"(value-transfers :depth 0 (procedure-of (function :name "same")))"#,
+    );
+    assert!(alone.iter().any(|row| row.route_count > 1), "{alone:?}");
+    let (rows, _) = value_transfer_result(
+        &format!("{callee}fn f(flag: bool) -> i32 {{ same(flag) }}"),
+        "f",
+        1,
+    );
+    assert!(
+        rows.iter().any(|row| !row.call_frames.is_empty()),
+        "{rows:?}"
+    );
+    for row in rows.iter().filter(|row| !row.call_frames.is_empty()) {
+        assert_eq!(row.route_count, 1, "{row:?}");
+    }
+}
+
+/// Run `f(a) -> g(a)` with every pairing forced to a contradiction.
+fn forced_contradiction_rows(
+    gap_in: Option<&str>,
+    dispatch_gap: bool,
+) -> Vec<CodeQueryValueTransfer> {
+    let source = "fn g(x: i32) -> i32 { x }\nfn f(a: i32) -> i32 { g(a) }";
+    super::value_transfers_interproc::FORCE_CONTRADICTION.with(|forced| forced.set(true));
+    super::value_transfers_interproc::EXTRA_DISPATCH_OPEN.with(|forced| forced.set(dispatch_gap));
+    super::summary::FORCE_SELECTION_GAP_OF
+        .with(|name| *name.borrow_mut() = gap_in.map(str::to_owned));
+    let (rows, _) = value_transfer_result(source, "f", 1);
+    super::summary::FORCE_SELECTION_GAP_OF.with(|name| *name.borrow_mut() = None);
+    super::value_transfers_interproc::EXTRA_DISPATCH_OPEN.with(|forced| forced.set(false));
+    super::value_transfers_interproc::FORCE_CONTRADICTION.with(|forced| forced.set(false));
+    rows
+}
+
+#[test]
+fn a_contradiction_is_dropped_only_against_complete_sets_and_dispatch() {
+    // Every route through the callee contradicts the caller route. With complete
+    // sets and a closed dispatch the target is dropped.
+    assert!(forced_contradiction_rows(None, false).is_empty());
+    // An incomplete callee (its own summary has a gap): its known return
+    // contradicts, but the set is not all the routes, so the target stays open.
+    let rows = forced_contradiction_rows(Some("g"), false);
+    assert!(
+        rows.iter().any(|row| row.open.iter().any(|open| {
+            open.detail.contains("forced partial materialization")
+                && rows.iter().any(|row| {
+                    row.open
+                        .iter()
+                        .any(|o| o.detail.contains("the route sets are not proven complete"))
+                })
+        })),
+        "{rows:?}"
+    );
+    // An incomplete dispatch is never dropped with the route it leaves open.
+    let rows = forced_contradiction_rows(None, true);
+    assert!(
+        rows.iter().any(|row| row
+            .open
+            .iter()
+            .any(|open| open.detail.contains("a forced dispatch gap"))),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_capped_route_discarded_by_a_contradiction_still_reports_its_cap() {
+    // The actual's chain of copies is longer than a row may keep, so its row is
+    // cut at the transfer cap and is not complete: a contradiction does not drop
+    // the caller route over it, and the open row that stays reports the cap.
+    let lets: String = (1..=40)
+        .map(|i| format!("let a{i} = a{}; ", i - 1))
+        .collect();
+    let source = format!("fn g(x: i32) -> i32 {{ x }}\nfn f(a0: i32) -> i32 {{ {lets} g(a40) }}");
+    super::value_transfers_interproc::FORCE_CONTRADICTION.with(|forced| forced.set(true));
+    let (rows, diagnostics) = value_transfer_result(&source, "f", 1);
+    super::value_transfers_interproc::FORCE_CONTRADICTION.with(|forced| forced.set(false));
+    assert!(
+        rows.iter().any(|row| {
+            row.open.iter().any(|open| {
+                open.detail
+                    .contains("the route sets are not proven complete")
+            })
+        }),
+        "{rows:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|(code, incompleteness, message)| {
+            *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                && *incompleteness == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+                && message.contains("transfer cap")
+        }),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_composed_row_does_not_merge_the_loops_of_another_invocation() {
+    // The callee's return is inside a loop; its loop summary names no file or
+    // frame, so it is not appended to the caller's: the row keeps its own loops
+    // and says the callee's route is not merged.
+    let callee = "fn spin(n: i32) -> i32 { let mut i = 0; while i < n { if i == 3 { return 7; } i += 1; } 9 }\n";
+    let (alone, _) = value_transfer_query(
+        &format!("{callee}fn f() -> i32 {{ 0 }}"),
+        r#"(value-transfers :depth 0 (procedure-of (function :name "spin")))"#,
+    );
+    assert!(alone.iter().any(|row| !row.loops.is_empty()), "{alone:?}");
+    let (rows, _) = value_transfer_result(
+        &format!("{callee}fn f(n: i32) -> i32 {{ spin(n) }}"),
+        "f",
+        1,
+    );
+    let composed: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.call_frames.is_empty())
+        .collect();
+    assert!(!composed.is_empty(), "{rows:?}");
+    for row in composed {
+        assert!(row.loops.is_empty(), "{row:?}");
+        assert!(
+            row.open
+                .iter()
+                .any(|open| open.detail.contains("route_fold_across_calls")),
+            "{:?}",
+            row.open
+        );
+    }
+}
+
+#[test]
+fn a_looping_actual_still_contributes_its_loops_without_a_fold_frontier() {
+    // The actual is traced in the caller's own frame, so its loops are the
+    // caller's: they join the composed row, and nothing is merged across
+    // invocations, so no route_fold_across_calls frontier is added.
+    let source = "fn id(x: i32) -> i32 { x }\nfn f(n: i32) -> i32 { let mut x = 0; let mut i = 0; while i < n { x = 1; i += 1; } id(x) }";
+    let (rows, _) = value_transfer_result(source, "f", 1);
+    let composed: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.call_frames.is_empty())
+        .collect();
+    assert!(!composed.is_empty(), "{rows:?}");
+    assert!(
+        composed.iter().any(|row| !row.loops.is_empty()),
+        "{composed:?}"
+    );
+    for row in composed {
+        assert!(
+            row.open
+                .iter()
+                .all(|open| !open.detail.contains("route_fold_across_calls")),
+            "{:?}",
+            row.open
+        );
+    }
+}
+
+#[test]
+fn contradiction_reasons_are_distinct_and_capped_as_they_are_collected() {
+    let mut reasons = super::value_transfers_interproc::Reasons::default();
+    for _round in 0..3 {
+        for index in 0..40 {
+            reasons.add(GuardedPathOpenKind::SemanticGap, &format!("reason {index}"));
+        }
+    }
+    let (kept, omitted, _) = reasons.finish();
+    // 16 distinct reasons, then the one entry that counts the 24 left out, once
+    // each however often they were seen.
+    assert_eq!(kept.len(), 17, "{kept:?}");
+    let details: std::collections::HashSet<_> = kept[..16].iter().map(|(_, d)| d).collect();
+    assert_eq!(details.len(), 16);
+    assert_eq!(kept[16].0, GuardedPathOpenKind::BudgetExceeded);
+    assert_eq!(kept[16].1, format!("{omitted} more reasons omitted"));
+    assert_eq!(omitted, 24);
+}
+
+#[test]
+fn every_value_transfer_frontier_with_a_range_is_built_from_its_site() {
+    // A frontier's range comes with the file of the site it is in: the value
+    // transfer code builds one only through `FrontierAt`, never from a file and
+    // a range chosen apart. `push_open` and the frontier literal are the helper's.
+    let helper = include_str!("value_transfers.rs");
+    for (name, source) in [
+        (
+            "value_transfers_interproc.rs",
+            include_str!("value_transfers_interproc.rs"),
+        ),
+        (
+            "value_transfers_downstream.rs",
+            include_str!("value_transfers_downstream.rs"),
+        ),
+    ] {
+        assert!(
+            !source.contains("push_open("),
+            "{name} pushes a frontier directly"
+        );
+        assert!(
+            !source.contains("GuardedPathOpenFrontier {\n"),
+            "{name} builds a frontier directly"
+        );
+    }
+    assert_eq!(
+        helper.matches("push_open(").count(),
+        1,
+        "one use, in push_open_at"
+    );
+    assert_eq!(
+        helper.matches("\n    GuardedPathOpenFrontier {\n").count(),
+        1,
+        "one literal, in frontier_at"
+    );
+}
+
+#[test]
+fn bindings_that_do_not_fit_leave_the_target_open_with_a_retention_cut() {
+    // The target's bindings are held while its summaries are built, so they are
+    // charged as working bytes. When that is refused the target is not entered:
+    // its row stays open and the set is cut by the resident budget, once.
+    let params: String = (0..24).map(|i| format!("p{i}: i32, ")).collect();
+    let args: String = (0..24).map(|_| "a, ".to_owned()).collect();
+    let source =
+        format!("fn callee({params}) -> i32 {{ p0 }}\nfn f(a: i32) -> i32 {{ callee({args}) }}");
+    let (whole, _) = value_transfer_result(&source, "f", 1);
+    assert!(whole.iter().any(|row| row.complete), "{whole:?}");
+    super::value_transfers_interproc::REFUSE_BINDING_CHARGE.with(|refuse| refuse.set(true));
+    let (rows, diagnostics) = value_transfer_result(&source, "f", 1);
+    super::value_transfers_interproc::REFUSE_BINDING_CHARGE.with(|refuse| refuse.set(false));
+    assert!(!rows.is_empty(), "{diagnostics:?}");
+    for row in &rows {
+        assert!(!row.complete, "{row:?}");
+        assert!(
+            row.call_frames.is_empty(),
+            "the target was not entered: {row:?}"
+        );
+        assert!(
+            row.open.iter().any(|open| open
+                .detail
+                .contains("bindings of callee could not be retained")),
+            "{:?}",
+            row.open
+        );
+    }
+    let stops = budget_stops(&diagnostics);
+    assert_eq!(stops.len(), 1, "{diagnostics:?}");
+    assert!(stops[0].contains("by the resident budget"), "{stops:?}");
+}
+
+#[test]
+fn a_field_projection_frontier_is_in_the_file_of_its_site() {
+    // The seed returns `read_n(make())`, `make` returns `other::make_inner()` from
+    // another file, and `read_n` reads a field of its formal: the origin the
+    // frontier names is in `src/other.rs`, so the frontier is too. (The value is
+    // not a struct: only a closed origin without a place reaches this frontier.)
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"transfer_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod other;\nstruct S { n: i32 }\nfn make() -> S { other::make_inner() }\nfn read_n(s: S) -> i32 { s.n }\nfn cross_file() -> i32 { read_n(make()) }\n",
+        )
+        .file("src/other.rs", "use crate::S;\npub fn make_inner() -> S { 7 }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = crate::structural::CodeQuery::from_sexp(
+        r#"(value-transfers :port return :depth 3 (procedure-of (function :name "cross_file")))"#,
+    )
+    .unwrap();
+    let response = execute_workspace_request_with_limits(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+    );
+    let result = response.result().unwrap();
+    let projection: Vec<_> = result
+        .results
+        .iter()
+        .filter_map(|item| match &item.value {
+            CodeQueryResultValue::ValueTransfer { value } => Some(value),
+            _ => None,
+        })
+        .flat_map(|row| row.open.iter())
+        .filter(|open| open.detail.contains("unmodeled_field_projection"))
+        .collect();
+    assert!(!projection.is_empty(), "{result:?}");
+    for open in projection {
+        assert_eq!(open.file.as_deref(), Some("src/other.rs"), "{open:?}");
+        assert!(open.range.is_some(), "{open:?}");
+    }
+}
+
+/// The rows and diagnostics of the input port of the one procedure `kind` `name`.
+fn input_port_rows(
+    source: &str,
+    kind: &str,
+    name: &str,
+    depth: u8,
+) -> (Vec<CodeQueryValueTransfer>, Vec<StepDiagnostic>) {
+    value_transfer_query(
+        source,
+        &format!(
+            "(value-transfers :port input :depth {depth} (procedure-of ({kind} :name \"{name}\")))"
+        ),
+    )
+}
+
+#[test]
+fn a_trait_implementation_is_never_a_complete_caller_discovery() {
+    // Callers through the trait outside the workspace are not enumerated.
+    let source = "struct S;\ntrait T { fn m(&self, x: i32); }\nimpl T for S { fn m(&self, x: i32) {} }\nfn use_it(s: S) { s.m(1); }";
+    let (rows, _) = input_port_rows(source, "method", "m", 1);
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert!(!row.complete, "{row:?}");
+        assert!(
+            row.open.iter().any(|open| {
+                open.kind == GuardedPathOpenKind::IncompleteCallers
+                    && open.detail.contains("implements a trait")
+            }),
+            "{:?}",
+            row.open
+        );
+    }
+}
+
+#[test]
+fn a_caller_already_on_the_chain_is_a_recurrence_not_an_expansion() {
+    let source = "fn a(x: i32) { b(x); }\nfn b(x: i32) { a(x); }";
+    let (rows, _) = input_port_rows(source, "function", "a", 3);
+    assert!(
+        rows.iter().any(|row| row
+            .open
+            .iter()
+            .any(|open| open.kind == GuardedPathOpenKind::RecursionCycle)),
+        "{rows:?}"
+    );
+    assert!(rows.iter().all(|row| !row.complete), "{rows:?}");
+}
+
+#[test]
+fn what_one_caller_cannot_prove_is_that_callers_own_open_row() {
+    // `direct` calls `get` as a method, `ufcs` as an associated function whose
+    // receiver the binding does not map exactly: the first composes a row, the
+    // second is its own open row, and its reason is on no other.
+    let source = "struct S { n: i32 }\nimpl S { fn get(&self) -> i32 { self.n } }\nfn direct(s: &S) -> i32 { s.get() }\nfn ufcs(s: &S) -> i32 { S::get(s) }";
+    let (rows, _) = input_port_rows(source, "method", "get", 1);
+    let disagree = |row: &CodeQueryValueTransfer| {
+        row.open
+            .iter()
+            .any(|open| open.detail.contains("disagree about the receiver"))
+    };
+    let composed: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.call_frames.is_empty())
+        .collect();
+    let own: Vec<_> = rows
+        .iter()
+        .filter(|row| row.call_frames.is_empty())
+        .collect();
+    assert_eq!(composed.len(), 1, "{rows:?}");
+    assert_eq!(own.len(), 1, "{rows:?}");
+    assert!(!disagree(composed[0]) && disagree(own[0]), "{rows:?}");
+}
+
+#[test]
+fn bindings_of_callers_that_do_not_fit_leave_the_entry_open_with_a_retention_cut() {
+    let source = "fn sink_in(v: i32) {}\nfn caller(z: i32) { sink_in(z); }";
+    let (whole, _) = input_port_rows(source, "function", "sink_in", 1);
+    assert!(
+        whole.iter().all(|row| !row.call_frames.is_empty()),
+        "{whole:?}"
+    );
+    super::value_transfers_interproc::REFUSE_BINDING_CHARGE.with(|refuse| refuse.set(true));
+    let (rows, diagnostics) = input_port_rows(source, "function", "sink_in", 1);
+    super::value_transfers_interproc::REFUSE_BINDING_CHARGE.with(|refuse| refuse.set(false));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].call_frames.is_empty() && !rows[0].complete,
+        "{rows:?}"
+    );
+    assert!(
+        rows[0].open.iter().any(|open| {
+            open.kind == GuardedPathOpenKind::BudgetExceeded
+                && open
+                    .detail
+                    .contains("bindings of the callers could not be retained")
+        }),
+        "{:?}",
+        rows[0].open
+    );
+    let stops = budget_stops(&diagnostics);
+    assert_eq!(stops.len(), 1, "{diagnostics:?}");
+    assert!(stops[0].contains("by the resident budget"), "{stops:?}");
+}
+
+#[test]
+fn a_cancellation_while_a_caller_is_summarized_returns_no_rows() {
+    let source = "fn sink_in(v: i32) {}\nfn caller_formal(z: i32) { sink_in(z); }";
+    super::value_transfers::CANCEL_IN_SUMMARY_OF
+        .with(|name| *name.borrow_mut() = Some("caller_formal".to_owned()));
+    let (rows, diagnostics) = input_port_rows(source, "function", "sink_in", 1);
+    super::value_transfers::CANCEL_IN_SUMMARY_OF.with(|name| *name.borrow_mut() = None);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|(code, _, _)| *code == CodeQueryDiagnosticCode::Cancelled),
+        "{diagnostics:?}"
+    );
+    assert!(budget_stops(&diagnostics).is_empty(), "{diagnostics:?}");
+}
+
+/// Whether the whole query reports complete, as the response states it.
+fn value_transfer_is_complete(source: &str, sexp: &str) -> bool {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"transfer_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = crate::structural::CodeQuery::from_sexp(sexp).unwrap();
+    let response = execute_workspace_request_with_limits(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+    );
+    matches!(
+        response.result().unwrap().completion(),
+        CodeQueryCompletion::Complete
+    )
+}
+
+#[test]
+fn a_recursive_input_matches_the_port_it_selected_not_its_source() {
+    // The callers' actual replaces the source: `middle(42)` makes the literal the
+    // origin, and the continued row is found by the formal it was made for.
+    let source = "fn sink(x: i32) {}\nfn middle(x: i32) { sink(x); }\nfn outer() { middle(42); }";
+    let (rows, _) = input_port_rows(source, "function", "sink", 2);
+    let literal: Vec<_> = rows
+        .iter()
+        .filter(|row| row.source.written_operand.as_deref() == Some("42"))
+        .collect();
+    assert_eq!(literal.len(), 1, "{rows:?}");
+    assert_eq!(literal[0].call_frames.len(), 2, "{literal:?}");
+    assert!(literal[0].complete, "{literal:?}");
+    // A different formal of the intermediate caller is not selected.
+    let source =
+        "fn sink(x: i32) {}\nfn middle(a: i32, b: i32) { sink(b); }\nfn outer() { middle(1, 2); }";
+    let (rows, _) = input_port_rows(source, "function", "sink", 2);
+    let origins: Vec<_> = rows
+        .iter()
+        .map(|row| row.source.written_operand.as_deref())
+        .collect();
+    assert_eq!(origins, [Some("2")], "{rows:?}");
+}
+
+#[test]
+fn a_recursive_caller_does_not_open_an_unrelated_proven_caller() {
+    // `sink` calls itself and `start` calls it: the self-call is its own open row
+    // and `start`'s row carries nothing of it.
+    let source = "fn sink(x: i32) { if x > 0 { sink(x - 1); } }\nfn start() { sink(42); }";
+    let (rows, _) = input_port_rows(source, "function", "sink", 1);
+    let proven: Vec<_> = rows
+        .iter()
+        .filter(|row| row.source.written_operand.as_deref() == Some("42"))
+        .collect();
+    assert_eq!(proven.len(), 1, "{rows:?}");
+    assert!(
+        proven[0]
+            .open
+            .iter()
+            .all(|open| open.kind != GuardedPathOpenKind::RecursionCycle),
+        "{:?}",
+        proven[0].open
+    );
+    assert!(
+        rows.iter().any(|row| row
+            .open
+            .iter()
+            .any(|open| open.kind == GuardedPathOpenKind::RecursionCycle)),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_caller_that_cannot_be_bound_makes_the_query_incomplete() {
+    // The UFCS call's receiver is not mapped exactly, so that caller's row is
+    // open; the query says so, in a diagnostic and in its completion.
+    let source = "struct S { n: i32 }\nimpl S { fn get(&self) -> i32 { self.n } }\nfn ufcs(s: &S) -> i32 { S::get(s) }";
+    let sexp = r#"(value-transfers :port input :depth 1 (procedure-of (method :name "get")))"#;
+    let (rows, diagnostics) = value_transfer_query(source, sexp);
+    assert!(
+        rows.iter().any(|row| row
+            .open
+            .iter()
+            .any(|open| open.detail.contains("disagree about the receiver"))),
+        "{rows:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|(code, incompleteness, message)| {
+            *code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                && *incompleteness == Incompleteness::Content
+                && message.contains("disagree about the receiver")
+        }),
+        "{diagnostics:?}"
+    );
+    assert!(!value_transfer_is_complete(source, sexp));
+}
+
+#[test]
+fn a_field_read_through_a_forwarded_formal_keeps_its_path() {
+    // `middle` reads `t.n` and `outer` passes its own formal (or a field of it):
+    // the origin is outer's formal with the path the read named, not the whole
+    // formal.
+    let tail =
+        "struct S { n: i32, inner: Box<S> }\nfn sink(x: i32) {}\nfn middle(t: S) { sink(t.n); }\n";
+    for (outer, path) in [
+        ("fn outer(s: S) { middle(s); }", vec!["n"]),
+        ("fn outer(s: S) { middle(s.inner); }", vec!["inner", "n"]),
+    ] {
+        let (rows, _) = input_port_rows(&format!("{tail}{outer}"), "function", "sink", 2);
+        assert_eq!(rows.len(), 1, "{outer}: {rows:?}");
+        let source = &rows[0].source;
+        assert_eq!(
+            source.kind,
+            ValueTransferEndpointKind::InputField,
+            "{outer}"
+        );
+        let place = source.place.as_ref().expect("a place");
+        assert_eq!(place.port, ContractPort::Formal { index: 0 }, "{outer}");
+        assert_eq!(place.path, path, "{outer}");
+        assert!(rows[0].complete, "{outer}: {rows:?}");
+    }
+    // An origin that is not a formal place cannot be projected: it stays open.
+    let (rows, _) = input_port_rows(
+        &format!("{tail}fn outer() {{ middle(5); }}"),
+        "function",
+        "sink",
+        2,
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].source.kind, ValueTransferEndpointKind::Open);
+    assert!(
+        rows[0].open.iter().any(|open| {
+            open.detail.contains("unmodeled_field_projection") && open.file.is_some()
+        }),
+        "{:?}",
+        rows[0].open
+    );
+}
+
+#[test]
+fn a_forwarded_formal_expands_only_the_input_it_came_from() {
+    // Three-parameter forwarders, one formal forwarded: each level builds the one
+    // input row it needs, so the nested summaries are about the depth (two per
+    // level and the last caller's actual) and not the parameters to the depth.
+    let source = "fn sink(x: i32) {}\nfn f1(a: i32, b: i32, c: i32) { sink(a); }\nfn f2(a: i32, b: i32, c: i32) { f1(a, b, c); }\nfn f3(a: i32, b: i32, c: i32) { f2(a, b, c); }\nfn top() { f3(1, 2, 3); }";
+    super::value_transfers_interproc::NESTED_SUMMARY_CAP.with(|cap| cap.set(7));
+    let (rows, diagnostics) = input_port_rows(source, "function", "sink", 4);
+    super::value_transfers_interproc::NESTED_SUMMARY_CAP.with(|cap| cap.set(256));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].complete, "{rows:?}");
+    assert_eq!(rows[0].source.written_operand.as_deref(), Some("1"));
+    assert!(budget_stops(&diagnostics).is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_function_with_external_linkage_is_never_a_complete_caller_discovery() {
+    // A private function can still be called from outside the workspace by its
+    // ABI or its exported symbol, in each spelling.
+    for source in [
+        "extern \"C\" fn f(x: i32) {}",
+        "extern fn f(x: i32) {}",
+        "#[no_mangle]\nfn f(x: i32) {}",
+        "#[export_name = \"x\"]\nfn f(x: i32) {}",
+        "#[unsafe(no_mangle)]\nextern \"C\" fn f(x: i32) {}",
+        "#[unsafe(export_name = \"x\")]\nfn f(x: i32) {}",
+    ] {
+        let (rows, _) = input_port_rows(source, "function", "f", 1);
+        assert_eq!(rows.len(), 1, "{source}: {rows:?}");
+        assert!(!rows[0].complete, "{source}: {rows:?}");
+        assert!(
+            rows[0].open.iter().any(|open| {
+                open.kind == GuardedPathOpenKind::IncompleteCallers
+                    && open
+                        .detail
+                        .contains("called by the runtime, the linker or a macro")
+            }),
+            "{source}: {:?}",
+            rows[0].open
+        );
+    }
+    // A plain private function with no callers still closes.
+    let (rows, _) = input_port_rows("fn f(x: i32) {}", "function", "f", 1);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].complete, "{rows:?}");
+}
+
+#[test]
+fn a_partly_proven_incoming_transfer_stops_open_at_the_binding() {
+    // `id_ref(w)` converts a `&Wrapper` to a `&i32` through a user `Deref`: the
+    // caller's `w` is not the value the formal receives, so the input is open at
+    // the binding and the actual is not traced.
+    let source = "struct Wrapper(i32);\nimpl std::ops::Deref for Wrapper { type Target = i32; fn deref(&self) -> &i32 { &self.0 } }\nfn id_ref(x: &i32) -> &i32 { x }\nfn through_deref(w: &Wrapper) -> &i32 { id_ref(w) }";
+    let sexp = r#"(value-transfers :port input :depth 1 (procedure-of (function :name "id_ref")))"#;
+    let (rows, diagnostics) = value_transfer_query(source, sexp);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert!(!row.complete, "{row:?}");
+    assert!(
+        row.call_frames.is_empty() && row.transfers.is_empty(),
+        "{row:?}"
+    );
+    assert!(
+        row.open.iter().any(|open| {
+            open.kind == GuardedPathOpenKind::ExitOperandOpen
+                && open
+                    .detail
+                    .contains("actual_binding: the transfer into id_ref is partial")
+        }),
+        "{:?}",
+        row.open
+    );
+    assert!(
+        row.open.iter().any(|open| {
+            open.kind == GuardedPathOpenKind::SemanticGap
+                && open.detail.contains("the transfer into id_ref is partial")
+        }),
+        "{:?}",
+        row.open
+    );
+    assert!(!diagnostics.is_empty());
+    assert!(!value_transfer_is_complete(source, sexp));
+}
+
+#[test]
+fn an_actual_that_calls_the_callee_again_is_not_a_recurrence() {
+    // `id(id(1))`: the outer call's actual is the inner call, evaluated in the
+    // caller's frame before the outer callee is entered, so entering `id` for it
+    // is not a recursion and the literal is the origin.
+    let source = "fn id(x: i32) -> i32 { x }\nfn caller() { id(id(1)); }";
+    let (rows, _) = input_port_rows(source, "function", "id", 2);
+    let literal = rows
+        .iter()
+        .filter(|row| row.source.written_operand.as_deref() == Some("1"))
+        .count();
+    assert_eq!(literal, 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|row| {
+            row.source.kind != ValueTransferEndpointKind::Recurrence
+                && row
+                    .open
+                    .iter()
+                    .all(|open| open.kind != GuardedPathOpenKind::RecursionCycle)
+        }),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_field_of_a_formal_that_may_be_written_before_the_read_is_not_forwarded() {
+    // `middle` reads `t.n` and `outer` passes its formal. Forwarded as the
+    // formal's field only if nothing on the route before the read may write,
+    // borrow, capture or call into the state.
+    let head = "struct S { n: i32 }\nfn sink(x: i32) {}\nfn mutate(s: &mut S) {}\nfn other() {}\n";
+    let forwarded = |middle: &str| -> Vec<CodeQueryValueTransfer> {
+        let source = format!("{head}{middle}\nfn outer(s: S) {{ middle(s); }}");
+        input_port_rows(&source, "function", "sink", 2).0
+    };
+    // Plain and a `let` before the read still forward: nothing can write.
+    for middle in [
+        "fn middle(t: S) { sink(t.n); }",
+        "fn middle(t: S) { let k = 1; sink(t.n); }",
+    ] {
+        let rows = forwarded(middle);
+        assert_eq!(rows.len(), 1, "{middle}: {rows:?}");
+        assert_eq!(
+            rows[0].source.kind,
+            ValueTransferEndpointKind::InputField,
+            "{middle}"
+        );
+        assert!(rows[0].complete, "{middle}: {rows:?}");
+    }
+    // A call, a borrow, a store through a mutable binding or `&mut` on the route
+    // stay open.
+    for middle in [
+        "fn middle(t: S) { other(); sink(t.n); }",
+        "fn middle(t: S) { let r = &t; sink(t.n); }",
+        "fn middle(mut t: S) { t.n = 9; sink(t.n); }",
+        "fn middle(mut t: S) { mutate(&mut t); sink(t.n); }",
+    ] {
+        let rows = forwarded(middle);
+        assert_eq!(rows.len(), 1, "{middle}: {rows:?}");
+        assert_ne!(
+            rows[0].source.kind,
+            ValueTransferEndpointKind::InputField,
+            "{middle}"
+        );
+        assert!(!rows[0].complete, "{middle}: {rows:?}");
+    }
+    let rows = forwarded("fn middle(t: S) { other(); sink(t.n); }");
+    assert!(
+        rows[0]
+            .open
+            .iter()
+            .any(|open| open.detail.contains("may be written before the read")),
+        "{:?}",
+        rows[0].open
+    );
+}
+
+#[test]
+fn only_a_plain_function_has_source_callers_alone() {
+    // A strict allow-list: an extern ABI, the entry point, and any attribute
+    // outside the inert set (an unknown or path-qualified one, `cfg_attr`,
+    // `panic_handler`, `unsafe(..)`) keep the discovery open.
+    for source in [
+        "#[panic_handler]\nfn f(x: i32) {}",
+        "#[something_unknown]\nfn f(x: i32) {}",
+        "#[foo::inline]\nfn f(x: i32) {}",
+        "#[cfg_attr(feature = \"x\", inline)]\nfn f(x: i32) {}",
+        "#[inline]\n#[something_unknown]\nfn f(x: i32) {}",
+        "fn main(x: i32) {}",
+    ] {
+        let name = if source.contains("fn main") {
+            "main"
+        } else {
+            "f"
+        };
+        let (rows, _) = input_port_rows(source, "function", name, 1);
+        assert_eq!(rows.len(), 1, "{source}: {rows:?}");
+        assert!(!rows[0].complete, "{source}: {rows:?}");
+        assert!(
+            rows[0]
+                .open
+                .iter()
+                .any(|open| open.kind == GuardedPathOpenKind::IncompleteCallers),
+            "{source}: {:?}",
+            rows[0].open
+        );
+    }
+    // Inert attributes alone still close.
+    for source in [
+        "#[inline]\nfn f(x: i32) {}",
+        "#[inline]\n#[allow(unused)]\n#[must_use]\nfn f(x: i32) {}",
+    ] {
+        let (rows, _) = input_port_rows(source, "function", "f", 1);
+        assert_eq!(rows.len(), 1, "{source}: {rows:?}");
+        assert!(rows[0].complete, "{source}: {rows:?}");
+    }
+}
+
+#[test]
+fn two_callers_that_cannot_be_bound_are_told_apart_by_their_call_sites() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"transfer_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod other;\npub struct S { n: i32 }\nimpl S { fn get(&self) -> i32 { self.n } }\nfn ufcs_a(s: &S) -> i32 { S::get(s) }\n",
+        )
+        .file("src/other.rs", "use crate::S;\nfn ufcs_b(s: &S) -> i32 { S::get(s) }\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = crate::structural::CodeQuery::from_sexp(
+        r#"(value-transfers :port input :depth 1 (procedure-of (method :name "get")))"#,
+    )
+    .unwrap();
+    let response = execute_workspace_request_with_limits(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+    );
+    let result = response.result().unwrap();
+    let mut places: Vec<(String, Option<usize>)> = result
+        .results
+        .iter()
+        .filter_map(|item| match &item.value {
+            CodeQueryResultValue::ValueTransfer { value } => Some(value),
+            _ => None,
+        })
+        .flat_map(|row| row.open.iter())
+        .filter(|open| open.detail.contains("disagree about the receiver"))
+        .map(|open| {
+            (
+                open.file.clone().unwrap_or_default(),
+                open.range.map(|range| range.start_line),
+            )
+        })
+        .collect();
+    places.sort();
+    assert_eq!(
+        places,
+        [
+            ("src/lib.rs".to_owned(), Some(4)),
+            ("src/other.rs".to_owned(), Some(2))
+        ],
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_single_result_can_use_the_last_pipeline_slot() {
+    // The function and its procedure take two pipeline rows; one slot is left.
+    // The rows composed in between must not spend it: the one seed row is
+    // returned, closed and complete.
+    let source = "fn h() -> i32 { 7 }\nfn g() -> i32 { h() }\nfn f() -> i32 { g() }";
+    let (rows, diagnostics) = value_transfer_query_with(
+        source,
+        r#"(value-transfers :port return :depth 3 (procedure-of (function :name "f")))"#,
+        CodeQueryExecutionLimits {
+            max_pipeline_rows: 3,
+            ..CodeQueryExecutionLimits::default()
+        },
+    );
+    assert_eq!(rows.len(), 1, "{diagnostics:?}");
+    assert!(rows[0].complete, "{:?}", rows[0]);
+    assert_eq!(rows[0].source.written_operand.as_deref(), Some("7"));
+}
+
+#[test]
+fn actuals_traced_inside_one_another_stop_at_a_bound() {
+    // Each `let x = id(x)` traces the previous one at the same depth: past the
+    // bound the origin is open with a budget frontier and one operational stop.
+    let lets: String = (0..24).map(|_| "let x = id(x); ").collect();
+    let source = format!("fn id(v: i32) -> i32 {{ v }}\nfn f(x: i32) -> i32 {{ {lets}x }}");
+    let (rows, diagnostics) = value_transfer_result(&source, "f", 1);
+    assert!(!rows.is_empty(), "{diagnostics:?}");
+    assert!(
+        rows.iter().all(|row| !row.complete
+            && row
+                .open
+                .iter()
+                .any(|open| open.kind == GuardedPathOpenKind::BudgetExceeded)),
+        "{rows:?}"
+    );
+    // The bound is one stop; the transfer cap the long chain also hits is its own.
+    let stops = budget_stops(&diagnostics);
+    let bound = stops
+        .iter()
+        .filter(|stop| stop.contains("actuals traced inside one another"))
+        .count();
+    assert_eq!(bound, 1, "{diagnostics:?}");
+    assert_eq!(stops.len(), 2, "{diagnostics:?}");
+}
+
+#[test]
+fn a_cut_seed_row_set_is_reported_and_marked() {
+    // The seed's own rows are cut at the pipeline's row cap, at depth 0 and at
+    // depth 1 (where the expansion runs): the cut is one operational budget
+    // stop and every row left carries its frontier.
+    let source = "fn many(c: i32) -> i32 { if c == 0 { return 1; } if c == 1 { return 2; } if c == 2 { return 3; } 4 }";
+    for depth in [0, 1] {
+        let (rows, diagnostics) = value_transfer_query_with(
+            source,
+            &format!(
+                r#"(value-transfers :port return :depth {depth} (procedure-of (function :name "many")))"#
+            ),
+            CodeQueryExecutionLimits {
+                max_pipeline_rows: 3,
+                ..CodeQueryExecutionLimits::default()
+            },
+        );
+        assert!(!rows.is_empty(), "{depth}: {diagnostics:?}");
+        for row in &rows {
+            assert!(
+                row.open
+                    .iter()
+                    .any(|open| open.kind == GuardedPathOpenKind::BudgetExceeded),
+                "{depth}: {:?}",
+                row.open
+            );
+        }
+        let stops = budget_stops(&diagnostics);
+        assert_eq!(stops.len(), 1, "{depth}: {diagnostics:?}");
+        assert!(
+            stops[0].contains("cut a row set at the row cap"),
+            "{depth}: {stops:?}"
+        );
+    }
+}
+
+#[test]
+fn a_nested_resident_refusal_never_leaves_a_complete_row() {
+    // Sweep the resident ceiling across a seed that enters a callee: wherever the
+    // pool refuses something, whether in the seed, the nested summary or the
+    // walk's own charge, the answer is an operational budget stop and no row of
+    // it is complete; where nothing is refused, the callee's literal is the origin.
+    let source = "fn g() -> i32 { 7 }\nfn f() -> i32 { g() }";
+    let (mut refused, mut whole) = (false, false);
+    for ceiling in [6000, 12_000, 18_000, 24_000, 25_500, 30_000] {
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(ceiling));
+        let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(usize::MAX));
+        let stopped = diagnostics.iter().any(|(code, incompleteness, _)| {
+            *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                && *incompleteness == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+        });
+        for row in &rows {
+            assert!(
+                !stopped || !row.complete,
+                "{ceiling}: a complete row after a budget stop: {row:?} {diagnostics:?}"
+            );
+        }
+        refused |= stopped;
+        whole |= !stopped && rows.iter().any(|row| row.complete);
+    }
+    assert!(
+        refused && whole,
+        "the sweep must cover a refusal and a whole answer"
+    );
+}
+
+#[test]
+fn a_callee_summary_that_fails_leaves_the_caller_row_open_with_the_cut() {
+    // The callee's own summary cannot be made: its routes are unknown, not
+    // absent, so the row that enters it stays open and reports one budget stop.
+    let source = "fn g() -> i32 { 7 }\nfn f() -> i32 { g() }";
+    let (whole, _) = value_transfer_result(source, "f", 1);
+    super::exit_run::FAIL_SUMMARY_OF.with(|name| {
+        *name.borrow_mut() = Some((
+            "g".to_owned(),
+            Incompleteness::Operational(DiagnosticExecutionCause::Budget),
+        ))
+    });
+    let (cut, diagnostics) = value_transfer_result(source, "f", 1);
+    super::exit_run::FAIL_SUMMARY_OF.with(|name| *name.borrow_mut() = None);
+    assert!(whole.iter().all(|row| row.complete), "{whole:?}");
+    assert!(!cut.is_empty(), "the caller row is kept: {diagnostics:?}");
+    for row in &cut {
+        assert!(!row.complete, "{row:?}");
+        assert!(
+            row.open.iter().any(|open| {
+                open.kind == GuardedPathOpenKind::BudgetExceeded
+                    && open.detail.contains("summary could not be made")
+            }),
+            "{:?}",
+            row.open
+        );
+    }
+    // The summary reported its own refusal with its specific root, and the walk
+    // added nothing: exactly one stop.
+    let stops = budget_stops(&diagnostics);
+    assert_eq!(stops, ["a forced summary refusal"], "{diagnostics:?}");
+}
+
+#[test]
+fn value_transfer_ports_never_share_an_identity() {
+    // Two actuals with one source, an argument and the formal it reads, and the
+    // port kinds at one site differ only by selected port.
+    let source = "fn sink(a: i32, b: i32) {}\nfn f(x: i32) { sink(x, x); }";
+    let (rows, _) = value_transfer_query(
+        source,
+        r#"(union (value-transfers :port argument :depth 0 (procedure-of (function :name "f")))
+                  (value-transfers :port input :depth 0 (procedure-of (function :name "f"))))"#,
+    );
+    let mut kinds: Vec<_> = rows
+        .iter()
+        .map(|row| (row.selected_port.kind.label(), row.selected_port.ordinal))
+        .collect();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        [
+            ("argument", Some(0)),
+            ("argument", Some(1)),
+            ("formal", Some(0))
+        ],
+        "{rows:?}"
+    );
+    let mut ids: Vec<_> = rows.iter().map(|row| &row.transfer_id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+}
+
+#[test]
+fn value_transfers_of_different_depths_keep_distinct_identities() {
+    // The transfer id is the pipeline key: the depth-boundary row and the row
+    // the same call has at depth 2, which now enters the callee and ends at the
+    // caller's own formal, must both survive a union.
+    let source = "fn source(x: i32) -> i32 { x }\nfn f(x: i32) -> i32 { source(x) }";
+    let (rows, _) = value_transfer_query(
+        source,
+        r#"(union (value-transfers :depth 0 (procedure-of (function :name "f")))
+                  (value-transfers :depth 2 (procedure-of (function :name "f"))))"#,
+    );
+    let mut proofs: Vec<_> = rows
+        .iter()
+        .map(|row| (row.depth_requested, row.proof))
+        .collect();
+    proofs.sort_by_key(|(depth, _)| *depth);
+    assert_eq!(
+        proofs,
+        [
+            (0, ValueTransferProof::Closed),
+            (2, ValueTransferProof::Closed)
+        ],
+        "{rows:?}"
+    );
+    assert_ne!(rows[0].transfer_id, rows[1].transfer_id);
+}
+
+#[test]
+fn value_transfer_budget_anchors_emit_no_rows() {
+    // A refused path enumeration leaves an anchor with no route, which still
+    // carries a payload. It must not become a row, and the refusal is one
+    // operational budget stop, not a content gap.
+    let source = "fn f(c: bool, x: i32) -> i32 { let y = if c { x } else { 1 }; y }";
+    let mut single_refusal = false;
+    for ceiling in (0..13).map(|step| 11000 + step * 3000) {
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(ceiling));
+        let (rows, diagnostics) = value_transfer_result(source, "f", 0);
+        super::super::semantic::GUARDED_PATHS_POOL_BYTES.with(|pool| pool.set(usize::MAX));
+        assert!(
+            rows.iter().all(|row| row.route_count > 0),
+            "{ceiling}: an anchor became a row: {rows:?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(
+                    |(_, incompleteness, message)| *incompleteness == Incompleteness::Content
+                        && message.contains("BudgetExceeded")
+                ),
+            "{ceiling}: {diagnostics:?}"
+        );
+        let budget_stops = diagnostics
+            .iter()
+            .filter(|(code, incompleteness, _)| {
+                *code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                    && *incompleteness
+                        == Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+            })
+            .count();
+        single_refusal |= budget_stops == 1 && rows.is_empty();
+    }
+    assert!(
+        single_refusal,
+        "no ceiling refused the exit's paths with one operational budget diagnostic"
+    );
+}
+
+#[test]
+fn value_transfer_nested_constructors_past_the_cap_keep_the_port_end() {
+    // 70 nested constructors compose more transfers than a row keeps. The kept
+    // ones must be the end nearest the return, not the origin end.
+    let depth = 70;
+    let ty = format!("{}i32{}", "Option<".repeat(depth), ">".repeat(depth));
+    let value = format!("{}x{}", "Some(".repeat(depth), ")".repeat(depth));
+    let source = format!("fn f(x: i32) -> {ty} {{ {value} }}");
+    let (rows, diagnostics) = value_transfer_result(&source, "f", 0);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_cut_is_an_operational_budget_stop(&diagnostics, 64);
+    let row = &rows[0];
+    assert_connected_to_the_port(row);
+    assert_eq!(row.transfers.len(), 64);
+    assert_eq!(row.source.kind, ValueTransferEndpointKind::Open);
+    assert_eq!(row.proof, ValueTransferProof::OpenPrefix);
+    assert!(!row.complete);
+    assert!(
+        row.open
+            .iter()
+            .any(|open| open.kind == GuardedPathOpenKind::BudgetExceeded),
+        "{:?}",
+        row.open
+    );
+    // Every kept transfer after the first constructor is a construct nearest the
+    // port: the chain was cut at the origin, which is where `x` is.
+    assert_eq!(
+        row.transfers[row.transfers.len() - 2].tag,
+        ValueTransferTag::Construct
+    );
 }
 
 #[test]
@@ -11101,12 +13080,15 @@ fn guarded_paths_cache_peak_tracks_actual_admission() {
     super::super::semantic::GUARDED_PATHS_OBSERVED_RESIDENT.with(|peak| peak.set(resident));
     let mut parts = Vec::new();
     let outcome = builder.visit_local_paths(
-        event,
+        traverse::WitnessTarget::Event(event),
         &reaches,
         &mut 0,
         &mut account.semantic.borrow_mut(),
         &account,
-        |part, _| parts.push(part),
+        |_, part, _, _, _| {
+            parts.push(part);
+            Ok(())
+        },
     );
     assert_eq!(outcome, Truncation::None);
     assert!(!parts.is_empty());
@@ -11455,4 +13437,184 @@ fn kotlin_trailing_lambda_binds_last_formal() {
         "{bindings:?} {:?}",
         run.diagnostics
     );
+}
+
+fn contract_case_rows_and_diagnostics(
+    source: &str,
+    query: &str,
+) -> (Vec<CodeQueryContractCase>, Vec<String>) {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"contract_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = crate::structural::CodeQuery::from_sexp(query).unwrap();
+    let response = execute_workspace_request(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+    );
+    let result = response.result().unwrap();
+    let rows = result
+        .results
+        .iter()
+        .filter_map(|item| match &item.value {
+            CodeQueryResultValue::ContractCase { value } => Some((**value).clone()),
+            _ => None,
+        })
+        .collect();
+    let messages = result
+        .diagnostics
+        .iter()
+        .map(|d| d.message().to_owned())
+        .collect();
+    (rows, messages)
+}
+
+#[brokk_bifrost_test_macros::hardwon(
+    "#20308: depth>0 contract cases claimed complete for `?`-on-call and unused-result calls although callee substitution is unimplemented"
+)]
+#[test]
+fn contract_cases_above_depth_zero_open_every_case_with_a_call_on_the_route() {
+    let source = "fn source(x: i32) -> Result<i32, i32> { Ok(x) }\n\
+        fn effect(x: i32) {}\n\
+        fn tried(x: i32) -> Result<i32, i32> { source(x)?; Ok(0) }\n\
+        fn unused(x: i32) -> Result<i32, i32> { effect(x); Ok(x) }\n\
+        fn plain(x: i32) -> Result<i32, i32> { Ok(x) }";
+    let cases = |function: &str, depth: u8| {
+        let (rows, messages) = contract_case_rows_and_diagnostics(
+            source,
+            &format!(
+                "(contract-cases :kind all :depth {depth} (procedure-of (function :name \"{function}\")))"
+            ),
+        );
+        let partial = messages
+            .iter()
+            .any(|message| message.contains("callee substitution is not implemented"));
+        (rows, partial)
+    };
+    let not_entered = |row: &CodeQueryContractCase| {
+        row.open
+            .iter()
+            .any(|open| open.kind == GuardedPathOpenKind::CalleeNotEntered)
+    };
+    for function in ["tried", "unused"] {
+        let (rows, partial) = cases(function, 1);
+        // The production path ran: the Result `?` overwrites the call-result
+        // open reason, and the unused call has no operand at all.
+        assert!(!rows.is_empty(), "{function}: {rows:?}");
+        assert!(
+            rows.iter().all(|row| not_entered(row) && !row.complete),
+            "{function}: {rows:?}"
+        );
+        assert!(partial, "{function}: the query is partial");
+        let (rows, partial) = cases(function, 0);
+        assert!(!rows.is_empty() && rows.iter().all(|row| !not_entered(row)));
+        assert!(!partial, "{function}: depth 0 asks for no substitution");
+    }
+    let (rows, partial) = cases("plain", 1);
+    assert!(
+        !rows.is_empty() && rows.iter().all(|row| !not_entered(row)),
+        "{rows:?}"
+    );
+    assert!(!partial);
+}
+
+#[test]
+fn guarded_paths_point_witness_requires_waypoint_before_target() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "fn f(b: bool) { if b { let x = 1; consume(x); } hit(); }",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let scope = crate::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+    let mut semantic =
+        SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+    let artifact = semantic
+        .materialized_outcome(&project.file("src/lib.rs"))
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    let selected = artifact
+        .procedures()
+        .iter()
+        .find(|procedure| procedure.locator().declaration().last_segment_name() == Some("f"))
+        .unwrap();
+    let handle = artifact.procedure_handle(selected.id()).unwrap();
+    let procedure = semantic.procedure_value_of_handle(&handle).unwrap();
+    let account = super::super::semantic::GuardedPathsResidentAccount::new(&mut semantic);
+    let cancel = CancellationToken::new();
+    let analysis = {
+        let mut semantic = account.semantic.borrow_mut();
+        analysis::analyze_procedure(
+            workspace.analyzer(),
+            scope.token(),
+            &procedure,
+            &std::cell::RefCell::new(super::calls::CallNameCache::default()),
+            &cancel,
+            None,
+            &mut |_, bytes| account.admit_using(&mut semantic, bytes),
+        )
+        .unwrap()
+    };
+    let source = analysis
+        .events
+        .iter()
+        .find(|event| event.target_or_place.as_deref() == Some("consume"))
+        .unwrap()
+        .point;
+    let sink = analysis
+        .events
+        .iter()
+        .find(|event| event.target_or_place.as_deref() == Some("hit"))
+        .unwrap();
+    let target = traverse::PointTarget {
+        point: sink.point,
+        effect_index: sink.index,
+        source: sink.source,
+        operands: Vec::new(),
+        operands_complete: true,
+        call_site: sink.call_site,
+    };
+    let mut builder = traverse::RowBuilder::with_held(
+        &analysis,
+        &cancel,
+        vec![true; analysis.events.len()],
+        super::held::HeldContext::build(&analysis, &cancel),
+        Some(source),
+    );
+    let reaches = builder.reverse_reach(target.point).unwrap();
+    let mut observed = Vec::new();
+    let outcome = builder.visit_witness_paths(
+        traverse::WitnessTarget::Point(&target),
+        &reaches,
+        &mut 0,
+        &mut account.semantic.borrow_mut(),
+        &account,
+        &mut |path, parts, _, _| {
+            observed.push((path.points.to_vec(), parts.route_count));
+            Ok(())
+        },
+    );
+    assert_eq!(outcome, Truncation::None);
+    assert!(!observed.is_empty(), "the waypoint route must be visited");
+    for (points, route_count) in observed {
+        let source_index = points.iter().position(|point| *point == source).unwrap();
+        let sink_index = points
+            .iter()
+            .position(|point| *point == target.point)
+            .unwrap();
+        assert!(source_index < sink_index);
+        assert_eq!(route_count, 1, "the bypass arm must not be counted");
+    }
 }

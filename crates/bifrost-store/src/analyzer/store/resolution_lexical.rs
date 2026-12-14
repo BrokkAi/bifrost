@@ -12,6 +12,10 @@
 //! typed source and does not strengthen the legacy semantic contract. Commit D
 //! replaces the explicit typed-transfer error at the bottom of this module.
 
+/// The digest of a stage path by runtime key. The identity index
+/// `(host_ordinal, identity_digest, runtime_key)` also covers this predicate, and
+/// scanning a host's range there is far costlier than this seek.
+pub(in crate::analyzer::store) const STAGED_PATH_IDENTITY_SQL: &str = "SELECT identity_digest FROM temp.selected_resolution_stage_path_coordinates INDEXED BY selected_resolution_stage_path_runtime WHERE host_ordinal=?1 AND runtime_key=?2";
 const ORDINARY_SYNTHETIC_REFERENCE_SITES_SQL: &str = "SELECT s.site, s.namespace, c.source_occurrence, s.owner FROM resolution_sites s JOIN resolution_rust_reference_contexts c ON c.blob_id=s.blob_id AND c.semantic_key=s.site WHERE s.blob_id=?1 AND s.site IN (SELECT value FROM json_each(?2)) AND s.role=0 AND s.site_kind IS NULL";
 
 use super::resolution_operation::PointReadRowsExt;
@@ -1338,6 +1342,22 @@ pub struct SelectedResolutionLexicalSource<'selection, 'store> {
 /// often an atomic is read, not what any read answers.
 const CANDIDATE_ROW_CANCELLATION_QUANTUM: usize = 32;
 
+/// Point lookup (hover / go-to-definition by source range) never returns a
+/// convention reference: its anchor range spells a different token than the
+/// member it resolves to, so answering at that range would mislead. Usage
+/// projection still reports it. Applied to staged and authority rows alike,
+/// before the staged rows win over authority rows.
+fn retain_non_convention_sites(
+    rows: &mut Vec<(
+        SemanticId,
+        BindingNodeId,
+        ResolutionNamespace,
+        Option<ResolutionSiteKind>,
+    )>,
+) {
+    rows.retain(|(_, _, _, kind)| *kind != Some(ResolutionSiteKind::ConventionReference));
+}
+
 impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
     /// Hydrate the selected file's persisted path rows through the ordinary
     /// candidate reader. Test-only: this deliberately bypasses answer rebuilding.
@@ -1532,9 +1552,16 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
                         &local_key.to_be_bytes(),
                     )
                 } else {
-                    self.selection.connection().prepare_cached(
-                        "SELECT identity_digest FROM temp.selected_resolution_stage_path_coordinates WHERE host_ordinal=?1 AND runtime_key=?2",
-                    )?.query_row(params![ordinal,super::resolution_stage::codec::encode_path_id(path)],|row|row.get::<_,[u8;32]>(0))?
+                    self.selection
+                        .connection()
+                        .prepare_cached(STAGED_PATH_IDENTITY_SQL)?
+                        .query_row(
+                            params![
+                                ordinal,
+                                super::resolution_stage::codec::encode_path_id(path)
+                            ],
+                            |row| row.get::<_, [u8; 32]>(0),
+                        )?
                 };
                 (mount, b"path".as_slice(), digest)
             }
@@ -1834,25 +1861,28 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
                     )),
                     _ => unreachable!("validated stage owner kind"),
                 };
+                let site_kind = from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind")?;
+                let receiver_origin = origin
+                    .map(|code| {
+                        from_code(
+                            ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
+                            code,
+                            "receiver origin",
+                        )
+                    })
+                    .transpose()?;
+                validate_reference_receiver_origin(site_kind, receiver_origin)?;
                 metadata.insert(
                     batch.answers()[input].reference(),
                     FactReferenceSiteMetadata::new(
                         ResolutionSiteId::new(site),
                         namespace_from_code(namespace)?,
-                        from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind")?,
+                        site_kind,
                         start,
                         end,
                         unqualified,
                         owner,
-                        origin
-                            .map(|code| {
-                                from_code(
-                                    ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
-                                    code,
-                                    "receiver origin",
-                                )
-                            })
-                            .transpose()?,
+                        receiver_origin,
                     ),
                 );
             }
@@ -2435,7 +2465,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         )?
         .map(|rows| {
             rows.into_iter()
-                .map(|(semantic, node, _)| (semantic, node))
+                .map(|(semantic, node, _, _)| (semantic, node))
                 .collect()
         }))
     }
@@ -2635,7 +2665,8 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         };
         // Capsule source-site ordinals are producer-local. Only actual source
         // ranges participate in the stage locator override.
-        let staged = if let Some((start, end)) = locator.reference_range() {
+        let point_lookup = locator.reference_range().is_some();
+        let mut staged = if let Some((start, end)) = locator.reference_range() {
             let Some(staged) = stage::semantic_sites_at_range(
                 self.selection,
                 mount.ordinal(),
@@ -2651,10 +2682,18 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         } else {
             Vec::new()
         };
+        if locator.is_convention_reference() {
+            staged.retain(|(_, _, _, kind)| *kind == Some(ResolutionSiteKind::ConventionReference));
+        } else if point_lookup {
+            retain_non_convention_sites(&mut staged);
+        }
         let mut rows = if staged.is_empty() {
-            let Some(rows) = authority.semantic_sites(&mount, locator, cancellation)? else {
+            let Some(mut rows) = authority.semantic_sites(&mount, locator, cancellation)? else {
                 return Ok(SelectedSemanticLookupOutcome::Cancelled);
             };
+            if point_lookup && !locator.is_convention_reference() {
+                retain_non_convention_sites(&mut rows);
+            }
             rows
         } else {
             staged
@@ -2662,13 +2701,15 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         if let Some(namespace) = locator.reference_namespace() {
             let selected_namespace = if rows
                 .iter()
-                .any(|(_, _, candidate_namespace)| *candidate_namespace == namespace)
+                .any(|(_, _, candidate_namespace, _)| *candidate_namespace == namespace)
             {
                 namespace
             } else {
                 locator.fallback_reference_namespace().unwrap_or(namespace)
             };
-            rows.retain(|(_, _, candidate_namespace)| *candidate_namespace == selected_namespace);
+            rows.retain(|(_, _, candidate_namespace, _)| {
+                *candidate_namespace == selected_namespace
+            });
         }
         if rows.is_empty() {
             return Ok(SelectedSemanticLookupOutcome::Missing);
@@ -2683,7 +2724,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         }
         Ok(SelectedSemanticLookupOutcome::Found(
             rows.into_iter()
-                .map(|(semantic, node, namespace)| {
+                .map(|(semantic, node, namespace, _)| {
                     SelectedSemanticSite::new(semantic, node, namespace)
                 })
                 .collect(),
@@ -8462,11 +8503,23 @@ impl RawSiteRow {
         let Some(kind) = self.site_kind else {
             return Ok(None);
         };
+        let site_kind = from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind")?;
+        let receiver_origin = self
+            .receiver_origin
+            .map(|origin| {
+                from_code(
+                    ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
+                    origin,
+                    "receiver origin",
+                )
+            })
+            .transpose()?;
+        validate_reference_receiver_origin(site_kind, receiver_origin)?;
         Ok(Some(
             FactReferenceSiteMetadata::new(
                 ResolutionSiteId::new(u32::try_from(self.site).expect("source site")),
                 namespace_from_code(self.namespace)?,
-                from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind")?,
+                site_kind,
                 usize::try_from(self.start_byte.expect("reference start"))
                     .expect("reference start"),
                 usize::try_from(self.end_byte.expect("reference end")).expect("reference end"),
@@ -8481,15 +8534,7 @@ impl RawSiteRow {
                         ))
                     }
                 }),
-                self.receiver_origin
-                    .map(|origin| {
-                        from_code(
-                            ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
-                            origin,
-                            "receiver origin",
-                        )
-                    })
-                    .transpose()?,
+                receiver_origin,
             )
             .with_go_spelling_namespace(
                 self.go_spelling_namespace
@@ -9976,6 +10021,19 @@ impl RawEndpointClassification {
     }
 }
 
+/// Reject invalid persisted receiver metadata before constructing a trusted site.
+pub(super) fn validate_reference_receiver_origin(
+    site_kind: ResolutionSiteKind,
+    origin: Option<ResolutionCallableReceiverOrigin>,
+) -> StoreResult<()> {
+    if !site_kind.permits_receiver_origin(origin) {
+        return Err(StoreError::corrupt(format!(
+            "invalid reference receiver origin: {site_kind:?}, {origin:?}"
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reference_site_metadata(
     site: Option<i64>,
@@ -10052,6 +10110,7 @@ fn reference_site_metadata(
             "reference source range is reversed: {start_byte}..{end_byte}"
         )));
     }
+    validate_reference_receiver_origin(site_kind, callable_receiver_origin)?;
     if callable_receiver_origin
         .is_some_and(|origin| !origin.is_reference_valid(namespace, site_kind, unqualified))
     {
@@ -11842,5 +11901,208 @@ mod occurrence_arena_synthetic_reference_tests {
                 "{state:?}: {arena_plan:#?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod convention_reference_point_lookup_tests {
+    use super::*;
+    use crate::analyzer::store::resolution_selection::{
+        SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+    };
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    use rusqlite::params;
+
+    /// Hand-built tract and staged rows of kind 31 (convention_reference):
+    /// a convention-only range answers Missing and a range shared with a
+    /// value reference answers only the value site, on both paths.
+    #[test]
+    fn convention_sites_are_never_returned_by_point_lookup_on_either_path() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let cancellation = CancellationToken::new();
+        let selected = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &[SelectedResolutionLanguage::new("go", Language::Go)],
+                &[],
+                &cancellation,
+            )
+            .unwrap();
+        let selection = match selected {
+            SelectedResolutionMountInventoryOutcome::Ready(selection) => selection,
+            SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                panic!("fixture unavailable: {reason:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Stale(reason) => {
+                panic!("fixture stale: {reason:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Cancelled => panic!("fixture cancelled"),
+        };
+        let lexical = SelectedResolutionLexicalSource::new_on_demand(&selection);
+
+        // Authority (tract) rows: convention-only at 100..104, value and
+        // convention sharing 200..204. Namespace codes: Value=1, Callable=2.
+        // Site-kind codes: value_reference=11, convention_reference=31.
+        {
+            let conn = store.conn.lock().expect("store mutex");
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            let blob_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='go' AND parse_variant=x''",
+                    params!["0000000000000000000000000000000000000001"],
+                    |row| row.get(0),
+                )
+                .expect("fixture blob");
+            for (site, namespace, site_kind, start, end) in [
+                (7001_i64, 2_i64, 31_i64, 100_i64, 104_i64),
+                (7002, 1, 11, 200, 204),
+                (7003, 2, 31, 200, 204),
+            ] {
+                conn.execute(
+                    "INSERT INTO resolution_sites(blob_id, site, role, namespace, site_kind, start_byte, end_byte, unqualified, owner)
+                     VALUES(?1, ?2, 0, ?3, ?4, ?5, ?6, 0, NULL)",
+                    params![blob_id, site, namespace, site_kind, start, end],
+                )
+                .expect("insert authority site row");
+            }
+        }
+
+        // Staged rows: convention-only at 300..304, value and convention
+        // sharing 400..404, both published with real ranges.
+        selection
+            .with_owned_temp_write(|conn| {
+                conn.execute_batch(crate::analyzer::store::resolution_stage::schema_sql())?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp.selected_resolution_scope_mounts(mount_ordinal) VALUES(0)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO temp.selected_resolution_stage_producers(host_ordinal, bridge_identity, content_digest) VALUES(0, ?1, ?2)",
+                    params![[7_u8; 32].as_slice(), [7_u8; 32].as_slice()],
+                )?;
+                let producer = conn.last_insert_rowid();
+                for (sequence, semantic_key, namespace, site_kind, start, end) in [
+                    (0_i64, 8001_i64, 2_i64, 31_i64, 300_i64, 304_i64),
+                    (1, 8002, 1, 11, 400, 404),
+                    (2, 8003, 2, 31, 400, 404),
+                ] {
+                    conn.execute(
+                        "INSERT INTO temp.selected_resolution_stage_semantics(host_ordinal, producer_id, sequence, semantic_key, semantic_shared, node, source_site, role, namespace, site_kind, start_byte, end_byte, unqualified, owner_kind, owner_key, owner_shared)
+                         VALUES(0, ?1, ?2, ?3, NULL, ?3, ?3, 0, ?4, ?5, ?6, ?7, 0, 0, NULL, NULL)",
+                        params![producer, sequence, semantic_key, namespace, site_kind, start, end],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("stage convention rows");
+
+        let lookup = |start: usize, end: usize| {
+            let locator =
+                SelectedSemanticLocator::for_reference_range("go", "fixture.go", start, end);
+            lexical
+                .lookup_semantic_sites(&locator, &cancellation, &ResolutionSession::unbounded())
+                .expect("point lookup")
+        };
+
+        // Authority path.
+        assert!(
+            matches!(lookup(100, 104), SelectedSemanticLookupOutcome::Missing),
+            "authority convention-only range must answer Missing"
+        );
+        match lookup(200, 204) {
+            SelectedSemanticLookupOutcome::Found(sites) => {
+                assert_eq!(
+                    sites.len(),
+                    1,
+                    "authority shared range keeps only the value site"
+                );
+                assert_eq!(sites[0].namespace(), ResolutionNamespace::Value);
+                assert_eq!(sites[0].semantic(), SemanticId::local(0, 7002));
+            }
+            other => panic!("authority shared range must find the value site: {other:?}"),
+        }
+
+        // Staged path.
+        assert!(
+            matches!(lookup(300, 304), SelectedSemanticLookupOutcome::Missing),
+            "staged convention-only range must answer Missing"
+        );
+        match lookup(400, 404) {
+            SelectedSemanticLookupOutcome::Found(sites) => {
+                assert_eq!(
+                    sites.len(),
+                    1,
+                    "staged shared range keeps only the value site"
+                );
+                assert_eq!(sites[0].namespace(), ResolutionNamespace::Value);
+            }
+            other => panic!("staged shared range must find the value site: {other:?}"),
+        }
+
+        // Namespace-restricted lookup: the convention rows are the only
+        // Callable-namespace sites at the shared ranges, so a Callable
+        // locator there must answer Missing on both paths — the filter
+        // runs before namespace selection, never returning the convention
+        // site as the callable answer.
+        for (start, end) in [(200, 204), (400, 404)] {
+            let locator = SelectedSemanticLocator::for_reference_range_in_namespace(
+                "go",
+                "fixture.go",
+                start,
+                end,
+                ResolutionNamespace::Callable,
+            );
+            let outcome = lexical
+                .lookup_semantic_sites(&locator, &cancellation, &ResolutionSession::unbounded())
+                .expect("namespace-restricted point lookup");
+            assert!(
+                matches!(outcome, SelectedSemanticLookupOutcome::Missing),
+                "callable locator at shared range {start}..{end} must answer Missing: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod convention_receiver_corruption_tests {
+    use super::super::resolution_prepare::resolution_rows::{namespace_code, receiver_origin_code};
+    use super::*;
+
+    #[test]
+    fn sqlite_row_with_convention_super_origin_is_corrupt() {
+        let conn = Connection::open_in_memory().unwrap();
+        let site = conn
+            .query_row(
+                "SELECT 1, 0, ?1, ?2, 0, 1, 0, NULL, ?3, NULL, NULL, 0, NULL",
+                params![
+                    namespace_code(ResolutionNamespace::Callable),
+                    crate::analyzer::resolution::vocabulary_codes::site_kind_code(
+                        ResolutionSiteKind::ConventionReference
+                    ),
+                    receiver_origin_code(ResolutionCallableReceiverOrigin::Super),
+                ],
+                RawSiteRow::from_site_row,
+            )
+            .unwrap();
+        let error = site
+            .metadata(SelectedResolutionMountOrdinal::new(0))
+            .unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+        let error = reference_site_metadata(
+            Some(1),
+            Some("callable".into()),
+            Some("convention_reference".into()),
+            Some(0),
+            Some(1),
+            Some(0),
+            0,
+            None,
+            Some("super".into()),
+        )
+        .unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
     }
 }

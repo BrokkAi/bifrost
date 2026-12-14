@@ -14,7 +14,9 @@ use crate::analyzer::semantic_model::SemanticModelOverlay;
 use crate::analyzer::semantic_model::SemanticModelOverlayBuildError;
 use crate::analyzer::semantic_model::SemanticPackCatalog;
 use crate::analyzer::semantic_model::SemanticPackSelectorQuery;
-use crate::analyzer::semantic_model::{ApproximationReason, ApproximationReasons};
+use crate::analyzer::semantic_model::{
+    ApproximateSemanticModelExpectation, ApproximationReason, ApproximationReasons,
+};
 use crate::analyzer::semantic_model::{CatalogCoordinate, CatalogMiss, CatalogPackSourceKind};
 pub use crate::analyzer::store::active_models::{
     ActivatedProcedureSummary, ActivatedSemanticModelRecord, ActiveSemanticModelShard,
@@ -1467,6 +1469,114 @@ pub(crate) struct DependencyActivationKey {
     observed: super::SemanticPackCatalogCacheIdentity,
 }
 
+#[derive(Clone, Copy)]
+struct ActivationMiss {
+    phase: &'static str,
+    ecosystem: Option<crate::analyzer::DependencyPackEcosystem>,
+    reason: &'static str,
+    changed_mask: u16,
+}
+
+#[derive(Default)]
+struct ActivationMissGuard {
+    pending: Option<ActivationMiss>,
+}
+
+impl ActivationMissGuard {
+    fn record(
+        &mut self,
+        phase: &'static str,
+        ecosystem: Option<crate::analyzer::DependencyPackEcosystem>,
+        reason: &'static str,
+        keys: Option<(&DependencyActivationKey, &DependencyActivationKey)>,
+    ) {
+        if self.pending.is_none() && crate::profiling::enabled() {
+            let mut changed_mask = 0;
+            if let Some((a, b)) = keys {
+                changed_mask |= u16::from(a.binding.request != b.binding.request);
+                changed_mask |= u16::from(a.binding.catalog != b.binding.catalog) << 1;
+                changed_mask |= u16::from(a.binding.currentness != b.binding.currentness) << 2;
+                changed_mask |= u16::from(a.binding.persistence != b.binding.persistence) << 3;
+                changed_mask |= u16::from(a.slices != b.slices) << 4;
+                changed_mask |= u16::from(a.discovery_ecosystems != b.discovery_ecosystems) << 5;
+                changed_mask |= u16::from(a.request != b.request) << 6;
+                changed_mask |= u16::from(a.preparation_failures != b.preparation_failures) << 7;
+                changed_mask |= u16::from(a.outcomes != b.outcomes) << 8;
+                changed_mask |= u16::from(a.graph != b.graph) << 9;
+                changed_mask |= u16::from(a.reexport_graph != b.reexport_graph) << 10;
+            }
+            self.pending = Some(ActivationMiss {
+                phase,
+                ecosystem,
+                reason,
+                changed_mask,
+            });
+        }
+    }
+    fn option<T>(
+        &mut self,
+        value: Option<T>,
+        phase: &'static str,
+        ecosystem: Option<crate::analyzer::DependencyPackEcosystem>,
+        reason: &'static str,
+    ) -> Option<T> {
+        if value.is_none() {
+            self.record(phase, ecosystem, reason, None);
+        }
+        value
+    }
+    fn flag(
+        &mut self,
+        failed: bool,
+        phase: &'static str,
+        ecosystem: Option<crate::analyzer::DependencyPackEcosystem>,
+        reason: &'static str,
+        keys: Option<(&DependencyActivationKey, &DependencyActivationKey)>,
+    ) -> bool {
+        if failed {
+            self.record(phase, ecosystem, reason, keys);
+        }
+        failed
+    }
+}
+
+impl Drop for ActivationMissGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(miss) = self.pending.take()
+        {
+            crate::profiling::note_with(|| {
+                let names = [
+                    "binding.request",
+                    "binding.catalog",
+                    "binding.currentness",
+                    "binding.persistence",
+                    "slices",
+                    "discovery_ecosystems",
+                    "request",
+                    "preparation_failures",
+                    "outcomes",
+                    "graph",
+                    "reexport_graph",
+                ];
+                let changed = names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, name)| (miss.changed_mask & (1 << i) != 0).then_some(*name))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "semantic_pack.activation_miss phase={} ecosystem={} reason={} changed={}",
+                    miss.phase,
+                    miss.ecosystem.map_or("all", |e| e.label()),
+                    miss.reason,
+                    changed
+                )
+            });
+        }
+    }
+}
+
 impl PartialEq for DependencyActivationKey {
     fn eq(&self, other: &Self) -> bool {
         self.binding == other.binding
@@ -1732,8 +1842,11 @@ fn republish_retained(
     retained: &RetainedActivation,
     key: &DependencyActivationKey,
     catalog: &SemanticPackCatalog,
+    phase: &'static str,
+    miss: &mut ActivationMissGuard,
     finish: impl FnOnce(
         crate::analyzer::DependencyPackActivationOutcome,
+        &mut ActivationMissGuard,
     ) -> Option<
         Result<
             crate::analyzer::DependencyPackActivationOutcome,
@@ -1749,13 +1862,26 @@ fn republish_retained(
     // The key holds the host's source-image witness from entry. Observe it
     // again before republishing, as acquisition does before it publishes, so
     // an image that moved after entry republishes nothing (#10979 B6).
-    if catalog.content_identity().ok()? != key.binding.catalog
-        || !crate::analyzer::packs_document::activation_currentness_unchanged()
-        || !retained.renew_if_due(catalog)
+    if miss.option(
+        catalog.content_identity().ok(),
+        phase,
+        None,
+        "republish_catalog_error",
+    )? != key.binding.catalog
     {
+        miss.record(phase, None, "republish_catalog_mismatch", None);
         return None;
     }
-    let outcome = match finish(retained.outcome.clone())? {
+    if !crate::analyzer::packs_document::activation_currentness_unchanged() {
+        miss.record(phase, None, "republish_currentness_changed", None);
+        return None;
+    }
+    if !retained.renew_if_due(catalog) {
+        miss.record(phase, None, "republish_renew_failed", None);
+        return None;
+    }
+    let finished = finish(retained.outcome.clone(), miss);
+    let outcome = match miss.option(finished, phase, None, "republish_finish_none")? {
         Ok(outcome) => outcome,
         Err(refusal) => return Some(Err(refusal)),
     };
@@ -1781,7 +1907,10 @@ fn republish_retained(
                 },
             ))
         }
-        Err(_) => None,
+        Err(_) => {
+            miss.record(phase, None, "republish_receipt_verify_failed", None);
+            None
+        }
     }
 }
 
@@ -3390,7 +3519,10 @@ impl SemanticModelRuntimeCache {
             crate::analyzer::workspace::DependencyActivationRefusal,
         >,
     > {
+        // Declared first so reverse drop order releases mutex guards before emitting.
+        let mut miss = ActivationMissGuard::default();
         if cancellation.is_cancelled() {
+            miss.record("tier1", None, "cancelled", None);
             return None;
         }
         let (retained, checked_evidence) = {
@@ -3398,37 +3530,100 @@ impl SemanticModelRuntimeCache {
                 .published
                 .lock()
                 .expect("semantic-model publication mutex poisoned");
-            let (_, previous, retained) = published.completed_dependency_activation.as_ref()?;
-            let previous = &previous.as_ref()?.key;
+            let (_, previous, retained) = miss.option(
+                published.completed_dependency_activation.as_ref(),
+                "tier1",
+                None,
+                "retained_absent",
+            )?;
+            let previous = &miss
+                .option(previous.as_ref(), "tier1", None, "generation_key_absent")?
+                .key;
             let outcome = &retained.outcome;
             // Project membership and project reads belong to this immutable analyzer
             // generation. Same-generation reuse therefore revalidates only the
             // external reads and the inputs keyed above.
-            if cancellation.cancellation_observed()
-                || published.producer_refused()
-                || key != Some(previous)
-                || !outcome
+            if miss.flag(
+                cancellation.cancellation_observed(),
+                "tier1",
+                None,
+                "cancelled",
+                None,
+            ) || miss.flag(
+                published.producer_refused(),
+                "tier1",
+                None,
+                "producer_refused",
+                None,
+            ) || miss.flag(
+                key != Some(previous),
+                "tier1",
+                None,
+                if crate::profiling::enabled() && key.is_none() {
+                    "key_absent"
+                } else {
+                    "key_mismatch"
+                },
+                key.map(|candidate| (candidate, previous)),
+            ) || miss.flag(
+                !outcome
                     .ecosystems
                     .iter()
                     .map(|outcome| outcome.ecosystem)
-                    .eq(ecosystems.iter().copied())
-                || !published.captured_dependency_discoveries.is_empty()
-                || !outcome.reusable_for_unchanged_inputs()
-                || !retained_snapshot_is_published(&published, retained)
-            {
+                    .eq(ecosystems.iter().copied()),
+                "tier1",
+                None,
+                "ecosystem_mismatch",
+                None,
+            ) || miss.flag(
+                !published.captured_dependency_discoveries.is_empty(),
+                "tier1",
+                None,
+                "discovery_changed",
+                None,
+            ) || miss.flag(
+                !outcome.reusable_for_unchanged_inputs(),
+                "tier1",
+                None,
+                "ecosystem_not_reusable",
+                None,
+            ) || miss.flag(
+                !retained_snapshot_is_published(&published, retained),
+                "tier1",
+                None,
+                "snapshot_not_published",
+                None,
+            ) {
                 return None;
             }
             let mut checked_evidence = Vec::new();
             for ecosystem in &outcome.ecosystems {
                 for language in ecosystem.ecosystem.languages() {
-                    let evidence = published.dependency_evidence.get(language)?;
+                    let evidence = miss.option(
+                        published.dependency_evidence.get(language),
+                        "tier1",
+                        Some(ecosystem.ecosystem),
+                        "language_evidence_absent",
+                    )?;
                     checked_evidence.push((*language, Arc::clone(evidence)));
                 }
             }
             (Arc::clone(retained), checked_evidence)
         };
 
-        if cancellation.is_cancelled() || !verify_external_reads_unlocked(&checked_evidence) {
+        if miss.flag(
+            cancellation.is_cancelled(),
+            "tier1",
+            None,
+            "cancelled",
+            None,
+        ) || miss.flag(
+            !verify_external_reads_unlocked(&checked_evidence),
+            "tier1",
+            None,
+            "external_reads",
+            None,
+        ) {
             return None;
         }
 
@@ -3437,24 +3632,84 @@ impl SemanticModelRuntimeCache {
                 .published
                 .lock()
                 .expect("semantic-model publication mutex poisoned");
-            let (_, previous, current_retained) =
-                published.completed_dependency_activation.as_ref()?;
-            let previous = &previous.as_ref()?.key;
+            let (_, previous, current_retained) = miss.option(
+                published.completed_dependency_activation.as_ref(),
+                "tier1_recheck",
+                None,
+                "retained_absent",
+            )?;
+            let previous = &miss
+                .option(
+                    previous.as_ref(),
+                    "tier1_recheck",
+                    None,
+                    "generation_key_absent",
+                )?
+                .key;
             let outcome = &current_retained.outcome;
-            if !Arc::ptr_eq(&retained, current_retained)
-                || cancellation.cancellation_observed()
-                || published.producer_refused()
-                || key != Some(previous)
-                || !outcome
+            if miss.flag(
+                !Arc::ptr_eq(&retained, current_retained),
+                "tier1_recheck",
+                None,
+                "retained_changed",
+                None,
+            ) || miss.flag(
+                cancellation.cancellation_observed(),
+                "tier1_recheck",
+                None,
+                "cancelled",
+                None,
+            ) || miss.flag(
+                published.producer_refused(),
+                "tier1_recheck",
+                None,
+                "producer_refused",
+                None,
+            ) || miss.flag(
+                key != Some(previous),
+                "tier1_recheck",
+                None,
+                if crate::profiling::enabled() && key.is_none() {
+                    "key_absent"
+                } else {
+                    "key_mismatch"
+                },
+                key.map(|candidate| (candidate, previous)),
+            ) || miss.flag(
+                !outcome
                     .ecosystems
                     .iter()
                     .map(|outcome| outcome.ecosystem)
-                    .eq(ecosystems.iter().copied())
-                || !published.captured_dependency_discoveries.is_empty()
-                || !outcome.reusable_for_unchanged_inputs()
-                || !retained_snapshot_is_published(&published, current_retained)
-                || !evidence_still_published(&published, &checked_evidence)
-            {
+                    .eq(ecosystems.iter().copied()),
+                "tier1_recheck",
+                None,
+                "ecosystem_mismatch",
+                None,
+            ) || miss.flag(
+                !published.captured_dependency_discoveries.is_empty(),
+                "tier1_recheck",
+                None,
+                "discovery_changed",
+                None,
+            ) || miss.flag(
+                !outcome.reusable_for_unchanged_inputs(),
+                "tier1_recheck",
+                None,
+                "ecosystem_not_reusable",
+                None,
+            ) || miss.flag(
+                !retained_snapshot_is_published(&published, current_retained),
+                "tier1_recheck",
+                None,
+                "snapshot_not_published",
+                None,
+            ) || miss.flag(
+                !evidence_still_published(&published, &checked_evidence),
+                "tier1_recheck",
+                None,
+                "evidence_changed",
+                None,
+            ) {
                 return None;
             }
             (
@@ -3472,15 +3727,22 @@ impl SemanticModelRuntimeCache {
         }
         // Catalog I/O and republication do not hold the publication owner.
         // The producer's revision still guards its final data-and-Read commit.
-        republish_retained(receipt, &current_retained, &previous, catalog, finish).inspect(
-            |outcome| {
-                if outcome.is_ok() {
-                    #[cfg(any(test, feature = "test-support"))]
-                    record_activation_reuse(workspace_root, 0);
-                    crate::profiling::note("semantic_pack.reuse tier=1");
-                }
-            },
+        republish_retained(
+            receipt,
+            &current_retained,
+            &previous,
+            catalog,
+            "tier1",
+            &mut miss,
+            |outcome, _miss| finish(outcome),
         )
+        .inspect(|outcome| {
+            if outcome.is_ok() {
+                #[cfg(any(test, feature = "test-support"))]
+                record_activation_reuse(workspace_root, 0);
+                crate::profiling::note("semantic_pack.reuse tier=1");
+            }
+        })
     }
 
     /// Short-circuit a queued Subset activation when a Full activation is
@@ -3510,7 +3772,10 @@ impl SemanticModelRuntimeCache {
             crate::analyzer::workspace::DependencyActivationRefusal,
         >,
     > {
+        // Declared first so reverse drop order releases mutex guards before emitting.
+        let mut miss = ActivationMissGuard::default();
         if cancellation.is_cancelled() {
+            miss.record("subset", None, "cancelled", None);
             return None;
         }
         let (retained, checked_evidence) = {
@@ -3518,37 +3783,95 @@ impl SemanticModelRuntimeCache {
                 .published
                 .lock()
                 .expect("semantic-model publication mutex poisoned");
-            let (_, previous, retained) = published.completed_dependency_activation.as_ref()?;
-            let previous = &previous.as_ref()?.key;
-            if cancellation.cancellation_observed()
-                || published.producer_refused()
-                || full_same_generation_key != Some(previous)
-                || !retained_snapshot_is_published(&published, retained)
-                || ecosystems.iter().any(|ecosystem| {
+            let (_, previous, retained) = miss.option(
+                published.completed_dependency_activation.as_ref(),
+                "subset",
+                None,
+                "retained_absent",
+            )?;
+            let previous = &miss
+                .option(previous.as_ref(), "subset", None, "generation_key_absent")?
+                .key;
+            if miss.flag(
+                cancellation.cancellation_observed(),
+                "subset",
+                None,
+                "cancelled",
+                None,
+            ) || miss.flag(
+                published.producer_refused(),
+                "subset",
+                None,
+                "producer_refused",
+                None,
+            ) || miss.flag(
+                full_same_generation_key != Some(previous),
+                "subset",
+                None,
+                if crate::profiling::enabled() && full_same_generation_key.is_none() {
+                    "key_absent"
+                } else {
+                    "key_mismatch"
+                },
+                full_same_generation_key.map(|candidate| (candidate, previous)),
+            ) || miss.flag(
+                !retained_snapshot_is_published(&published, retained),
+                "subset",
+                None,
+                "snapshot_not_published",
+                None,
+            ) || miss.flag(
+                ecosystems.iter().any(|ecosystem| {
                     published
                         .captured_dependency_discoveries
                         .contains_key(ecosystem)
-                })
-            {
+                }),
+                "subset",
+                None,
+                "discovery_changed",
+                None,
+            ) {
                 return None;
             }
             let mut checked_evidence = Vec::new();
             for ecosystem in ecosystems {
-                retained
-                    .outcome
-                    .ecosystems
-                    .iter()
-                    .find(|entry| entry.ecosystem == *ecosystem)
-                    .filter(|entry| entry.reusable_for_unchanged_inputs())?;
+                miss.option(
+                    retained
+                        .outcome
+                        .ecosystems
+                        .iter()
+                        .find(|entry| entry.ecosystem == *ecosystem)
+                        .filter(|entry| entry.reusable_for_unchanged_inputs()),
+                    "subset",
+                    Some(*ecosystem),
+                    "ecosystem_not_reusable",
+                )?;
                 for language in ecosystem.languages() {
-                    let evidence = published.dependency_evidence.get(language)?;
+                    let evidence = miss.option(
+                        published.dependency_evidence.get(language),
+                        "subset",
+                        Some(*ecosystem),
+                        "language_evidence_absent",
+                    )?;
                     checked_evidence.push((*language, Arc::clone(evidence)));
                 }
             }
             (Arc::clone(retained), checked_evidence)
         };
 
-        if cancellation.is_cancelled() || !verify_external_reads_unlocked(&checked_evidence) {
+        if miss.flag(
+            cancellation.is_cancelled(),
+            "subset",
+            None,
+            "cancelled",
+            None,
+        ) || miss.flag(
+            !verify_external_reads_unlocked(&checked_evidence),
+            "subset",
+            None,
+            "external_reads",
+            None,
+        ) {
             return None;
         }
 
@@ -3557,31 +3880,86 @@ impl SemanticModelRuntimeCache {
                 .published
                 .lock()
                 .expect("semantic-model publication mutex poisoned");
-            let (_, previous, current_retained) =
-                published.completed_dependency_activation.as_ref()?;
-            let previous = &previous.as_ref()?.key;
-            if !Arc::ptr_eq(&retained, current_retained)
-                || cancellation.cancellation_observed()
-                || published.producer_refused()
-                || full_same_generation_key != Some(previous)
-                || !retained_snapshot_is_published(&published, current_retained)
-                || ecosystems.iter().any(|ecosystem| {
+            let (_, previous, current_retained) = miss.option(
+                published.completed_dependency_activation.as_ref(),
+                "subset_recheck",
+                None,
+                "retained_absent",
+            )?;
+            let previous = &miss
+                .option(
+                    previous.as_ref(),
+                    "subset_recheck",
+                    None,
+                    "generation_key_absent",
+                )?
+                .key;
+            if miss.flag(
+                !Arc::ptr_eq(&retained, current_retained),
+                "subset_recheck",
+                None,
+                "retained_changed",
+                None,
+            ) || miss.flag(
+                cancellation.cancellation_observed(),
+                "subset_recheck",
+                None,
+                "cancelled",
+                None,
+            ) || miss.flag(
+                published.producer_refused(),
+                "subset_recheck",
+                None,
+                "producer_refused",
+                None,
+            ) || miss.flag(
+                full_same_generation_key != Some(previous),
+                "subset_recheck",
+                None,
+                if crate::profiling::enabled() && full_same_generation_key.is_none() {
+                    "key_absent"
+                } else {
+                    "key_mismatch"
+                },
+                full_same_generation_key.map(|candidate| (candidate, previous)),
+            ) || miss.flag(
+                !retained_snapshot_is_published(&published, current_retained),
+                "subset_recheck",
+                None,
+                "snapshot_not_published",
+                None,
+            ) || miss.flag(
+                ecosystems.iter().any(|ecosystem| {
                     published
                         .captured_dependency_discoveries
                         .contains_key(ecosystem)
-                })
-                || !evidence_still_published(&published, &checked_evidence)
-            {
+                }),
+                "subset_recheck",
+                None,
+                "discovery_changed",
+                None,
+            ) || miss.flag(
+                !evidence_still_published(&published, &checked_evidence),
+                "subset_recheck",
+                None,
+                "evidence_changed",
+                None,
+            ) {
                 return None;
             }
             let mut subset_outcomes = Vec::with_capacity(ecosystems.len());
             for ecosystem in ecosystems {
-                let outcome = current_retained
-                    .outcome
-                    .ecosystems
-                    .iter()
-                    .find(|entry| entry.ecosystem == *ecosystem)
-                    .filter(|entry| entry.reusable_for_unchanged_inputs())?;
+                let outcome = miss.option(
+                    current_retained
+                        .outcome
+                        .ecosystems
+                        .iter()
+                        .find(|entry| entry.ecosystem == *ecosystem)
+                        .filter(|entry| entry.reusable_for_unchanged_inputs()),
+                    "subset_recheck",
+                    Some(*ecosystem),
+                    "ecosystem_not_reusable",
+                )?;
                 subset_outcomes.push(outcome.clone());
             }
             let mut record_evidence = Vec::new();
@@ -3602,12 +3980,20 @@ impl SemanticModelRuntimeCache {
         for evidence in &record_evidence {
             analyzer.record_read_receipt(&evidence.project_read_keys);
         }
-        republish_retained(receipt, &current_retained, &previous, catalog, |outcome| {
-            finish(crate::analyzer::DependencyPackActivationOutcome {
-                ecosystems: subset_outcomes,
-                ..outcome
-            })
-        })
+        republish_retained(
+            receipt,
+            &current_retained,
+            &previous,
+            catalog,
+            "subset",
+            &mut miss,
+            |outcome, _miss| {
+                finish(crate::analyzer::DependencyPackActivationOutcome {
+                    ecosystems: subset_outcomes,
+                    ..outcome
+                })
+            },
+        )
         .inspect(|outcome| {
             if outcome.is_ok() {
                 #[cfg(any(test, feature = "test-support"))]
@@ -3631,6 +4017,8 @@ impl SemanticModelRuntimeCache {
         ecosystem: crate::analyzer::DependencyPackEcosystem,
         analyzer: &dyn IAnalyzer,
     ) -> Option<ReplayedEcosystem> {
+        // Declared first so reverse drop order releases mutex guards before emitting.
+        let mut miss = ActivationMissGuard::default();
         #[derive(Clone, Copy)]
         enum ReplaySource {
             Completed,
@@ -3646,52 +4034,112 @@ impl SemanticModelRuntimeCache {
                 Some((_, previous, retained))
                     if retained_snapshot_is_published(&published, retained) =>
                 {
-                    (ReplaySource::Completed, &previous.as_ref()?.key, retained)
+                    (
+                        ReplaySource::Completed,
+                        &miss
+                            .option(
+                                previous.as_ref(),
+                                "ecosystem",
+                                Some(ecosystem),
+                                "generation_key_absent",
+                            )?
+                            .key,
+                        retained,
+                    )
                 }
                 None => {
-                    let carried = published.stale_carried_activation.as_ref()?;
-                    if !carried
-                        .snapshot
-                        .active_models()
-                        .activation_report()
-                        .publication_diagnostics
-                        .lock()
-                        .expect("publication diagnostics lock")
-                        .is_empty()
-                    {
+                    let carried = miss.option(
+                        published.stale_carried_activation.as_ref(),
+                        "ecosystem",
+                        Some(ecosystem),
+                        "carried_absent",
+                    )?;
+                    if miss.flag(
+                        !carried
+                            .snapshot
+                            .active_models()
+                            .activation_report()
+                            .publication_diagnostics
+                            .lock()
+                            .expect("publication diagnostics lock")
+                            .is_empty(),
+                        "ecosystem",
+                        Some(ecosystem),
+                        "publication_diagnostics",
+                        None,
+                    ) {
                         return None;
                     }
                     (
                         ReplaySource::StaleCarried,
-                        &carried.same_generation_key.as_ref()?.key,
+                        &miss
+                            .option(
+                                carried.same_generation_key.as_ref(),
+                                "ecosystem",
+                                Some(ecosystem),
+                                "generation_key_absent",
+                            )?
+                            .key,
                         &carried.retained,
                     )
                 }
-                _ => return None,
+                _ => {
+                    miss.record("ecosystem", Some(ecosystem), "snapshot_not_published", None);
+                    return None;
+                }
             };
-            if key? != previous
-                || published
+            if {
+                let key_diff =
+                    miss.option(key, "ecosystem", Some(ecosystem), "key_absent")? != previous;
+                miss.flag(
+                    key_diff,
+                    "ecosystem",
+                    Some(ecosystem),
+                    if crate::profiling::enabled() && key.is_none() {
+                        "key_absent"
+                    } else {
+                        "key_mismatch"
+                    },
+                    key.map(|candidate| (candidate, previous)),
+                )
+            } || miss.flag(
+                published
                     .captured_dependency_discoveries
-                    .contains_key(&ecosystem)
-            {
+                    .contains_key(&ecosystem),
+                "ecosystem",
+                Some(ecosystem),
+                "discovery_changed",
+                None,
+            ) {
                 return None;
             }
-            retained
-                .outcome
-                .ecosystems
-                .iter()
-                .find(|outcome| outcome.ecosystem == ecosystem)
-                .filter(|outcome| outcome.reusable_for_unchanged_inputs())?;
+            miss.option(
+                retained
+                    .outcome
+                    .ecosystems
+                    .iter()
+                    .find(|outcome| outcome.ecosystem == ecosystem)
+                    .filter(|outcome| outcome.reusable_for_unchanged_inputs()),
+                "ecosystem",
+                Some(ecosystem),
+                "ecosystem_not_reusable",
+            )?;
             let languages = ecosystem.languages();
             let mut checked_evidence = Vec::with_capacity(languages.len());
             for language in languages {
-                let evidence = published.dependency_evidence.get(language)?;
+                let evidence = miss.option(
+                    published.dependency_evidence.get(language),
+                    "ecosystem",
+                    Some(ecosystem),
+                    "language_evidence_absent",
+                )?;
                 checked_evidence.push((*language, Arc::clone(evidence)));
             }
             (source, Arc::clone(retained), checked_evidence)
         };
 
         if !verify_external_reads_unlocked(&checked_evidence) {
+            miss.record("ecosystem", Some(ecosystem), "external_reads", None);
             return None;
         }
 
@@ -3704,52 +4152,126 @@ impl SemanticModelRuntimeCache {
                 (ReplaySource::Completed, Some((_, previous, current_retained)))
                     if retained_snapshot_is_published(&published, current_retained) =>
                 {
-                    (&previous.as_ref()?.key, current_retained)
+                    (
+                        &miss
+                            .option(
+                                previous.as_ref(),
+                                "ecosystem_recheck",
+                                Some(ecosystem),
+                                "generation_key_absent",
+                            )?
+                            .key,
+                        current_retained,
+                    )
+                }
+                (ReplaySource::Completed, Some(_)) => {
+                    miss.record(
+                        "ecosystem_recheck",
+                        Some(ecosystem),
+                        "snapshot_not_published",
+                        None,
+                    );
+                    return None;
                 }
                 (ReplaySource::StaleCarried, None) => {
-                    let carried = published.stale_carried_activation.as_ref()?;
-                    if !carried
-                        .snapshot
-                        .active_models()
-                        .activation_report()
-                        .publication_diagnostics
-                        .lock()
-                        .expect("publication diagnostics lock")
-                        .is_empty()
-                    {
+                    let carried = miss.option(
+                        published.stale_carried_activation.as_ref(),
+                        "ecosystem_recheck",
+                        Some(ecosystem),
+                        "carried_absent",
+                    )?;
+                    if miss.flag(
+                        !carried
+                            .snapshot
+                            .active_models()
+                            .activation_report()
+                            .publication_diagnostics
+                            .lock()
+                            .expect("publication diagnostics lock")
+                            .is_empty(),
+                        "ecosystem_recheck",
+                        Some(ecosystem),
+                        "publication_diagnostics",
+                        None,
+                    ) {
                         return None;
                     }
                     (
-                        &carried.same_generation_key.as_ref()?.key,
+                        &miss
+                            .option(
+                                carried.same_generation_key.as_ref(),
+                                "ecosystem_recheck",
+                                Some(ecosystem),
+                                "generation_key_absent",
+                            )?
+                            .key,
                         &carried.retained,
                     )
                 }
-                _ => return None,
+                (ReplaySource::Completed, None) | (ReplaySource::StaleCarried, Some(_)) => {
+                    miss.record("ecosystem_recheck", Some(ecosystem), "source_changed", None);
+                    return None;
+                }
             };
-        if !Arc::ptr_eq(&retained, current_retained)
-            || key? != previous
-            || published
+        if miss.flag(
+            !Arc::ptr_eq(&retained, current_retained),
+            "ecosystem_recheck",
+            Some(ecosystem),
+            "retained_changed",
+            None,
+        ) || {
+            let key_diff =
+                miss.option(key, "ecosystem_recheck", Some(ecosystem), "key_absent")? != previous;
+            miss.flag(
+                key_diff,
+                "ecosystem_recheck",
+                Some(ecosystem),
+                if crate::profiling::enabled() && key.is_none() {
+                    "key_absent"
+                } else {
+                    "key_mismatch"
+                },
+                key.map(|candidate| (candidate, previous)),
+            )
+        } || miss.flag(
+            published
                 .captured_dependency_discoveries
-                .contains_key(&ecosystem)
-            || !evidence_still_published(&published, &checked_evidence)
-        {
+                .contains_key(&ecosystem),
+            "ecosystem_recheck",
+            Some(ecosystem),
+            "discovery_changed",
+            None,
+        ) || miss.flag(
+            !evidence_still_published(&published, &checked_evidence),
+            "ecosystem_recheck",
+            Some(ecosystem),
+            "evidence_changed",
+            None,
+        ) {
             return None;
         }
-        let outcome = current_retained
-            .outcome
-            .ecosystems
-            .iter()
-            .find(|outcome| outcome.ecosystem == ecosystem)
-            .filter(|outcome| outcome.reusable_for_unchanged_inputs())?;
+        let outcome = miss.option(
+            current_retained
+                .outcome
+                .ecosystems
+                .iter()
+                .find(|outcome| outcome.ecosystem == ecosystem)
+                .filter(|outcome| outcome.reusable_for_unchanged_inputs()),
+            "ecosystem_recheck",
+            Some(ecosystem),
+            "ecosystem_not_reusable",
+        )?;
         let languages = ecosystem.languages();
-        let evidence = published.dependency_evidence.get(&languages[0])?;
+        let evidence = miss.option(
+            published.dependency_evidence.get(&languages[0]),
+            "ecosystem_recheck",
+            Some(ecosystem),
+            "language_evidence_absent",
+        )?;
         analyzer.record_read_receipt(&evidence.project_read_keys);
         #[cfg(any(test, feature = "test-support"))]
         record_activation_reuse(workspace_root, 2);
-        crate::profiling::note_with(|| {
-            format!("semantic_pack.reuse tier=1 ecosystem={}", ecosystem.label())
-        });
-        Some(ReplayedEcosystem {
+        let replay = ReplayedEcosystem {
             outcome: outcome.clone(),
             evidence: (**evidence).clone(),
             rust_cargo_graph: (ecosystem == crate::analyzer::DependencyPackEcosystem::Cargo)
@@ -3760,7 +4282,15 @@ impl SemanticModelRuntimeCache {
                         .and_then(|inputs| inputs.rust_cargo_graph.clone())
                 })
                 .flatten(),
-        })
+        };
+        drop(published);
+        if crate::profiling::enabled() {
+            crate::profiling::note(format!(
+                "semantic_pack.reuse tier=1 ecosystem={}",
+                ecosystem.label()
+            ));
+        }
+        Some(replay)
     }
 
     /// Tier 2 of #14705: republish the retained activation when a fresh
@@ -3802,8 +4332,11 @@ impl SemanticModelRuntimeCache {
             crate::analyzer::workspace::DependencyActivationRefusal,
         >,
     > {
-        let finalized_key = finalized_key?;
+        // Declared first so reverse drop order releases mutex guards before emitting.
+        let mut miss = ActivationMissGuard::default();
+        let finalized_key = miss.option(finalized_key, "tier2", None, "key_absent")?;
         if cancellation.cancellation_observed() {
+            miss.record("tier2", None, "cancelled", None);
             return None;
         }
         enum Tier2Candidate {
@@ -3821,14 +4354,25 @@ impl SemanticModelRuntimeCache {
                 .lock()
                 .expect("semantic-model publication mutex poisoned");
             if published.producer_refused() {
+                miss.record("tier2", None, "producer_refused", None);
                 return None;
             }
             if let Some((retained_key, _, retained)) =
                 published.completed_dependency_activation.as_ref()
             {
-                if &retained_key.key != finalized_key
-                    || !retained_snapshot_is_published(&published, retained)
-                {
+                if miss.flag(
+                    &retained_key.key != finalized_key,
+                    "tier2",
+                    None,
+                    "key_mismatch",
+                    Some((&retained_key.key, finalized_key)),
+                ) || miss.flag(
+                    !retained_snapshot_is_published(&published, retained),
+                    "tier2",
+                    None,
+                    "snapshot_not_published",
+                    None,
+                ) {
                     return None;
                 }
                 Tier2Candidate::Completed {
@@ -3836,21 +4380,41 @@ impl SemanticModelRuntimeCache {
                     retained_key: Arc::clone(retained_key),
                 }
             } else {
-                let carried = published.stale_carried_activation.as_ref()?;
-                if !published
-                    .stale_dependency_ecosystems
-                    .iter()
-                    .all(|stale| refreshed_ecosystems.contains(stale))
-                    || &carried.finalized_key.key != finalized_key
-                    || !carried
+                let carried = miss.option(
+                    published.stale_carried_activation.as_ref(),
+                    "tier2",
+                    None,
+                    "carried_absent",
+                )?;
+                if miss.flag(
+                    !published
+                        .stale_dependency_ecosystems
+                        .iter()
+                        .all(|stale| refreshed_ecosystems.contains(stale)),
+                    "tier2",
+                    None,
+                    "stale_ecosystem",
+                    None,
+                ) || miss.flag(
+                    &carried.finalized_key.key != finalized_key,
+                    "tier2",
+                    None,
+                    "key_mismatch",
+                    Some((&carried.finalized_key.key, finalized_key)),
+                ) || miss.flag(
+                    !carried
                         .snapshot
                         .active_models()
                         .activation_report()
                         .publication_diagnostics
                         .lock()
                         .expect("publication diagnostics lock")
-                        .is_empty()
-                {
+                        .is_empty(),
+                    "tier2",
+                    None,
+                    "publication_diagnostics",
+                    None,
+                ) {
                     return None;
                 }
                 Tier2Candidate::StaleCarried {
@@ -3866,7 +4430,15 @@ impl SemanticModelRuntimeCache {
             } => (retained, &retained_key.key),
             Tier2Candidate::StaleCarried { carried } => (&carried.retained, finalized_key),
         };
-        let outcome = match republish_retained(receipt, retained_ref, check_key, catalog, finish)? {
+        let outcome = match republish_retained(
+            receipt,
+            retained_ref,
+            check_key,
+            catalog,
+            "tier2",
+            &mut miss,
+            |outcome, _miss| finish(outcome),
+        )? {
             Ok(outcome) => outcome,
             Err(refusal) => return Some(Err(refusal)),
         };
@@ -3884,16 +4456,36 @@ impl SemanticModelRuntimeCache {
                 .lock()
                 .expect("semantic-model publication mutex poisoned");
             if published.producer_refused() {
+                miss.record("tier2_recheck", None, "producer_refused", None);
                 return None;
             }
             let displaced = match candidate {
                 Tier2Candidate::Completed { retained, .. } => {
-                    let (retained_key, _, current_retained) =
-                        published.completed_dependency_activation.as_ref()?;
-                    if !Arc::ptr_eq(&retained, current_retained)
-                        || &retained_key.key != finalized_key
-                        || !retained_snapshot_is_published(&published, current_retained)
-                    {
+                    let (retained_key, _, current_retained) = miss.option(
+                        published.completed_dependency_activation.as_ref(),
+                        "tier2_recheck",
+                        None,
+                        "retained_absent",
+                    )?;
+                    if miss.flag(
+                        !Arc::ptr_eq(&retained, current_retained),
+                        "tier2_recheck",
+                        None,
+                        "retained_changed",
+                        None,
+                    ) || miss.flag(
+                        &retained_key.key != finalized_key,
+                        "tier2_recheck",
+                        None,
+                        "key_mismatch",
+                        Some((&retained_key.key, finalized_key)),
+                    ) || miss.flag(
+                        !retained_snapshot_is_published(&published, current_retained),
+                        "tier2_recheck",
+                        None,
+                        "snapshot_not_published",
+                        None,
+                    ) {
                         return None;
                     }
                     // Only a Full activation may adopt a new pre-discovery key here:
@@ -3921,14 +4513,34 @@ impl SemanticModelRuntimeCache {
                     None
                 }
                 Tier2Candidate::StaleCarried { carried } => {
-                    let current_carried = published.stale_carried_activation.as_ref()?;
-                    if !Arc::ptr_eq(&carried.retained, &current_carried.retained)
-                        || !published
+                    let current_carried = miss.option(
+                        published.stale_carried_activation.as_ref(),
+                        "tier2_recheck",
+                        None,
+                        "carried_absent",
+                    )?;
+                    if miss.flag(
+                        !Arc::ptr_eq(&carried.retained, &current_carried.retained),
+                        "tier2_recheck",
+                        None,
+                        "retained_changed",
+                        None,
+                    ) || miss.flag(
+                        !published
                             .stale_dependency_ecosystems
                             .iter()
-                            .all(|stale| refreshed_ecosystems.contains(stale))
-                        || &current_carried.finalized_key.key != finalized_key
-                    {
+                            .all(|stale| refreshed_ecosystems.contains(stale)),
+                        "tier2_recheck",
+                        None,
+                        "stale_ecosystem",
+                        None,
+                    ) || miss.flag(
+                        &current_carried.finalized_key.key != finalized_key,
+                        "tier2_recheck",
+                        None,
+                        "key_mismatch",
+                        Some((&current_carried.finalized_key.key, finalized_key)),
+                    ) {
                         return None;
                     }
                     // A Subset promotion may keep the carried Full pre-discovery key
@@ -4259,7 +4871,12 @@ impl SemanticModelRuntimeCache {
         same_generation_key: Option<DependencyActivationKey>,
         inputs: ActivationInputs,
     ) {
-        let Some(key) = key else { return };
+        // Declared first so reverse drop order releases mutex guards before emitting.
+        let mut miss = ActivationMissGuard::default();
+        let Some(key) = key else {
+            miss.record("republish", None, "key_absent", None);
+            return;
+        };
         let previous = self
             .published
             .lock()
@@ -4267,6 +4884,7 @@ impl SemanticModelRuntimeCache {
         let Some((old_key, old_same_generation_key, retained)) =
             &previous.completed_dependency_activation
         else {
+            miss.record("republish", None, "retained_absent", None);
             return;
         };
         let same_generation_key = old_same_generation_key
@@ -4278,20 +4896,30 @@ impl SemanticModelRuntimeCache {
         // exactly the retained outcomes.
         let key = key.with_outcomes(&outcome.ecosystems);
         if old_key.key != key {
+            miss.record(
+                "republish",
+                None,
+                "key_mismatch",
+                Some((&old_key.key, &key)),
+            );
             return;
         }
         let Some(read) = &previous.settled_read else {
+            miss.record("republish", None, "read_absent", None);
             return;
         };
         let read = read.clone();
         let Some(snapshot) = &previous.snapshot else {
+            miss.record("republish", None, "snapshot_absent", None);
             return;
         };
         if !Arc::ptr_eq(checked, snapshot) {
+            miss.record("republish", None, "snapshot_mismatch", None);
             return;
         }
         if !matches!(&outcome.runtime, Some(SemanticModelRuntimeOutcome::Ready { snapshot: active, .. }) if Arc::ptr_eq(snapshot, active))
         {
+            miss.record("republish", None, "runtime_snapshot_mismatch", None);
             return;
         }
         if let Some(graph) = &key.graph {
@@ -5748,8 +6376,7 @@ fn supplies_rust_assumption(
         .approximate_standard_libraries
         .iter()
         .any(|expectation| {
-            expectation.toolchain.as_deref() == Some("rust")
-                && expectation.language == "rust"
+            requests_rust_assumption(expectation)
                 && manifest.language == "rust"
                 && expectation.ecosystem == manifest.ecosystem
                 && expectation.selection
@@ -5757,27 +6384,45 @@ fn supplies_rust_assumption(
         })
 }
 
+/// Whether other Rust packs take their toolchain version from the standard
+/// library this expectation selects.
+fn requests_rust_assumption(expectation: &ApproximateSemanticModelExpectation) -> bool {
+    expectation.toolchain.as_deref() == Some("rust") && expectation.language == "rust"
+}
+
 /// Why a pack was selected without exact toolchain evidence. A workspace that
-/// pins another release says so, naming both releases, because "unpinned"
-/// would be false for it (#13869).
+/// pins another release says so, because "unpinned" would be false for it
+/// (#13869). A pack that assumed its Rust toolchain was never requested by
+/// name, so its pin is the one on the standard library it assumed from
+/// (#20651).
 fn approximate_activation_reason(
     request: &SemanticModelActivationRequest,
-    manifest: &crate::analyzer::semantic_model::CompiledPackManifest,
+    shard: &ActiveSemanticModelShard,
 ) -> String {
+    let manifest = &shard.manifest;
     let pinned_release = request
         .approximate_standard_libraries
         .iter()
         .filter(|expectation| {
-            expectation.selection
-                == ApproximateStandardLibrarySelection::Pack(manifest.pack_id.clone())
-                && semantic_pack_language(&expectation.language) == manifest.language
-                && expectation.ecosystem == manifest.ecosystem
+            if shard.assumed_rust_toolchain {
+                requests_rust_assumption(expectation)
+            } else {
+                expectation.selection
+                    == ApproximateStandardLibrarySelection::Pack(manifest.pack_id.clone())
+                    && semantic_pack_language(&expectation.language) == manifest.language
+                    && expectation.ecosystem == manifest.ecosystem
+            }
         })
         .find_map(|expectation| expectation.pinned_release.as_deref());
     let Some(pinned_release) = pinned_release else {
         return "approximate activation: the project's toolchain is unpinned; std facts are approximate"
             .to_owned();
     };
+    if shard.assumed_rust_toolchain {
+        return format!(
+            "approximate activation: the workspace pins release {pinned_release}; the Rust toolchain was assumed from the selected standard library; std facts are approximate"
+        );
+    }
     match manifest.rust_toolchain_release() {
         Some(pack_release) => format!(
             "approximate activation: the workspace pins release {pinned_release}; the selected pack was extracted from release {pack_release}; std facts are approximate"
@@ -6895,7 +7540,7 @@ fn resolve_active_semantic_models_with_loader(
         // A review-gated pack reaches this push through host approval or an
         // explicit compatible enable. Preserve which authority admitted it.
         let mut reason = if selection.active.approximate() {
-            approximate_activation_reason(request, &selection.active.manifest)
+            approximate_activation_reason(request, &selection.active)
         } else if selection.active.manifest.safety.review_required
             && request
                 .host_activation
@@ -13474,7 +14119,8 @@ mod graph_identity_memo_tests {
         let writer = rusqlite::Connection::open(catalog.root().join("catalog.db")).unwrap();
         catalog.with_activation_publication(|receipt| {
             let mut finished = false;
-            let result = republish_retained(receipt, &retained, &key, &catalog, |outcome| {
+            let mut miss = ActivationMissGuard::default();
+            let result = republish_retained(receipt, &retained, &key, &catalog, "test", &mut miss, |outcome, _miss| {
                 finished = true;
                 assert!(writer.execute("UPDATE catalog_packs SET last_used_at = COALESCE(last_used_at, 0) + 1", []).unwrap() > 0);
                 Some(Ok(outcome))
@@ -13485,12 +14131,20 @@ mod graph_identity_memo_tests {
         catalog
             .with_activation_publication(|receipt| {
                 let mut finished = false;
-                let result = republish_retained(receipt, &retained, &key, &catalog, |outcome| {
-                    finished = true;
-                    // Model a completed retained publication followed by a
-                    // foreign commit before the fallback's next fence.
-                    receipt.mark_retained_republished();
-                    assert!(
+                let mut miss = ActivationMissGuard::default();
+                let result = republish_retained(
+                    receipt,
+                    &retained,
+                    &key,
+                    &catalog,
+                    "test",
+                    &mut miss,
+                    |outcome, _miss| {
+                        finished = true;
+                        // Model a completed retained publication followed by a
+                        // foreign commit before the fallback's next fence.
+                        receipt.mark_retained_republished();
+                        assert!(
                         writer
                             .execute(
                                 "UPDATE catalog_sources SET source_id = source_id || '-foreign'",
@@ -13499,15 +14153,16 @@ mod graph_identity_memo_tests {
                             .unwrap()
                             > 0
                     );
-                    assert!(matches!(
-                        catalog.with_verified_receipt_identity_at_fence(
-                            super::super::catalog::CatalogReadFence::Observe,
-                            |_| ()
-                        ),
-                        Err(super::super::CatalogError::CatalogChangeAfterPublication)
-                    ));
-                    Some(Ok(outcome))
-                });
+                        assert!(matches!(
+                            catalog.with_verified_receipt_identity_at_fence(
+                                super::super::catalog::CatalogReadFence::Observe,
+                                |_| ()
+                            ),
+                            Err(super::super::CatalogError::CatalogChangeAfterPublication)
+                        ));
+                        Some(Ok(outcome))
+                    },
+                );
                 assert!(finished, "retained publication must run");
                 assert!(matches!(
                     result,

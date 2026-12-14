@@ -1651,22 +1651,15 @@ impl CppFileSourceFacts {
             allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
                 .saturating_add(self.source.estimated_bytes())
                 .saturating_add(self.facts.estimated_retained_bytes())
-                .saturating_add(allocation_size(
-                    self.declaration_units.capacity().saturating_mul(
-                        2 * std::mem::size_of::<(SourceDeclarationId, Vec<CodeUnit>)>() + 1,
-                    ),
-                ))
-                .saturating_add(allocation_size(
-                    self.by_unit
-                        .capacity()
-                        .saturating_mul(2 * std::mem::size_of::<(CodeUnit, Vec<usize>)>() + 1),
+                .saturating_add(crate::allocated_cpp_table_bytes::<(
+                    SourceDeclarationId,
+                    Vec<CodeUnit>,
+                )>(self.declaration_units.capacity()))
+                .saturating_add(crate::allocated_cpp_table_bytes::<(CodeUnit, Vec<usize>)>(
+                    self.by_unit.capacity(),
                 ));
         for units in self.declaration_units.values() {
-            bytes = bytes.saturating_add(allocation_size(
-                units
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<CodeUnit>()),
-            ));
+            bytes = bytes.saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(units));
             for unit in units {
                 bytes = bytes.saturating_add(unit.allocated_bytes());
             }
@@ -1674,11 +1667,7 @@ impl CppFileSourceFacts {
         for (unit, indices) in &self.by_unit {
             bytes = bytes
                 .saturating_add(unit.allocated_bytes())
-                .saturating_add(allocation_size(
-                    indices
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<usize>()),
-                ));
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(indices));
         }
         bytes
     }

@@ -3643,7 +3643,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 expression_value_kind(self.source, node),
             )?),
         };
-        self.record_guard(
+        self.session.add_guard_for_targets(
             builder,
             decision,
             predicate,
@@ -3844,13 +3844,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )?;
         let predicate = match operator {
             "<" | "<=" | ">" | ">=" => {
-                let relation = match operator {
-                    "<" => IntegerComparison::LessThan,
-                    "<=" => IntegerComparison::LessThanOrEqual,
-                    ">" => IntegerComparison::GreaterThan,
-                    ">=" => IntegerComparison::GreaterThanOrEqual,
-                    _ => unreachable!("ordered operator was matched"),
-                };
+                let relation = IntegerComparison::from_operator(operator)
+                    .expect("ordered operator was matched");
                 let relation = if reversed {
                     relation.reverse()
                 } else {
@@ -3877,26 +3872,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             Some(subject_value)
         );
         Ok(Some((predicate, Some(subject))))
-    }
-
-    /// Publish one guard fact for a decision this lowerer just made.
-    ///
-    /// Arms must already have been added as edges; the IR validator enforces
-    /// that. Exact local scalar guards use the documented built-in core
-    /// Integer/operator assumption; unresolved Ruby dispatch remains opaque.
-    #[allow(clippy::too_many_arguments)]
-    fn record_guard(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        predicate: GuardPredicate,
-        subject: Option<ValueId>,
-        when_true: Option<EdgeTarget>,
-        when_false: Option<EdgeTarget>,
-    ) -> Result<(), RubyLoweringError> {
-        self.session
-            .add_guard_for_targets(builder, point, predicate, subject, when_true, when_false)
-            .map(|_| ())
     }
 
     fn record_negation_value_gap(

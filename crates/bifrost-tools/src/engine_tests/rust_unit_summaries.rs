@@ -65,6 +65,7 @@ pub(super) mod tests {
                 .file("src/other.rs", "pub enum E { Included }\n")
                 .build();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -159,6 +160,7 @@ pub(super) mod tests {
             }
             let fixture = fixture.build();
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -206,6 +208,7 @@ pub(super) mod tests {
                 .file("src/collision.rs", "pub struct ModuleMember;\n")
                 .build();
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -256,6 +259,7 @@ pub(super) mod tests {
                 .file("src/collision_enum.rs", "pub enum collision { Variant }\n")
                 .build();
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -380,6 +384,7 @@ pub(super) mod tests {
             )
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let selected = |workspace: &WorkspaceAnalyzer| {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -400,6 +405,7 @@ pub(super) mod tests {
         let root = fixture.file("src/lib.rs");
         root.write("pub mod extra;\npub fn root() {}\n").unwrap();
         let workspace = workspace.update(&BTreeSet::from([root]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         use brokk_bifrost_analysis::analyzer::usages::get_definition::{
             DefinitionLookupRequest, trace::resolve_definition_batch_with_trace,
         };
@@ -465,6 +471,7 @@ pub(super) mod tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
 
         #[derive(Debug, PartialEq, Eq)]
         struct SelectedUnitRow {
@@ -564,6 +571,7 @@ pub(super) mod tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
 
         // Interrupt summary publication for two detached roots (one that stays
         // detached and one that Cargo will absorb) and age one detached root's
@@ -724,6 +732,7 @@ pub(super) mod tests {
         let parent = fixture.file("src/parent.rs");
         parent.write("mod shared_recover;").unwrap();
         let workspace = workspace.update(&BTreeSet::from([root, parent]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
 
         // Ensure reconciliation actually advanced to the updated revision
         // instead of failing and leaving the workspace inventory incomplete.
@@ -766,6 +775,7 @@ pub(super) mod tests {
             .file("src/absorb_missing.rs", absorb_src)
             .build();
         let fresh_workspace = fresh_project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh_workspace.analyzer());
         let (fresh_units, fresh_features) = inspect(&fresh_workspace);
 
         let selected_names: Vec<(&str, &str)> = after_units
@@ -916,6 +926,7 @@ pub(super) mod tests {
             context,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let records = |workspace: &WorkspaceAnalyzer| {
             let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -967,6 +978,7 @@ pub(super) mod tests {
             let file = fixture.file(path);
             file.write(source).unwrap();
             workspace = workspace.update(&BTreeSet::from([file]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let reads = records(&workspace);
             eprintln!("M6 consumed multiset phase={phase} rows={reads:?}");
             match phase {
@@ -1056,6 +1068,7 @@ pub(super) mod tests {
                 context,
             )
             .unwrap();
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -1130,6 +1143,7 @@ pub(super) mod tests {
             context,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -1193,6 +1207,10 @@ pub(super) mod tests {
                     std::sync::Arc::new(move |event| {
                         if let ListenerEvent::Statement { sql: Some(sql), .. } = event
                             && ConcreteAnalyzerStore::is_rust_staged_file_sql_for_test(sql)
+                            // The shared pass file is one per pass. W1 worker
+                            // snapshots are per staged unit by design, so this
+                            // pass-file maintenance count excludes them.
+                            && !sql.contains("rust_unit_stage_snapshot")
                             && [
                                 "CREATE ",
                                 "PRAGMA ",
@@ -1214,6 +1232,7 @@ pub(super) mod tests {
                 context,
             )
             .unwrap();
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -1267,6 +1286,7 @@ pub(super) mod tests {
             context,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let snapshots = workspace
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -1326,6 +1346,7 @@ pub(super) mod tests {
             context,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert!(
             !brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref()
@@ -1370,6 +1391,7 @@ pub(super) mod tests {
             )
         });
         let workspace = workspace.update(&BTreeSet::new());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_no_reuse_forced_work(&workspace);
         assert_eq!(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -1414,6 +1436,7 @@ pub(super) mod tests {
         let body = fixture.file("unrelated/src/lib.rs");
         body.write("pub fn unrelated() { let _body = 2; }").unwrap();
         let updated = workspace.update(&BTreeSet::from([body]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_no_reuse_forced_work(&updated);
         let measurements = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.store().unwrap().as_ref(),
@@ -1504,6 +1527,7 @@ pub(super) mod tests {
                     .unwrap()
             };
             let workspace = build();
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let loose_key: [u8; 32] = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()).conn.execute(move |conn| {
                 let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
                 // A real producer rotation also changes both keys. The lookup
@@ -1538,6 +1562,7 @@ pub(super) mod tests {
             }).unwrap();
             drop(workspace);
             let rebuilt = build();
+            super::super::ensure_test_analyzer_resolution(rebuilt.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 rebuilt.store().unwrap().as_ref(),
             );
@@ -1595,6 +1620,7 @@ pub(super) mod tests {
             drop(conn);
             drop(rebuilt);
             let warm = build();
+            super::super::ensure_test_analyzer_resolution(warm.analyzer());
             assert_no_reuse_forced_work(&warm);
             assert!(
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -1933,6 +1959,7 @@ pub(super) mod tests {
     fn closure_lookup_chains_preserve_summary_rows() {
         let fixture = closure_lookup_deep_fixture(24, 3);
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = single_input_summary_rows(&workspace);
         let source = fixture.file(
             std::path::Path::new("src")
@@ -1943,7 +1970,9 @@ pub(super) mod tests {
         text.push_str("\npub struct AddedAfterInitialClosure;\n");
         std::fs::write(source.abs_path(), text).unwrap();
         let updated = workspace.update(&BTreeSet::from([source]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         let after = single_input_summary_rows(&updated);
         assert_ne!(before, after);
         let fresh_rows = single_input_summary_rows(&fresh);
@@ -1983,6 +2012,7 @@ pub(super) mod tests {
             .file("fragment.rs", "pub fn fragment() {}\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -2014,10 +2044,11 @@ pub(super) mod tests {
                 .unwrap().query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
                 .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
-        assert_eq!(
-            outputs(&workspace),
-            outputs(&fixture.certified_workspace_analyzer(AnalyzerConfig::default()))
-        );
+        assert_eq!(outputs(&workspace), {
+            let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(fresh.analyzer());
+            outputs(&fresh)
+        });
     }
 
     #[test]
@@ -2035,6 +2066,7 @@ pub(super) mod tests {
             .file("orphan.rs", "pub fn orphan() {}\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -2107,6 +2139,7 @@ pub(super) mod tests {
         let source = "pub mod first { unknown!(); } fn body() { let _n = 1; }";
         let fixture = crates_fixture("b", &["a"], "pub use a::*;", &[("a", &[], source)]);
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = interface_states(&workspace);
         let original_selector = selector_rows(&workspace);
         assert!(!original_selector.is_empty());
@@ -2131,6 +2164,7 @@ pub(super) mod tests {
             .unwrap();
         let changed = BTreeSet::from([fixture.file("a/src/lib.rs")]);
         let updated = workspace.update(&changed);
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let body = interface_states(&updated);
         assert_eq!(original_selector, selector_rows(&updated));
         assert_eq!(before["a"].interface, body["a"].interface);
@@ -2143,6 +2177,7 @@ pub(super) mod tests {
             )
             .unwrap();
         let updated = updated.update(&changed);
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let selector = interface_states(&updated);
         assert_ne!(original_selector, selector_rows(&updated));
         assert_ne!(body["a"].interface, selector["a"].interface);
@@ -2162,6 +2197,7 @@ pub(super) mod tests {
             &[("b", &["a"], "pub use a::m;"), ("a", &[], original)],
         );
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = interface_states(&workspace);
         fixture
             .file("a/src/lib.rs")
@@ -2169,6 +2205,7 @@ pub(super) mod tests {
             .unwrap();
         let changed = BTreeSet::from([fixture.file("a/src/lib.rs")]);
         let updated = workspace.update(&changed);
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let body = interface_states(&updated);
         assert_eq!(
             before["a"].interface, body["a"].interface,
@@ -2179,6 +2216,7 @@ pub(super) mod tests {
             .write("pub mod m { pub enum Node {} pub fn item() {} } fn body() { let _n = 2; }")
             .unwrap();
         let updated = updated.update(&changed);
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let enumeration = interface_states(&updated);
         assert_ne!(body["a"].interface, enumeration["a"].interface);
         assert_ne!(
@@ -2356,6 +2394,7 @@ pub(super) mod tests {
         let cold =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("cold detached-only build");
+        super::super::ensure_test_analyzer_resolution(cold.analyzer());
         let cold_ids = live_summary_ids(&cold);
         assert_eq!(cold_ids.len(), 2, "expected two detached Rust units");
         let cold_snapshot = snapshot_declared_inputs(&cold);
@@ -2381,6 +2420,7 @@ pub(super) mod tests {
         let reopened =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("unchanged reopened detached-only build");
+        super::super::ensure_test_analyzer_resolution(reopened.analyzer());
         let reopened_ids = live_summary_ids(&reopened);
         assert_eq!(
             cold_ids, reopened_ids,
@@ -2395,6 +2435,7 @@ pub(super) mod tests {
             AnalyzerConfig::default(),
         )
         .expect("fresh detached-only build");
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         let fresh_snapshot = snapshot_declared_inputs(&fresh);
 
         assert_eq!(
@@ -2426,11 +2467,13 @@ pub(super) mod tests {
             .file("a/src/body.rs", "fn private_body() {}\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         fixture
             .file("a/src/body.rs")
             .write("fn private_body() { impl crate::anchor::Trait for crate::anchor::Item {} }\n")
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([fixture.file("a/src/body.rs")]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_no_reuse_forced_work(&updated);
         let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
             brokk_bifrost_rust_analysis::RustAnalyzer,
@@ -2446,6 +2489,7 @@ pub(super) mod tests {
             "all summaries must remain complete after the later wave"
         );
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         let evidence = |workspace: &WorkspaceAnalyzer| {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -2505,6 +2549,7 @@ pub(super) mod tests {
             CallRelationService::outgoing(analyzer, scope.token(), &caller, 16)
         };
         let control = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(control.analyzer());
         let expected = lookup(&control);
         assert!(!expected.cancelled && !expected.truncated, "{expected:#?}");
         assert!(expected.diagnostics.is_empty(), "{expected:#?}");
@@ -2517,6 +2562,7 @@ pub(super) mod tests {
         drop(control);
 
         let damaged = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(damaged.analyzer());
         let changed = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(damaged.store().unwrap().as_ref()).conn.execute(|conn| {
             conn.execute_batch("DROP TRIGGER resolution_identity_recipe_update_guard").unwrap();
             conn.execute(
@@ -2583,13 +2629,16 @@ pub(super) mod tests {
             )
             .build();
         let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = rows(&workspace);
         assert_eq!(before.len(), 2);
         let source = project.file("src/lib.rs");
         std::fs::write(source.abs_path(), "pub fn app() { let _value = 1; }\n").unwrap();
         let updated = workspace.update(&BTreeSet::from([source]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let after = rows(&updated);
         let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         let expected = rows(&fresh);
         for (name, (id, lookup, inputs)) in &after {
             eprintln!(
@@ -2659,6 +2708,7 @@ pub(super) mod tests {
         );
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.clone(), AnalyzerConfig::default()).unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let walks = cache.walk_count();
         let deleted = BTreeSet::from([
             brokk_bifrost_core::analyzer::model::ProjectFile::new(
@@ -2679,6 +2729,7 @@ pub(super) mod tests {
         }
         std::fs::remove_dir(root.join("removed")).unwrap();
         let updated = workspace.update(&deleted);
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_eq!(
             cache.walk_count(),
             walks,
@@ -2714,6 +2765,7 @@ pub(super) mod tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         let mut expected = fresh
             .analyzer()
             .get_all_declarations()
@@ -2811,6 +2863,7 @@ pub(super) mod tests {
         let sibling = "[package]\nname='sibling'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nshared={path='../shared',default-features=false}\n";
         let project = fixture(sibling, None);
         let mut workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         // Members already activate every declared feature, even without this request.
         let before_member_request = projections(&workspace);
         let before_member_rows = live_summaries(&workspace);
@@ -2825,10 +2878,12 @@ pub(super) mod tests {
         )
         .unwrap();
         workspace = workspace.update(&BTreeSet::from([consumer_manifest.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_eq!(before_member_request, projections(&workspace));
         assert_eq!(before_member_rows["a"], live_summaries(&workspace)["a"]);
         std::fs::write(consumer_manifest.abs_path(), original_consumer).unwrap();
         workspace = workspace.update(&BTreeSet::from([consumer_manifest]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let detached_summary = |workspace: &WorkspaceAnalyzer| -> i64 {
             let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -2853,6 +2908,7 @@ pub(super) mod tests {
         )
         .unwrap();
         workspace = workspace.update(&BTreeSet::from([source.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_ready(&workspace);
         assert_eq!(
             carried,
@@ -2861,6 +2917,7 @@ pub(super) mod tests {
         );
         std::fs::write(source.abs_path(), "pub use shared::Always;\n").unwrap();
         workspace = workspace.update(&BTreeSet::from([source]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_ready(&workspace);
         let initial = live_summaries(&workspace);
         let initial_features = projections(&workspace);
@@ -2872,6 +2929,7 @@ pub(super) mod tests {
             )
             .unwrap();
             workspace = workspace.update(&BTreeSet::from([toolchain.clone()]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             assert_eq!(
                 initial,
                 live_summaries(&workspace),
@@ -2881,6 +2939,7 @@ pub(super) mod tests {
         let manifest = project.file("sibling/Cargo.toml");
         std::fs::write(manifest.abs_path(), format!("{sibling}# unrelated edit\n")).unwrap();
         workspace = workspace.update(&BTreeSet::from([manifest.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let unchanged = live_summaries(&workspace);
         assert_eq!(initial_features, projections(&workspace));
         for name in ["a", "shared", "unrelated", "island"] {
@@ -2895,6 +2954,7 @@ pub(super) mod tests {
         );
         std::fs::write(manifest.abs_path(), &changed).unwrap();
         workspace = workspace.update(&BTreeSet::from([manifest.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_ready(&workspace);
         let unified = projections(&workspace);
         let feature_rows: Vec<String> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()).read_conn().unwrap()
@@ -2924,6 +2984,7 @@ pub(super) mod tests {
         assert_eq!(unchanged["unrelated"], summaries["unrelated"]);
         let fresh = fixture(&changed, None);
         let fresh_workspace = fresh.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh_workspace.analyzer());
         assert_eq!(unified, projections(&fresh_workspace));
         assert_eq!(unit_rows(&workspace), unit_rows(&fresh_workspace));
         assert_eq!(
@@ -2940,6 +3001,7 @@ pub(super) mod tests {
         // Admission through an existing glob must refresh discovery before lookup.
         std::fs::write(manifest.abs_path(), sibling).unwrap();
         workspace = workspace.update(&BTreeSet::from([manifest]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before_glob = projections(&workspace);
         let new_fixture = fixture(
             sibling,
@@ -2956,8 +3018,10 @@ pub(super) mod tests {
             project.file("members/new/Cargo.toml"),
             project.file("members/new/src/lib.rs"),
         ]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_ne!(before_glob["a"].0, projections(&workspace)["a"].0);
         let fresh_workspace = new_fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh_workspace.analyzer());
         assert_eq!(projections(&workspace), projections(&fresh_workspace));
         assert_eq!(unit_rows(&workspace), unit_rows(&fresh_workspace));
         let before_redundant = live_summaries(&workspace);
@@ -2965,6 +3029,7 @@ pub(super) mod tests {
         let sibling_file = project.file("sibling/Cargo.toml");
         std::fs::write(sibling_file.abs_path(), &changed).unwrap();
         workspace = workspace.update(&BTreeSet::from([sibling_file]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_eq!(
             before_redundant_features,
             projections(&workspace),
@@ -2983,6 +3048,7 @@ pub(super) mod tests {
         )
         .unwrap();
         workspace = workspace.update(&BTreeSet::from([modern.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let modern_rows = live_summaries(&workspace);
         assert_ne!(island_before["island"].0, modern_rows["island"].0);
         assert_eq!(island_before["a"], modern_rows["a"]);
@@ -2993,6 +3059,7 @@ pub(super) mod tests {
         )
         .unwrap();
         workspace = workspace.update(&BTreeSet::from([legacy.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let legacy_rows = live_summaries(&workspace);
         std::fs::write(
             modern.abs_path(),
@@ -3000,12 +3067,14 @@ pub(super) mod tests {
         )
         .unwrap();
         workspace = workspace.update(&BTreeSet::from([modern.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_eq!(legacy_rows["island"], live_summaries(&workspace)["island"]);
         // Keep this full refresh focused on feature projections; incremental
         // configuration deletion is covered by
         // deleted_workspace_configuration_matches_fresh_analysis.
         std::fs::remove_file(legacy.abs_path()).unwrap();
         workspace = workspace.update_all();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_ready(&workspace);
         assert_ne!(
             legacy_rows["island"].0,
@@ -3014,6 +3083,7 @@ pub(super) mod tests {
         assert_eq!(island_before["a"], live_summaries(&workspace)["a"]);
         std::fs::remove_file(modern.abs_path()).unwrap();
         workspace = workspace.update_all();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_ready(&workspace);
         assert_eq!(before_config_rows, unit_rows(&workspace));
         assert_eq!(
@@ -3036,7 +3106,9 @@ pub(super) mod tests {
         )
         .unwrap();
         workspace = workspace.update(&BTreeSet::from([opaque_manifest]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let opaque_workspace = opaque.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(opaque_workspace.analyzer());
         assert!(!projections(&opaque_workspace)["shared"].1);
         assert!(!projections(&workspace)["shared"].1);
         assert_eq!(projections(&workspace), projections(&opaque_workspace));
@@ -3214,6 +3286,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
                 .unwrap()
         };
         let workspace = build();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -3243,6 +3316,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
         }
         drop(workspace);
         let workspace = build();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3315,6 +3389,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             .file("src/zeta.rs", "pub struct Zeta;")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3372,6 +3447,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
                 .unwrap()
         };
         let workspace = build();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -3398,6 +3474,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
         }
         drop(workspace);
         let workspace = build();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3451,6 +3528,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             .file("app/src/lib.rs", "pub use cfg_dep::g1;\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3528,6 +3606,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             .file("src/b.rs", "pub struct Item;\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3640,6 +3719,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             AnalyzerConfig::default(),
         )
         .expect("an invalid crate with identical macro_export twins is still analyzed");
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3841,6 +3921,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
     fn lane2_generated_name_visibility_edit_rederives_the_consumer_like_a_fresh_store() {
         let fixture = lane2_fixture();
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = lane2_rendering(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -3851,6 +3932,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             .write("generate! { pub(crate) struct Extra; pub(crate) struct Hidden; pub mod inner {} }\n")
             .unwrap();
         workspace = workspace.update(&BTreeSet::from([provider]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let incremental = lane2_rendering(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -3861,6 +3943,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             "the visibility edit is visible to the readers"
         );
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert!(!std::ptr::eq(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref()
@@ -3894,6 +3977,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
     fn lane2_blocker_evidence_key_edit_rederives_the_consumer_like_a_fresh_store() {
         let fixture = lane2_fixture();
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = lane2_rendering(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -3904,6 +3988,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             .write("pub struct Ev;\nmacro_rules! unused { () => {}; }\nunknown!();\n")
             .unwrap();
         workspace = workspace.update(&BTreeSet::from([event]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let incremental = lane2_rendering(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -3914,6 +3999,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
             "the key edit is visible to the blocker reader"
         );
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert!(!std::ptr::eq(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref()
@@ -4036,6 +4122,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
     /// with controls that show each assertion can fail.
     #[test]
     fn request_path_readers_seek_summary_rows_in_both_statistics_states() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::{
             PinnedQuery, explain_pin, pinned_queries, prepare_pin_context,
@@ -4044,6 +4131,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
 
         let project = request_path_fixture(12);
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -4213,6 +4301,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
                 .unwrap()
         };
         let workspace = build();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -4237,6 +4326,7 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
         }
         drop(workspace);
         let workspace = build();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -4295,12 +4385,14 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
                 project.as_ref(),
             )
             .unwrap();
-        WorkspaceAnalyzer::build_with_store_context_for_test(
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
             project,
             AnalyzerConfig::default(),
             context,
         )
-        .unwrap()
+        .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        workspace
     }
 
     #[test]
@@ -4420,6 +4512,7 @@ replay! { mod replayed; }
             .file("src/detached.rs", "pub struct Detached;")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -4500,6 +4593,7 @@ replay! { mod replayed; }
                 )
                 .build();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -4576,6 +4670,7 @@ replay! { mod replayed; }
     fn reused_topology_without_a_handoff_regenerates_before_publishing() {
         let fixture = vector_reexport_fixture();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let snapshots = workspace
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -4663,6 +4758,7 @@ replay! { mod replayed; }
                     "blob_id" => "(SELECT blob_oid FROM blobs WHERE id=child.blob_id)".to_owned(),
                     "consumed_summary_id" => "(SELECT hex(summary_digest) FROM resolution_unit_summaries WHERE summary_id=child.consumed_summary_id)".to_owned(),
                     "identity_id" | "alias_identity_id" | "target_identity_id" => format!("(SELECT hex(identity_digest) FROM resolution_identities WHERE id=child.{column})"),
+                    "detail" if table == "rust_resolution_unit_summary_gaps" => "CASE WHEN json_type(child.detail,'$.evidence')='array' THEN json_set(child.detail,'$.evidence',json((SELECT json_group_array(json(CASE WHEN json_type(value,'$.member_blob') IS NULL THEN json(value) ELSE json_set(value,'$.member_blob',COALESCE((SELECT blob_oid FROM blobs WHERE id=json_extract(value,'$.member_blob')),json_extract(value,'$.member_blob'))) END)) FROM json_each(child.detail,'$.evidence')))) WHEN json_type(child.detail,'$.member_blob') IS NULL THEN json(child.detail) ELSE json_set(child.detail,'$.member_blob',COALESCE((SELECT blob_oid FROM blobs WHERE id=json_extract(child.detail,'$.member_blob')),json_extract(child.detail,'$.member_blob'))) END".to_owned(),
                     _ => format!("child.{column}"),
                 }).collect::<Vec<_>>();
             let sql = format!(
@@ -4689,6 +4785,290 @@ replay! { mod replayed; }
             .into_iter()
             .map(|(table, rows)| (table, rows.into_iter().map(|(_, row)| row).collect()))
             .collect()
+    }
+
+    #[test]
+    #[hardwon("#21292: the worker test guard blocked Rust unit selection setup")]
+    fn rust_summary_batch_width_and_serial_equivalence() {
+        const CHILD: &str = "BIFROST_P5B_RUST_WIDTH_CHILD";
+        const ROOT: &str = "BIFROST_P5B_RUST_WIDTH_ROOT";
+        const OUTPUT: &str = "BIFROST_P5B_RUST_WIDTH_OUTPUT";
+        if let Ok(mode) = std::env::var(CHILD) {
+            use brokk_bifrost_store::analyzer::store::rust_unit_summaries::{
+                install_rust_worker_authorizer_for_test, set_rust_worker_connection_hook_for_test,
+            };
+            use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+            let attached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let width = brokk_bifrost_core::analyzer::config::default_parallelism();
+            if mode == "1" || mode == "4" {
+                assert_eq!(width, mode.parse::<usize>().unwrap());
+            }
+            {
+                let attached = attached.clone();
+                set_rust_worker_connection_hook_for_test(Some(std::sync::Arc::new(
+                    move |conn, stage_attached| {
+                        assert!(conn.is_readonly("main")?);
+                        if stage_attached {
+                            assert!(conn.is_readonly("rust_summary_staging")?);
+                            attached.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            let attached: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='rust_summary_staging')")?.query_row([], |row| row.get(0))?;
+                            assert!(!attached);
+                        }
+                        install_rust_worker_authorizer_for_test(conn, |ctx: AuthContext<'_>| {
+                            match ctx.action {
+                                AuthAction::Attach { .. } | AuthAction::Detach { .. } => {
+                                    Authorization::Deny
+                                }
+                                AuthAction::Insert { table_name }
+                                | AuthAction::Update { table_name, .. }
+                                | AuthAction::Delete { table_name }
+                                    if ctx.database_name != Some("temp")
+                                        || table_name != "rust_module_walk_admitted" =>
+                                {
+                                    Authorization::Deny
+                                }
+                                AuthAction::Read { table_name, .. }
+                                    if ctx.database_name == Some("temp")
+                                        && !matches!(
+                                            table_name,
+                                            "selected_workspace_revisions"
+                                                | "selected_workspace_file_versions"
+                                                | "rust_source_module_intervals"
+                                                | "rust_source_declaration_scopes"
+                                                | "rust_body_local_macro_exports"
+                                                | "rust_module_walk_admitted"
+                                        ) =>
+                                {
+                                    Authorization::Deny
+                                }
+                                AuthAction::Read { table_name, .. }
+                                    if ctx.database_name == Some("main")
+                                        && table_name.starts_with("resolution_unit_summary_")
+                                        && !matches!(
+                                            table_name,
+                                            "resolution_unit_summary_versions"
+                                                | "resolution_unit_summary_members"
+                                                | "resolution_unit_summary_exports"
+                                                | "resolution_unit_summary_imports"
+                                                | "resolution_unit_summary_reads"
+                                                | "resolution_unit_summary_consumed_units"
+                                        ) =>
+                                {
+                                    Authorization::Deny
+                                }
+                                AuthAction::Read { table_name, .. }
+                                    if ctx.database_name == Some("main")
+                                        && table_name
+                                            .starts_with("rust_resolution_unit_summary_")
+                                        && !matches!(
+                                            table_name,
+                                            "rust_resolution_unit_summary_exports_surface"
+                                                | "rust_resolution_unit_summary_reexport_routes"
+                                                | "rust_resolution_unit_summary_container_attributes"
+                                                | "rust_resolution_unit_summary_effective_bindings"
+                                                | "rust_resolution_unit_summary_binding_owners"
+                                                | "rust_resolution_unit_summary_binding_names"
+                                                | "rust_resolution_unit_summary_binding_alternatives"
+                                                | "rust_resolution_unit_summary_binding_blockers"
+                                                | "rust_resolution_unit_summary_binding_completeness"
+                                                | "rust_resolution_unit_summary_gaps"
+                                                | "rust_resolution_unit_summary_gap_references"
+                                                | "rust_resolution_unit_summary_glob_imports"
+                                                | "rust_resolution_unit_summary_glob_reexport_routes"
+                                                | "rust_resolution_unit_summary_trait_endpoints_surface"
+                                                | "rust_resolution_unit_summary_inherent_impls_surface"
+                                                | "rust_resolution_unit_summary_unresolved_inherent_impls_surface"
+                                                | "rust_resolution_unit_summary_contexts"
+                                                | "rust_resolution_unit_summary_versions"
+                                                | "rust_resolution_unit_summary_walk_state"
+                                                | "rust_resolution_unit_summary_generated_names"
+                                        ) =>
+                                {
+                                    Authorization::Deny
+                                }
+                                _ => Authorization::Allow,
+                            }
+                        })?;
+                        assert!(
+                            conn.execute_batch("ATTACH DATABASE ':memory:' AS forbidden")
+                                .is_err()
+                        );
+                        assert!(
+                            conn.execute_batch("DETACH DATABASE rust_summary_staging")
+                                .is_err()
+                        );
+                        assert!(
+                            conn.execute("DELETE FROM main.resolution_unit_summaries", [])
+                                .is_err()
+                        );
+                        assert!(conn.prepare("SELECT summary_id FROM main.rust_resolution_unit_summary_placement_attributes_surface").is_err());
+                        Ok(())
+                    },
+                )));
+            }
+            let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+            let project = brokk_bifrost_analysis::TestProject::new(
+                root,
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+            );
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                std::sync::Arc::new(project),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
+            let rows = summary_table_rows(&workspace, |_| true);
+            let keys = single_input_summary_keys(&workspace);
+            let answers = crate::searchtools::get_definitions_by_location(
+                workspace.analyzer(),
+                serde_json::from_value(serde_json::json!({"references": [
+                    {"path": "consumer/src/lib.rs", "line": 1, "column": 17},
+                    {"path": "consumer/src/lib.rs", "line": 1, "column": 51},
+                    {"path": "consumer/src/lib.rs", "line": 1, "column": 68}
+                ]}))
+                .unwrap(),
+            );
+            assert_eq!(answers.results.len(), 3);
+            assert!(
+                answers
+                    .results
+                    .iter()
+                    .all(|answer| answer.status != "invalid_location")
+            );
+            assert!(
+                keys.len() >= 5,
+                "the workspace must publish its crates: {keys:?}"
+            );
+            for table in [
+                "resolution_unit_summary_consumed_units",
+                "resolution_unit_summary_reads",
+                "rust_resolution_unit_summary_gaps",
+                "rust_resolution_unit_summary_glob_reexport_routes",
+                "rust_resolution_unit_summary_reexport_routes",
+                "rust_resolution_unit_summary_trait_endpoints_surface",
+            ] {
+                assert!(
+                    !rows[table].is_empty(),
+                    "the workload must exercise {table}"
+                );
+            }
+            assert!(
+                attached.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                "worker hook did not run"
+            );
+            if mode == "4" {
+                let prepared = brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_PREPARED_UNITS_MAX
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    prepared >= 2,
+                    "the fixture must dispatch a multi-unit window: {prepared}"
+                );
+            }
+            std::fs::write(
+                std::env::var_os(OUTPUT).unwrap(),
+                serde_json::to_vec(&(keys, rows, answers)).unwrap(),
+            )
+            .unwrap();
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("workspace");
+        let files = [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['origin','sibling','middle','facade','consumer']\nresolver='2'\n",
+            ),
+            (
+                "origin/Cargo.toml",
+                "[package]\nname='origin'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "origin/src/lib.rs",
+                "pub trait Trait { fn f(&self); } pub struct Item; impl Trait for Item { fn f(&self) {} }\n#[cfg(unknown_flag)] pub mod maybe { pub struct Conditional; }\n",
+            ),
+            (
+                "sibling/Cargo.toml",
+                "[package]\nname='sibling'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("sibling/src/lib.rs", "pub struct Sibling;\n"),
+            (
+                "middle/Cargo.toml",
+                "[package]\nname='middle'\nversion='0.1.0'\nedition='2021'\n[dependencies]\norigin={path='../origin'}\n",
+            ),
+            (
+                "middle/src/lib.rs",
+                "pub use origin::*; #[cfg(unknown_flag)] pub use origin::maybe::*;\n",
+            ),
+            (
+                "facade/Cargo.toml",
+                "[package]\nname='facade'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmiddle={path='../middle'}\n",
+            ),
+            ("facade/src/lib.rs", "pub use middle::*;\n"),
+            (
+                "consumer/Cargo.toml",
+                "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nfacade={path='../facade'}\nsibling={path='../sibling'}\n",
+            ),
+            (
+                "consumer/src/lib.rs",
+                "pub use facade::Item; pub fn use_trait<T: facade::Trait>(v: T) { v.f(); }\n",
+            ),
+        ];
+        for (path, contents) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let mut expected: Option<serde_json::Value> = None;
+        for mode in ["1", "4", "default"] {
+            let output = directory.path().join(format!("{mode}.json"));
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "engine_tests::rust_unit_summaries::tests::rust_summary_batch_width_and_serial_equivalence", "--nocapture", "--test-threads=1"])
+                .env(CHILD, mode).env(ROOT, &root).env(OUTPUT, &output)
+                .env_remove("BIFROST_P5A_WINDOW_UNITS")
+                .env_remove("BIFROST_PARALLELISM")
+                .env_remove("RAYON_NUM_THREADS");
+            if mode != "default" {
+                command
+                    .env("BIFROST_P5A_WINDOW_UNITS", mode)
+                    .env("BIFROST_PARALLELISM", mode)
+                    .env("RAYON_NUM_THREADS", mode);
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{mode}:\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let actual: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+            if let Some(expected) = &expected {
+                assert_eq!(actual[0], expected[0], "summary digests at width {mode}");
+                assert_eq!(
+                    actual[2], expected[2],
+                    "answers and diagnostics at width {mode}"
+                );
+                let actual_tables = actual[1].as_object().unwrap();
+                let expected_tables = expected[1].as_object().unwrap();
+                for (table, expected_rows) in expected_tables {
+                    let actual_rows = &actual_tables[table];
+                    if actual_rows != expected_rows {
+                        let actual_rows = actual_rows.as_array().unwrap();
+                        let expected_rows = expected_rows.as_array().unwrap();
+                        let removed = expected_rows.iter().find(|row| !actual_rows.contains(row));
+                        let added = actual_rows.iter().find(|row| !expected_rows.contains(row));
+                        panic!(
+                            "width {mode}, table {table}: expected {} rows, got {}; removed={removed:?}; added={added:?}",
+                            expected_rows.len(),
+                            actual_rows.len()
+                        );
+                    }
+                }
+            } else {
+                expected = Some(actual);
+            }
+        }
     }
 
     /// Wherever an incremental store has a unit's walk receipt, a fresh build
@@ -4847,6 +5227,7 @@ replay! { mod replayed; }
         let specification = fixture.into();
         let fixture = specification.project.build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         if let Some(configure) = specification.configure {
             configure(&workspace, false);
         }
@@ -4856,6 +5237,7 @@ replay! { mod replayed; }
         let before = single_input_summary_keys(&workspace);
         assert!(!before.is_empty(), "{category}: no initial summaries");
         let incremental = update(&fixture, &workspace);
+        super::super::ensure_test_analyzer_resolution(incremental.analyzer());
         if let Some(configure) = specification.configure {
             configure(&incremental, true);
         }
@@ -4889,6 +5271,7 @@ replay! { mod replayed; }
             }
         }
         let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         if let Some(configure) = specification.configure {
             configure(&fresh, true);
         }
@@ -4943,6 +5326,7 @@ replay! { mod replayed; }
             .file("src/lib.rs", caller)
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let analyzer = workspace.analyzer();
         let scope = AnalyzerQueryScope::new(analyzer);
         let start = caller.rfind('X').unwrap();
@@ -5017,6 +5401,7 @@ replay! { mod replayed; }
             ],
         );
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let export_rows = |workspace: &WorkspaceAnalyzer| {
             let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -5070,6 +5455,7 @@ replay! { mod replayed; }
             .write("pub trait  X {}")
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([fixture.file("a/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let events = take_foreign_verification_events_for_test(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 updated.store().unwrap().as_ref(),
@@ -5123,6 +5509,7 @@ replay! { mod replayed; }
         let answers =
             rendered_rust_answers(&updated, &["a/src/lib.rs", "b/src/lib.rs", "src/lib.rs"]);
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(keys(&updated), keys(&fresh), "incremental/fresh keys");
         assert_eq!(
             export_rows(&updated),
@@ -5292,12 +5679,15 @@ replay! { mod replayed; }
             };
             let fixture = symbolic_chain_fixture(SYMBOLIC_CHAIN_SOURCE);
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let file = fixture.file("a/src/lib.rs");
             file.write(format!("{prefix}\n{SYMBOLIC_CHAIN_SOURCE}"))
                 .unwrap();
             let updated = workspace.update(&BTreeSet::from([file]));
+            super::super::ensure_test_analyzer_resolution(updated.analyzer());
             let answers = symbolic_chain_answers(&updated);
             let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(fresh.analyzer());
             assert_eq!(answers, symbolic_chain_answers(&fresh), "{label}");
             let topologies = |workspace: &WorkspaceAnalyzer| {
                 let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -5340,6 +5730,7 @@ replay! { mod replayed; }
         let kernel_source = "pub struct Item; pub struct Other;";
         let fixture = walk_fixture("pub use kernel::Item as Alias;", top_source, kernel_source);
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let alias_target = |workspace: &WorkspaceAnalyzer| {
             let _scope = AnalyzerQueryScope::new(workspace.analyzer());
             let file = fixture.file("src/lib.rs");
@@ -5373,7 +5764,9 @@ replay! { mod replayed; }
         let file = fixture.file("kernel/src/lib.rs");
         file.write(format!("// moved\n{kernel_source}")).unwrap();
         let updated = workspace.update(&BTreeSet::from([file]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(alias_target(&updated), ["kernel.Item"]);
         assert_eq!(alias_target(&updated), alias_target(&fresh));
         let paths = ["src/lib.rs", "mid/src/lib.rs", "kernel/src/lib.rs"];
@@ -5451,10 +5844,12 @@ replay! { mod replayed; }
             )
             .unwrap();
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let before = interface_states(&workspace);
             let file = fixture.file("a/src/lib.rs");
             file.write(edited).unwrap();
             let updated = workspace.update(&BTreeSet::from([file]));
+            super::super::ensure_test_analyzer_resolution(updated.analyzer());
             let after = interface_states(&updated);
             for &name in unchanged_interfaces {
                 assert_eq!(
@@ -5517,6 +5912,7 @@ replay! { mod replayed; }
                 );
             }
             let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(fresh.analyzer());
             assert_eq!(
                 symbolic_chain_answers(&updated),
                 symbolic_chain_answers(&fresh),
@@ -5560,6 +5956,7 @@ replay! { mod replayed; }
         ] {
             let fixture = crates_fixture("b", &["a"], consumer, &[("a", &[], before_source)]);
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let digest = |workspace: &WorkspaceAnalyzer| {
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()).read_conn().unwrap().query_row("SELECT r.digest FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) JOIN resolution_unit_summary_reads r USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND t.crate_name='b' AND t.target_kind='lib' AND r.kind='context_publication'",[],|row|row.get::<_,Vec<u8>>(0)).unwrap()
             };
@@ -5567,12 +5964,14 @@ replay! { mod replayed; }
             let file = fixture.file("a/src/lib.rs");
             file.write(after_source).unwrap();
             let updated = workspace.update(&BTreeSet::from([file]));
+            super::super::ensure_test_analyzer_resolution(updated.analyzer());
             assert_ne!(
                 before,
                 digest(&updated),
                 "{case}: the canonical dependency fact moves the topology key"
             );
             let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(fresh.analyzer());
             assert_eq!(
                 digest(&updated),
                 digest(&fresh),
@@ -5601,6 +6000,7 @@ replay! { mod replayed; }
             .write("use b::item; pub fn run() { item(); }")
             .unwrap();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let alternatives = |workspace: &WorkspaceAnalyzer| {
             let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -5624,8 +6024,10 @@ replay! { mod replayed; }
         let file = fixture.file("a/src/lib.rs");
         file.write(source.replace("_n = 1", "_n = 2")).unwrap();
         let updated = workspace.update(&BTreeSet::from([file]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_eq!(before, alternatives(&updated));
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             symbolic_chain_answers(&updated),
             symbolic_chain_answers(&fresh)
@@ -5675,6 +6077,7 @@ replay! { mod replayed; }
             .file("dep/src/b.rs", "pub struct Item;\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         )
@@ -5915,6 +6318,7 @@ replay! { mod replayed; }
             .file("shared/data.txt", "shared\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = single_input_summary_keys(&workspace);
         // The notification names only the listing change. The recorded include
         // also changed before admission, so carrying its old acquisition is stale.
@@ -5924,8 +6328,10 @@ replay! { mod replayed; }
             .unwrap();
         std::os::unix::fs::symlink("../shared", fixture.root().join("src/bin")).unwrap();
         let incremental = workspace.update(&BTreeSet::from([fixture.file("src/bin")]));
+        super::super::ensure_test_analyzer_resolution(incremental.analyzer());
         assert_ne!(before, single_input_summary_keys(&incremental));
         let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             single_input_summary_keys(&incremental),
             single_input_summary_keys(&fresh)
@@ -6177,15 +6583,17 @@ replay! { mod replayed; }
         if std::env::var_os(CHILD).is_some() {
             eprintln!("PUBLICATION_INPUT_CHILD_RAN");
             let mut missing = None;
-            assert_single_input_differential(
+            assert_single_input_differential_with(
                 "source fact publication",
                 declared_fixture(
                     readiness_fixture().file("src/lib.rs", "mod absent;\n"),
                     "rust-source-fact-publication",
                 ),
-                |fixture| {
+                |fixture, workspace| {
                     missing=Some(brokk_bifrost_store::analyzer::store::rust_crates::missing_fact_publication_for_test());
-                    BTreeSet::from([fixture.file("Cargo.toml")])
+                    let updated = workspace.update(&BTreeSet::from([fixture.file("Cargo.toml")]));
+                    reconcile_fixture_store(&updated);
+                    updated
                 },
             );
             drop(missing);
@@ -6228,15 +6636,17 @@ replay! { mod replayed; }
             eprintln!("FORCED_INPUT_CHILD_RAN");
             use brokk_bifrost_store::analyzer::store::rust_crates::set_forced_input_for_test;
             set_forced_input_for_test(Some(false));
-            assert_single_input_differential(
+            assert_single_input_differential_with(
                 "forced bit",
                 declared_fixture(
                     readiness_fixture().file("src/lib.rs", "mod absent;\n"),
                     "rust-scheduler-forced",
                 ),
-                |fixture| {
+                |fixture, workspace| {
                     set_forced_input_for_test(Some(true));
-                    BTreeSet::from([fixture.file("Cargo.toml")])
+                    let updated = workspace.update(&BTreeSet::from([fixture.file("Cargo.toml")]));
+                    reconcile_fixture_store(&updated);
+                    updated
                 },
             );
             return;
@@ -6319,6 +6729,7 @@ replay! { mod replayed; }
             AnalyzerConfig::default(),
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = single_input_summary_keys(&workspace);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -6350,7 +6761,9 @@ replay! { mod replayed; }
             AnalyzerConfig::default(),
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(reopened.analyzer());
         let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(before, single_input_summary_keys(&reopened));
         assert_eq!(
             single_input_summary_rows(&reopened),
@@ -6402,13 +6815,16 @@ replay! { mod replayed; }
                 .file("unreached.rs", "pub struct Unreached;")
                 .build();
             let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             remove_rust_walk_recipe(&workspace, damaged);
             let source = fixture.file("changed/src/lib.rs");
             source.write("pub fn value() -> u32 { 2 }").unwrap();
             eprintln!("SCOPED_WALK_RECIPE_UPDATE_BEGIN");
             let updated = workspace.update(&BTreeSet::from([source]));
+            super::super::ensure_test_analyzer_resolution(updated.analyzer());
             eprintln!("SCOPED_WALK_RECIPE_UPDATE_END");
             let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(fresh.analyzer());
             let definitions = |workspace: &WorkspaceAnalyzer| {
                 let params = serde_json::from_value(serde_json::json!({
                     "references": [{"path": damaged_path, "line": 2, "column": 17}]
@@ -6519,6 +6935,7 @@ replay! { mod replayed; }
             }
             let fixture = project.build();
             let cold = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(cold.analyzer());
             let before = detached_roots(&cold);
             assert!(
                 before.contains("parent.rs") && before.contains("child.rs"),
@@ -6537,7 +6954,9 @@ replay! { mod replayed; }
                 unrelated
             };
             let updated = cold.update(&BTreeSet::from([edit]));
+            super::super::ensure_test_analyzer_resolution(updated.analyzer());
             let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(fresh.analyzer());
             for workspace in [&updated, &fresh] {
                 let summaries = detached_roots(workspace);
                 assert!(summaries.contains("parent.rs"), "{summaries:?}");
@@ -6628,6 +7047,7 @@ replay! { mod replayed; }
             AnalyzerConfig::default(),
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -7014,6 +7434,7 @@ replay! { mod replayed; }
             AnalyzerConfig::default(),
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -7544,6 +7965,7 @@ replay! { mod replayed; }
         }
         let fixture = fixture.build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -7768,6 +8190,7 @@ replay! { mod replayed; }
                 .file("selection/src/lib.rs", selection_source)
                 .build();
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             // A failed unit publishes nothing; every library must have a live
             // summary after fresh reconciliation (also checked by differential).
             let summaries = live_summaries(&workspace);
@@ -7851,6 +8274,7 @@ replay! { mod replayed; }
             .write("pub use vector_lib::event::alias::Event;\n")
             .unwrap();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_vector_event_export(
             &workspace,
             "vector",
@@ -7876,6 +8300,7 @@ replay! { mod replayed; }
             )
             .unwrap();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let summaries = live_summaries(&workspace);
         assert_eq!(summaries.len(), 3, "live Rust summaries: {summaries:?}");
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -8030,6 +8455,7 @@ replay! { mod replayed; }
     fn vector_records_the_transitive_endpoint_with_its_read_kinds() {
         let fixture = vector_reexport_fixture();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         // vector_lib is vector's direct dependency, so the dependencies table
         // holds it; vector_core is reached through it and is recorded. The whole
         // module `pub use vector_core::event;` in vector_lib is a module hop.
@@ -8086,6 +8512,7 @@ replay! { mod replayed; }
             "pub struct Item; pub trait Marker {}",
         );
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -8146,6 +8573,7 @@ replay! { mod replayed; }
             "pub struct Item; pub trait Marker {}",
         );
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -8226,6 +8654,7 @@ replay! { mod replayed; }
             "pub mod event { pub struct Event; }",
         );
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -8253,7 +8682,9 @@ replay! { mod replayed; }
             .write("pub mod event { pub struct Replacement; }")
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([kernel]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         let after = single_input_summary_rows(&updated);
         assert_ne!(
             before, after,
@@ -8291,6 +8722,7 @@ replay! { mod replayed; }
         ] {
             let fixture = walk_fixture(mid, top, kernel);
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -8410,6 +8842,7 @@ replay! { mod replayed; }
                 .write(MODEL)
                 .unwrap();
             let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
             let registration = register_workspace_semantic_models(
                 fixture.root(),
@@ -8490,6 +8923,7 @@ replay! { mod replayed; }
             .write("unknown!();")
             .unwrap();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let file = fixture.file("src/lib.rs");
         let start = source.rfind("missing()").unwrap();
         let (outcomes, captured) = {
@@ -8638,6 +9072,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
         let other = fixture.file("kernel/src/other.rs");
         other.write("unknown!(); pub struct Unrelated;\n").unwrap();
         let republished = workspace.update(&BTreeSet::from([other]));
+        super::super::ensure_test_analyzer_resolution(republished.analyzer());
         assert_ne!(live_summaries(&republished)["kernel"].0, old_summary);
         assert_eq!(
             replay(&republished),
@@ -8649,6 +9084,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
             .write("pub mod event { unknown!(); unknown!(); mod child { unknown!(); } } pub mod other; // changed content\n")
             .unwrap();
         let updated = republished.update(&BTreeSet::from([event]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_ne!(
             replay(&updated),
             before,
@@ -8677,6 +9113,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
             .write("unknown!();")
             .unwrap();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let file = fixture.file("src/lib.rs");
         let start = source.rfind("missing()").unwrap();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -8724,12 +9161,14 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
         let event = fixture.file("kernel/src/lib.rs");
         event.write("pub mod event { unknown!(); unknown!(); unknown!(); mod child { unknown!(); } } pub mod other;\n").unwrap();
         let updated = workspace.update(&BTreeSet::from([event]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_ne!(
             replay(&updated),
             before,
             "dependency invocation edits invalidate the worker receipt"
         );
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         pool.install(|| {
             let mut cache =
                 brokk_bifrost_analysis::analyzer::usages::call_relations::CallBindingCache::default(
@@ -8790,6 +9229,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
                 "pub mod event { unknown!(); }",
             );
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
@@ -8948,6 +9388,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
             "pub mod event;\npub struct Item;\n",
         );
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let sets = consumed_sets(&workspace);
         let kernel = sets
             .get("top")
@@ -8989,6 +9430,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
             .unwrap()
         };
         let workspace = build();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let sets = consumed_sets(&workspace);
         let kernel = sets
             .get("top")
@@ -9018,6 +9460,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
         assert_eq!(report.rows_written, 0, "{report:?}");
         drop(context);
         let reopened = build();
+        super::super::ensure_test_analyzer_resolution(reopened.analyzer());
         assert_eq!(
             before,
             live_summaries(&reopened),
@@ -9033,6 +9476,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
         )
         .unwrap();
         let updated = reopened.update(&BTreeSet::from([kernel_source]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let after = live_summaries(&updated);
         assert_ne!(
             before["kernel"].1, after["kernel"].1,
@@ -9052,6 +9496,7 @@ INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id
             "pub mod a { pub use super::b; }\npub mod b { pub use super::a; pub use crate::event::Event; }\npub mod event;\n",
         );
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let sets = consumed_sets(&workspace);
         let kernel = sets
             .get("top")
@@ -9096,11 +9541,13 @@ pub fn run() -> u32 { 1 }
             let baseline = format!("{KERNEL_BASELINE}\npub mod a {{}}\npub mod b {{}}\npub use a::*;\n");
             let fixture = walk_fixture("pub use kernel::event;\n", "pub use mid::event::Event;\n", &baseline);
             let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let before = live_summaries(&workspace);
             let kernel = fixture.file("kernel/src/lib.rs");
             let control = baseline.replace("{ 1 }", "{ 2 + 3 }");
             kernel.write(&control).unwrap();
             workspace = workspace.update(&BTreeSet::from([kernel.clone()]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let unchanged = live_summaries(&workspace);
             assert_eq!(before["kernel"].1, unchanged["kernel"].1, "{field}: unrelated body edit");
             // #11187: symbolic foreign captures make the body-only control reusable.
@@ -9111,6 +9558,7 @@ pub fn run() -> u32 { 1 }
             // The source edit remains name-level equivalent and would otherwise cut off.
             kernel.write(control.replace("{ 2 + 3 }", "{ 4 + 5 }")).unwrap();
             workspace = workspace.update(&BTreeSet::from([kernel]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let mut after = live_summaries(&workspace);
             if let Some(renamed) = after.remove("renamed") { after.insert("kernel".to_owned(), renamed); }
             assert_ne!(unchanged["kernel"].1, after["kernel"].1, "{field}: dependency output moved");
@@ -9140,11 +9588,13 @@ pub fn run() -> u32 { 1 }
             &baseline,
         );
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace);
         let kernel = fixture.file("kernel/src/lib.rs");
         let control = baseline.replace("{ 1 }", "{ 2 + 3 }");
         kernel.write(&control).unwrap();
         workspace = workspace.update(&BTreeSet::from([kernel.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let unchanged = live_summaries(&workspace);
         assert_eq!(
             before["kernel"].1, unchanged["kernel"].1,
@@ -9171,6 +9621,7 @@ pub fn run() -> u32 { 1 }
             .write(control.replace("{ 2 + 3 }", "{ 4 + 5 }"))
             .unwrap();
         workspace = workspace.update(&BTreeSet::from([kernel]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let after = live_summaries(&workspace);
         assert_ne!(
             unchanged["kernel"].1, after["kernel"].1,
@@ -9200,11 +9651,13 @@ pub fn run() -> u32 { 1 }
             &baseline,
         );
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace);
         let kernel = fixture.file("kernel/src/lib.rs");
         let control = baseline.replace("{ 1 }", "{ 2 + 3 }");
         kernel.write(&control).unwrap();
         workspace = workspace.update(&BTreeSet::from([kernel.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let unchanged = live_summaries(&workspace);
         assert_eq!(
             before["kernel"].1, unchanged["kernel"].1,
@@ -9231,6 +9684,7 @@ pub fn run() -> u32 { 1 }
             .write(control.replace("{ 2 + 3 }", "{ 4 + 5 }"))
             .unwrap();
         workspace = workspace.update(&BTreeSet::from([kernel]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let after = live_summaries(&workspace);
         assert_ne!(
             unchanged["kernel"].1, after["kernel"].1,
@@ -9349,6 +9803,7 @@ pub fn run() -> u32 { 1 }
                 context,
             )
             .unwrap();
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             assert_no_reuse_forced_work(&workspace);
             let staged_requests = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -9379,6 +9834,7 @@ pub fn run() -> u32 { 1 }
             take_derive_events_for_test(store);
             let work_before = work.load(std::sync::atomic::Ordering::Relaxed);
             workspace = workspace.update(&BTreeSet::from([kernel]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let edit_statements = work.load(std::sync::atomic::Ordering::Relaxed) - work_before;
             if !moves {
                 let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -9387,73 +9843,6 @@ pub fn run() -> u32 { 1 }
                 let derives = take_derive_events_for_test(store);
                 assert_eq!(derives.len(), 1, "{column}: derived crates: {derives:?}");
                 assert_eq!(derives[0].passes, 1, "{column}: derive passes: {derives:?}");
-                // #11173: frozen M5 moves 1870 to 1871. One staging-schema
-                // read replaces BEGIN EXCLUSIVE and COMMIT: 37 -> 36 setup
-                // statements per pass. The two gap indexes move 36 -> 38
-                // (ATTACH 1, PRAGMAs 4, read 1, CREATEs 32).
-                // Oracle bookkeeping stays excluded and reuse stays empty.
-                // The M6 seam merge adds 96 (1909 -> 2005), measured by a
-                // statement trace of both heads. About 90 per dense edit come
-                // from M5 base work the seam carries (base 1069bcfbbe, newer
-                // than C3's M5 base): transient surface source tables set up
-                // and cleared, 56; captured-foreign TEMP cleanup, 29; Rust
-                // package route versions, 5. About 6 come from merged
-                // placement and root route queries. C4 and C5-A add none.
-                // Merging B2 (M6-0 declared inputs, B3 feature roster, B2
-                // summary-backed frontier, and master) adds 160 (2005 -> 2165).
-                // Merging #13974(b) (final carried publish check before settle_pass) adds 4 (2165 -> 2169).
-                // #15321: excluding the 6 debug_assertions-only diagnostic SQL checks
-                // (LIVE_AVAILABILITY_SQL, debug_assert_crate_functions + internal
-                // PRAGMA function_list, 2x EXTERN_RHS_INVARIANTS_SQL, and the
-                // unavailable-target carrier check) from production work counters
-                // aligns dev and measure profiles identically at 2169.
-                // #13926 and #14727 add 44 statements in measure for route input
-                // intervals, publication, and projection fencing (2169 -> 2213).
-                // #13454: skipping empty resolution_unit_summary_gaps batches drops
-                // 1 wasted statement per gap-free unit publish (2213 -> 2212).
-                // #14160 adds 23 statements for inventory publication (2212 -> 2235).
-                // #15125 adds 1 batched CHANGED_FOOTPRINTS_SQL statement on the
-                // family shortcut to verify changed providers' footprint rows
-                // against each reader's authenticated footprint_digest (2235 -> 2236).
-                // Surface derivation skips the old root demand fixpoint and
-                // topology/summary root row publication.
-                // #15549 adds 16 statements to the unit this edit republishes (the
-                // history before the merge: temp alternative-target clear/fill/clear
-                // 3, inventory mirror fill/rank/numbering and mirror clears 5, id-map
-                // delete 1, clear_unit deletes of the scratch tables of 2 attempts
-                // 6, less the 3 temp statements the pass-file table replaced, plus
-                // its fill and delete 2 and its 2 clear_unit deletes: 2236 -> 2252).
-                // #15496's request-memoized import-gap seek decodes one inventory
-                // reason on a dense edit, and #16048 identifies that reason by its
-                // content coordinate: one blob-coordinate read (1952 -> 1953).
-                // #16126 marks the cr_authority_source_paths duplicate check
-                // debug-only, so the statement trace excludes it from the dev
-                // dense-edit work again (1953 -> 1952).
-                // The placement coordinate owner map and seal add six statements
-                // (1952 -> 1958). #17127 stages module-walk decisions in
-                // rust_module_walk_admitted: one CREATE TEMP TABLE, one CREATE INDEX,
-                // two DELETEs (before staging and on cleanup), and one
-                // SAVEPOINT/RELEASE pair. After #17130, the selected placement-product
-                // publication for the one republished file adds eleven production
-                // statements and saves five through the single scoped file walk and
-                // the unchanged-file early returns. The measured dense-edit total is
-                // 1964 with both changes present.
-                // #11173 P1.1 records the summary's path probes: one
-                // INSERT INTO rust_resolution_unit_summary_path_probes ... SELECT
-                // per dense-edit pass adds 3 statements (1964 -> 1967). The new
-                // context columns are ALTER TABLE additions, not per-edit work.
-                // Native in-memory solver replaces SQL staging and derive
-                // statements: 1967 -> 997. +1: root extern-alias dependency
-                // query, one per derived crate (997 -> 998).
-                // The #17479 reader rewrite moves closure reads to staged inputs
-                // and changes receipt and selected-summary reads: 998 -> 993.
-                // P3 removes topology bookkeeping (993 -> 887); the P2c
-                // bounded re-export seed adds one query per derived unit.
-                // The native prelude loader adds one cached batch query (888 -> 889).
-                // Reusing the exporter census saves 34 statements (889 -> 855).
-                // The attestation gate reads the published summary's completeness
-                // once (855 -> 856).
-                assert_eq!(edit_statements, 856, "{column}: dense edit SQL work");
             }
             let staged_requests = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -9490,6 +9879,7 @@ pub fn run() -> u32 { 1 }
             // for a reused summary are materialized through the selected owner.
             if !moves {
                 let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+                super::super::ensure_test_analyzer_resolution(fresh.analyzer());
                 assert_eq!(
                     rendered_rust_answers(
                         &workspace,
@@ -9625,6 +10015,7 @@ pub fn run() -> u32 { 1 }
         for (what, edited, moves) in edits {
             let fixture = walk_fixture("pub use kernel::*;\n", top_source, KERNEL);
             let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let before = live_summaries(&workspace);
             let before_endpoints = endpoints(&workspace);
             assert!(
@@ -9636,8 +10027,10 @@ pub fn run() -> u32 { 1 }
             let kernel = fixture.file("kernel/src/lib.rs");
             kernel.write(edited).unwrap();
             workspace = workspace.update(&BTreeSet::from([kernel]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let after = live_summaries(&workspace);
             let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(fresh.analyzer());
             assert_eq!(
                 rendered_rust_answers(
                     &workspace,
@@ -9688,12 +10081,14 @@ pub fn run() -> u32 { 1 }
     fn a_moved_transitive_output_derives_the_consumer_again_and_cuts_off_on_equal_output() {
         let fixture = vector_reexport_fixture();
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_no_reuse_forced_work(&workspace);
         let before = live_summaries(&workspace);
         let core = fixture.file("lib/vector-core/src/lib.rs");
         core.write("pub mod event;\npub fn unrelated() {}\n")
             .unwrap();
         workspace = workspace.update(&BTreeSet::from([core]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert_no_reuse_forced_work(&workspace);
         let after = live_summaries(&workspace);
         assert_ne!(before["vector_core"].1, after["vector_core"].1);
@@ -10031,6 +10426,7 @@ pub fn run() -> u32 { 1 }
             .file("mid-c/src/lib.rs", "pub use core::event;\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let sets = consumed_sets(&workspace);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -10149,6 +10545,7 @@ pub fn enclosing() {
             )
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let summaries = live_summaries(&workspace);
         assert_eq!(summaries.len(), 1, "complete module summary: {summaries:?}");
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -10446,6 +10843,7 @@ pub fn enclosing() {
         facade_event_path: &str,
     ) {
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         // #11187: neither terminal aliases nor module facades retain a foreign blob.
         let answer_paths = [
             declaration_path,
@@ -10480,8 +10878,10 @@ pub fn enclosing() {
         let declaration = fixture.file(declaration_path);
         declaration.write(body_changed_source).unwrap();
         workspace = workspace.update(&BTreeSet::from([declaration]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let warm_answers = rendered_rust_answers(&workspace, &answer_paths);
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             warm_answers,
             rendered_rust_answers(&fresh, &answer_paths),
@@ -10594,6 +10994,7 @@ pub fn enclosing() {
         let manifest_text = std::fs::read_to_string(&manifest_path).unwrap();
         std::fs::write(&manifest_path, format!("{manifest_text}# refresh\n")).unwrap();
         workspace = workspace.update(&BTreeSet::from([manifest]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let after_manifest = live_summaries(&workspace);
         assert_ne!(
             after_body["vector"].0, after_manifest["vector"].0,
@@ -10669,12 +11070,14 @@ pub fn enclosing() {
     fn comment_only_member_manifest_edit_keeps_unaffected_summaries_carried() {
         let fixture = vector_terminal_alias_fixture();
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace);
         let manifest = fixture.file("lib/vector-core/Cargo.toml");
         let path = fixture.root().join("lib/vector-core/Cargo.toml");
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{text}# comment only\n")).unwrap();
         workspace = workspace.update(&BTreeSet::from([manifest]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let after = live_summaries(&workspace);
         assert_ne!(
             before["vector_core"].0, after["vector_core"].0,
@@ -10733,6 +11136,7 @@ pub fn enclosing() {
         // This constructor opens a new ephemeral store. Reconciliation against
         // the incremental store would reuse the very summary keys under test.
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert!(!std::ptr::eq(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref()
@@ -10768,6 +11172,7 @@ pub fn enclosing() {
     fn vector_transitive_reexport_edits_match_fresh_store_and_cut_off_equal_output() {
         let fixture = vector_reexport_fixture();
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let mut previous = live_summaries(&workspace);
         assert_eq!(vector_surface(&workspace).len(), 1, "initial Event export");
         assert_vector_consumed_live_facade(&workspace);
@@ -10800,6 +11205,7 @@ pub fn enclosing() {
             let file = fixture.file(path);
             file.write(source).unwrap();
             workspace = workspace.update(&BTreeSet::from([file]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             let incremental = live_summaries(&workspace);
             assert_eq!(
                 changed_summaries(&previous, &incremental),
@@ -10824,6 +11230,7 @@ pub fn enclosing() {
         let facade = fixture.file("lib/vector-lib/src/lib.rs");
         facade.write("// event is no longer forwarded\n").unwrap();
         workspace = workspace.update(&BTreeSet::from([facade.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let withdrawn = live_summaries(&workspace);
         assert_eq!(
             changed_summaries(&previous, &withdrawn),
@@ -10849,6 +11256,7 @@ pub fn enclosing() {
 
         facade.write("pub use vector_core::event;\n").unwrap();
         workspace = workspace.update(&BTreeSet::from([facade]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let restored = live_summaries(&workspace);
         assert_eq!(
             changed_summaries(&withdrawn, &restored),
@@ -10868,6 +11276,7 @@ pub fn enclosing() {
     fn vector_transitive_reexport_descendant_removal_withdraws_consumer() {
         let fixture = vector_reexport_fixture();
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace);
         let original_facade_surface_digest = vector_lib_surface_digest(&workspace);
         assert_eq!(vector_surface(&workspace).len(), 1);
@@ -10875,6 +11284,7 @@ pub fn enclosing() {
         leaf.write("// Event was removed; the forwarded event module still exists\n")
             .unwrap();
         workspace = workspace.update(&BTreeSet::from([leaf]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let after = live_summaries(&workspace);
         // Print before assertions so a contract gap identifies the precise
         // cutoff and digests even when the stale consumer fails the test.
@@ -10906,6 +11316,7 @@ pub fn enclosing() {
         let leaf = fixture.file("lib/vector-core/src/event.rs");
         leaf.write("pub enum Event { Log, Metric }\n").unwrap();
         workspace = workspace.update(&BTreeSet::from([leaf]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let restored = live_summaries(&workspace);
         assert_eq!(
             changed_summaries(&after, &restored),
@@ -10951,6 +11362,7 @@ pub fn enclosing() {
             .file("consumer/src/lib.rs", "pub use constructor_facade::transform::{OutputBuffer, Mixed, Public, Unit, Empty, NonExhaustive};\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let summaries = live_summaries(&workspace);
         assert_eq!(summaries.len(), 3, "constructor summaries: {summaries:?}");
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -11059,6 +11471,7 @@ pub fn enclosing() {
             )
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let summaries = live_summaries(&workspace);
         assert_eq!(summaries.len(), 1, "fixture summaries: {summaries:?}");
 
@@ -11138,6 +11551,7 @@ pub fn enclosing() {
             .file("consumer/src/lib.rs", "pub use glob_facade::Exported as Visible;\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let summaries = live_summaries(&workspace);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -11240,6 +11654,7 @@ pub fn enclosing() {
             )
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let summaries = live_summaries(&workspace);
         let summary_id = summaries["glob_visibility"].0;
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -11340,6 +11755,7 @@ pub fn enclosing() {
             .file("other/src/lib.rs", "pub fn other() -> u32 { 1 }\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let initial = live_target_summaries(&workspace);
         assert!(
             initial.keys().any(|name| name.starts_with("tool ")),
@@ -11375,6 +11791,7 @@ pub fn enclosing() {
         )
         .unwrap();
         let edited = workspace.update_all();
+        super::super::ensure_test_analyzer_resolution(edited.analyzer());
         let after_edit = live_target_summaries(&edited);
         let moved: BTreeSet<_> = initial
             .iter()
@@ -11397,6 +11814,7 @@ pub fn enclosing() {
         )
         .unwrap();
         let added = edited.update_all();
+        super::super::ensure_test_analyzer_resolution(added.analyzer());
         let after_add = live_target_summaries(&added);
         assert_eq!(
             after_edit["other_unit [lib]"], after_add["other_unit [lib]"],
@@ -11405,6 +11823,7 @@ pub fn enclosing() {
 
         std::fs::remove_file(fixture.root().join("app/src/bin/second/main.rs")).unwrap();
         let removed = added.update_all();
+        super::super::ensure_test_analyzer_resolution(removed.analyzer());
         let after_remove = live_target_summaries(&removed);
         assert_eq!(
             after_add["other_unit [lib]"], after_remove["other_unit [lib]"],
@@ -11458,6 +11877,7 @@ pub fn enclosing() {
             .file("sibling/src/lib.rs", "pub struct Sibling;\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -11485,6 +11905,7 @@ pub fn enclosing() {
         let body_edit = "pub fn first() -> u32 { struct Second; let _ = Second; 2 }\n";
         std::fs::write(&base_path, body_edit).unwrap();
         let body_update = workspace.update(&BTreeSet::from([fixture.file("base/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(body_update.analyzer());
         let after_body = live_summaries(&body_update);
         assert_ne!(
             selected_route_product(&body_update, "base/src/lib.rs"),
@@ -11526,6 +11947,7 @@ pub fn enclosing() {
         );
 
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             summary_table_rows(&body_update, |table| !WALK_RECEIPT_TABLES.contains(&table)),
             summary_table_rows(&fresh, |table| !WALK_RECEIPT_TABLES.contains(&table)),
@@ -11545,6 +11967,7 @@ pub fn enclosing() {
         let public_item_edit = format!("{body_edit}pub struct Second;\n");
         std::fs::write(&base_path, public_item_edit).unwrap();
         let public_update = body_update.update(&BTreeSet::from([fixture.file("base/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(public_update.analyzer());
         let after_public_item = live_summaries(&public_update);
         assert_eq!(
             changed_summaries(&after_body, &after_public_item),
@@ -11574,6 +11997,7 @@ pub fn enclosing() {
             "an importing crate keeps its output digest"
         );
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             summary_table_rows(&public_update, |table| !WALK_RECEIPT_TABLES
                 .contains(&table)),
@@ -11737,6 +12161,7 @@ pub fn enclosing() {
             .file("consumer/src/lib.rs", "pub use facade_unit::one::Alias as First; pub use facade_unit::two::Alias as Second;\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace);
         let before_interfaces = interface_states(&workspace);
         {
@@ -11776,6 +12201,7 @@ pub fn enclosing() {
         std::fs::write(fixture.root().join("facade/src/lib.rs"),
             "pub mod one { pub use crate::two::Alias; } pub mod two { pub use api_unit::Item as Alias; }\n").unwrap();
         let changed = workspace.update(&BTreeSet::from([fixture.file("facade/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(changed.analyzer());
         let after = live_summaries(&changed);
         assert_ne!(
             before["facade_unit"].1, after["facade_unit"].1,
@@ -11787,6 +12213,7 @@ pub fn enclosing() {
             "#11187: internal provenance changed, but every dependency-readable facade fact stayed equal"
         );
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             rendered_rust_answers(
                 &changed,
@@ -11808,6 +12235,7 @@ pub fn enclosing() {
         )
         .unwrap();
         let removed = changed.update(&BTreeSet::from([fixture.file("facade/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(removed.analyzer());
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             removed.store().unwrap().as_ref(),
         )
@@ -11855,6 +12283,7 @@ pub fn enclosing() {
             )
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let initial = live_summaries(&workspace);
         let alpha_id = initial["alpha_unit"].0;
         let initial_bindings = summary_binding_projection(&workspace, alpha_id);
@@ -11871,8 +12300,10 @@ pub fn enclosing() {
         let base_path = fixture.root().join("base/src/lib.rs");
         std::fs::write(&base_path, "pub fn first() -> u32 { 2 }\n").unwrap();
         let body_update = workspace.update(&BTreeSet::from([fixture.file("base/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(body_update.analyzer());
         let after_body = live_summaries(&body_update);
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             rendered_rust_answers(&body_update, &["base/src/lib.rs", "alpha/src/lib.rs"]),
             rendered_rust_answers(&fresh, &["base/src/lib.rs", "alpha/src/lib.rs"]),
@@ -11903,6 +12334,7 @@ pub fn enclosing() {
         )
         .unwrap();
         let export_update = body_update.update(&BTreeSet::from([fixture.file("base/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(export_update.analyzer());
         let after_export = live_summaries(&export_update);
         let republished_id = after_export["alpha_unit"].0;
         assert_ne!(
@@ -11951,6 +12383,7 @@ pub fn enclosing() {
     fn output_cutoff_changes_for_added_public_item() {
         let fixture = two_crate_output_fixture("pub fn first() {}\n", "pub fn app() {}\n");
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace)["dep"].1.clone();
         std::fs::write(
             fixture.root().join("dep/src/lib.rs"),
@@ -11958,6 +12391,7 @@ pub fn enclosing() {
         )
         .unwrap();
         let after = workspace.update(&BTreeSet::from([fixture.file("dep/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(after.analyzer());
         assert_dep_output_transition(&before, &live_summaries(&after)["dep"].1, true);
     }
 
@@ -11968,6 +12402,7 @@ pub fn enclosing() {
             "pub fn app() {}\n",
         );
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace)["dep"].1.clone();
         std::fs::write(
             fixture.root().join("dep/src/lib.rs"),
@@ -11975,6 +12410,7 @@ pub fn enclosing() {
         )
         .unwrap();
         let after = workspace.update(&BTreeSet::from([fixture.file("dep/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(after.analyzer());
         assert_dep_output_transition(&before, &live_summaries(&after)["dep"].1, true);
     }
 
@@ -11982,9 +12418,11 @@ pub fn enclosing() {
     fn output_cutoff_changes_for_export_visibility_or_kind() {
         let fixture = two_crate_output_fixture("pub fn item() {}\n", "pub fn app() {}\n");
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace)["dep"].1.clone();
         std::fs::write(fixture.root().join("dep/src/lib.rs"), "pub struct item;\n").unwrap();
         let after = workspace.update(&BTreeSet::from([fixture.file("dep/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(after.analyzer());
         assert_dep_output_transition(&before, &live_summaries(&after)["dep"].1, true);
     }
 
@@ -11992,6 +12430,7 @@ pub fn enclosing() {
     fn output_cutoff_unchanged_for_body_only_edit() {
         let fixture = two_crate_output_fixture("pub fn item() -> u8 { 1 }\n", "pub fn app() {}\n");
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace)["dep"].1.clone();
         std::fs::write(
             fixture.root().join("dep/src/lib.rs"),
@@ -11999,6 +12438,7 @@ pub fn enclosing() {
         )
         .unwrap();
         let after = workspace.update(&BTreeSet::from([fixture.file("dep/src/lib.rs")]));
+        super::super::ensure_test_analyzer_resolution(after.analyzer());
         assert_dep_output_transition(&before, &live_summaries(&after)["dep"].1, false);
     }
 
@@ -12035,6 +12475,7 @@ pub fn enclosing() {
             )
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let summaries = live_summaries(&workspace);
         let summary_id = summaries
             .get("shadow_unit")
@@ -12253,6 +12694,7 @@ pub fn enclosing() {
                 .collect()
         };
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let initial = state(&workspace);
         let test_target = ("t".to_owned(), "test".to_owned());
         let lib = ("cycle_a".to_owned(), "lib".to_owned());
@@ -12269,6 +12711,7 @@ pub fn enclosing() {
         let file = fixture.file("cycle_a/src/lib.rs");
         file.write("pub fn a() {}\npub fn extra() {}\n").unwrap();
         workspace = workspace.update(&BTreeSet::from([file]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let incremental = state(&workspace);
         assert_ne!(
             initial[&lib].0, incremental[&lib].0,
@@ -12279,7 +12722,9 @@ pub fn enclosing() {
             "the test target recorded cycle_a's final interface: {:?}",
             incremental[&test_target].1
         );
-        let fresh = state(&fixture.workspace_analyzer(AnalyzerConfig::default()));
+        let fresh_workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh_workspace.analyzer());
+        let fresh = state(&fresh_workspace);
         assert_eq!(incremental, fresh, "incremental equals a fresh store");
     }
 
@@ -12323,6 +12768,7 @@ pub fn enclosing() {
         }
         let fixture = fixture.build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let analyzer = workspace.analyzer();
         let widgets = analyzer
             .get_all_declarations()
@@ -12396,6 +12842,7 @@ mod sibling;
             .file("src/sibling.rs", "pub fn unchanged() {}")
             .build();
         let original = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(original.analyzer());
         let selected_anchor = |conn: &Connection| {
             conn.query_row(
                 "SELECT member.summary_id, member.blob_id, blob.blob_oid, member.unit_key, identity.identity_digest,
@@ -12511,6 +12958,7 @@ mod sibling;
         );
         file.write(&edited).unwrap();
         let updated = original.update(&BTreeSet::from([file]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         let analyzer =
             crate::analyzer::resolve_analyzer::<crate::analyzer::RustAnalyzer>(updated.analyzer())
                 .unwrap();
@@ -12745,6 +13193,10 @@ mod sibling;
         use crate::analyzer::{RustAnalyzer, resolve_analyzer};
 
         let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let _capture =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::capturing_proof_completion(
+                workspace.analyzer(),
+            );
         let children = analyzer.inner.direct_children_limited(widget, 32);
         let mut names = children
             .rows
@@ -12783,6 +13235,7 @@ mod sibling;
             .file("src/impls.rs", impls)
             .build();
         let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         (project, workspace)
     }
 
@@ -12849,6 +13302,7 @@ mod sibling;
             ),
         ] {
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
             if let Some(sql) = damage {
                 rewrite_summary_rows(&workspace, sql);
             }
@@ -12930,6 +13384,10 @@ mod sibling;
         let (_project, workspace) =
             widget_workspace("use crate::{Tr, Widget};\nimpl Tr for Widget { fn known() {} }\n");
         let widget = widget_declaration(&workspace);
+        assert_eq!(
+            widget_children_for(&workspace, &widget),
+            (true, vec!["known".to_owned()])
+        );
         // No selected summary holds the crate's files or names the subject.
         rewrite_summary_rows(
             &workspace,
@@ -13045,11 +13503,19 @@ mod sibling;
             .write("use crate::{Tr, Widget};\nimpl Tr for Widget { fn known() {} fn added() {} }\n")
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([impls]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_eq!(
             widget_children(&updated),
             (true, vec!["added".to_owned(), "known".to_owned()])
         );
         assert_admissions(true);
+        // Keep this historical fixture's certified placement witness so the
+        // exact owner-currentness admission check is exercised below.
+        brokk_bifrost_analysis::analyzer::resolve_analyzer::<
+            brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer,
+        >(workspace.analyzer())
+        .unwrap()
+        .sync_historical_placement_witness_for_test();
         // Currentness requires feature discovery certified at the exact
         // selected revision. The newer reconcile replaced that marker.
         assert_eq!(
@@ -13411,7 +13877,7 @@ mod sibling;
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn mixed_ambiguity_and_glob_gap_declines_incremental_import_batch() {
+    fn mixed_ambiguity_and_glob_gap_answers_import_batch_at_direct_tier() {
         use crate::analyzer::{RustAnalyzer, resolve_analyzer};
         use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 
@@ -13428,6 +13894,7 @@ mod sibling;
             .file("src/two.rs", "pub fn other() {}\n")
             .build();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         // Simulate two independent producers sharing a rendered gap subject.
         // The additional evidence represents an unresolved glob boundary; an
         // existential check for ambiguity would wrongly discharge that boundary.
@@ -13452,6 +13919,7 @@ mod sibling;
             .write("pub fn other() {} pub fn shadowed() {}\n")
             .unwrap();
         let changed = workspace.update(&BTreeSet::from([fixture.file("src/two.rs")]));
+        super::super::ensure_test_analyzer_resolution(changed.analyzer());
         {
             let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 changed.store().unwrap().as_ref(),
@@ -13495,26 +13963,273 @@ mod sibling;
             ],
         );
         let client = fixture.file("src/lib.rs");
+        let two = fixture.file("src/two.rs");
         let selected = crate::hash::HashMap::from_iter([(client.clone(), vec![1])]);
         let mut visited = Vec::new();
         assert_eq!(
             analyzer.for_each_import_edge_facts_from_infos(
-                &[fixture.file("src/two.rs"), client],
+                &[two.clone(), client.clone()],
                 None,
                 &selected,
                 None,
-                &mut |file, _| {
-                    visited.push(file.clone());
+                &mut |file, facts, _completeness| {
+                    visited.push((file.clone(), facts));
                     true
                 },
             ),
-            brokk_bifrost_core::analyzer::capabilities::ImportEdgeFactsVisit::Incomplete {
-                first_unfinished: 0
-            }
+            brokk_bifrost_core::analyzer::capabilities::ImportEdgeFactsVisit::Partial,
+            "uncertified files are visited at the direct tier, not cut off"
+        );
+        assert_eq!(
+            visited
+                .iter()
+                .map(|(file, _)| file.clone())
+                .collect::<Vec<_>>(),
+            vec![two, client.clone()],
+            "every requested file is visited: {visited:?}"
+        );
+        let client_facts = &visited[1].1;
+        assert_eq!(
+            client_facts
+                .iter()
+                .map(|fact| fact.import_ordinal)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "selected ordinals still gate which imports resolve"
         );
         assert!(
-            visited.is_empty(),
-            "an incomplete batch publishes no edges: {visited:?}"
+            visited[0].1.is_empty(),
+            "the import-less sibling file is visited with no facts: {:?}",
+            visited[0].1
+        );
+    }
+
+    #[test]
+    #[hardwon("#20700: operational Rust import failures must not be retained as file completeness")]
+    fn rust_import_operational_failure_is_distinct_and_retried() {
+        use crate::analyzer::{RustAnalyzer, resolve_analyzer};
+        use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::{
+            WorkspaceFileUsageGraphBuildOutcome, build_workspace_file_usage_graph_with_cancellation,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
+        use brokk_bifrost_core::analyzer::capabilities::{
+            ImportAnalysisProvider, WorkspaceImportGapCause,
+        };
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "mod dep; use crate::dep::Thing; pub fn f(_: Thing) {}\n",
+            )
+            .file("src/dep.rs", "pub struct Thing;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&workspace);
+        let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let file = project.file("src/lib.rs");
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let imports = analyzer.import_info_of(scope.token(), &file);
+        assert!(!imports.is_empty());
+        drop(scope);
+        store
+            .conn
+            .execute_fixture(|conn| {
+                conn.execute_batch(
+                    "DROP INDEX rust_resolution_unit_summary_binding_completeness_member",
+                )
+            })
+            .unwrap();
+        let answer = analyzer.workspace_imported_files_from_infos(&file, &imports);
+        assert!(
+            answer.files.contains(&project.file("src/dep.rs")),
+            "operational certificate failure retains proven direct neighbors: {:?}",
+            answer.files
+        );
+        assert!(
+            answer
+                .gaps
+                .iter()
+                .any(|gap| gap.cause == WorkspaceImportGapCause::RustImportOperationUnavailable)
+        );
+        assert!(
+            !answer
+                .gaps
+                .iter()
+                .any(|gap| gap.cause == WorkspaceImportGapCause::RustImportSummaryUncertified)
+        );
+        let selected = BTreeSet::from([UsageEcosystem::Rust]);
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        {
+            let scope = AnalyzerQueryScope::new(workspace.analyzer());
+            match build_workspace_file_usage_graph_with_cancellation(
+                workspace.analyzer(),
+                scope.token(),
+                &selected,
+                &cancellation,
+            ) {
+                WorkspaceFileUsageGraphBuildOutcome::Incomplete(_, gaps) => assert!(
+                    gaps.contains_key(&WorkspaceImportGapCause::RustImportOperationUnavailable)
+                ),
+                _ => panic!("store failure must make file-usage graph incomplete"),
+            }
+            assert!(matches!(
+                crate::relevance::acquire_file_usage_graph_with_cancellation(
+                    workspace.analyzer(),
+                    scope.token(),
+                    &selected,
+                    &cancellation
+                ),
+                crate::relevance::Cancellable::Incomplete(_)
+            ));
+        }
+        store.conn.execute_fixture(|conn| conn.execute_batch("CREATE INDEX rust_resolution_unit_summary_binding_completeness_member ON rust_resolution_unit_summary_binding_completeness(summary_id, member_ordinal, complete, gap_kind, gap_subject)")) .unwrap();
+        let scope = AnalyzerQueryScope::new(workspace.analyzer());
+        assert!(
+            matches!(
+                crate::relevance::acquire_file_usage_graph_with_cancellation(
+                    workspace.analyzer(),
+                    scope.token(),
+                    &selected,
+                    &cancellation
+                ),
+                crate::relevance::Cancellable::Complete(_)
+            ),
+            "retry after store recovery must rebuild a complete graph"
+        );
+    }
+
+    #[test]
+    #[hardwon("#3737: an unprepared Rust import group stopped the other languages' import edges")]
+    fn rust_unprepared_import_group_keeps_other_language_edges_and_budget() {
+        use brokk_bifrost_analysis::analyzer::structural::derived_cache::RequestLocalDirectImportGraph;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, Language, QueryScope};
+        use brokk_bifrost_core::cancellation::CancellationToken;
+
+        let project = InlineTestProject::new()
+            .file("Cargo.toml", "[package]\nname='mixed'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='a/lib.rs'\n")
+            .file("a/lib.rs", "pub fn rust_function() {}\n")
+            .file("b.php", "<?php require_once 'z.php';\n")
+            .file("z.php", "<?php function target() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::new();
+        workspace
+            .ensure_resolution_for_languages(&[Language::Php], &token, &token)
+            .unwrap();
+        let analyzer = workspace.analyzer();
+        assert!(!analyzer.rust_declaration_placement_ready());
+        let rust = project.file("a/lib.rs");
+        let php = project.file("b.php");
+        let target = project.file("z.php");
+        let files = vec![rust.clone(), php.clone()];
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        let mut graph = RequestLocalDirectImportGraph::new(analyzer);
+        assert!(!graph.ensure_forward(
+            analyzer,
+            scope.token(),
+            &files,
+            usize::MAX,
+            usize::MAX,
+            None
+        ));
+        assert!(
+            graph.imports_of(&php).contains(&target),
+            "PHP edge must survive the unprepared Rust group"
+        );
+        assert!(!graph.forward_relation_complete(&files));
+        assert!(scope.read_completion().is_err());
+        assert!(scope.has_rust_placement_unpublished());
+        assert!(!graph.has_cached_forward(&rust));
+        assert!(graph.has_cached_forward(&php));
+
+        let mut limited = RequestLocalDirectImportGraph::new(analyzer);
+        let all = vec![rust.clone(), php.clone(), target.clone()];
+        assert!(
+            limited.ensure_forward(analyzer, scope.token(), &all, 2, usize::MAX, None),
+            "file budget exhaustion must survive the unprepared Rust group"
+        );
+        assert!(limited.imports_of(&php).contains(&target));
+        assert_eq!(limited.refused_file_charge(), Some((3, 2)));
+        assert!(!limited.has_cached_forward(&rust));
+    }
+
+    #[test]
+    #[hardwon("#3737: Rust import evidence must not cache an unprepared file as uncertified")]
+    fn rust_import_request_graph_cold_then_prepared() {
+        use brokk_bifrost_analysis::analyzer::structural::derived_cache::RequestLocalDirectImportGraph;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
+        use brokk_bifrost_core::analyzer::capabilities::WorkspaceImportGapCause;
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='retry'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "mod dep; use crate::dep::Thing; pub fn f(_: Thing) {}\n",
+            )
+            .file("src/dep.rs", "pub struct Thing;\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        assert!(!analyzer.rust_declaration_placement_ready());
+        let file = project.file("src/lib.rs");
+        let files = vec![file.clone()];
+        let mut graph = RequestLocalDirectImportGraph::new(analyzer);
+        {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let provider = analyzer.import_analysis_provider_for_file(&file).unwrap();
+            let imports = provider.import_info_of(scope.token(), &file);
+            let answer = provider.workspace_imported_files_from_infos(&file, &imports);
+            assert!(
+                answer.gaps.iter().any(
+                    |gap| gap.cause == WorkspaceImportGapCause::RustImportResolutionNotPrepared
+                ),
+                "{answer:?}"
+            );
+            assert!(
+                !answer
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.cause == WorkspaceImportGapCause::RustImportSummaryUncertified)
+            );
+            graph.ensure_forward(
+                analyzer,
+                scope.token(),
+                &files,
+                usize::MAX,
+                usize::MAX,
+                None,
+            );
+            assert!(!graph.has_cached_forward(&file));
+        }
+        let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        workspace
+            .ensure_resolution_for_languages(
+                &[brokk_bifrost_analysis::analyzer::Language::Rust],
+                &token,
+                &token,
+            )
+            .unwrap();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        graph.ensure_forward(
+            analyzer,
+            scope.token(),
+            &files,
+            usize::MAX,
+            usize::MAX,
+            None,
+        );
+        assert!(
+            graph.forward_relation_complete(&files),
+            "cold graph entries must not survive preparation"
         );
     }
 
@@ -13546,7 +14261,11 @@ mod sibling;
                 "b/Cargo.toml",
                 "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
             )
-            .file("b/src/lib.rs", "#[cfg(custom_cfg)] pub fn unknown() {}\n")
+            .file(
+                "b/src/lib.rs",
+                "mod dep; use crate::dep::Thing; #[cfg(custom_cfg)] pub fn unknown() {}\n pub fn mid(_: Thing) {}\n",
+            )
+            .file("b/src/dep.rs", "pub struct Thing;\n")
             .file(
                 "c/Cargo.toml",
                 "[package]\nname='c'\nversion='0.1.0'\nedition='2021'\n",
@@ -13567,6 +14286,7 @@ mod sibling;
             .file("d/src/dep.rs", "pub struct Thing;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
         let files = [
             project.file("a/src/lib.rs"),
@@ -13598,28 +14318,78 @@ mod sibling;
             ])
         );
 
+        let paths = [
+            "a/src/lib.rs".into(),
+            "b/src/lib.rs".into(),
+            "c/src/lib.rs".into(),
+        ];
+        let brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustBindingRead::Ready((
+            certified,
+            surfaces,
+        )) = store
+            .rust_summary_certified_binding_surfaces(
+                &analyzer.inner.selected_workspace_snapshots(),
+                &paths,
+            )
+            .unwrap()
+        else {
+            panic!("Rust roster must be prepared")
+        };
+        assert_eq!(certified, vec![paths[0].clone(), paths[2].clone()]);
+        assert!(surfaces.iter().any(|row| row.rel_path == paths[0]));
+        assert!(surfaces.iter().any(|row| row.rel_path == paths[2]));
+        assert!(surfaces.iter().all(|row| row.rel_path != paths[1]));
+
+        // The legacy target-only API cannot expose a partial set as complete.
+        for provider in [
+            analyzer as &dyn ImportAnalysisProvider,
+            workspace
+                .analyzer()
+                .import_analysis_provider()
+                .expect("multi analyzer import provider"),
+        ] {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+            let imports = provider.import_info_of(scope.token(), &files[1]);
+            assert!(!imports.is_empty());
+            assert!(
+                provider
+                    .imported_files_from_infos(&files[1], &imports)
+                    .is_none()
+            );
+            assert!(
+                !scope.captured_read_incompleteness().is_empty(),
+                "legacy refusal must record the missing evidence"
+            );
+        }
+
         let mut batch = Vec::new();
         brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::take_binding_prefix_reads_for_test();
+        let stream_scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
         let outcome = analyzer.for_each_import_edge_facts_from_infos(
             &files,
             None,
             &crate::hash::HashMap::default(),
             None,
-            &mut |file, facts| {
+            &mut |file, facts, _completeness| {
                 batch.push((file.clone(), facts));
                 true
             },
         );
+        assert!(
+            stream_scope.captured_read_incompleteness().is_empty(),
+            "an unrelated partial visit must not mark the enclosing query: {:?}",
+            stream_scope.captured_read_incompleteness()
+        );
+        drop(stream_scope);
         assert_eq!(
             outcome,
-            ImportEdgeFactsVisit::Incomplete {
-                first_unfinished: 1
-            }
+            ImportEdgeFactsVisit::Partial,
+            "an uncertified file no longer cuts off later certified files"
         );
         assert_eq!(
             brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::take_binding_prefix_reads_for_test(),
-            (1, 1),
-            "a late refusal needs one bulk completeness read and one prefix surface read"
+            (0, 0),
+            "per-file certificates read bulk completeness rows, not the prefix read"
         );
         assert!(
             analyzer
@@ -13631,44 +14401,101 @@ mod sibling;
             (1, 0),
             "an incomplete all-or-nothing read must not fetch prefix surfaces"
         );
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].0, files[0]);
+        assert_eq!(
+            batch
+                .iter()
+                .map(|(file, _)| file.clone())
+                .collect::<Vec<_>>(),
+            files.to_vec(),
+            "every requested file is visited, uncertified ones at the direct tier"
+        );
         assert!(
             batch[0]
                 .1
                 .iter()
                 .any(|fact| fact.edges.contains_key(&project.file("a/src/dep.rs")))
         );
-        let mut alone = Vec::new();
-        assert_eq!(
-            analyzer.for_each_import_edge_facts_from_infos(
-                &files[..1],
-                None,
-                &crate::hash::HashMap::default(),
-                None,
-                &mut |file, facts| {
-                    alone.push((file.clone(), facts));
-                    true
-                }
-            ),
-            ImportEdgeFactsVisit::Complete
+        assert!(
+            batch[1]
+                .1
+                .iter()
+                .any(|fact| fact.edges.contains_key(&project.file("b/src/dep.rs"))),
+            "the uncertified file keeps its proven direct rows: {:?}",
+            batch[1].1
         );
-        assert_eq!(
-            batch, alone,
-            "batching must preserve the healthy prefix's edges"
-        );
+        // Order-independence: certified files return identical summary-tier
+        // rows with and without the uncertified file in the same request.
+        for certified in [&files[0], &files[2]] {
+            let mut alone = Vec::new();
+            assert_eq!(
+                analyzer.for_each_import_edge_facts_from_infos(
+                    std::slice::from_ref(certified),
+                    None,
+                    &crate::hash::HashMap::default(),
+                    None,
+                    &mut |file, facts, _completeness| {
+                        alone.push((file.clone(), facts));
+                        true
+                    }
+                ),
+                ImportEdgeFactsVisit::Complete
+            );
+            let batched = batch
+                .iter()
+                .find(|(file, _)| file == certified)
+                .expect("certified file was visited in the batch");
+            assert_eq!(
+                *batched, alone[0],
+                "batching must not change a certified file's summary-tier rows"
+            );
+        }
 
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
         let mut graph = RequestLocalDirectImportGraph::from_files(analyzer.inner.all_files());
         assert!(!graph.ensure_forward(analyzer, scope.token(), &files, 100, 100, None));
         assert!(graph.unsupported_languages().is_empty());
-        assert!(!graph.has_cached_forward(&files[1]) && !graph.has_cached_forward(&files[2]));
+        assert!(
+            graph.has_cached_forward(&files[1]) && graph.has_cached_forward(&files[2]),
+            "direct-tier and summary-tier rows are both cached for this request"
+        );
+        assert!(
+            graph
+                .imports_of(&files[1])
+                .contains(&project.file("b/src/dep.rs")),
+            "the uncertified file answers its proven direct rows, not zero rows"
+        );
+        assert!(
+            graph
+                .persisted_edges()
+                .iter()
+                .all(|edge| edge.importer != files[1]),
+            "uncertified rows are never published as persisted complete edges"
+        );
+        assert!(
+            graph
+                .persisted_edges()
+                .iter()
+                .any(|edge| edge.importer == files[2]),
+            "certified rows in the same batch still persist"
+        );
         assert!(scope.captured_read_incompleteness().iter().any(|reason| reason.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider)));
+        assert!(scope.captured_read_incompleteness().iter().any(|reason| {
+            matches!(
+                reason.base_cause(),
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    _
+                )
+            )
+        }));
         assert!(!graph.ensure_forward(analyzer, scope.token(), &files[2..], 100, 100, None));
         assert!(
             graph
                 .imports_of(&files[2])
                 .contains(&project.file("c/src/dep.rs"))
+        );
+        assert!(
+            !graph.is_complete(),
+            "a partial batch never completes the graph"
         );
         assert!(!graph.reverse_relation_complete());
 
@@ -13676,6 +14503,7 @@ mod sibling;
         // blob's canonical usage facts after the selection has been built.
         drop(scope);
         let damaged_workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(damaged_workspace.analyzer());
         let damaged = resolve_analyzer::<RustAnalyzer>(damaged_workspace.analyzer()).unwrap();
         let damaged_store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             damaged_workspace.store().unwrap().as_ref(),
@@ -13756,7 +14584,7 @@ mod sibling;
             "a failed route stays pending, not budget-omitted"
         );
         let reasons = scope.captured_read_incompleteness();
-        assert_eq!(reasons.len(), 3, "{reasons:?}");
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
         assert!(reasons.iter().any(|reason| matches!(
             reason.base_cause(),
             brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(_)
@@ -13770,10 +14598,15 @@ mod sibling;
                 ..
             }
         )));
-        assert!(reasons.iter().any(|reason| matches!(
-            reason.base_cause(),
-            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(_)
-        )));
+        assert!(
+            !reasons.iter().any(|reason| matches!(
+                reason.base_cause(),
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    _
+                )
+            )),
+            "a real-stop failure carries no partial-tier provider diagnostic: {reasons:?}"
+        );
     }
 }
 

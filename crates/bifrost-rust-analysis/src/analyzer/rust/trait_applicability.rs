@@ -24,6 +24,7 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 use brokk_bifrost_rust::declarations::rust_node_text;
 use brokk_bifrost_rust::graph_support::RustFactSource;
+use brokk_bifrost_rust::header_evidence::Implements;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
     additional_implementation_may_apply, provably_does_not_implement,
 };
@@ -697,6 +698,11 @@ pub(super) struct ModelApplicability<'a, 'resolver> {
     sized_parameters: std::collections::HashSet<String>,
     lexical_parameter_ranges: std::collections::HashMap<String, (usize, usize)>,
     lexical_parameter_bounds: std::collections::HashMap<String, Vec<Arc<SemanticModelSymbol>>>,
+    /// The request's one recorder of impl-header typed stops: a header the
+    /// scan reads records its operational stop through it, once.
+    header_stops: std::cell::RefCell<super::impl_trait_header::HeaderStopRecorder>,
+    /// The request's placement memo: each file's mounts are computed once.
+    header_mounts: std::cell::RefCell<brokk_bifrost_rust::graph_support::MountMemo>,
 }
 
 impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
@@ -716,6 +722,8 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
             sized_parameters: Default::default(),
             lexical_parameter_ranges: Default::default(),
             lexical_parameter_bounds: Default::default(),
+            header_stops: Default::default(),
+            header_mounts: Default::default(),
         }
     }
 
@@ -4839,19 +4847,32 @@ pub(super) fn workspace_trait_may_apply(
     }
     // Nominates bound impls, impls the relation could not bind and impls whose
     // subject has no nominal path, by every spelling.
-    let files = workspace_read(brokk_bifrost_rust::graph_support::impl_files_of_trait(
-        rust, trait_, &spellings,
-    ))?;
+    // The census above is complete (the caller bails otherwise).
+    let files = workspace_read(
+        brokk_bifrost_rust::graph_support::impl_files_of_trait_proof(
+            rust,
+            trait_,
+            &brokk_bifrost_rust::header_evidence::SpellingSet::complete(spellings),
+        ),
+    )?;
     match workspace_impls_may_apply(
         analyzer,
         rust,
-        &files,
+        &files.value,
         &TraitIdentity::Workspace(trait_.clone()),
         receiver,
         model,
     ) {
         Some(true) => Some(true),
-        Some(false) if !unavailable => Some(false),
+        Some(false)
+            if !unavailable
+                && matches!(
+                    files.completion,
+                    brokk_bifrost_rust::graph_support::RustProofCompletion::Complete
+                ) =>
+        {
+            Some(false)
+        }
         _ => None,
     }
 }
@@ -4910,52 +4931,76 @@ pub(super) fn external_workspace_impl_may_apply(
 // Both source and modeled traits can be renamed before an impl header or an
 // opaque macro mentions them. This worklist belongs to the current query.
 pub(crate) fn workspace_trait_spellings(
-    analyzer: &dyn IAnalyzer,
+    _analyzer: &dyn IAnalyzer,
     rust: &RustAnalyzer,
     name: &str,
 ) -> Option<std::collections::HashSet<String>> {
+    workspace_trait_spellings_while(_analyzer, rust, name, &|| true)
+}
+
+pub(crate) fn workspace_trait_spellings_while(
+    _analyzer: &dyn IAnalyzer,
+    rust: &RustAnalyzer,
+    name: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<std::collections::HashSet<String>> {
+    match workspace_trait_spellings_partial_while(rust, name, keep_going) {
+        Ok((spellings, None)) => Some(spellings),
+        Ok((_, Some(_))) | Err(_) => None,
+    }
+}
+
+/// Every name an impl header can write the trait as, read so far: the names
+/// read before a failure are positive evidence, and the gap says the census is
+/// partial. Spellings whose alias inventory could not be read, or whose blobs
+/// no live path holds, contribute no further aliases; the others are still
+/// read. Cancellation is an error, never a gap.
+pub(crate) fn workspace_trait_spellings_partial_while(
+    rust: &RustAnalyzer,
+    name: &str,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<
+    (
+        std::collections::HashSet<String>,
+        Option<brokk_bifrost_rust::header_evidence::SpellingGap>,
+    ),
+    brokk_bifrost_rust::graph_support::RustCargoRouteError,
+> {
+    use brokk_bifrost_rust::graph_support::RustCargoRouteError;
+    use brokk_bifrost_rust::header_evidence::SpellingGap;
     let live = rust.live_blobs();
     let mut spellings = std::collections::HashSet::new();
+    let mut gap = None;
     let mut pending = vec![name.to_owned()];
-    let scope = AnalyzerQueryScope::new(analyzer);
     while let Some(spelling) = pending.pop() {
+        if !keep_going() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
         if !spellings.insert(spelling.clone()) {
             continue;
         }
-        let mut blobs = workspace_read(rust.rust_module_import_candidate_blobs(&spelling))?;
-        blobs.sort_unstable();
-        blobs.dedup();
-        let mut candidate_files = Vec::new();
-        for blob in blobs {
-            let paths = live.paths_for_oid(blob);
-            if paths.is_empty() {
-                return None;
+        let (blobs, aliases) = match rust.rust_module_import_candidate_aliases(&spelling) {
+            Ok(read) => read,
+            Err(RustCargoRouteError::Cancelled) => return Err(RustCargoRouteError::Cancelled),
+            Err(error) => {
+                let _ = workspace_read::<()>(Err(error));
+                gap.get_or_insert(SpellingGap::AliasesUnavailable);
+                continue;
             }
-            let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(blob, "rust");
-            pending.extend(
-                rust.store_result_or_unavailable(
-                    rust.analyzer_store()
-                        .rust_trait_import_aliases(&key, &spelling),
-                    || format!("reading Rust import aliases for blob {blob}"),
-                )
-                .ok()?,
-            );
-            candidate_files.extend(paths);
+        };
+        if !keep_going() {
+            return Err(RustCargoRouteError::Cancelled);
         }
-        candidate_files.sort_unstable();
-        candidate_files.dedup();
-        for file in candidate_files {
-            let provider = analyzer.import_analysis_provider_for_file(&file)?;
-            for import in provider.import_info_of(scope.token(), &file).iter() {
-                if import.path.as_ref().and_then(|path| path.segments.last()) == Some(&spelling)
-                    && let Some(alias) = &import.alias
-                {
-                    pending.push(alias.clone());
-                }
-            }
+        if blobs
+            .iter()
+            .any(|blob| live.paths_for_oid(*blob).is_empty())
+        {
+            gap.get_or_insert(SpellingGap::SourceRefused);
+            continue;
         }
+        pending.extend(aliases);
     }
-    Some(spellings)
+    Ok((spellings, gap))
 }
 
 pub(super) fn workspace_impls_may_apply(
@@ -4997,10 +5042,48 @@ pub(super) fn workspace_impls_may_apply(
             } else {
                 trait_node
             };
-            match resolve_trait(analyzer, file, source, prepared.tree(), trait_head, model) {
-                Some(identity) if &identity != trait_identity => continue,
-                None => return Some(true),
-                _ => {}
+            match trait_identity {
+                // A workspace trait is asked of the native header, the one
+                // answer every other consumer gives: `resolve_trait` can return
+                // a different unit for a header that is open (a cfg-hidden
+                // import, another mount, a same-named non-trait), and that is
+                // not an exclusion. A gap may apply; only a proved other trait
+                // excludes.
+                TraitIdentity::Workspace(asked) => {
+                    match super::impl_trait_header::header_of_impl_node(
+                        rust,
+                        model.resolver,
+                        file,
+                        &prepared,
+                        node,
+                        &mut model.header_mounts.borrow_mut(),
+                    ) {
+                        Ok(header) => {
+                            model
+                                .header_stops
+                                .borrow_mut()
+                                .record(rust, std::iter::once(&header));
+                            match header.implements(asked) {
+                                Implements::Proved => {}
+                                Implements::Excluded => continue,
+                                Implements::Gap(_) => return Some(true),
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                // Model identities (prelude and extern-crate traits) keep the
+                // canonicalization ladder of `resolve_trait`: the header reader
+                // classifies a modeled trait only as external and cannot name
+                // the model identity applicability needs (#20575).
+                TraitIdentity::Model(_) => {
+                    match resolve_trait(analyzer, file, source, prepared.tree(), trait_head, model)
+                    {
+                        Some(identity) if &identity != trait_identity => continue,
+                        None => return Some(true),
+                        _ => {}
+                    }
+                }
             }
             let Some(target) = node.child_by_field_name("type") else {
                 unavailable = true;
@@ -6085,6 +6168,41 @@ mod issue_19634_tests {
                 .contains(&oid)
         );
         assert!(workspace_trait_spellings(&rust, &rust, "Trait").is_none());
+    }
+
+    #[test]
+    fn module_self_alias_is_not_a_child_import_alias() {
+        let source = r#"
+            pub mod Trait { pub struct Child; }
+            use crate::Trait::{self as ModuleAlias, Child as UnrelatedAlias};
+            fn f() { use crate::Trait as LocalAlias; }
+        "#;
+        let (_fixture, rust) = certified_project(&[("src/lib.rs", source)]);
+        let result = workspace_trait_spellings(&rust, &rust, "Trait").expect("inventory available");
+        assert!(result.contains("Trait"));
+        assert!(result.contains("ModuleAlias"), "{result:?}");
+        assert!(result.contains("LocalAlias"), "{result:?}");
+        assert!(!result.contains("UnrelatedAlias"), "{result:?}");
+    }
+
+    #[test]
+    fn block_local_module_self_alias_is_a_trait_spelling() {
+        let source = "pub mod Trait {} fn f() { use crate::Trait::{self as LocalAlias}; }";
+        let (_fixture, rust) = certified_project(&[("src/lib.rs", source)]);
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        let facts = rust.rust_usage_facts_of_blob(oid).unwrap();
+        assert!(
+            facts.import_targets.iter().any(|target| {
+                target.imported_name.as_deref() == Some("self")
+                    && target.bound_name.as_deref() == Some("LocalAlias")
+                    && target.source_import_id.is_some()
+            }),
+            "the local self import must retain its structured source link: {:?}",
+            facts.import_targets
+        );
+        let spellings =
+            workspace_trait_spellings(&rust, &rust, "Trait").expect("inventory available");
+        assert!(spellings.contains("LocalAlias"), "{spellings:?}");
     }
 
     #[test]

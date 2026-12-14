@@ -27,16 +27,17 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionMemberAccess, ResolutionMemberKind, ResolutionMemberOwnerFact,
     ResolutionMemberQualifierCompatibility, ResolutionNameId, ResolutionNamespace,
     ResolutionPackageFact, ResolutionPackageMemberFact, ResolutionPackageSegmentFact,
-    ResolutionReferenceExecutionContextFact, ResolutionReferenceExecutionDisposition,
-    ResolutionReferenceOwnerFact, ResolutionRootExportFact, ResolutionRootImportAnchor,
-    ResolutionRootImportDemandFact, ResolutionRootImportFact, ResolutionRootImportKind,
-    ResolutionRootImportKindFact, ResolutionRootImportSegmentFact, ResolutionRootReferenceFact,
-    ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance,
-    ResolutionScopeKind, ResolutionSiteFact, ResolutionSiteId, ResolutionSiteKind,
-    ResolutionSupertypeFact, ResolutionSupertypeKind, ResolutionTypeComponentFact,
-    ResolutionTypeComponentKind, ResolutionTypeConstructorKind, ResolutionTypeRelationId,
-    ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
-    ResolutionTypeTransferFact, ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
+    ResolutionReferenceEnumerationGapFact, ResolutionReferenceExecutionContextFact,
+    ResolutionReferenceExecutionDisposition, ResolutionReferenceOwnerFact,
+    ResolutionRootExportFact, ResolutionRootImportAnchor, ResolutionRootImportDemandFact,
+    ResolutionRootImportFact, ResolutionRootImportKind, ResolutionRootImportKindFact,
+    ResolutionRootImportSegmentFact, ResolutionRootReferenceFact, ResolutionRouteGap,
+    ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance, ResolutionScopeKind,
+    ResolutionSiteFact, ResolutionSiteId, ResolutionSiteKind, ResolutionSupertypeFact,
+    ResolutionSupertypeKind, ResolutionTypeComponentFact, ResolutionTypeComponentKind,
+    ResolutionTypeConstructorKind, ResolutionTypeRelationId, ResolutionTypeSlotFact,
+    ResolutionTypeSlotId, ResolutionTypeSlotRole, ResolutionTypeTransferFact,
+    ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
     ResolutionVisibilityEligibilityFact, dense_ordinal, emit_positioned_root_prefixes,
 };
 use brokk_bifrost_core::analyzer::source_facts::{
@@ -45,8 +46,8 @@ use brokk_bifrost_core::analyzer::source_facts::{
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::nearest_ancestor;
 use brokk_bifrost_core::analyzer::structural::resolution::{DeclaredVisibility, HoistingClass};
 use brokk_bifrost_core::analyzer::tree_walk::{
-    TreeWalkAction, WalkControl, first_named_child_of_kind, is_comment_kind, named_children,
-    named_children_iter, walk_tree_preorder,
+    TreeWalkAction, WalkControl, children_iter, first_named_child_of_kind, is_comment_kind,
+    named_children, named_children_iter, walk_tree_preorder,
 };
 use brokk_bifrost_core::analyzer::{CodeUnit, Language};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -73,6 +74,29 @@ use brokk_bifrost_core::analyzer::java_facts::{
 // operands still go through the ordinary gap-producing paths.
 fn syntax_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     named_children_iter(node).filter(|child| !is_comment_kind(child.kind()))
+}
+
+/// Whether `node` still carries its grammar's own opening and closing token
+/// around everything else. A MISSING token or a recovery node in either
+/// position means the parser invented part of the boundary, so the node's
+/// extent cannot bound the damage an error node describes.
+fn has_intact_delimiters(node: Node<'_>, open: &str, close: &str) -> bool {
+    let mut children = children_iter(node).filter(|child| !is_comment_kind(child.kind()));
+    let Some(first) = children.next() else {
+        return false;
+    };
+    let last = children.last().unwrap_or(first);
+    first.kind() == open && !first.is_missing() && last.kind() == close && !last.is_missing()
+}
+
+/// Whether `node`'s last non-comment child is its terminating `;` token and
+/// that token is not a MISSING recovery node. A bodyless callable is bounded
+/// by this token rather than by braces.
+fn has_terminating_semicolon(node: Node<'_>) -> bool {
+    children_iter(node)
+        .filter(|child| !is_comment_kind(child.kind()))
+        .last()
+        .is_some_and(|last| last.kind() == ";" && !last.is_missing())
 }
 
 // tree-sitter-java 0.23.5: fields that evaluate expressions during ordinary
@@ -200,6 +224,15 @@ pub(super) struct JavaResolutionBuilder<'source> {
     declaration_contexts: Vec<ResolutionSiteId>,
     reference_enclosing_declaration_overrides: Vec<ResolutionSiteId>,
     body_scopes: HashMap<usize, ResolutionScopeId>,
+    /// Scopes whose own brace delimiter token is MISSING (#20569). Their
+    /// malformed gap belongs in the innermost enclosing scope outside this
+    /// set; the compilation unit is never a member and is the fallback.
+    broken_delimiter_scopes: HashSet<ResolutionScopeId>,
+    /// Synthetic type-parameter blocks (#20569). They wrap a declaration so
+    /// its type parameters bind in the header and body, but they are not a
+    /// syntax boundary outer lookups traverse, so a missing-delimiter gap
+    /// must skip them exactly like a broken scope.
+    synthetic_type_parameter_scopes: HashSet<ResolutionScopeId>,
     /// Every type body published as its owner's TypeBody scope, for the
     /// member-type coverage pass after the walk.
     member_type_bodies: Vec<crate::member_type_coverage::MemberTypeBody>,
@@ -228,6 +261,13 @@ pub(super) struct JavaResolutionBuilder<'source> {
     source_field_shapes: HashMap<usize, JavaFieldShape>,
     source_callable_shapes: HashMap<usize, JavaCallableShape>,
     type_parameter_positions: HashMap<ResolutionSiteId, HashMap<ResolutionNameId, u32>>,
+    /// Disjoint byte ranges of the reference enumeration gaps published
+    /// before the closed-world audit, for O(1) coverage checks.
+    audit_covered_ranges: Vec<(usize, usize)>,
+    /// Byte ranges of sites carrying real identifier facts, built
+    /// before the closed-world audit. Gap anchor sites are excluded:
+    /// they never account for a token as a published reference.
+    audit_identifier_ranges: HashSet<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -340,6 +380,341 @@ pub(crate) const JAVA_MEMBER_TYPE_CENSUS: crate::member_type_coverage::MemberTyp
         declaration_site: java_member_type_site,
     };
 
+/// The closed-world node-kind census for the pinned Java grammar
+/// (tree-sitter-java 0.23.5): every named grammar kind in exactly one
+/// category, pinned by `node_census_classifies_every_java_kind`. A kind
+/// classified `unsupported` opens its file with a reference enumeration
+/// gap while the walk still descends.
+pub(crate) const JAVA_NODE_CENSUS: crate::member_type_coverage::NodeKindCensus =
+    crate::member_type_coverage::NodeKindCensus {
+        lowered: &[
+            "annotation",
+            "annotation_argument_list",
+            "annotation_type_body",
+            "annotation_type_declaration",
+            "annotation_type_element_declaration",
+            "array_creation_expression",
+            "array_initializer",
+            "assignment_expression",
+            "binary_expression",
+            "block",
+            "cast_expression",
+            "catch_clause",
+            "catch_formal_parameter",
+            "class_body",
+            "class_declaration",
+            "class_literal",
+            "compact_constructor_declaration",
+            "constant_declaration",
+            "constructor_body",
+            "constructor_declaration",
+            "dimensions",
+            "dimensions_expr",
+            "element_value_array_initializer",
+            "element_value_pair",
+            "enhanced_for_statement",
+            "enum_body",
+            "enum_constant",
+            "enum_declaration",
+            "explicit_constructor_invocation",
+            "exports_module_directive",
+            "extends_interfaces",
+            "field_access",
+            "field_declaration",
+            "for_statement",
+            "formal_parameter",
+            "formal_parameters",
+            "generic_type",
+            "identifier",
+            "import_declaration",
+            "inferred_parameters",
+            "instanceof_expression",
+            "interface_body",
+            "interface_declaration",
+            "lambda_expression",
+            "local_variable_declaration",
+            "marker_annotation",
+            "method_declaration",
+            "method_invocation",
+            "method_reference",
+            "module_body",
+            "module_declaration",
+            "object_creation_expression",
+            "opens_module_directive",
+            "package_declaration",
+            "parenthesized_expression",
+            "provides_module_directive",
+            "receiver_parameter",
+            "record_declaration",
+            "record_pattern",
+            "record_pattern_component",
+            "requires_module_directive",
+            "resource",
+            "return_statement",
+            "scoped_identifier",
+            "scoped_type_identifier",
+            "spread_parameter",
+            "static_initializer",
+            "string_literal",
+            "super",
+            "super_interfaces",
+            "superclass",
+            "switch_block_statement_group",
+            "switch_expression",
+            "switch_label",
+            "switch_rule",
+            "ternary_expression",
+            "this",
+            "try_with_resources_statement",
+            "type_identifier",
+            "type_parameter",
+            "type_parameters",
+            "type_pattern",
+            "unary_expression",
+            "update_expression",
+            "uses_module_directive",
+            "variable_declarator",
+        ],
+        descended: &[
+            "annotated_type",
+            "argument_list",
+            "array_access",
+            "array_type",
+            "assert_statement",
+            "break_statement",
+            "catch_type",
+            "continue_statement",
+            "do_statement",
+            "enum_body_declarations",
+            "expression_statement",
+            "finally_clause",
+            "guard",
+            "if_statement",
+            "labeled_statement",
+            "modifiers",
+            "pattern",
+            "permits",
+            "program",
+            "record_pattern_body",
+            "resource_specification",
+            "string_interpolation",
+            "switch_block",
+            "synchronized_statement",
+            "template_expression",
+            "throw_statement",
+            "throws",
+            "try_statement",
+            "type_arguments",
+            "type_bound",
+            "type_list",
+            "underscore_pattern",
+            "while_statement",
+            "wildcard",
+            "yield_statement",
+        ],
+        leaf: &[
+            "asterisk",
+            "binary_integer_literal",
+            "block_comment",
+            "boolean_type",
+            "character_literal",
+            "decimal_floating_point_literal",
+            "decimal_integer_literal",
+            "escape_sequence",
+            "false",
+            "floating_point_type",
+            "hex_floating_point_literal",
+            "hex_integer_literal",
+            "integral_type",
+            "line_comment",
+            "multiline_string_fragment",
+            "null_literal",
+            "octal_integer_literal",
+            "requires_modifier",
+            "string_fragment",
+            "true",
+            "void_type",
+        ],
+        unsupported: &[],
+    };
+
+/// The census class of one Java node kind, including the ERROR kind real
+/// recovered trees carry that `NODE_TYPES` does not list.
+fn java_node_kind_class(kind: &str) -> crate::member_type_coverage::NodeKindClass {
+    use crate::member_type_coverage::NodeKindClass;
+    match kind {
+        "ERROR" => NodeKindClass::Unsupported,
+        _ => JAVA_NODE_CENSUS.classify(kind),
+    }
+}
+
+/// Whether the walk refuses `node`'s subtree as recovered syntax: the
+/// node itself is an ERROR or MISSING node. Mirrors the walk's recovery
+/// boundary in `enter_preamble`, so the shared audit skips exactly the
+/// subtrees the walk never lowered; those already carry the walk's
+/// malformed-syntax enumeration gaps.
+fn java_recovered_subtree(node: Node<'_>) -> bool {
+    node.is_error() || node.is_missing()
+}
+
+/// The explicit non-reference roles of the closed-world identifier
+/// accounting. Each entry states why the token cannot be a reverse
+/// target of this relation; a token matching none of them and carrying
+/// no published row opens its file with a reference enumeration gap.
+///
+/// - an annotation element key (`@A(key = v)`): the key reads the
+///   annotation element, accounted by the deduplicated name-keyed
+///   convention-boundary gaps from `finish_annotation_element_gaps`.
+/// - a statement label and a `break`/`continue` label: labels select
+///   an enclosing statement frame; no declaration binds them and they
+///   have no `CodeUnit`.
+/// - package and import path segments: they name the compilation
+///   unit's package or an imported type/member through import routes,
+///   already published as route facts.
+/// - module and package names in `requires`, `exports` and `opens`
+///   directives and the module's own name: they name modules or
+///   packages, not members of this relation; `uses`/`provides` type
+///   names are lowered as type references and are claimed before this
+///   list is consulted.
+fn java_listed_non_reference_role(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "element_value_pair" => parent.child_by_field_name("key") == Some(node),
+        "labeled_statement" | "break_statement" | "continue_statement" => {
+            parent.child_by_field_name("label") == Some(node)
+        }
+        "package_declaration" | "import_declaration" | "module_declaration" => true,
+        "scoped_identifier" | "scoped_type_identifier" => {
+            // Path segments: scoped names nest scope-by-scope, so climb
+            // the chain to the construct that owns the whole path.
+            let mut ancestor = parent;
+            while matches!(
+                ancestor.parent().map(|parent| parent.kind()),
+                Some("scoped_identifier" | "scoped_type_identifier")
+            ) {
+                ancestor = ancestor.parent().expect("scoped ancestor exists");
+            }
+            matches!(
+                ancestor.parent().map(|parent| parent.kind()),
+                Some(
+                    "package_declaration"
+                        | "import_declaration"
+                        | "module_declaration"
+                        | "requires_module_directive"
+                        | "exports_module_directive"
+                        | "opens_module_directive",
+                )
+            )
+        }
+        "requires_module_directive" | "exports_module_directive" | "opens_module_directive" => true,
+        _ => false,
+    }
+}
+
+/// The closed-world accounting hooks for Java. Every identifier token
+/// (`identifier`, `type_identifier`) must reach the shared audit as a
+/// published row, a listed non-reference role, or inside an existing
+/// enumeration gap; every node kind must be census-classified.
+/// Anything else receives a reference enumeration gap from the shared
+/// audit, after the walk has descended under it, so an unaccounted
+/// class opens the file instead of silently certifying completeness.
+impl<'source, 'tree> crate::closed_world::ClosedWorldAudit<'tree>
+    for JavaResolutionBuilder<'source>
+{
+    fn identifier_kinds(&self) -> &'static [&'static str] {
+        &["identifier", "type_identifier"]
+    }
+
+    fn census_class(&self, kind: &str) -> crate::member_type_coverage::NodeKindClass {
+        java_node_kind_class(kind)
+    }
+
+    fn skip_recovered_subtree(&self, node: Node<'tree>) -> bool {
+        java_recovered_subtree(node)
+    }
+
+    fn identifier_is_published(&self, node: Node<'tree>) -> bool {
+        // Only a real identifier fact accounts for a token here: gap
+        // anchor sites (including this pass's own finish sites) must
+        // never count as published references.
+        node.is_missing()
+            || self.claimed_identifier_nodes.contains(&node.id())
+            || self
+                .audit_identifier_ranges
+                .contains(&(node.start_byte(), node.end_byte()))
+    }
+
+    fn identifier_is_listed_non_reference(&self, node: Node<'tree>) -> bool {
+        java_listed_non_reference_role(node)
+    }
+
+    fn gap_already_covers(&self, start_byte: usize, end_byte: usize) -> bool {
+        let index = self
+            .audit_covered_ranges
+            .partition_point(|&(low, _)| low <= start_byte);
+        index > 0 && end_byte <= self.audit_covered_ranges[index - 1].1
+    }
+
+    fn enumeration_gap_scope(&self, _node: Node<'tree>) -> ResolutionScopeId {
+        // The audit runs after the walk, when only the compilation-unit
+        // scope remains on the stack; an enumeration gap is file-wide.
+        ResolutionScopeId::new(0)
+    }
+
+    fn prepare_closed_world_audit(&mut self) {
+        // Merge the ranges of the gaps published so far into disjoint
+        // intervals, so coverage is a binary search per node.
+        let mut existing_gaps = self
+            .facts
+            .reference_enumeration_gaps
+            .iter()
+            .map(|gap| {
+                let site = &self.facts.sites[gap.site.index()];
+                (site.start_byte, site.end_byte)
+            })
+            .collect::<Vec<_>>();
+        existing_gaps.sort_unstable();
+        let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
+        for (low, high) in existing_gaps {
+            if let Some(last) = covered_ranges.last_mut()
+                && low <= last.1
+            {
+                last.1 = last.1.max(high);
+            } else {
+                covered_ranges.push((low, high));
+            }
+        }
+        self.audit_covered_ranges = covered_ranges;
+        self.audit_identifier_ranges = self
+            .facts
+            .identifiers
+            .iter()
+            .map(|identifier| {
+                let site = &self.facts.sites[identifier.site.index()];
+                (site.start_byte, site.end_byte)
+            })
+            .collect();
+    }
+
+    fn open_enumeration_gap(&mut self, node: Node<'tree>, scope: ResolutionScopeId) {
+        let site = self.add_site_in_scope(node, ResolutionSiteKind::UnsupportedExpression, scope);
+        // Fresh anchor site: push directly instead of the shared
+        // helpers' linear scans over the growing gap lists.
+        self.facts.gaps.push(ResolutionGapFact::new(
+            site,
+            ResolutionGapKind::UnsupportedExpression,
+        ));
+        self.facts
+            .reference_enumeration_gaps
+            .push(ResolutionReferenceEnumerationGapFact {
+                site,
+                kind: ResolutionGapKind::UnsupportedExpression,
+            });
+    }
+}
+
 /// The lowerer gives a Java type declaration the site of its spelled name.
 fn java_member_type_site(declaration: Node<'_>) -> Option<Node<'_>> {
     declaration
@@ -414,6 +789,8 @@ impl<'source> JavaResolutionBuilder<'source> {
             declaration_contexts: Vec::new(),
             reference_enclosing_declaration_overrides: Vec::new(),
             body_scopes: HashMap::default(),
+            broken_delimiter_scopes: HashSet::default(),
+            synthetic_type_parameter_scopes: HashSet::default(),
             member_type_bodies: Vec::new(),
             declaration_type_slots: HashMap::default(),
             type_slots_by_node: HashMap::default(),
@@ -439,6 +816,8 @@ impl<'source> JavaResolutionBuilder<'source> {
             source_field_shapes: HashMap::default(),
             source_callable_shapes: HashMap::default(),
             type_parameter_positions: HashMap::default(),
+            audit_covered_ranges: Vec::new(),
+            audit_identifier_ranges: HashSet::default(),
         }
     }
 
@@ -634,7 +1013,7 @@ impl<'source> JavaResolutionBuilder<'source> {
         );
     }
 
-    pub(super) fn finish(mut self, tree_root: Node<'_>) -> JavaResolutionExtraction {
+    pub(super) fn finish<'tree>(mut self, tree_root: Node<'tree>) -> JavaResolutionExtraction {
         assert_eq!(
             self.scope_stack.len(),
             1,
@@ -819,6 +1198,8 @@ impl<'source> JavaResolutionBuilder<'source> {
         self.validate_directive_facts();
         self.validate_reference_owners();
         self.validate_callable_receivers();
+        self.finish_annotation_element_gaps(tree_root);
+        crate::closed_world::audit_closed_world(&mut self, tree_root);
         self.validate_reference_enumeration_gaps();
         assert_eq!(
             self.site_occurrences.len(),
@@ -993,7 +1374,9 @@ impl<'source> JavaResolutionBuilder<'source> {
             assert!(
                 matches!(
                     self.site(fact.reference).kind,
-                    ResolutionSiteKind::CallableReference | ResolutionSiteKind::MemberReference
+                    ResolutionSiteKind::CallableReference
+                        | ResolutionSiteKind::MemberReference
+                        | ResolutionSiteKind::ConventionReference
                 ),
                 "Java callable receiver must name a terminal callable reference: {fact:?}"
             );
@@ -1021,6 +1404,12 @@ impl<'source> JavaResolutionBuilder<'source> {
     }
 
     fn validate_reference_enumeration_gaps(&self) {
+        let point_gaps: HashSet<(ResolutionSiteId, ResolutionGapKind)> = self
+            .facts
+            .gaps
+            .iter()
+            .map(|point| (point.site, point.kind))
+            .collect();
         let mut rows = HashSet::default();
         for gap in &self.facts.reference_enumeration_gaps {
             assert!(
@@ -1028,10 +1417,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                 "Java reference-enumeration gap names an unknown site: {gap:?}"
             );
             assert!(
-                self.facts
-                    .gaps
-                    .iter()
-                    .any(|point| point.site == gap.site && point.kind == gap.kind),
+                point_gaps.contains(&(gap.site, gap.kind)),
                 "Java reference-enumeration gap must refine an extracted gap: {gap:?}"
             );
             assert!(
@@ -1107,6 +1493,30 @@ impl<'source> JavaResolutionBuilder<'source> {
         }
 
         if node.is_error() || node.is_missing() {
+            // A damaged parameter list can hide a binder only inside the
+            // callable's own Executable scope, which already starts at the
+            // parameter list. The enclosing TypeBody is unaffected when the
+            // callable's own delimiters prove its boundaries, so do not open
+            // every in-class lookup (#20558). Whether the body itself is
+            // damaged does not move a parameter error's damage.
+            if let Some(scope) = self.parameter_error_scope(node) {
+                if let Some(site) = self.existing_site_for_node(node) {
+                    // Lowering the parameter's type may already have published
+                    // this recovery node's gap site while the walk was still in
+                    // the TypeBody. Reuse that site instead of allocating a
+                    // second one, and move it into the callable's scope.
+                    self.set_site_scope(site, scope);
+                    return Some(self.suppress_with_gap(
+                        node,
+                        ResolutionSiteKind::UnsupportedDeclaration,
+                        ResolutionGapKind::MalformedSyntax,
+                    ));
+                }
+                let site =
+                    self.add_site_in_scope(node, ResolutionSiteKind::UnsupportedDeclaration, scope);
+                crate::add_malformed_enumeration_gap(&mut self.facts, site);
+                return Some(self.suppress_semantics());
+            }
             return Some(self.suppress_with_gap(
                 node,
                 ResolutionSiteKind::UnsupportedDeclaration,
@@ -1378,12 +1788,60 @@ impl<'source> JavaResolutionBuilder<'source> {
                     node.end_byte(),
                 )
             });
+        self.note_missing_scope_delimiter(node, scope);
         self.scope_stack.push(scope);
         self.exit_actions.push(ExitAction::Scope);
         if node.kind() == "enhanced_for_statement" {
             self.lower_enhanced_for(node);
         }
         TreeWalkAction::DescendWithExit
+    }
+
+    /// A brace-delimited scope body whose own `{` or `}` token is MISSING is
+    /// not well delimited (#20569). The named-node walk never visits the
+    /// anonymous MISSING token, so without this check the damaged scope
+    /// emits no gap and a declaration the parser placed across the moved
+    /// boundary reads as a confident absence from the enclosing scope.
+    /// Emit one MalformedSyntax enumeration gap in the innermost enclosing
+    /// scope whose delimiters are intact, falling back to the compilation
+    /// unit. Synthetic type-parameter blocks are skipped: they are not a
+    /// syntax boundary outer lookups traverse, so adding `<T>` to a type
+    /// must not change which outer lookups report incomplete. Valid
+    /// subtrees pay one O(1) `has_error` flag check. MISSING
+    /// tokens that are not scope delimiters (a lone missing `)` in a
+    /// parameter list) stay narrow, as today.
+    fn note_missing_scope_delimiter(&mut self, node: Node<'_>, scope: ResolutionScopeId) {
+        if self.suppression_depth > 0
+            || !matches!(
+                node.kind(),
+                "class_body"
+                    | "interface_body"
+                    | "enum_body"
+                    | "record_body"
+                    | "annotation_type_body"
+                    | "block"
+                    | "constructor_body"
+            )
+        {
+            return;
+        }
+        if !node.has_error() || has_intact_delimiters(node, "{", "}") {
+            return;
+        }
+        if !self.broken_delimiter_scopes.insert(scope) {
+            return;
+        }
+        let mut target = self.current_scope();
+        while self.broken_delimiter_scopes.contains(&target)
+            || self.synthetic_type_parameter_scopes.contains(&target)
+        {
+            match self.scope(target).parent {
+                Some(parent) => target = parent,
+                None => break,
+            }
+        }
+        let site = self.add_site_in_scope(node, ResolutionSiteKind::UnsupportedDeclaration, target);
+        crate::add_malformed_enumeration_gap(&mut self.facts, site);
     }
 
     fn enter_lambda_expression(&mut self, node: Node<'_>) -> TreeWalkAction {
@@ -1583,10 +2041,25 @@ impl<'source> JavaResolutionBuilder<'source> {
             }
             [] => self.add_gap(declaration, ResolutionGapKind::MalformedSyntax),
             _ => {
+                // JLS 14.20: a union parameter's type is the least upper
+                // bound of its alternatives, which no declared-type slot
+                // models (their union would pick each alternative's own
+                // override over the shared member). The declaration still
+                // needs a type property so a read of it carries this typed
+                // gap instead of a request-local missing-property reason.
                 for type_node in types.iter().copied() {
                     self.lower_type(type_node);
                 }
-                self.add_gap(declaration, ResolutionGapKind::UnsupportedTypeSyntax);
+                let union = named_children(node)
+                    .into_iter()
+                    .find(|child| child.kind() == "catch_type")
+                    .expect("a union catch parameter has a catch type");
+                self.attach_declaration_gap_type(
+                    declaration,
+                    union,
+                    DeclarationTypeRole::Parameter,
+                    ResolutionGapKind::UnsupportedTypeSyntax,
+                );
             }
         }
         self.attach_implicit_local_initializer(declaration, name);
@@ -1853,6 +2326,81 @@ impl<'source> JavaResolutionBuilder<'source> {
                 _ => {
                     self.lower_expression(node);
                 }
+            }
+        }
+    }
+
+    /// Publish deduplicated name-keyed convention-boundary gaps for
+    /// annotation element keys the walk lowers without a member row.
+    /// An annotation key (`@A(key = v)`) reads the annotation type's
+    /// element `key`, but an element's namespace differs by declaring
+    /// language (a Java `@interface` element is a callable, a Kotlin
+    /// annotation-class constructor property is a value), so the key
+    /// spelling carries gaps in the Value and Callable namespaces and
+    /// no confident member row. The single unnamed argument form
+    /// `@A(v)` reads the element named `value` by language rule, so it
+    /// carries the same pair of gaps under that fixed name, anchored
+    /// at the argument. Runs after the walk, before the closed-world
+    /// audit, which accounts the key tokens structurally. Identifier
+    /// tokens inside annotation subtrees the walk suppressed whole
+    /// (spread parameters) are not accounted here: the audit opens
+    /// them with reference enumeration gaps.
+    fn finish_annotation_element_gaps(&mut self, root: Node<'_>) {
+        let mut emitted: HashSet<(ResolutionNameId, ResolutionNamespace)> = HashSet::default();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "element_value_pair" => {
+                    if let Some(key) = node.child_by_field_name("key") {
+                        let spelling = node_text(key, self.source);
+                        self.emit_annotation_element_gaps(key, spelling.trim(), &mut emitted);
+                    }
+                }
+                "annotation" => {
+                    if !node.is_error()
+                        && !node.is_missing()
+                        && let Some(arguments) = node.child_by_field_name("arguments")
+                    {
+                        let mut children = syntax_children(arguments);
+                        if let (Some(only), None) = (children.next(), children.next())
+                            && only.kind() != "element_value_pair"
+                        {
+                            self.emit_annotation_element_gaps(only, "value", &mut emitted);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+    }
+
+    /// Emit the Value and Callable convention-boundary gaps for one
+    /// annotation element spelling, deduplicated per file. Fresh
+    /// anchor sites: push directly instead of the shared helper's
+    /// linear scan over the gap list.
+    fn emit_annotation_element_gaps(
+        &mut self,
+        anchor: Node<'_>,
+        spelling: &str,
+        emitted: &mut HashSet<(ResolutionNameId, ResolutionNamespace)>,
+    ) {
+        if anchor.is_missing() || anchor.is_error() {
+            return;
+        }
+        let Some(name_id) = self.intern_name(spelling) else {
+            return;
+        };
+        for namespace in [ResolutionNamespace::Value, ResolutionNamespace::Callable] {
+            if emitted.insert((name_id, namespace)) {
+                let site = self.add_site(anchor, ResolutionSiteKind::UnsupportedRoute);
+                self.facts.gaps.push(ResolutionGapFact::convention_call(
+                    site,
+                    ResolutionGapKind::ConventionBoundary,
+                    name_id,
+                    namespace,
+                ));
             }
         }
     }
@@ -2926,6 +3474,10 @@ impl<'source> JavaResolutionBuilder<'source> {
             owner_node.start_byte(),
             owner_node.end_byte(),
         );
+        assert!(
+            self.synthetic_type_parameter_scopes.insert(scope),
+            "one synthetic type-parameter scope per declaration"
+        );
         self.scope_stack.push(scope);
         assert!(self.type_parameter_scopes.insert(owner));
         let scope_fact = *self.scope(scope);
@@ -3237,8 +3789,21 @@ impl<'source> JavaResolutionBuilder<'source> {
                                 parameters.end_byte()..parameters.end_byte(),
                             );
                         }
+                    } else {
+                        let site = self.add_site_in_scope(
+                            parameters,
+                            ResolutionSiteKind::UnsupportedDeclaration,
+                            body_scope,
+                        );
+                        crate::add_malformed_enumeration_gap(&mut self.facts, site);
                     }
                 } else {
+                    let site = self.add_site_in_scope(
+                        body,
+                        ResolutionSiteKind::UnsupportedDeclaration,
+                        body_scope,
+                    );
+                    crate::add_malformed_enumeration_gap(&mut self.facts, site);
                     self.add_gap(declaration, ResolutionGapKind::UnsupportedScopeOrBinder);
                     self.add_reference_enumeration_gap(
                         declaration,
@@ -3855,6 +4420,22 @@ impl<'source> JavaResolutionBuilder<'source> {
 
         self.lower_java_type_parameters(node, declaration);
 
+        // A recovered parameter list publishes no reliable arity or parameter
+        // types, so every call that could select this declaration is open. The
+        // declaration itself stays an exact lexical target: shared lowering
+        // reads UnsupportedCallApplicability through the callable signature,
+        // not as a lexical gap. The producer already records this obligation
+        // for malformed compact constructors and type-parameter-dependent
+        // signatures. Damage outside formal_parameters (return type, type
+        // parameters, throws) is left to its existing scope.
+        if let Some(parameters) = node.child_by_field_name("parameters")
+            && (parameters.is_missing() || parameters.has_error())
+        {
+            // `has_error` is tree-sitter's subtree flag: it covers ERROR and
+            // MISSING descendants, so well-formed signatures pay no walk.
+            self.add_gap(declaration, ResolutionGapKind::UnsupportedCallApplicability);
+        }
+
         let body = node.child_by_field_name("body");
         let (body_start, body_end) = body
             .map(|body| (body.start_byte(), body.end_byte()))
@@ -4449,7 +5030,8 @@ impl<'source> JavaResolutionBuilder<'source> {
                 .into_iter()
                 .find(|child| matches!(child.kind(), "identifier" | "field_access"))
             {
-                self.lower_expression(value);
+                let receiver = self.lower_expression(value);
+                self.lower_implicit_close(value, receiver, ResolutionTypeTransferKind::Receiver);
             } else {
                 let site = self.add_site(node, ResolutionSiteKind::UnsupportedDeclaration);
                 self.add_gap(site, ResolutionGapKind::MalformedSyntax);
@@ -4465,8 +5047,16 @@ impl<'source> JavaResolutionBuilder<'source> {
             return;
         };
         if name.kind() == "underscore_pattern" {
-            self.lower_type(type_node);
-            self.lower_expression(value);
+            let source_type = self.capture_source_type(type_node);
+            let inferred = self.source_types.is_inferred_type(source_type);
+            let declared_type = self.lower_type(type_node);
+            let initializer = self.lower_expression(value);
+            let (receiver, transfer) = if inferred {
+                (initializer, ResolutionTypeTransferKind::Receiver)
+            } else {
+                (declared_type, ResolutionTypeTransferKind::DeclaredType)
+            };
+            self.lower_implicit_close(node, receiver, transfer);
             return;
         }
         assert!(is_spelled_identifier(name));
@@ -4506,6 +5096,64 @@ impl<'source> JavaResolutionBuilder<'source> {
             observed,
             ResolutionTypeTransferKind::Assignment,
         );
+        let receiver = self.declaration_type_slots[&declaration];
+        self.lower_implicit_close(node, receiver, ResolutionTypeTransferKind::Receiver);
+    }
+
+    fn lower_implicit_close(
+        &mut self,
+        anchor: Node<'_>,
+        input: ResolutionTypeSlotId,
+        transfer: ResolutionTypeTransferKind,
+    ) {
+        let call = self.add_site(anchor, ResolutionSiteKind::Call);
+        let input = if transfer == ResolutionTypeTransferKind::DeclaredType {
+            let value = self.add_slot(call, ResolutionTypeSlotRole::DeclaredValue);
+            self.add_transfer(input, value, transfer);
+            value
+        } else {
+            input
+        };
+        let receiver = self.add_slot(call, ResolutionTypeSlotRole::Receiver);
+        self.add_transfer(input, receiver, ResolutionTypeTransferKind::Receiver);
+        let callee = self.add_site(anchor, ResolutionSiteKind::ConventionReference);
+        let name = self.intern_synthetic("close");
+        self.facts.reference_lookup_requests.push(callee);
+        self.facts.identifiers.push(PositionedIdentifierFact {
+            site: callee,
+            name,
+            role: ResolutionIdentifierRole::Reference,
+            namespace: ResolutionNamespace::Callable,
+            qualifier: Some(receiver),
+        });
+        let owner = self
+            .reference_enclosing_declaration_overrides
+            .last()
+            .copied()
+            .or_else(|| self.declaration_contexts.last().copied());
+        self.facts
+            .reference_owners
+            .push(ResolutionReferenceOwnerFact {
+                reference: callee,
+                owner,
+            });
+        self.pending_execution_sites.push((callee, anchor.id()));
+        self.facts
+            .callable_receiver_origins
+            .push(ResolutionCallableReceiverOriginFact {
+                reference: callee,
+                origin: ResolutionCallableReceiverOrigin::ExplicitExpression,
+            });
+        self.add_gap(callee, ResolutionGapKind::UnsupportedCallApplicability);
+        let result = self.add_slot(call, ResolutionTypeSlotRole::CallResult);
+        self.facts.binding_projections.push(BindingProjectionFact {
+            reference: callee,
+            output: result,
+            kind: BindingProjectionKind::TargetCallableResultType,
+        });
+        self.facts
+            .add_single_result_call(call, callee, Some(receiver), result, 0);
+        self.facts.typed_receiver_prefix_absences.push(callee);
     }
 
     fn lower_variable_declaration(&mut self, declaration_form: Node<'_>) {
@@ -4766,6 +5414,21 @@ impl<'source> JavaResolutionBuilder<'source> {
         role: DeclarationTypeRole,
         gap: ResolutionGapKind,
     ) -> ResolutionTypeSlotId {
+        // The gap slot suppresses this subtree's semantic walk. Annotations
+        // inside it (e.g. a TYPE_USE annotation on a union catch alternative)
+        // would never be lowered that way, so keep their type and value
+        // references through the structured annotation walk first (the same
+        // pattern record-component headers use below). This also claims
+        // those identifiers before the gap's enumeration check, so no
+        // spurious reference-enumeration gap is recorded for them.
+        walk_tree_preorder(type_node, false, |node| {
+            if matches!(node.kind(), "annotation" | "marker_annotation") {
+                self.lower_annotation(node);
+                WalkControl::SkipChildren
+            } else {
+                WalkControl::Continue
+            }
+        });
         let input = self.lower_gap_type(type_node, gap);
         self.attach_lowered_declaration_type(declaration, input, type_node, role)
     }
@@ -6939,14 +7602,39 @@ impl<'source> JavaResolutionBuilder<'source> {
         }
     }
 
-    fn suppress_with_gap(
-        &mut self,
-        node: Node<'_>,
-        site_kind: ResolutionSiteKind,
-        gap_kind: ResolutionGapKind,
-    ) -> TreeWalkAction {
-        let site = self
-            .expression_slots_by_node
+    /// The current callable's own Executable scope when `node` is a recovery
+    /// node inside that callable's formal parameters and the callable is well
+    /// delimited.
+    ///
+    /// A callable is well delimited when its parameter list carries the `(`
+    /// and `)` tokens and either its body carries the `{` and `}` tokens or,
+    /// for a bodyless callable, its terminating `;` token is present; none of
+    /// the required tokens may be MISSING. Whether the body contains an error
+    /// is irrelevant: body damage does not move where a parameter error
+    /// belongs.
+    fn parameter_error_scope(&self, node: Node<'_>) -> Option<ResolutionScopeId> {
+        let callable = self.callable_contexts.last().copied()?;
+        let mut ancestor = node.parent()?;
+        while ancestor.kind() != "formal_parameters" {
+            ancestor = ancestor.parent()?;
+        }
+        let parameters = ancestor;
+        let owner = parameters.parent()?;
+        if owner.id() != callable.source_node_id
+            || owner.child_by_field_name("parameters") != Some(parameters)
+            || !has_intact_delimiters(parameters, "(", ")")
+        {
+            return None;
+        }
+        let well_delimited = match owner.child_by_field_name("body") {
+            Some(body) => has_intact_delimiters(body, "{", "}"),
+            None => has_terminating_semicolon(owner),
+        };
+        well_delimited.then_some(callable.scope)
+    }
+
+    fn existing_site_for_node(&self, node: Node<'_>) -> Option<ResolutionSiteId> {
+        self.expression_slots_by_node
             .get(&node.id())
             .map(|slot| self.slot(*slot).site)
             .or_else(|| {
@@ -6954,9 +7642,32 @@ impl<'source> JavaResolutionBuilder<'source> {
                     .get(&node.id())
                     .map(|slot| self.slot(*slot).site)
             })
-            .unwrap_or_else(|| self.add_site(node, site_kind));
-        self.add_gap(site, gap_kind);
-        self.add_reference_enumeration_gap_if_omitted(node, site, gap_kind);
+    }
+
+    fn set_site_scope(&mut self, site: ResolutionSiteId, scope: ResolutionScopeId) {
+        let fact = &mut self.facts.sites[site.index()];
+        assert_eq!(fact.id, site, "resolution site index matches its ID");
+        fact.scope = scope;
+    }
+
+    fn suppress_with_gap(
+        &mut self,
+        node: Node<'_>,
+        site_kind: ResolutionSiteKind,
+        gap_kind: ResolutionGapKind,
+    ) -> TreeWalkAction {
+        if let Some(site) = self.existing_site_for_node(node) {
+            self.add_gap(site, gap_kind);
+            self.add_reference_enumeration_gap_if_omitted(node, site, gap_kind);
+        } else {
+            let site = self.add_site(node, site_kind);
+            if gap_kind == ResolutionGapKind::MalformedSyntax {
+                crate::add_malformed_enumeration_gap(&mut self.facts, site);
+            } else {
+                self.add_gap(site, gap_kind);
+                self.add_reference_enumeration_gap_if_omitted(node, site, gap_kind);
+            }
+        }
         self.suppress_semantics()
     }
 
@@ -6987,8 +7698,20 @@ impl<'source> JavaResolutionBuilder<'source> {
     fn subtree_has_unclaimed_reference_occurrence(&self, root: Node<'_>) -> bool {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
-            if (is_spelled_identifier(node)
-                || matches!(node.kind(), "type_identifier" | "this" | "super"))
+            // An annotation element-pair key (`value` in `@Mark(value = X)`)
+            // is a label, not a reference occurrence: lower_annotation
+            // claims only the pair's value, so the key must not count as
+            // omitted here. This scan is shared by every suppressed-subtree
+            // enumeration check (gap types, record headers, suppress_with_gap).
+            let is_element_pair_key = node.parent().is_some_and(|parent| {
+                parent.kind() == "element_value_pair"
+                    && parent
+                        .child_by_field_name("key")
+                        .is_some_and(|key| key.id() == node.id())
+            });
+            if !is_element_pair_key
+                && (is_spelled_identifier(node)
+                    || matches!(node.kind(), "type_identifier" | "this" | "super"))
                 && !self.claimed_identifier_nodes.contains(&node.id())
             {
                 return true;
@@ -7602,6 +8325,136 @@ mod tests {
     }
 
     #[test]
+    fn node_census_classifies_every_java_kind() {
+        crate::member_type_coverage::assert_node_census_covers_grammar(
+            tree_sitter_java::NODE_TYPES,
+            &JAVA_NODE_CENSUS,
+        );
+    }
+
+    #[test]
+    fn annotation_element_keys_publish_convention_boundary_gaps() {
+        let source = "@interface A { String message(); int count(); String value(); }\n\
+                      @A(message = \"hi\", count = 2) class C1 {}\n\
+                      @A(message = \"again\") class C2 {}\n\
+                      @A(\"hello\") class C3 {}\n";
+        let facts = parse(source);
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "annotation arguments are closed-world accounted: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        let boundaries_for = |key: &str| {
+            let mut namespaces: Vec<ResolutionNamespace> = facts
+                .gaps
+                .iter()
+                .filter(|gap| gap.kind == ResolutionGapKind::ConventionBoundary)
+                .filter_map(|gap| match gap.route() {
+                    Some(ResolutionRouteGap::ConventionCall {
+                        name: gap_name,
+                        namespace,
+                    }) if name(&facts, gap_name) == key => Some(namespace),
+                    _ => None,
+                })
+                .collect();
+            namespaces.sort_by_key(|namespace| format!("{namespace:?}"));
+            namespaces
+        };
+        for key in ["message", "count"] {
+            let key_start = source
+                .find(&format!("{key} ="))
+                .expect("named annotation key");
+            assert!(
+                !facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && name(&facts, identifier.name) == key
+                        && site(&facts, identifier.site).start_byte == key_start
+                }),
+                "annotation key {key} publishes no member row"
+            );
+            assert_eq!(
+                boundaries_for(key),
+                [ResolutionNamespace::Callable, ResolutionNamespace::Value],
+                "key {key} carries one deduplicated Value and Callable boundary pair"
+            );
+        }
+        // The single unnamed argument reads the element `value`.
+        assert_eq!(
+            boundaries_for("value"),
+            [ResolutionNamespace::Callable, ResolutionNamespace::Value],
+            "single-element shorthand carries the implicit value boundaries"
+        );
+    }
+
+    #[test]
+    fn spread_annotation_tokens_open_enumeration_gaps() {
+        // The walk suppresses the spread subtree after lowering the
+        // parameter, so identifier tokens inside its annotations are
+        // unaccounted: the audit opens each with a reference
+        // enumeration gap (never a per-name boundary), and no gap
+        // anchor site counts as a published reference for them.
+        let source = "class A { void v(@Outer.Inner String... xs) {} }";
+        let facts = parse(source);
+        let gapped: HashSet<&str> = facts
+            .reference_enumeration_gaps
+            .iter()
+            .map(|gap| {
+                let site = site(&facts, gap.site);
+                &source[site.start_byte..site.end_byte]
+            })
+            .collect();
+        assert!(gapped.contains("Outer"), "Outer segment opens: {gapped:?}");
+        assert!(gapped.contains("Inner"), "Inner segment opens: {gapped:?}");
+        assert!(
+            !facts.gaps.iter().any(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name: gap_name, .. }) if name(&facts, gap_name) == "Outer" || name(&facts, gap_name) == "Inner")
+            }),
+            "spread annotation segments take no name-keyed boundary: {:?}",
+            facts.gaps
+        );
+        let source = "class A { void v(@A(CONSTANT) String... xs) {} }";
+        let facts = parse(source);
+        let gapped: HashSet<&str> = facts
+            .reference_enumeration_gaps
+            .iter()
+            .map(|gap| {
+                let site = site(&facts, gap.site);
+                &source[site.start_byte..site.end_byte]
+            })
+            .collect();
+        assert!(
+            gapped.contains("CONSTANT"),
+            "shorthand gap anchor must not publish CONSTANT: {gapped:?}"
+        );
+        assert!(
+            !facts.identifiers.iter().any(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && name(&facts, identifier.name) == "CONSTANT"
+            }),
+            "CONSTANT publishes no reference row"
+        );
+    }
+
+    #[test]
+    fn recovered_syntax_keeps_its_enumeration_gap() {
+        // ERROR is the census-unsupported kind recovered trees carry;
+        // the walk's malformed-syntax gap must survive the audit.
+        let facts = parse("class A { class B { void f() {} void g() {} }");
+        assert!(
+            !facts.reference_enumeration_gaps.is_empty(),
+            "recovered syntax keeps its enumeration gap: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        let sound = parse("class A { void f() {} }");
+        assert!(
+            sound.reference_enumeration_gaps.is_empty(),
+            "sound syntax stays enumeration-complete: {:?}",
+            sound.reference_enumeration_gaps
+        );
+    }
+
+    #[test]
     fn java_execution_context_grammar_boundary() {
         let source = include_str!("../../tests/fixtures/execution_context.java");
         let facts = parse(source);
@@ -7959,6 +8812,232 @@ mod tests {
             let facts = parse(source);
             assert!(!facts.gaps.is_empty(), "{source:?}");
         }
+    }
+
+    #[test]
+    #[hardwon(
+        "#20558: an ERROR in a method's formal parameters gapped the enclosing class body instead of the method"
+    )]
+    fn malformed_parameter_error_gaps_only_its_callable_scope() {
+        let source = concat!(
+            "class Use {\n",
+            "  void trigger(Target t) { Target.helper(); }\n",
+            "  void recovered(Target @Nullable ... keys) {}\n",
+            "}\n",
+        );
+        let facts = parse(source);
+        let malformed = facts
+            .gaps
+            .iter()
+            .filter(|gap| gap.kind == ResolutionGapKind::MalformedSyntax)
+            .collect::<Vec<_>>();
+        assert_eq!(malformed.len(), 1, "{:#?}", facts.gaps);
+        let gap_site = site(&facts, malformed[0].site);
+        let scope = &facts.scopes[gap_site.scope.index()];
+        assert_eq!(scope.kind, ResolutionScopeKind::Executable, "{scope:#?}");
+        assert_eq!(
+            scope.start_byte,
+            source.find("(Target @Nullable").expect("parameter list"),
+        );
+        assert!(
+            scope.start_byte < gap_site.start_byte && gap_site.end_byte <= scope.end_byte,
+            "gap lies in its callable scope: {gap_site:#?} {scope:#?}"
+        );
+        let declaration_at = |offset: usize| {
+            facts
+                .identifiers
+                .iter()
+                .find(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Declaration
+                        && identifier.namespace == ResolutionNamespace::Callable
+                        && facts.sites[identifier.site.index()].start_byte == offset
+                })
+                .unwrap_or_else(|| panic!("callable declaration at byte {offset}"))
+                .site
+        };
+        let damaged =
+            declaration_at(source.find("void recovered(").expect("recovered") + "void ".len());
+        assert!(
+            facts.gaps.contains(&ResolutionGapFact::new(
+                damaged,
+                ResolutionGapKind::UnsupportedCallApplicability
+            )),
+            "a recovered parameter list makes every call that could select it open: {:#?}",
+            facts.gaps
+        );
+        let intact = declaration_at(source.find("void trigger(").expect("trigger") + "void ".len());
+        assert!(
+            !facts.gaps.contains(&ResolutionGapFact::new(
+                intact,
+                ResolutionGapKind::UnsupportedCallApplicability
+            )),
+            "an intact parameter list keeps its call applicability exact: {:#?}",
+            facts.gaps
+        );
+
+        // A damaged parameter delimiter cannot bound the damage to that
+        // callable, so the gap must stay on the enclosing TypeBody.
+        let source = "class Use { void recovered(Target @Nullable ... keys {}\n}\n";
+        let facts = parse(source);
+        let malformed = facts
+            .gaps
+            .iter()
+            .filter(|gap| gap.kind == ResolutionGapKind::MalformedSyntax)
+            .collect::<Vec<_>>();
+        assert_eq!(malformed.len(), 1, "{:#?}", facts.gaps);
+        let gap_site = site(&facts, malformed[0].site);
+        let scope = &facts.scopes[gap_site.scope.index()];
+        assert_eq!(scope.kind, ResolutionScopeKind::TypeBody, "{scope:#?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#20569: a scope whose own delimiter is MISSING emitted no gap, so a declaration across the moved boundary read as a confident absence"
+    )]
+    fn missing_scope_delimiter_gaps_the_enclosing_scope() {
+        fn malformed_in_scope(
+            facts: &FileResolutionFacts,
+            kind: ResolutionScopeKind,
+        ) -> Vec<usize> {
+            facts
+                .gaps
+                .iter()
+                .filter(|gap| gap.kind == ResolutionGapKind::MalformedSyntax)
+                .filter(|gap| facts.scopes[site(facts, gap.site).scope.index()].kind == kind)
+                .map(|gap| site(facts, gap.site).start_byte)
+                .collect()
+        }
+
+        // The issue example: the parser closes B and leaves A's class body
+        // MISSING its `}`, with no ERROR node anywhere. The gap belongs at
+        // file level, one scope out from the damaged TypeBody.
+        let source = "class A { class B { void f() {} void g() {} }";
+        let facts = parse(source);
+        let at_unit = malformed_in_scope(&facts, ResolutionScopeKind::CompilationUnit);
+        assert_eq!(at_unit.len(), 1, "{:#?}", facts.gaps);
+        assert_eq!(at_unit[0], source.find("{ class B").expect("A body"));
+        assert!(
+            malformed_in_scope(&facts, ResolutionScopeKind::TypeBody).is_empty(),
+            "{:#?}",
+            facts.gaps
+        );
+
+        // Both closes missing: each damaged body emits one gap, and both
+        // land on the innermost intact scope, the compilation unit.
+        let facts = parse("class A { class B { void f() {} ");
+        assert_eq!(
+            malformed_in_scope(&facts, ResolutionScopeKind::CompilationUnit).len(),
+            2,
+            "{:#?}",
+            facts.gaps
+        );
+
+        // A missing method close before a sibling: g is swallowed into f's
+        // body and the class body bears the MISSING token, so a file-level
+        // gap covers the sibling lookup (the ERROR inside f keeps its own
+        // Executable-scope gap).
+        let facts = parse("class A { void f() { int x = 1; void g() {} } void probe() { g(); }\n");
+        assert_eq!(
+            malformed_in_scope(&facts, ResolutionScopeKind::CompilationUnit).len(),
+            1,
+            "{:#?}",
+            facts.gaps
+        );
+        assert_eq!(
+            malformed_in_scope(&facts, ResolutionScopeKind::Executable).len(),
+            1,
+            "{:#?}",
+            facts.gaps
+        );
+
+        // Intact controls emit no malformed gap.
+        for source in [
+            "class A { class B { void f() {} void g() {} } }\n",
+            "class A { void f() { int x = 1; } void g() {} void probe() { g(); } }\n",
+        ] {
+            let facts = parse(source);
+            assert!(
+                facts
+                    .gaps
+                    .iter()
+                    .all(|gap| gap.kind != ResolutionGapKind::MalformedSyntax),
+                "{source:?}: {:#?}",
+                facts.gaps
+            );
+        }
+
+        // A lone missing `)` is not a scope delimiter: no enumeration gap,
+        // and the recovered declaration's call applicability stays open
+        // without widening sibling lookups to the TypeBody (#20558).
+        let source = "class A { void broken(int a { int y = 1; } void trigger() {} }\n";
+        let facts = parse(source);
+        assert!(
+            facts
+                .gaps
+                .iter()
+                .all(|gap| gap.kind != ResolutionGapKind::MalformedSyntax),
+            "{source:?}: {:#?}",
+            facts.gaps
+        );
+        let broken = facts
+            .identifiers
+            .iter()
+            .find(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Declaration
+                    && identifier.namespace == ResolutionNamespace::Callable
+                    && name(&facts, identifier.name) == "broken"
+            })
+            .expect("broken declaration")
+            .site;
+        assert!(
+            facts.gaps.contains(&ResolutionGapFact::new(
+                broken,
+                ResolutionGapKind::UnsupportedCallApplicability
+            )),
+            "{:#?}",
+            facts.gaps
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#20569: a generic type's MISSING close gapped only its synthetic type-parameter block, so file-level lookups stayed confidently absent"
+    )]
+    fn generic_type_missing_close_gaps_the_compilation_unit() {
+        fn malformed_at_unit(facts: &FileResolutionFacts) -> usize {
+            facts
+                .gaps
+                .iter()
+                .filter(|gap| gap.kind == ResolutionGapKind::MalformedSyntax)
+                .filter(|gap| {
+                    facts.scopes[site(facts, gap.site).scope.index()].kind
+                        == ResolutionScopeKind::CompilationUnit
+                })
+                .count()
+        }
+
+        // Adding `<T>` must not change where the gap lands: the synthetic
+        // type-parameter block wrapped around A is not a syntax boundary,
+        // so the gap still belongs at file level.
+        let facts = parse("class A<T> { class B {} class C {}");
+        assert_eq!(malformed_at_unit(&facts), 1, "{:#?}", facts.gaps);
+        assert!(
+            facts
+                .gaps
+                .iter()
+                .filter(|gap| gap.kind == ResolutionGapKind::MalformedSyntax)
+                .all(|gap| {
+                    facts.scopes[site(&facts, gap.site).scope.index()].kind
+                        == ResolutionScopeKind::CompilationUnit
+                }),
+            "every malformed gap reaches file level: {:#?}",
+            facts.gaps
+        );
+
+        // Nested generics with both closes missing: neither synthetic
+        // block may stop the walk.
+        let facts = parse("class A<T> { class B<U> { void f() {} ");
+        assert_eq!(malformed_at_unit(&facts), 2, "{:#?}", facts.gaps);
     }
 
     #[test]
@@ -11296,6 +12375,8 @@ mod tests {
                 ResolutionGapKind::UnsupportedTypeSyntax,
                 ResolutionGapKind::UnsupportedHierarchyTraversal,
                 ResolutionGapKind::UnsupportedPlacementBoundary,
+                ResolutionGapKind::ConventionBoundary,
+                ResolutionGapKind::ConventionBoundary,
             ]
         );
         // The package-private class, its default constructor and `f`.
@@ -11323,7 +12404,7 @@ mod tests {
             );
         }
 
-        let annotated_record = parse("record R(@Component(Values.FLAG) int value) {}");
+        let annotated_record = parse("record R(@Component(value = Values.FLAG) int value) {}");
         let component_spellings = identifier_spellings(&annotated_record);
         for spelling in ["Component", "Values", "FLAG"] {
             assert!(
@@ -11387,6 +12468,33 @@ mod tests {
                 .gaps
                 .iter()
                 .all(|gap| gap.kind != ResolutionGapKind::UnsupportedScopeOrBinder)
+        );
+        // A union catch parameter keeps its typed gap, but annotation
+        // element-pair keys inside the suppressed catch_type subtree are
+        // labels, not omitted references.
+        let union_source = "class Outer { static final String CONST = \"x\"; static class B extends RuntimeException { String msg; } static class E extends B {} static class F extends B {} } class Probe { static void sink(Object x) {} void uni(Outer.E[] xs) { try { throw xs[0]; } catch (Outer.@Mark(value = Outer.CONST) E | Outer.F e) { sink(e.msg); } } }";
+        let union_facts = parse(union_source);
+        assert!(
+            union_facts.gaps.iter().any(|gap| {
+                gap.kind == ResolutionGapKind::UnsupportedTypeSyntax
+                    && union_source[site(&union_facts, gap.site).start_byte
+                        ..site(&union_facts, gap.site).end_byte]
+                        .contains("@Mark")
+            }),
+            "union parameter must keep its typed gap: {:?}",
+            union_facts.gaps
+        );
+        let annotation_start = union_source.find("@Mark").unwrap();
+        let annotation_end = union_source[annotation_start..].find("CONST)").unwrap()
+            + annotation_start
+            + "CONST)".len();
+        assert!(
+            union_facts.reference_enumeration_gaps.iter().all(|gap| {
+                let omitted = site(&union_facts, gap.site);
+                omitted.end_byte <= annotation_start || annotation_end <= omitted.start_byte
+            }),
+            "element-pair key must not record an enumeration gap: {:?}",
+            union_facts.reference_enumeration_gaps
         );
     }
 

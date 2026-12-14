@@ -770,6 +770,11 @@ pub trait UnitSummaryLanguage {
     fn unit_kind(&self) -> &'static str;
     fn derivation_identity(&self) -> [u8; 32];
 
+    /// Opt in to Rust's shared summary worker while keeping custom languages serial.
+    fn rust_batch_worker(&self) -> Option<super::rust_unit_summaries::RustUnitSummaries> {
+        None
+    }
+
     /// Languages whose summary inventory comes from a separate discovery pass
     /// require its certificate before staging.
     fn discovery_status(
@@ -808,6 +813,16 @@ pub trait UnitSummaryLanguage {
     /// hold language-assigned integer unit ids; an edge must name two units of
     /// the work table.
     fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()>;
+
+    /// Fill `temp.unit_schedule_keys` with the logical key of each unit `stage`
+    /// put in `temp.unit_schedule_units`, in one set-based statement. The pass
+    /// orders units within a dependency wave by this key, so the order never
+    /// depends on database-assigned unit ids. A language that stages no keys
+    /// keeps unit-id order; a batch language stages the key of every unit. Keys
+    /// are unique within one pass.
+    fn stage_schedule_keys(&self, _conn: &Connection) -> Result<()> {
+        Ok(())
+    }
 
     /// Certify unchanged units in one bulk pass, after all units are staged.
     /// Rows in unit_summary_candidates also identify affected units, with a
@@ -1103,8 +1118,14 @@ pub(super) fn withdraw_versions_of_replaced_blob(
     variant: super::ParseVariant,
 ) -> Result<()> {
     if lang == "rust" {
-        conn.prepare_cached(INVALIDATE_WITHDRAWN_RUST_HEADS_SQL)?
-            .execute(params![oid, variant])?;
+        let invalidate = || {
+            conn.prepare_cached(INVALIDATE_WITHDRAWN_RUST_HEADS_SQL)?
+                .execute(params![oid, variant])
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_support::with_blob_summary_invalidation_prepare_audit_scope(invalidate)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        invalidate()?;
         let blobs = conn
             .prepare_cached(
                 "SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3",
@@ -1116,8 +1137,14 @@ pub(super) fn withdraw_versions_of_replaced_blob(
         }
     }
     let _cascade = super::sealed_families::CascadeDelete::new(conn);
-    super::sealed_families::prepare_cached(conn, WITHDRAW_VERSIONS_OF_REPLACED_BLOB_SQL)?
-        .execute(params![oid, lang, variant])?;
+    let withdraw = || {
+        super::sealed_families::prepare_cached(conn, WITHDRAW_VERSIONS_OF_REPLACED_BLOB_SQL)?
+            .execute(params![oid, lang, variant])
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::with_blob_cascade_prepare_audit_scope(withdraw)?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    withdraw()?;
     Ok(())
 }
 
@@ -1534,7 +1561,7 @@ pub(super) fn execute_timed(
 
 /// Use dependency-first component waves for the ordered pass. Rust's topology
 /// forcing policy is separate from this driver's consumed-only-edge retries.
-fn order_units(conn: &Connection) -> Result<()> {
+fn order_units(conn: &Connection, language: &dyn UnitSummaryLanguage) -> Result<()> {
     conn.execute_batch(super::unit_schedule::SCHEMA_SQL)?;
     execute_timed(
         conn,
@@ -1543,6 +1570,7 @@ fn order_units(conn: &Connection) -> Result<()> {
     )?;
     conn.execute_batch("INSERT INTO temp.unit_schedule_units SELECT unit_id FROM temp.unit_summary_work;
         INSERT INTO temp.unit_schedule_edges SELECT unit_id,dependency_unit_id,orders FROM temp.unit_summary_edges;")?;
+    language.stage_schedule_keys(conn)?;
     super::unit_schedule::build(conn)?;
     conn.execute(
         &format!(
@@ -1615,7 +1643,7 @@ const NOTE_RECORDED_READS_SQL: &str =
 /// dependency it consumes gets that dependency in round one; a round that moves
 /// an output sends its dependents to the next. Dependency chains behind a
 /// library and its dev-dependency settle within a few rounds.
-const FIXPOINT_ROUNDS: i64 = 4;
+pub(super) const FIXPOINT_ROUNDS: i64 = 4;
 /// The units still queued for round `?1` (one past the last) and, transitively,
 /// every settled unit with an ordering edge to one or a recorded read of one.
 const STRANDED_UNITS_SQL: &str = "WITH RECURSIVE stranded(unit_id) AS (
@@ -1851,6 +1879,10 @@ impl AnalyzerStore {
         cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation> {
         assert_eq!(snapshot.lang, language.lang());
+        // The shared pass can publish or withdraw Rust summary rows before it
+        // delegates to the topology owner; witness readers must see the whole pass.
+        let _rust_write = (snapshot.lang == "rust")
+            .then(|| self.enter_rust_resolution_write_for_workspace(&snapshot.workspace_id));
         let topology_snapshot = snapshot.clone();
         let topology_cancellation = cancellation.clone();
         let snapshot = snapshot.clone();
@@ -2387,6 +2419,8 @@ pub(super) struct UnitSummaryPassState {
     /// Pass-scoped charge region for batch extraction and staged outputs, for
     /// every language (not only Rust).
     pub(super) batch_budget: Option<super::cache_budget::StoreCacheBudget>,
+    pub(super) rust_batch_view: Option<PreWaveView>,
+    pub(super) rust_batch_dirty: Vec<[u8; 32]>,
     _guard: Arc<SummaryPassGuard>,
     publication_generation: u64,
     seeded_unavailable: std::collections::BTreeMap<(i64, [u8; 32]), i64>,
@@ -2508,7 +2542,7 @@ impl UnitSummaryPassState {
         cancellation: &CancellationToken,
         statements: &StatementCounter,
         unit_id: i64,
-    ) -> Result<()> {
+    ) -> Result<Published> {
         if self.producer_epoch.is_none() {
             return Err(StoreError::corrupt(format!(
                 "{} has a staged unit but no resolution producer epoch",
@@ -2516,7 +2550,7 @@ impl UnitSummaryPassState {
             )));
         }
         let before = statements.count();
-        publish_unit(
+        let published = publish_unit(
             conn,
             &mut self.context(snapshot, language, cancellation),
             unit_id,
@@ -2525,7 +2559,7 @@ impl UnitSummaryPassState {
             .report
             .max_unit_statements
             .max(statements.count() - before);
-        Ok(())
+        Ok(published)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2538,19 +2572,20 @@ impl UnitSummaryPassState {
         statements: &StatementCounter,
         unit_id: i64,
         hit: super::rust_crates::S1InteriorIdentity,
-    ) -> Result<()> {
+    ) -> Result<Published> {
         let before = statements.count();
-        publish_unit_with_expected_reuse(
+        let published = publish_unit_with_expected_reuse(
             conn,
             &mut self.context(snapshot, language, cancellation),
             unit_id,
             Some(hit),
+            &mut None,
         )?;
         self.report.max_unit_statements = self
             .report
             .max_unit_statements
             .max(statements.count() - before);
-        Ok(())
+        Ok(published)
     }
 
     pub(super) fn context<'a>(
@@ -2601,7 +2636,7 @@ pub(super) fn begin_staged_pass_fenced(
     let stage = |conn: &Connection| {
         fence.require_current(conn, snapshot)?;
         language.stage(conn, snapshot)?;
-        order_units(conn)?;
+        order_units(conn, language)?;
         begin_prepared_pass_fenced(conn, snapshot, fence, language, guard)
     };
     if matches!(fence, SummaryWriteFence::RustFinished(..)) {
@@ -2659,6 +2694,8 @@ pub(super) fn begin_prepared_pass_fenced(
         seeded_unavailable: Default::default(),
         witness_budget: None,
         batch_budget: None,
+        rust_batch_view: None,
+        rust_batch_dirty: Vec::new(),
         topology_reads: Default::default(),
         needs_topology: Default::default(),
         scheduler_updates: Default::default(),
@@ -2680,8 +2717,7 @@ pub(super) fn settle_pass(
     cancellation: &CancellationToken,
     statements: &StatementCounter,
 ) -> Result<()> {
-    state.fence.require_current(conn, snapshot)?;
-    state.invalidate_carried_certificates();
+    begin_settle(conn, state, snapshot)?;
     let UnitSummaryPassState {
         fence,
         producer_epoch,
@@ -2690,42 +2726,64 @@ pub(super) fn settle_pass(
         topology_reads,
         needs_topology,
         scheduler_updates,
-        seeded_unavailable,
         ..
     } = state;
-    if report.units > 0 {
+    if report.units > 0 && !report.cancelled {
         let producer_epoch = producer_epoch
             .as_deref()
             .expect("staged units require an epoch");
-        if !report.cancelled {
-            seed_fixpoint(conn, seeded_unavailable)?;
-            reconcile_fixpoint(
-                conn,
-                &mut UnitSummaryPass {
-                    witness_budget: witness_budget.as_ref(),
-                    fence: *fence,
-                    snapshot,
-                    language,
-                    producer_epoch,
-                    cancellation,
-                    report,
-                    topology_reads,
-                    needs_topology,
-                    scheduler_updates,
-                    staged_output: None,
-                    expected_lookup: None,
-                },
-                statements,
-            )?;
-        }
+        reconcile_fixpoint(
+            conn,
+            &mut UnitSummaryPass {
+                witness_budget: witness_budget.as_ref(),
+                fence: *fence,
+                snapshot,
+                language,
+                producer_epoch,
+                cancellation,
+                report,
+                topology_reads,
+                needs_topology,
+                scheduler_updates,
+                staged_output: None,
+                expected_lookup: None,
+            },
+            statements,
+        )?;
     }
+    end_settle(state, language);
+    Ok(())
+}
+
+/// The first half of settling: check the write fence and queue every read that
+/// moved or was unavailable. The fixpoint rounds follow.
+pub(super) fn begin_settle(
+    conn: &Connection,
+    state: &mut UnitSummaryPassState,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<()> {
+    state.fence.require_current(conn, snapshot)?;
+    state.invalidate_carried_certificates();
+    let UnitSummaryPassState {
+        report,
+        seeded_unavailable,
+        ..
+    } = state;
+    if report.units > 0 && !report.cancelled {
+        seed_fixpoint(conn, seeded_unavailable)?;
+    }
+    Ok(())
+}
+
+/// The second half of settling, after the fixpoint rounds.
+pub(super) fn end_settle(state: &mut UnitSummaryPassState, language: &dyn UnitSummaryLanguage) {
+    let report = &mut state.report;
     if language.lang() == "rust" {
         note_rust_witness_handoffs(report);
         report.rust_carried_proof_owners.clear();
         report.rust_topology_reuse_owners.clear();
         report.rust_produced_owners.clear();
     }
-    Ok(())
 }
 
 /// Finish the shared-only pass, which owns its retirement transaction.
@@ -2738,6 +2796,17 @@ pub(super) fn finish_pass(
     statements: &StatementCounter,
 ) -> Result<UnitSummaryReconciliation> {
     settle_pass(conn, state, snapshot, language, cancellation, statements)?;
+    retire_pass(conn, state, snapshot, language, cancellation)
+}
+
+/// Retire the versions the pass did not settle, once its fixpoint finished.
+pub(super) fn retire_pass(
+    conn: &mut Connection,
+    state: &mut UnitSummaryPassState,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    cancellation: &CancellationToken,
+) -> Result<UnitSummaryReconciliation> {
     let report = &mut state.report;
     if report.cancelled || cancellation.is_cancelled() {
         report.failed_unit_keys.clear();
@@ -3023,11 +3092,20 @@ fn reconcile_fixpoint(
     if !pass.needs_topology.is_empty() {
         return Ok(());
     }
-    // The round limit stopped the fixpoint with units still queued: their
-    // summaries describe inputs that have since moved. Present none of them, nor
-    // anything derived from one, as current: unsettle them, so the end of the pass
-    // closes their version rows and a reader finds no live summary, and report
-    // each as failed.
+    withdraw_stranded(conn, pass.report, pass.language, rounds)
+}
+
+/// The round limit stopped the fixpoint with units still queued: their
+/// summaries describe inputs that have since moved. Present none of them, nor
+/// anything derived from one, as current: unsettle them, so the end of the pass
+/// closes their version rows and a reader finds no live summary, and report
+/// each as failed.
+fn withdraw_stranded(
+    conn: &Connection,
+    report: &mut UnitSummaryReconciliation,
+    language: &dyn UnitSummaryLanguage,
+    rounds: i64,
+) -> Result<()> {
     let stranded = conn
         .prepare_cached(STRANDED_UNITS_SQL)?
         .query_map([rounds + 1], |row| {
@@ -3036,17 +3114,13 @@ fn reconcile_fixpoint(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for (unit_id, unit_key) in &stranded {
         let unit_key: [u8; 32] = digest_from_row(unit_key.clone())?;
-        pass.report.failed_unit_keys.push(unit_key);
+        report.failed_unit_keys.push(unit_key);
         conn.prepare_cached(UNSETTLE_UNIT_SQL)?.execute([unit_id])?;
-        let label = format!(
-            "{} unit {}",
-            pass.language.lang(),
-            lower_hex_string(&unit_key)
-        );
-        pass.report
+        let label = format!("{} unit {}", language.lang(), lower_hex_string(&unit_key));
+        report
             .failed_causes
             .push((label.clone(), UnitSummaryFailureCause::FixpointExhausted));
-        pass.report.failed.push((
+        report.failed.push((
             label,
             format!(
                 "the fixpoint did not settle within {rounds} rounds; \
@@ -3058,12 +3132,13 @@ fn reconcile_fixpoint(
         conn.prepare_cached("DELETE FROM temp.unit_summary_fixpoint WHERE round=?1")?
             .execute([rounds + 1])?;
     }
-    pass.report.fixpoint_unsettled = stranded.len();
+    report.fixpoint_unsettled = stranded.len();
     Ok(())
 }
 
 /// What publishing one unit did to its version row.
 #[doc(hidden)]
+#[derive(Clone, Copy)]
 pub struct Published {
     /// The unit's summary was replaced or rebound.
     republished: bool,
@@ -3071,6 +3146,16 @@ pub struct Published {
     output_moved: bool,
     /// This turn was processed or explicitly handed to the scheduler.
     consumed_turn: bool,
+}
+
+impl Published {
+    pub(super) fn deferred() -> Self {
+        Self {
+            republished: false,
+            output_moved: false,
+            consumed_turn: false,
+        }
+    }
 }
 
 /// The state of one reconciliation pass that `publish_unit` needs for every
@@ -3116,6 +3201,38 @@ pub(super) fn normalize_unit_inputs(unit: &mut UnitInputs) {
     let mut dependency_keys = std::collections::HashSet::new();
     unit.dependencies
         .retain(|dependency| dependency_keys.insert(dependency.unit_key));
+}
+
+/// Withdraw a unit that settled earlier and was then refused in a fixpoint
+/// turn: its summary describes inputs that have since moved. Its dependents and
+/// readers queue for `next_round` while it still has its key (they find readers
+/// by that key), a self-requeue it did not already have is dropped so a refused
+/// self-loop does not refuse again unless a peer moves, and the unit is then
+/// unsettled so retirement closes its version.
+fn withdraw_refused_unit(conn: &Connection, unit_id: i64, next_round: i64) -> Result<()> {
+    let settled: bool = conn
+        .prepare_cached(
+            "SELECT unit_key IS NOT NULL FROM temp.unit_summary_order WHERE unit_id = ?1",
+        )?
+        .query_row([unit_id], |row| row.get(0))?;
+    if !settled {
+        return Ok(());
+    }
+    let queued: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM temp.unit_summary_fixpoint WHERE round = ?1 AND unit_id = ?2)",
+        )?
+        .query_row(params![next_round, unit_id], |row| row.get(0))?;
+    conn.prepare_cached(MARK_DEPENDENTS_SQL)?
+        .execute(params![unit_id, next_round])?;
+    if !queued {
+        conn.prepare_cached(
+            "DELETE FROM temp.unit_summary_fixpoint WHERE round = ?1 AND unit_id = ?2",
+        )?
+        .execute(params![next_round, unit_id])?;
+    }
+    conn.prepare_cached(UNSETTLE_UNIT_SQL)?.execute([unit_id])?;
+    Ok(())
 }
 
 fn invalidate_scheduled_unit(conn: &Connection, unit_id: i64) -> Result<()> {
@@ -3171,7 +3288,15 @@ pub(super) fn publish_unit(
     pass: &mut UnitSummaryPass<'_>,
     unit_id: i64,
 ) -> Result<Published> {
-    publish_unit_with_expected_reuse(conn, pass, unit_id, None)
+    let budget = pass.witness_budget;
+    let mut pending = None;
+    let result = publish_unit_with_expected_reuse(conn, pass, unit_id, None, &mut pending);
+    if result.as_ref().is_err_and(StoreError::is_stale_resolution)
+        && let (Some(budget), Some((key, frontier))) = (budget, pending.take())
+    {
+        budget.rust_staged_memory.stage_frontier(key, frontier);
+    }
+    result
 }
 
 fn refuse_s1_reuse(
@@ -3208,11 +3333,74 @@ fn defer_rust_topology(
     Ok(())
 }
 
+enum StagedFreshness {
+    Current,
+    StaleLookup,
+    StaleSettled(i64),
+    Cancelled,
+}
+
+struct StagedLookupContext<'a> {
+    snapshot: &'a WorkspaceSnapshotId,
+    language: &'a dyn UnitSummaryLanguage,
+    producer_epoch: &'a str,
+    cancellation: &'a CancellationToken,
+}
+
+fn verify_staged_lookup_and_settled(
+    conn: &Connection,
+    context: &StagedLookupContext<'_>,
+    unit: &UnitInputs,
+    expected: [u8; 32],
+    settled: &[(i64, [u8; 32])],
+) -> Result<StagedFreshness> {
+    let inputs = match member_inputs(conn, context.language, unit, context.cancellation) {
+        Err(error) if error.is_cancelled() => return Ok(StagedFreshness::Cancelled),
+        result => result?,
+    };
+    let dependencies = consume_dependencies(
+        conn,
+        context.snapshot,
+        context.language,
+        context.producer_epoch,
+        unit,
+    )?;
+    let lookup = lookup_digest(
+        context.language,
+        context.snapshot,
+        context.producer_epoch,
+        unit,
+        &inputs,
+        &dependencies,
+    )?;
+    if lookup != expected {
+        return Ok(StagedFreshness::StaleLookup);
+    }
+    for (summary_id, summary_digest) in settled {
+        let current: Option<(String, Vec<u8>)> = conn
+            .prepare_cached(
+                "SELECT publication_state, summary_digest
+                 FROM resolution_unit_summaries WHERE summary_id = ?1",
+            )?
+            .query_row([summary_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if !matches!(current, Some((state, digest)) if state == "complete" && digest == summary_digest.to_vec())
+        {
+            return Ok(StagedFreshness::StaleSettled(*summary_id));
+        }
+    }
+    Ok(StagedFreshness::Current)
+}
+
 fn publish_unit_with_expected_reuse(
     conn: &mut Connection,
     pass: &mut UnitSummaryPass<'_>,
     unit_id: i64,
     expected: Option<super::rust_crates::S1InteriorIdentity>,
+    pending_frontier_out: &mut Option<(
+        [u8; 32],
+        super::rust_unit_summaries::staged::PendingFrontier,
+    )>,
 ) -> Result<Published> {
     let UnitSummaryPass {
         fence,
@@ -3698,11 +3886,13 @@ fn publish_unit_with_expected_reuse(
         };
         before_crate_publication(PublicationBoundary::SummaryInputs);
     }
-    // Taking the proof makes its charge local to this publication; every early
-    // return or transaction error releases it. The wave guard clears units
-    // that never reached this point.
-    let pending_frontier =
+    // Taking the proof makes its charge local to this publication. A stale
+    // batch retry restores it; other returns release it. The wave guard clears
+    // units that never reached this point.
+    let pending =
         witness_budget.and_then(|budget| budget.rust_staged_memory.take_frontier(&unit.unit_key));
+    *pending_frontier_out = pending.map(|frontier| (unit.unit_key, frontier));
+    let pending_frontier = pending_frontier_out.as_ref().map(|(_, frontier)| frontier);
     let mut output_moved = false;
     let mut published_identities = None;
     let mut attestation_written = false;
@@ -3753,7 +3943,7 @@ fn publish_unit_with_expected_reuse(
                     |row| row.get(0),
                 )?;
                 let is_attested = complete || verified_s1_summary == Some(reusable);
-                if let (Some(proof), Some(budget)) = (&pending_frontier, *witness_budget) {
+                if let (Some(proof), Some(budget)) = (pending_frontier, *witness_budget) {
                     published_identities = publish_pending_rust_frontier(
                         &tx,
                         snapshot,
@@ -3807,6 +3997,7 @@ fn publish_unit_with_expected_reuse(
             );
         }
         let transaction_started = Instant::now();
+        let mut _shared_rust_write: Vec<super::writer::RustResolutionWriteGuard> = Vec::new();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         fence.require_current(&tx, snapshot)?;
         if language.lang() == "rust"
@@ -3833,51 +4024,46 @@ fn publish_unit_with_expected_reuse(
                 // the worker's witness. Every settled summary the worker read
                 // must still be complete under the exact digest it saw.
                 if let Some(expected) = expected_lookup {
-                    let check_inputs = match member_inputs(&tx, language, &unit, cancellation) {
-                        Err(error) if error.is_cancelled() => {
+                    let context = StagedLookupContext {
+                        snapshot,
+                        language,
+                        producer_epoch,
+                        cancellation,
+                    };
+                    let settled = staged_output
+                        .as_ref()
+                        .map(|staged| staged.recorded.settled.as_slice())
+                        .unwrap_or(&[]);
+                    let freshness =
+                        verify_staged_lookup_and_settled(&tx, &context, &unit, expected, settled)?;
+                    match freshness {
+                        StagedFreshness::Current => {}
+                        StagedFreshness::Cancelled => {
                             report.cancelled = true;
                             return Ok(nothing);
                         }
-                        result => result?,
-                    };
-                    let check_dependencies =
-                        consume_dependencies(&tx, snapshot, language, producer_epoch, &unit)?;
-                    let check = lookup_digest(
-                        language,
-                        snapshot,
-                        producer_epoch,
-                        &unit,
-                        &check_inputs,
-                        &check_dependencies,
-                    )?;
-                    if check != expected {
-                        return Err(StoreError::stale_resolution(format!(
-                            "{}: worker lookup digest moved before commit",
-                            unit.label
-                        )));
-                    }
-                    if let Some(staged) = &staged_output {
-                        for (summary_id, summary_digest) in &staged.recorded.settled {
-                            let current: Option<(String, Vec<u8>)> = tx
-                                .prepare_cached(
-                                    "SELECT publication_state, summary_digest
-                                     FROM resolution_unit_summaries WHERE summary_id = ?1",
-                                )?
-                                .query_row([summary_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                                .optional()?;
-                            match current {
-                                Some((state, digest))
-                                    if state == "complete" && digest == summary_digest.to_vec() => {
-                                }
-                                _ => {
-                                    return Err(StoreError::stale_resolution(format!(
-                                        "{}: consumed summary {} was invalidated before commit",
-                                        unit.label, summary_id
-                                    )));
-                                }
-                            }
+                        StagedFreshness::StaleLookup => {
+                            return Err(StoreError::stale_resolution(format!(
+                                "{}: worker lookup digest moved before commit",
+                                unit.label
+                            )));
+                        }
+                        StagedFreshness::StaleSettled(summary_id) => {
+                            return Err(StoreError::stale_resolution(format!(
+                                "{}: consumed summary {} was invalidated before commit",
+                                unit.label, summary_id
+                            )));
                         }
                     }
+                }
+                // A batch commit never derives: a reuse proof that lapsed
+                // between extraction and commit is stale, and the coordinator
+                // runs a fresh outside-writer turn.
+                if expected_lookup.is_some() && staged_output.is_none() {
+                    return Err(StoreError::stale_resolution(format!(
+                        "{}: the reuse proof lapsed before commit",
+                        unit.label
+                    )));
                 }
                 let mut reader = ForeignReader::new(
                     &tx,
@@ -3893,6 +4079,12 @@ fn publish_unit_with_expected_reuse(
                 reader.topology_reads = topology_witness;
                 reader.product_context =
                     witness_budget.map(|budget| (budget.clone(), cancellation.clone()));
+                if staged_output.is_some() && language.rust_batch_worker().is_some() {
+                    let reads = reader.take_topology_reads().ok_or_else(|| {
+                        StoreError::stale_resolution("Rust staged summary has no topology witness")
+                    })?;
+                    super::rust_unit_summaries::replay_topology_reads(&tx, &mut reader, &reads)?;
+                }
                 #[cfg(any(test, feature = "test-support"))]
                 let fence = match language.lang() {
                     "go" => Some(super::surface_relations::SurfaceReadGuard::new(
@@ -3921,6 +4113,12 @@ fn publish_unit_with_expected_reuse(
                 let timing = crate::profiling::scope("unit_summaries.publish_unit.derive");
                 let mut derive = || {
                     if let Some(staged) = staged_output.take() {
+                        #[cfg(test)]
+                        if let Some(budget) = witness_budget {
+                            budget.rust_s1_events.lock().unwrap().push(
+                                super::rust_crates::S1Event::StagedSummaryConsumed(unit.unit_key),
+                            );
+                        }
                         #[cfg(any(test, feature = "test-support"))]
                         if staged.output_charge.is_some() {
                             charge_held.set(true);
@@ -3949,7 +4147,9 @@ fn publish_unit_with_expected_reuse(
                 drop(timing);
                 let outputs = match derived {
                     Ok(outputs) => outputs,
-                    Err(error) if error.is_busy() => return Err(error),
+                    Err(error) if error.is_busy() || error.is_stale_resolution() => {
+                        return Err(error);
+                    }
                     Err(error) if error.is_cancelled() => {
                         report.cancelled = true;
                         return Ok(nothing);
@@ -3998,6 +4198,15 @@ fn publish_unit_with_expected_reuse(
                         if admitted.contains_key(&member.blob_id) {
                             continue;
                         }
+                        if language.lang() == "rust"
+                            && let Some(guard) = super::surface_relations::guard_rust_surface_write(
+                                &tx,
+                                member.blob_id,
+                                Some(&snapshot.workspace_id),
+                            )?
+                        {
+                            _shared_rust_write.push(guard);
+                        }
                         let (surface, cost) =
                             super::surface_relations::ensure_surface_set_tx(&tx, member.blob_id)?;
                         if surface.is_none() {
@@ -4033,6 +4242,7 @@ fn publish_unit_with_expected_reuse(
                     &output_digest,
                     &mut rows_written,
                     witness_budget.map(|budget| &budget.owner),
+                    &mut _shared_rust_write,
                 ) {
                     Ok(written) => written,
                     Err(error) if error.is_cancelled() => {
@@ -4130,7 +4340,7 @@ fn publish_unit_with_expected_reuse(
                 });
             }
             let is_attested = blocking.is_none();
-            if let (Some(proof), Some(budget)) = (&pending_frontier, *witness_budget) {
+            if let (Some(proof), Some(budget)) = (pending_frontier, *witness_budget) {
                 published_identities = publish_pending_rust_frontier(
                     &tx,
                     snapshot,
@@ -4241,7 +4451,7 @@ fn publish_unit_with_expected_reuse(
             Some(published),
             Some(super::rust_unit_summaries::staged::PendingFrontier::Produced(proof)),
             Some(budget),
-        ) = (published_identities, &pending_frontier, *witness_budget)
+        ) = (published_identities, pending_frontier, *witness_budget)
     {
         let evidence = super::cache_budget::RustFrontierEvidence {
             raw_input: proof.raw_input,
@@ -4989,7 +5199,11 @@ pub(super) fn member_surface_fingerprint(
     if let Some(fingerprint) = fingerprint {
         return Ok(Some(digest_from_row(fingerprint)?));
     }
+    let mut _rust_write = None;
     let tx = conn.unchecked_transaction()?;
+    if language == "rust" {
+        _rust_write = super::surface_relations::guard_rust_surface_write(&tx, blob_id, None)?;
+    }
     let (fingerprint, _) = ensure_surface_set_tx(&tx, blob_id)?;
     tx.commit()?;
     Ok(fingerprint)
@@ -5332,6 +5546,7 @@ fn write_summary(
     output_digest: &[u8; 32],
     rows_written: &mut usize,
     budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+    shared_rust_write: &mut Vec<super::writer::RustResolutionWriteGuard>,
 ) -> Result<Written> {
     let rows_before = *rows_written;
     tx.execute_batch("SAVEPOINT unit_summary_attempt")?;
@@ -5350,6 +5565,7 @@ fn write_summary(
         output_digest,
         rows_written,
         budget,
+        shared_rust_write,
     ) {
         Ok(attempt) => attempt,
         Err(error) => {
@@ -5386,6 +5602,7 @@ fn write_summary(
                 output_digest,
                 rows_written,
                 budget,
+                shared_rust_write,
             )? {
                 Attempt::Sealed(summary_id, interface_digest) => {
                     Ok(Written::Summary(summary_id, interface_digest))
@@ -5415,12 +5632,22 @@ fn write_summary_attempt(
     output_digest: &[u8; 32],
     rows_written: &mut usize,
     budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+    shared_rust_write: &mut Vec<super::writer::RustResolutionWriteGuard>,
 ) -> Result<Attempt> {
     let _owner = super::sealed_families::Scope::new(tx, super::sealed_families::Owner::UnitSummary);
     let summary_id = match replace {
         Some(summary_id) => {
-            if super::candidate_isolation::writer_has_active_candidate(tx)
-                || tx.prepare_cached(
+            if super::candidate_isolation::writer_has_active_candidate(tx) {
+                return Err(StoreError::new(
+                    "shared summary repair requires exclusive workspace recovery",
+                ));
+            }
+            if language.lang() == "rust"
+                && let Some(epochs) = super::writer::rust_resolution_epoch_for_connection(tx)
+            {
+                shared_rust_write.push(epochs.enter_global());
+            }
+            if tx.prepare_cached(
                     "UPDATE resolution_unit_summaries SET publication_state = 'building',
                             output_digest = NULL, member_count = 0, export_count = 0, import_count = 0
                      WHERE summary_id = ?1
@@ -5862,6 +6089,13 @@ pub enum BatchExecutionSupport {
 /// One unit's owned worker input: the shared summary inputs plus the
 /// language's immutable extraction.
 #[doc(hidden)]
+#[derive(Clone, Debug)]
+pub(in crate::analyzer::store) struct FrozenRustTopologySelection {
+    pub pending: bool,
+    pub selected_unit_id: Option<i64>,
+    pub carried_summary_id: Option<i64>,
+}
+
 pub struct PreparedWorkerInput<W> {
     pub(crate) unit: UnitInputs,
     pub(crate) member_inputs: Vec<MemberInput>,
@@ -5869,6 +6103,10 @@ pub struct PreparedWorkerInput<W> {
     /// can rebind without a worker. `None` means a worker must derive.
     pub(crate) reusable: Option<[u8; 32]>,
     pub(crate) charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
+    pub(in crate::analyzer::store) topology_reads:
+        Option<Vec<super::rust_crates::derivation::TopologyRead>>,
+    pub(in crate::analyzer::store) topology_selections:
+        Option<Vec<Option<FrozenRustTopologySelection>>>,
     /// Language-owned extraction; the Go opt-in consumes it in P5a.
     #[allow(dead_code)]
     pub(crate) input: W,
@@ -5915,7 +6153,7 @@ pub enum PreWaveKeyState {
 #[derive(Clone, Debug, Default)]
 pub struct PreWaveView {
     frozen: std::sync::Arc<std::collections::HashMap<[u8; 32], PreWaveKeyState>>,
-    /// Entries refreshed for one retry, read before the frozen map.
+    /// Refreshed entries retained across turns, read before the frozen map.
     overlay: std::collections::HashMap<[u8; 32], PreWaveKeyState>,
 }
 
@@ -5940,20 +6178,16 @@ impl PreWaveView {
         self.frozen.is_empty() && self.overlay.is_empty()
     }
 
-    fn set(&mut self, unit_key: [u8; 32], state: PreWaveKeyState) {
+    pub(super) fn set(&mut self, unit_key: [u8; 32], state: PreWaveKeyState) {
         self.overlay.insert(unit_key, state);
     }
 
-    fn overlay_view(&self) -> Self {
-        Self {
-            frozen: std::sync::Arc::clone(&self.frozen),
-            overlay: std::collections::HashMap::new(),
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn overlay_len(&self) -> usize {
-        self.overlay.len()
+    /// Fold refreshed overlay entries into the frozen map when uniquely owned
+    /// so cloning the view for the next wave is O(1).
+    pub(super) fn compact_into_frozen(&mut self) {
+        let frozen = std::sync::Arc::get_mut(&mut self.frozen)
+            .expect("retained PreWaveView must be uniquely owned across waves");
+        frozen.extend(std::mem::take(&mut self.overlay));
     }
 
     /// Settled summaries a worker actually consumed, with the digest it saw.
@@ -5974,6 +6208,62 @@ impl PreWaveView {
     }
 }
 
+/// The summary a unit's pass slot advertises to a dependent: set only when the
+/// unit settled in this pass with an available slot, under the language's own
+/// direct-dependency predicate, and the slot's published summary (when
+/// recorded) is that live one. An unavailable or NULL slot never falls back to
+/// an older live summary.
+fn settled_slot_summary(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    producer_epoch: &str,
+    unit_key: &[u8; 32],
+) -> Result<Option<(i64, Vec<u8>)>> {
+    let slot: Option<(bool, Option<i64>)> = conn
+        .prepare_cached(
+            "SELECT publication_available, published_summary_id
+             FROM temp.unit_summary_order WHERE unit_key = ?1",
+        )?
+        .query_row([unit_key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((available, published)) = slot else {
+        return Ok(None);
+    };
+    if !available {
+        return Ok(None);
+    }
+    let Some((summary_id, interface)) =
+        language.dependency_live_summary(conn, snapshot, producer_epoch, unit_key)?
+    else {
+        return Ok(None);
+    };
+    if published.is_some_and(|published| published != summary_id) {
+        return Ok(None);
+    }
+    Ok(Some((summary_id, interface)))
+}
+
+/// A settled key's pinned state: the summary id, its header digest and its
+/// interface digest.
+fn settled_state(
+    conn: &Connection,
+    summary_id: i64,
+    interface: Vec<u8>,
+) -> Result<PreWaveKeyState> {
+    let summary_digest: Vec<u8> = conn
+        .prepare_cached(
+            "SELECT summary_digest FROM resolution_unit_summaries
+             WHERE summary_id = ?1 AND publication_state = 'complete'",
+        )?
+        .query_row([summary_id], |row| row.get(0))?;
+    Ok(PreWaveKeyState::Settled {
+        summary_id,
+        summary_digest: digest_from_row(summary_digest)?,
+        interface_digest: digest_from_row(interface)?,
+    })
+}
+
 fn freeze_pre_wave_view(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
@@ -5988,31 +6278,12 @@ fn freeze_pre_wave_view(
     }
     // Only certified candidates can already be settled before wave 1.
     for (_, key) in keys {
-        let settled: bool = conn
-            .prepare_cached(SETTLED_KEY_SQL)?
-            .query_row([key.as_slice()], |row| row.get(0))?;
-        if !settled {
-            continue;
-        }
         let Some((summary_id, interface)) =
-            language.live_summary(conn, snapshot, producer_epoch, key)?
+            settled_slot_summary(conn, snapshot, language, producer_epoch, key)?
         else {
             continue;
         };
-        let summary_digest: Vec<u8> = conn
-            .prepare_cached(
-                "SELECT summary_digest FROM resolution_unit_summaries
-                 WHERE summary_id = ?1 AND publication_state = 'complete'",
-            )?
-            .query_row([summary_id], |row| row.get(0))?;
-        states.insert(
-            *key,
-            PreWaveKeyState::Settled {
-                summary_id,
-                summary_digest: digest_from_row(summary_digest)?,
-                interface_digest: digest_from_row(interface)?,
-            },
-        );
+        states.insert(*key, settled_state(conn, summary_id, interface)?);
         loads += 1;
     }
     Ok((
@@ -6049,32 +6320,19 @@ fn refresh_pre_wave_view(
             continue;
         }
         let Some((summary_id, interface)) =
-            language.live_summary(conn, snapshot, producer_epoch, &key)?
+            settled_slot_summary(conn, snapshot, language, producer_epoch, &key)?
         else {
             continue;
         };
-        let summary_digest: Vec<u8> = conn
-            .prepare_cached(
-                "SELECT summary_digest FROM resolution_unit_summaries
-                 WHERE summary_id = ?1 AND publication_state = 'complete'",
-            )?
-            .query_row([summary_id], |row| row.get(0))?;
-        view.set(
-            key,
-            PreWaveKeyState::Settled {
-                summary_id,
-                summary_digest: digest_from_row(summary_digest)?,
-                interface_digest: digest_from_row(interface)?,
-            },
-        );
+        view.set(key, settled_state(conn, summary_id, interface)?);
         loads += 1;
     }
     Ok(loads)
 }
 
-/// Refresh only the keys a retry's unit read, for the writer's current state.
-/// Used by Rule 1 so a dependency that settled (or moved) after the wave
-/// snapshot does not reproduce the same stale witness on every attempt.
+/// Refresh the keys a turn or retry reads, from the writer's current state,
+/// so a dependency that settled or moved after the wave snapshot does not
+/// reproduce the same stale witness on every attempt.
 fn refresh_view_for_keys(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
@@ -6084,28 +6342,16 @@ fn refresh_view_for_keys(
     view: &mut PreWaveView,
 ) -> Result<()> {
     for key in keys {
-        let settled: bool = conn
-            .prepare_cached(SETTLED_KEY_SQL)?
-            .query_row([key.as_slice()], |row| row.get(0))?;
-        let live = language.live_summary(conn, snapshot, producer_epoch, key)?;
-        let state = match (settled, live) {
-            (true, Some((summary_id, interface))) => {
-                let summary_digest: Vec<u8> = conn
-                    .prepare_cached(
-                        "SELECT summary_digest FROM resolution_unit_summaries
-                         WHERE summary_id = ?1 AND publication_state = 'complete'",
-                    )?
-                    .query_row([summary_id], |row| row.get(0))?;
-                PreWaveKeyState::Settled {
-                    summary_id,
-                    summary_digest: digest_from_row(summary_digest)?,
-                    interface_digest: digest_from_row(interface)?,
-                }
-            }
-            (false, None) if matches!(view.state(key), Some(PreWaveKeyState::Absent)) => {
+        let state = match settled_slot_summary(conn, snapshot, language, producer_epoch, key)? {
+            Some((summary_id, interface)) => settled_state(conn, summary_id, interface)?,
+            None if matches!(view.state(key), Some(PreWaveKeyState::Absent))
+                && language
+                    .live_summary(conn, snapshot, producer_epoch, key)?
+                    .is_none() =>
+            {
                 PreWaveKeyState::Absent
             }
-            _ => PreWaveKeyState::LiveUnsettled,
+            None => PreWaveKeyState::LiveUnsettled,
         };
         view.set(*key, state);
     }
@@ -6173,6 +6419,11 @@ pub struct SnapshotForeignReader<'a> {
     reads: ConsumedReads,
     scheduling: Vec<([u8; 32], bool)>,
     settled: std::collections::BTreeSet<(i64, [u8; 32])>,
+    topology_reads: Option<Vec<super::rust_crates::derivation::TopologyRead>>,
+    topology_selections: Option<Vec<Option<FrozenRustTopologySelection>>>,
+    /// The caller's request-scoped budget and cancellation, as on
+    /// [`ForeignReader`].
+    product_context: Option<(super::cache_budget::StoreCacheBudget, CancellationToken)>,
 }
 
 impl<'a> SnapshotForeignReader<'a> {
@@ -6198,7 +6449,68 @@ impl<'a> SnapshotForeignReader<'a> {
             reads: ConsumedReads::default(),
             scheduling: Vec::new(),
             settled: Default::default(),
+            topology_reads: None,
+            topology_selections: None,
+            product_context: None,
         }
+    }
+
+    pub(super) fn with_product_context(
+        mut self,
+        budget: super::cache_budget::StoreCacheBudget,
+        cancellation: CancellationToken,
+    ) -> Self {
+        self.product_context = Some((budget, cancellation));
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn with_topology_reads(
+        mut self,
+        reads: Vec<super::rust_crates::derivation::TopologyRead>,
+    ) -> Self {
+        self.topology_reads = Some(reads);
+        self
+    }
+
+    pub(super) fn with_topology_selections(
+        mut self,
+        selections: Vec<Option<FrozenRustTopologySelection>>,
+    ) -> Self {
+        self.topology_selections = Some(selections);
+        self
+    }
+
+    pub(super) fn take_topology_selections(
+        &mut self,
+    ) -> Option<Vec<Option<FrozenRustTopologySelection>>> {
+        self.topology_selections.take()
+    }
+
+    pub(super) fn snapshot(&self) -> &'a WorkspaceSnapshotId {
+        self.snapshot
+    }
+    pub(super) fn language(&self) -> &'a dyn UnitSummaryLanguage {
+        self.language
+    }
+    pub(super) fn producer_epoch(&self) -> &'a str {
+        self.producer_epoch
+    }
+
+    /// The caller's request-scoped budget and cancellation, for a language's
+    /// spooled derived products.
+    #[allow(dead_code)]
+    pub(super) fn product_context(
+        &self,
+    ) -> Option<&(super::cache_budget::StoreCacheBudget, CancellationToken)> {
+        self.product_context.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn take_topology_reads(
+        &mut self,
+    ) -> Option<Vec<super::rust_crates::derivation::TopologyRead>> {
+        self.topology_reads.take()
     }
 
     fn resolve(&mut self, unit_key: [u8; 32]) -> Result<Option<(i64, [u8; 32])>> {
@@ -6326,17 +6638,128 @@ impl<'a> SnapshotForeignReader<'a> {
 }
 
 /// One worker's staged output, waiting for its ordered commit.
-pub(super) struct StagedWorker {
+pub(super) struct StagedWorker<P = ()> {
     #[allow(dead_code)]
     pub charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
     #[allow(dead_code)]
     pub output_charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
+    pub payload_charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
     pub unit_id: i64,
     pub unit_key: [u8; 32],
-    pub label: String,
     pub outputs: UnitOutputs,
     pub recorded: RecordedReads,
     pub lookup_digest: [u8; 32],
+    pub retry_keys: Vec<[u8; 32]>,
+    pub payload: P,
+}
+
+pub(super) struct RustPrefetchedSummary {
+    pub(super) result: Result<StagedWorker>,
+    pub(super) retry_keys: Vec<[u8; 32]>,
+}
+
+/// Finish the Rust summary on the native worker's already pinned snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn derive_native_rust_summary(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    epoch: &str,
+    view: &PreWaveView,
+    unit: UnitInputs,
+    header: super::rust_unit_summaries::NativeSummaryHeader,
+    topology_reads: Vec<super::rust_crates::derivation::TopologyRead>,
+    topology_selections: Vec<Option<FrozenRustTopologySelection>>,
+    budget: &super::cache_budget::StoreCacheBudget,
+    cancellation: &CancellationToken,
+) -> RustPrefetchedSummary {
+    let mut retry_keys: Vec<_> = topology_reads
+        .iter()
+        .map(|read| read.unit_key)
+        .chain(
+            unit.dependencies
+                .iter()
+                .map(|dependency| dependency.unit_key),
+        )
+        .collect();
+    let result = (|| -> Result<StagedWorker> {
+        let language = super::rust_unit_summaries::RustUnitSummaries;
+        let members = member_inputs(conn, &language, &unit, cancellation)?;
+        let mut prepared = PreparedWorkerInput {
+            unit,
+            member_inputs: members,
+            reusable: None,
+            charge: None,
+            topology_reads: Some(topology_reads),
+            topology_selections: Some(topology_selections),
+            input: (),
+        };
+        prepared.charge = Some(
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                &budget.owner,
+                prepared_bytes(&prepared),
+            ),
+        );
+        let dependencies = consume_dependencies_pre_wave(&prepared.unit, view);
+        let mut reader = SnapshotForeignReader::new(
+            conn,
+            snapshot,
+            &language,
+            epoch,
+            view,
+            prepared.unit.unit_id,
+            &dependencies,
+        )
+        .with_product_context(budget.clone(), cancellation.clone())
+        .with_topology_reads(
+            prepared
+                .topology_reads
+                .take()
+                .expect("native topology reads"),
+        )
+        .with_topology_selections(
+            prepared
+                .topology_selections
+                .take()
+                .expect("native topology selections"),
+        );
+        let outputs = super::rust_unit_summaries::derive_native_worker_summary(
+            &prepared.unit,
+            &mut reader,
+            header,
+        );
+        let recorded = reader.recorded();
+        retry_keys.extend(recorded_keys(&recorded));
+        let outputs = outputs?;
+        let lookup_digest = lookup_digest(
+            &language,
+            snapshot,
+            epoch,
+            &prepared.unit,
+            &prepared.member_inputs,
+            &dependencies,
+        )?;
+        let output_charge =
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                &budget.owner,
+                output_bytes(&outputs)
+                    .saturating_add(retry_keys.len() * std::mem::size_of::<[u8; 32]>()),
+            );
+        Ok(StagedWorker {
+            charge: prepared.charge.take(),
+            output_charge: Some(output_charge),
+            payload_charge: None,
+            unit_id: prepared.unit.unit_id,
+            unit_key: prepared.unit.unit_key,
+            outputs,
+            recorded,
+            lookup_digest,
+            retry_keys: retry_keys.clone(),
+            payload: (),
+        })
+    })();
+    retry_keys.sort_unstable();
+    retry_keys.dedup();
+    RustPrefetchedSummary { result, retry_keys }
 }
 
 /// Resolve one unit's direct dependencies against the frozen pre-wave view,
@@ -6386,6 +6809,12 @@ pub(super) fn prepared_bytes<W>(input: &PreparedWorkerInput<W>) -> usize {
         + input.unit.dependencies.capacity() * std::mem::size_of::<UnitDependency>()
         + input.member_inputs.capacity() * std::mem::size_of::<MemberInput>()
         + input.unit.reads.capacity() * std::mem::size_of::<UnitRead>()
+        + input.topology_reads.as_ref().map_or(0, |reads| {
+            reads.capacity() * std::mem::size_of::<super::rust_crates::derivation::TopologyRead>()
+        })
+        + input.topology_selections.as_ref().map_or(0, |selections| {
+            selections.capacity() * std::mem::size_of::<Option<FrozenRustTopologySelection>>()
+        })
 }
 
 fn output_bytes(outputs: &UnitOutputs) -> usize {
@@ -6432,7 +6861,7 @@ fn output_bytes(outputs: &UnitOutputs) -> usize {
 /// The per-unit certificate check/// The per-unit certificate check for a retained candidate, run at the unit's
 /// turn after its wave's providers settled. Reads only the unit's recorded
 /// direct dependencies.
-fn settle_unchanged_direct(conn: &Connection, unit_id: i64, summary_id: i64) -> Result<()> {
+fn settle_unchanged_direct(conn: &Connection, unit_id: i64, summary_id: i64) -> Result<[u8; 32]> {
     let unit_key: Vec<u8> = conn.query_row(
         "SELECT unit_key FROM temp.unit_summary_candidates WHERE unit_id = ?1",
         [unit_id],
@@ -6451,7 +6880,7 @@ fn settle_unchanged_direct(conn: &Connection, unit_id: i64, summary_id: i64) -> 
         unit_key.as_slice(),
         summary_id
     ])?;
-    Ok(())
+    digest_from_row(unit_key)
 }
 
 fn record_batch_unit_failure(
@@ -6574,6 +7003,116 @@ pub(super) fn batch_reusable_summary(
     Ok(reusable.map(|_| lookup))
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerReadMode {
+    None,
+    DriverManaged,
+    LanguageManaged,
+}
+
+#[doc(hidden)]
+pub struct ManagedDeriveOutcome<P>(pub(super) WindowOutcome<P>);
+
+#[doc(hidden)]
+pub enum CombinedKind<'a> {
+    None,
+    Produced {
+        witness: Option<&'a CombinedTopologyWitness>,
+    },
+    NativeThenWriterPublish,
+}
+
+#[doc(hidden)]
+pub struct CombinedTopologyWitness(pub(super) RustTopologyWitness);
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombinedPostCommitAction {
+    Continue,
+    Refused,
+}
+
+#[doc(hidden)]
+pub struct AttestedPublishOutcome(pub(super) AttestedResult);
+
+pub(super) enum AttestedResult {
+    Published(Option<Published>),
+    Stale,
+}
+
+#[doc(hidden)]
+pub struct AttestedPublishContext<'a> {
+    pub(super) state: &'a mut UnitSummaryPassState,
+    pub(super) snapshot: &'a WorkspaceSnapshotId,
+    pub(super) cancellation: &'a CancellationToken,
+    pub(super) statements: &'a StatementCounter,
+}
+
+#[doc(hidden)]
+pub struct CombinedCommitResult<T> {
+    pub(super) decision: CombinedCommitDecision,
+    pub(super) tail: Option<T>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CombinedCommitDecision {
+    Commit,
+    Rollback,
+}
+
+impl<T> CombinedCommitResult<T> {
+    pub(super) fn rolled_back() -> Self {
+        Self {
+            decision: CombinedCommitDecision::Rollback,
+            tail: None,
+        }
+    }
+}
+
+enum FencedDecision<T> {
+    Commit(T),
+    Rollback(T),
+    Cancelled,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod combined_tx1_test_hook {
+    type Hook = Box<dyn FnOnce(&rusqlite::Connection) + Send>;
+    thread_local! { static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) }; }
+    #[cfg(test)]
+    pub(in crate::analyzer::store) fn arm(
+        hook: impl FnOnce(&rusqlite::Connection) + Send + 'static,
+    ) {
+        HOOK.with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
+    }
+    pub(super) fn take() -> Option<Hook> {
+        HOOK.with(|slot| slot.borrow_mut().take())
+    }
+}
+
+fn run_fenced_writer_tx<T>(
+    conn: &mut Connection,
+    fence: SummaryWriteFence,
+    snapshot: &WorkspaceSnapshotId,
+    cancellation: &CancellationToken,
+    work: impl FnOnce(&Transaction<'_>) -> Result<FencedDecision<T>>,
+) -> Result<FencedDecision<T>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if cancellation.is_cancelled() {
+        return Ok(FencedDecision::Cancelled);
+    }
+    fence.require_current(&tx, snapshot)?;
+    match work(&tx)? {
+        FencedDecision::Commit(result) => {
+            tx.commit()?;
+            Ok(FencedDecision::Commit(result))
+        }
+        other => Ok(other),
+    }
+}
+
 /// A language that runs acyclic waves on the shared batch driver.
 ///
 /// `extract_worker_input` runs on the writer, per window, and must return
@@ -6583,13 +7122,108 @@ pub(super) fn batch_reusable_summary(
 #[doc(hidden)]
 pub trait BatchSummaryLanguage: UnitSummaryLanguage + Send + Sync {
     type WorkerInput: Send + Sync + 'static;
+    type WorkerEnv<'env>: Sync;
 
-    /// Unit id -> unit key for every unit staged by this pass, including
-    /// unsettled units whose key the order table does not expose yet.
-    fn staged_unit_keys(&self, conn: &Connection) -> Result<Vec<(i64, [u8; 32])>>;
+    /// Per-pass context; Rust batch turns carry wave and post-commit state,
+    /// while the other implementations use `()`.
+    type PassContext: Default + Send;
 
+    /// Per-turn payload; Rust batch turns carry native and staged products,
+    /// while the other implementations use `()`. `payload_bytes` charges it
+    /// into the staged worker's output charge until commit.
+    type TurnPayload: Default + Send;
+    type CommitTail: Send;
+    type AttestedToken: Send;
+
+    /// A pure projection of the payload; repeated calls must return the same variant.
+    fn combined_kind<'a>(&self, _payload: &'a Self::TurnPayload) -> CombinedKind<'a> {
+        CombinedKind::None
+    }
+
+    fn prepare_combined_commit(
+        &self,
+        _conn: &Connection,
+        _payload: &Self::TurnPayload,
+    ) -> Result<Option<brokk_bifrost_core::profiling::Scope>> {
+        Ok(None)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn before_commit_combined(&self, _store: &AnalyzerStore, _payload: &Self::TurnPayload) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn before_combined_summary_publish(
+        &self,
+        _store: &AnalyzerStore,
+        _snapshot: &WorkspaceSnapshotId,
+    ) {
+    }
+
+    fn commit_combined(
+        &self,
+        _tx: &Transaction<'_>,
+        _ctx: &mut Self::PassContext,
+        _payload: &mut Self::TurnPayload,
+    ) -> Result<CombinedCommitResult<Self::CommitTail>> {
+        Ok(CombinedCommitResult {
+            decision: CombinedCommitDecision::Commit,
+            tail: None,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the handoff carries the fenced commit result and summary error"
+    )]
+    fn after_combined_commit(
+        &self,
+        _publish: &mut AttestedPublishContext<'_>,
+        _conn: &Connection,
+        _ctx: &mut Self::PassContext,
+        _tail: Self::CommitTail,
+        _payload: Self::TurnPayload,
+        _summary_error: Option<StoreError>,
+        _timing: Option<brokk_bifrost_core::profiling::Scope>,
+    ) -> Result<Option<Self::AttestedToken>> {
+        Ok(None)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn check_forced_refusal_after_combined_commit(
+        &self,
+        _publish: &mut AttestedPublishContext<'_>,
+        _ctx: &mut Self::PassContext,
+        _unit_key: [u8; 32],
+    ) -> CombinedPostCommitAction {
+        CombinedPostCommitAction::Continue
+    }
+
+    fn publish_attested(
+        &self,
+        _publish: &mut AttestedPublishContext<'_>,
+        _conn: &mut Connection,
+        _ctx: &mut Self::PassContext,
+        _unit_id: i64,
+        _token: Self::AttestedToken,
+    ) -> Result<AttestedPublishOutcome> {
+        unreachable!("publish_attested called without an attested token")
+    }
+
+    /// The most units one window may extract at once, for a language whose
+    /// derived outputs hold a bounded resource (a spool permit, a file) until
+    /// they commit. Without a cap, concurrent workers can exhaust that resource
+    /// while the coordinator waits for the whole window. `None` is unbounded.
+    fn max_window_units(&self) -> Option<usize> {
+        None
+    }
+
+    /// A batch language stages the key of every unit in
+    /// [`UnitSummaryLanguage::stage_schedule_keys`]. `allow_reuse` is false
+    /// only for a stale-retry turn; window first attempts pass true.
+    #[allow(clippy::too_many_arguments)]
     fn extract_worker_input(
         &self,
+        context: &Self::PassContext,
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
         producer_epoch: &str,
@@ -6602,16 +7236,45 @@ pub trait BatchSummaryLanguage: UnitSummaryLanguage + Send + Sync {
         &self,
         input: &PreparedWorkerInput<Self::WorkerInput>,
         reader: &mut SnapshotForeignReader<'_>,
-    ) -> Result<UnitOutputs>;
+    ) -> Result<(UnitOutputs, Self::TurnPayload)>;
+
+    /// Prepare a read-only worker connection before its snapshot begins.
+    fn prepare_worker_connection(
+        &self,
+        _conn: &Connection,
+        _input: &PreparedWorkerInput<Self::WorkerInput>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Release connection-local resources after its snapshot finishes.
+    fn cleanup_worker_connection(&self, _conn: &Connection) -> Result<()> {
+        Ok(())
+    }
 
     /// Capacity-based charge for this unit's owned extraction.
     fn worker_input_bytes(&self, input: &PreparedWorkerInput<Self::WorkerInput>) -> usize {
         prepared_bytes(input)
     }
 
+    /// Retention charge for one turn payload, folded into the staged
+    /// worker's `output_charge` and held until commit.
+    fn payload_bytes(&self, _payload: &Self::TurnPayload) -> usize {
+        0
+    }
+
     /// Whether `derive_batch` needs a worker SQLite connection at all.
-    fn needs_worker_reads(&self) -> bool {
-        true
+    fn worker_read_mode(&self) -> WorkerReadMode {
+        WorkerReadMode::DriverManaged
+    }
+
+    fn derive_batch_managed(
+        &self,
+        _env: &Self::WorkerEnv<'_>,
+        _prepared: PreparedWorkerInput<Self::WorkerInput>,
+        _view: &PreWaveView,
+    ) -> ManagedDeriveOutcome<Self::TurnPayload> {
+        unreachable!("derive_batch_managed called when worker_read_mode is not LanguageManaged")
     }
 
     /// Derive without a worker connection when the language only reads owned
@@ -6626,7 +7289,18 @@ pub trait BatchSummaryLanguage: UnitSummaryLanguage + Send + Sync {
 }
 
 /// Window width for acyclic waves. Tests narrow it to force boundary changes.
-fn batch_window_units(budget_capacity: u64) -> usize {
+pub(super) fn batch_window_units(budget_capacity: u64, language_cap: Option<usize>) -> usize {
+    let width = unbounded_window_units(budget_capacity);
+    match language_cap {
+        Some(cap) => {
+            assert!(cap >= 1, "a language window cap admits at least one unit");
+            width.min(cap)
+        }
+        None => width,
+    }
+}
+
+fn unbounded_window_units(budget_capacity: u64) -> usize {
     #[cfg(any(test, feature = "test-support"))]
     if let Ok(raw) = std::env::var("BIFROST_P5A_WINDOW_UNITS")
         && let Ok(value) = raw.trim().parse::<usize>()
@@ -6651,7 +7325,8 @@ fn plan_batch_waves(conn: &Connection) -> Result<Vec<BatchWave>> {
              FROM temp.unit_schedule_waves AS waves
              CROSS JOIN temp.unit_schedule_components AS component
                ON component.component_id = waves.component_id
-             ORDER BY waves.wave, component.unit_id",
+             LEFT JOIN temp.unit_schedule_keys AS keys ON keys.unit_id = component.unit_id
+             ORDER BY waves.wave, keys.unit_key, component.unit_id",
         )?
         .query_map([], |row| {
             Ok((
@@ -6698,18 +7373,22 @@ enum ExtractedUnit<W> {
     Reuse {
         unit_id: i64,
         unit_key: [u8; 32],
-        label: String,
         lookup: [u8; 32],
     },
     Prepared(Box<PreparedWorkerInput<W>>),
 }
 
-enum WindowOutcome {
-    Staged(Box<StagedWorker>),
+pub(super) enum WindowOutcome<P = ()> {
+    Skipped,
+    Staged(Box<StagedWorker<P>>),
+    Retry {
+        unit_id: i64,
+        unit_key: [u8; 32],
+        retry_keys: Vec<[u8; 32]>,
+    },
     Reuse {
         unit_id: i64,
         unit_key: [u8; 32],
-        label: String,
         lookup: [u8; 32],
     },
     Refused {
@@ -6721,6 +7400,9 @@ enum WindowOutcome {
     /// Busy/locked or stale-resolution: abort the pass so the caller retries,
     /// exactly as the serial path propagates these errors.
     Abort(StoreError),
+    /// The derivation observed cancellation; the unit is neither failed nor
+    /// committed.
+    Cancelled,
 }
 
 fn merge_worker_reads(conn: &Connection, unit_id: i64, recorded: &RecordedReads) -> Result<()> {
@@ -6777,7 +7459,7 @@ impl AnalyzerStore {
         cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation>
     where
-        L: BatchSummaryLanguage + 'static,
+        for<'env> L: BatchSummaryLanguage<WorkerEnv<'env> = ()> + 'static,
     {
         self.reconcile_unit_summaries_batch_with_capture(snapshot, None, language, cancellation)
     }
@@ -6792,7 +7474,7 @@ impl AnalyzerStore {
         cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation>
     where
-        L: BatchSummaryLanguage + 'static,
+        for<'env> L: BatchSummaryLanguage<WorkerEnv<'env> = ()> + 'static,
     {
         self.reconcile_unit_summaries_batch_with_capture(
             snapshot,
@@ -6800,6 +7482,17 @@ impl AnalyzerStore {
             language,
             cancellation,
         )
+    }
+
+    fn reject_nested_batch_reader_scope(&self, language: &impl BatchSummaryLanguage) -> Result<()> {
+        if language.worker_read_mode() != WorkerReadMode::None
+            && self.readers.held_by_current_thread()
+        {
+            return Err(StoreError::new(
+                "read-enabled batch reconciliation cannot run inside a pooled-reader scope",
+            ));
+        }
+        Ok(())
     }
 
     fn reconcile_unit_summaries_batch_with_capture<L>(
@@ -6810,13 +7503,11 @@ impl AnalyzerStore {
         cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation>
     where
-        L: BatchSummaryLanguage + 'static,
+        for<'env> L: BatchSummaryLanguage<WorkerEnv<'env> = ()> + 'static,
     {
-        if language.needs_worker_reads() && self.readers.held_by_current_thread() {
-            return Err(StoreError::new(
-                "read-enabled batch reconciliation cannot run inside a pooled-reader scope",
-            ));
-        }
+        let _rust_write = (snapshot.lang == "rust")
+            .then(|| self.enter_rust_resolution_write_for_workspace(&snapshot.workspace_id));
+        self.reject_nested_batch_reader_scope(&language)?;
         let language = Arc::new(language);
         // A waiter cancelled before it owns the gate must not touch the shared
         // TEMP staging: another pass may own it.
@@ -6827,13 +7518,18 @@ impl AnalyzerStore {
             });
         };
         let guard = Arc::new(guard);
-        let result = self.run_batch_pass(
-            snapshot,
-            captured,
-            Arc::clone(&language),
-            Arc::clone(&guard),
-            cancellation,
-        );
+        let result = self
+            .capture_batch_fence(snapshot, captured)
+            .and_then(|fence| {
+                self.reconcile_unit_summaries_batch_guarded(
+                    snapshot,
+                    fence,
+                    Arc::clone(&guard),
+                    self.cache_budget.clone(),
+                    Arc::clone(&language),
+                    cancellation,
+                )
+            });
         // Cleanup stays inside the gated region. Another reconciliation must
         // not be able to stage between the pass and its clear.
         let cleanup = self.execute_selection_publication({
@@ -6854,65 +7550,1365 @@ impl AnalyzerStore {
         }
     }
 
-    fn run_batch_pass<L>(
+    fn capture_batch_fence(
         &self,
         snapshot: &WorkspaceSnapshotId,
         captured: Option<WorkspaceProjectionIncarnation>,
-        language: Arc<L>,
+    ) -> Result<SummaryWriteFence> {
+        let snapshot = snapshot.clone();
+        self.execute_selection_publication(move |conn| -> Result<_> {
+            let incarnation = match captured {
+                Some(incarnation) => {
+                    require_workspace_projection_incarnation(conn, &snapshot, incarnation)?;
+                    incarnation
+                }
+                None => super::workspace_inputs::capture_workspace_projection_incarnation(
+                    conn, &snapshot,
+                )?,
+            };
+            Ok(SummaryWriteFence::Projection(incarnation))
+        })
+    }
+
+    /// Run one batch pass for a caller that already owns the summary-pass
+    /// lease, under its own write fence, request-scoped budget and
+    /// cancellation. The caller owns the staging cleanup (`clear_pass`) once
+    /// the pass returns, and must keep `guard` alive until then. The public
+    /// entry points acquire the lease and delegate here.
+    pub(super) fn reconcile_unit_summaries_batch_guarded<L>(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        fence: SummaryWriteFence,
         guard: Arc<SummaryPassGuard>,
+        budget: super::cache_budget::StoreCacheBudget,
+        language: Arc<L>,
         cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation>
     where
-        L: BatchSummaryLanguage + 'static,
+        for<'env> L: BatchSummaryLanguage<WorkerEnv<'env> = ()> + 'static,
     {
         assert_eq!(snapshot.lang, language.lang());
+        self.reject_nested_batch_reader_scope(&*language)?;
+        let worker_env = ();
+        let (mut pass, waves) = BatchPass::begin(
+            self,
+            snapshot,
+            fence,
+            guard,
+            budget,
+            language,
+            cancellation,
+            &worker_env,
+        )?;
+        for wave in waves {
+            if pass.run_wave(wave)? {
+                break;
+            }
+        }
+        pass.finish()
+    }
+}
+
+/// Freeze all currently selected Rust slots without starting a second pass.
+pub(super) fn freeze_existing_rust_batch_view(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    state: &mut UnitSummaryPassState,
+) -> Result<(PreWaveView, std::path::PathBuf)> {
+    let producer_epoch = state
+        .producer_epoch
+        .as_deref()
+        .ok_or_else(|| StoreError::corrupt("Rust batch summary has no producer epoch"))?;
+    let language = super::rust_unit_summaries::RustUnitSummaries;
+    let mut view = if let Some(view) = state.rust_batch_view.take() {
+        view
+    } else {
+        let keys = conn.prepare_cached("SELECT unit_id,unit_key FROM temp.unit_summary_order WHERE unit_key IS NOT NULL ORDER BY unit_id")?
+            .query_map([], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,Vec<u8>>(1)?)))?
+            .map(|row| { let (id, key) = row?; Ok((id, digest_from_row(key)?)) }).collect::<Result<Vec<_>>>()?;
+        freeze_pre_wave_view(conn, snapshot, &language, producer_epoch, &keys)?.0
+    };
+    let mut dirty = std::mem::take(&mut state.rust_batch_dirty);
+    dirty.extend(state.scheduler_updates.keys().copied());
+    dirty.sort_unstable();
+    dirty.dedup();
+    refresh_view_for_keys(conn, snapshot, &language, producer_epoch, &dirty, &mut view)?;
+    let path = super::reader_source_path(conn)
+        .ok_or_else(|| StoreError::new("Rust summary batch needs a file-backed analyzer store"))?;
+    Ok((view, path))
+}
+
+impl AnalyzerStore {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_combined_rust_summary_window<'env>(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        mut state: UnitSummaryPassState,
+        view: PreWaveView,
+        path: std::path::PathBuf,
+        ordered: &[(i64, [u8; 32])],
+        context: super::rust_crates::RustCombinedPassContext,
+        env: &'env super::rust_crates::RustCombinedWorkerEnv<'env>,
+        cancellation: &CancellationToken,
+    ) -> (
+        UnitSummaryPassState,
+        super::rust_crates::RustCombinedPassContext,
+        Result<()>,
+    ) {
+        let budget = state
+            .witness_budget
+            .clone()
+            .expect("Rust batch summary has a budget");
+        let epoch = state
+            .producer_epoch
+            .clone()
+            .expect("Rust batch summary has an epoch");
+        state.batch_budget = Some(budget.clone());
         let statements = self.statement_counter();
+        let staged_keys = Arc::new(ordered.iter().copied().collect());
+        let worker = Arc::new(WorkerPass {
+            language: Arc::new(super::rust_unit_summaries::RustBatchUnitSummaries),
+            snapshot: snapshot.clone(),
+            epoch,
+            path,
+            budget: budget.clone(),
+            cancellation: cancellation.clone(),
+            statements: statements.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            listener: self.batch_summary_listener.lock().unwrap().clone(),
+        });
+        let width = batch_window_units(
+            budget.owner.capacity_bytes(),
+            worker.language.max_window_units(),
+        );
+        let mut pass = BatchPass::begin_with(
+            self,
+            worker,
+            state,
+            context,
+            env,
+            view,
+            staged_keys,
+            width,
+            0,
+            Instant::now(),
+            statements.count(),
+        );
+        let result = (|| -> Result<()> {
+            let mut index = 0;
+            while index < ordered.len() {
+                if pass.cancelled() {
+                    break;
+                }
+                let end = (index + width).min(ordered.len());
+                let window: Vec<_> = ordered[index..end]
+                    .iter()
+                    .map(|(id, _)| (*id, false))
+                    .collect();
+                let (processed, stopped) = pass.execute_window(&window)?;
+                index += processed;
+                if stopped {
+                    break;
+                }
+                if processed == 0 {
+                    return Err(StoreError::new(
+                        "Rust combined batch window made no progress",
+                    ));
+                }
+            }
+            let refresh_units = !pass.context.lock().unwrap().topologies.is_empty();
+            if refresh_units {
+                pass.writer(|conn, bs| {
+                    bs.pass.report.units = conn
+                        .prepare_cached("SELECT count(*) FROM temp.unit_summary_order")?
+                        .query_row([], |row| row.get(0))?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })();
+        let bs = pass.bs.take().expect("batch state returned after window");
+        let mut state = bs.pass;
+        state.rust_batch_dirty.extend(bs.dirty);
+        state.rust_batch_view = Some(
+            Arc::try_unwrap(bs.view)
+                .unwrap_or_else(|_| panic!("batch view retained after worker completion")),
+        );
+        let context = std::mem::take(&mut *pass.context.lock().unwrap());
+        (state, context, result)
+    }
+
+    /// Run a bounded Rust window inside the caller's existing summary pass.
+    /// The state is returned even when extraction, derivation or commit fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_existing_rust_summary_window(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        state: UnitSummaryPassState,
+        view: PreWaveView,
+        path: std::path::PathBuf,
+        ordered: &[(i64, [u8; 32])],
+        mut prefetched: std::collections::HashMap<[u8; 32], RustPrefetchedSummary>,
+        cancellation: &CancellationToken,
+    ) -> (UnitSummaryPassState, Result<()>) {
+        let Some(budget) = state.witness_budget.clone() else {
+            return (
+                state,
+                Err(StoreError::corrupt("Rust batch summary has no budget")),
+            );
+        };
+        let Some(epoch) = state.producer_epoch.clone() else {
+            return (
+                state,
+                Err(StoreError::corrupt(
+                    "Rust batch summary has no producer epoch",
+                )),
+            );
+        };
+        let mut state = state;
+        let language = Arc::new(super::rust_unit_summaries::RustUnitSummaries);
+        state.batch_budget = Some(budget.clone());
+        let statements = self.statement_counter();
+        let staged_keys = Arc::new(ordered.iter().copied().collect());
+        let worker = Arc::new(WorkerPass {
+            language,
+            snapshot: snapshot.clone(),
+            epoch,
+            path,
+            budget: budget.clone(),
+            cancellation: cancellation.clone(),
+            statements: statements.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            listener: self.batch_summary_listener.lock().unwrap().clone(),
+        });
+        let width = batch_window_units(
+            budget.owner.capacity_bytes(),
+            worker.language.max_window_units(),
+        );
+        let mut pass = BatchPass::begin_with(
+            self,
+            worker,
+            state,
+            (),
+            &(),
+            view,
+            staged_keys,
+            width,
+            0,
+            Instant::now(),
+            statements.count(),
+        );
+        let result = (|| -> Result<()> {
+            let mut index = 0;
+            while index < ordered.len() {
+                if pass.cancelled() {
+                    break;
+                }
+                let limit = (index + width).min(ordered.len());
+                let mut batch = Vec::new();
+                while index < limit {
+                    let Some(outcome) = prefetched.remove(&ordered[index].1) else {
+                        break;
+                    };
+                    let (id, key) = ordered[index];
+                    let outcome = match outcome.result {
+                        Ok(staged) => WindowOutcome::Staged(Box::new(staged)),
+                        Err(error) if error.is_stale_resolution() => WindowOutcome::Retry {
+                            unit_id: id,
+                            unit_key: key,
+                            retry_keys: outcome.retry_keys,
+                        },
+                        Err(error) if error.is_busy() => WindowOutcome::Abort(error),
+                        Err(error) if error.is_cancelled() => WindowOutcome::Cancelled,
+                        Err(error) => {
+                            let cause = if error.is_missing_required_source_facts() {
+                                UnitSummaryFailureCause::MissingRequiredSourceFacts
+                            } else {
+                                UnitSummaryFailureCause::Other(error.kind)
+                            };
+                            let label = pass.writer(move |conn, _| {
+                                Ok(conn.prepare_cached("SELECT label FROM temp.rust_unit_summary_units WHERE unit_id=?1")?
+                                    .query_row([id], |row| row.get::<_, String>(0))?)
+                            })?;
+                            WindowOutcome::Refused {
+                                unit_id: id,
+                                label,
+                                message: error.to_string(),
+                                cause,
+                            }
+                        }
+                    };
+                    index += 1;
+                    batch.push(outcome);
+                }
+                if !batch.is_empty() {
+                    if pass.commit_derived_window(batch)? {
+                        break;
+                    }
+                    continue;
+                }
+                let limit = (index + width).min(ordered.len());
+                let end = ordered[index + 1..limit]
+                    .iter()
+                    .position(|(_, key)| prefetched.contains_key(key))
+                    .map_or(limit, |offset| index + 1 + offset);
+                let window: Vec<_> = ordered[index..end]
+                    .iter()
+                    .map(|(id, _)| (*id, false))
+                    .collect();
+                let (processed, stopped) = pass.execute_window(&window)?;
+                index += processed;
+                if stopped {
+                    break;
+                }
+                if processed == 0 {
+                    return Err(StoreError::new("Rust batch window made no progress"));
+                }
+            }
+            Ok(())
+        })();
+        let bs = pass.bs.take().expect("batch state returned after window");
+        let mut state = bs.pass;
+        state.rust_batch_dirty.extend(bs.dirty);
+        state.rust_batch_view = Some(
+            Arc::try_unwrap(bs.view)
+                .unwrap_or_else(|_| panic!("batch view retained after worker completion")),
+        );
+        let result = match result {
+            Err(error) if error.is_cancelled() => {
+                state.report.cancelled = true;
+                Ok(())
+            }
+            other => other,
+        };
+        (state, result)
+    }
+}
+
+/// How one language's pass runs on workers: everything a worker needs that does
+/// not change between windows and turns.
+struct WorkerPass<L> {
+    language: Arc<L>,
+    snapshot: WorkspaceSnapshotId,
+    epoch: String,
+    path: std::path::PathBuf,
+    /// The caller's request-scoped budget: extraction and output charges, and
+    /// the product context every worker reader carries.
+    budget: super::cache_budget::StoreCacheBudget,
+    cancellation: CancellationToken,
+    statements: StatementCounter,
+    #[cfg(any(test, feature = "test-support"))]
+    listener: Option<super::BatchSummaryListener>,
+}
+
+/// The pass state a writer job owns while it runs.
+struct BatchState {
+    pass: UnitSummaryPassState,
+    view: Arc<PreWaveView>,
+    /// Whether each unit committed in the current wave moved its output.
+    wave_moved: std::collections::HashMap<[u8; 32], bool>,
+    /// Keys committed since a turn last refreshed the shared view.
+    dirty: Vec<[u8; 32]>,
+    /// The logical key of every staged unit.
+    staged_keys: Arc<std::collections::HashMap<i64, [u8; 32]>>,
+}
+
+type ExtractionFailure = (i64, String, String, UnitSummaryFailureCause);
+type Extraction<W> = std::result::Result<ExtractedUnit<W>, ExtractionFailure>;
+
+/// What one committed unit hands its caller's bookkeeping.
+enum Committed {
+    Published {
+        published: Published,
+        failed: bool,
+        /// The unit's pass slot went between unavailable and available.
+        slot_changed: bool,
+    },
+    Stale,
+}
+
+enum CommitItem<P = ()> {
+    Staged(Box<StagedWorker<P>>),
+    Reuse { unit_id: i64, lookup: [u8; 32] },
+}
+
+/// One window commit's stale retry unit and its still-pending suffix.
+type CommitWindowOutcome<P> = (
+    Option<StaleUnit>,
+    std::collections::VecDeque<WindowOutcome<P>>,
+);
+
+/// The outcome of one writer-prepare, worker, fenced-commit turn.
+enum TurnOutcome {
+    Committed {
+        unit_key: [u8; 32],
+        published: Published,
+        failed: bool,
+        slot_changed: bool,
+        recorded: RecordedReads,
+    },
+    /// The unit failed; the failure is recorded in the report.
+    Refused,
+    /// The commit found the worker's snapshot stale and committed nothing. The
+    /// keys are every unit the worker read, for the retry to refresh.
+    Stale(Vec<[u8; 32]>),
+    Cancelled,
+}
+
+/// A window unit whose commit found its worker snapshot stale.
+struct StaleUnit {
+    unit_id: i64,
+    unit_key: [u8; 32],
+    retry_keys: Vec<[u8; 32]>,
+}
+
+struct BatchPass<'a, 'env, L: BatchSummaryLanguage + 'static> {
+    worker_env: &'env L::WorkerEnv<'env>,
+    store: &'a AnalyzerStore,
+    worker: Arc<WorkerPass<L>>,
+    bs: Option<BatchState>,
+    context: Arc<std::sync::Mutex<L::PassContext>>,
+    staged_keys: Arc<std::collections::HashMap<i64, [u8; 32]>>,
+    window_units: usize,
+    view_loads: usize,
+    started: Instant,
+    statements_before: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    attempted_units: std::collections::HashSet<i64>,
+    #[cfg(any(test, feature = "test-support"))]
+    summary_hook_started: bool,
+}
+
+enum CombinedOutcome<L: BatchSummaryLanguage> {
+    Produced(Box<StagedWorker<L::TurnPayload>>),
+    #[cfg(any(test, feature = "test-support"))]
+    PendingAttested(Box<StagedWorker<L::TurnPayload>>, L::AttestedToken),
+    Attested {
+        unit_id: i64,
+        unit_key: [u8; 32],
+        published: Published,
+        failed: bool,
+        slot_changed: bool,
+        recorded: RecordedReads,
+    },
+    Stale(StaleUnit),
+    Refused,
+    Cancelled,
+}
+
+enum CombinedTxResult<T> {
+    Committed(CombinedCommitResult<T>, Option<StoreError>),
+    Invalid(CombinedValidation),
+    NativeFailure,
+}
+
+/// Run work on the summary batch pool. Running the dispatch from a Rayon worker
+/// must not block that worker: Rayon would service its own pool's jobs while
+/// waiting, and a stolen Rust reconcile waits on the summary-pass gate this
+/// batch holds. A plain OS thread join does not run Rayon jobs.
+fn dispatch_on_batch_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_some() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    brokk_bifrost_core::analyzer::pool_memo::install_on_summary_batch_pool(work)
+                })
+                .join()
+                .expect("summary batch dispatch thread")
+        })
+    } else {
+        brokk_bifrost_core::analyzer::pool_memo::install_on_summary_batch_pool(work)
+    }
+}
+
+/// Record a unit's refusal, as the serial publish does: the unit's key joins
+/// `failed_unit_keys` even when an earlier wave already settled the unit, so
+/// the report names every refusal; a later settle removes it again.
+fn record_refusal(
+    bs: &mut BatchState,
+    unit_id: i64,
+    label: String,
+    message: String,
+    cause: UnitSummaryFailureCause,
+) {
+    let state = &mut bs.pass;
+    state.topology_reads.remove(&bs.staged_keys[&unit_id]);
+    state.failed_units.insert(unit_id);
+    state.report.failed.push((label.clone(), message));
+    state.report.failed_causes.push((label, cause));
+    state.report.failed_unit_keys.push(bs.staged_keys[&unit_id]);
+}
+
+fn recorded_keys(recorded: &RecordedReads) -> Vec<[u8; 32]> {
+    recorded
+        .consumed
+        .iter()
+        .map(|read| read.unit_key)
+        .chain(recorded.scheduling.iter().map(|(key, _)| *key))
+        .collect()
+}
+
+fn extend_retry_witness(keys: &mut Vec<[u8; 32]>, witness: Option<&RustTopologyWitness>) {
+    if let Some(witness) = witness {
+        keys.extend(witness.reads().iter().map(|read| read.unit_key));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+}
+
+pub(super) fn readonly_sqlite_uri(path: &std::path::Path) -> Result<String> {
+    let mut uri = url::Url::from_file_path(path).map_err(|_| {
+        StoreError::new(format!("invalid absolute SQLite path: {}", path.display()))
+    })?;
+    uri.set_query(Some("mode=ro"));
+    Ok(uri.into())
+}
+
+pub(super) struct WorkerConnectionGuard<'a, L: BatchSummaryLanguage> {
+    pub(super) conn: &'a Connection,
+    pub(super) language: &'a L,
+    pub(super) active: bool,
+}
+
+impl<L: BatchSummaryLanguage> WorkerConnectionGuard<'_, L> {
+    pub(super) fn finish(mut self) -> Result<()> {
+        self.conn.flush_prepared_statement_cache();
+        let result = self.language.cleanup_worker_connection(self.conn);
+        self.active = false;
+        result
+    }
+}
+
+impl<L: BatchSummaryLanguage> Drop for WorkerConnectionGuard<'_, L> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if !self.conn.is_autocommit()
+            && let Err(error) = self.conn.execute_batch("ROLLBACK")
+        {
+            eprintln!("batch worker rollback failed: {error}");
+        }
+        self.conn.flush_prepared_statement_cache();
+        if let Err(error) = self.language.cleanup_worker_connection(self.conn) {
+            eprintln!("batch worker cleanup failed: {error}");
+        }
+    }
+}
+
+/// Derive one prepared unit on a worker: open a read connection when the
+/// language reads, run `derive_batch` in one read transaction against the
+/// frozen `view`, and charge the staged output. It never writes and never
+/// touches writer TEMP.
+fn derive_prepared_unit<'env, L: BatchSummaryLanguage>(
+    env: &'env L::WorkerEnv<'env>,
+    pass: &WorkerPass<L>,
+    view: &PreWaveView,
+    prepared: PreparedWorkerInput<L::WorkerInput>,
+) -> WindowOutcome<L::TurnPayload> {
+    if pass.language.worker_read_mode() == WorkerReadMode::LanguageManaged {
+        let mut outcome = pass.language.derive_batch_managed(env, prepared, view).0;
+        if let WindowOutcome::Staged(staged) = &mut outcome {
+            staged.payload_charge = Some(
+                brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                    &pass.budget.owner,
+                    pass.language.payload_bytes(&staged.payload).saturating_add(
+                        if staged.output_charge.is_none() {
+                            staged.retry_keys.len() * std::mem::size_of::<[u8; 32]>()
+                        } else {
+                            0
+                        },
+                    ),
+                ),
+            );
+        }
+        return outcome;
+    }
+    let mut prepared = prepared;
+    let unit_id = prepared.unit.unit_id;
+    let unit_key = prepared.unit.unit_key;
+    let label = prepared.unit.label.clone();
+    let language = &*pass.language;
+    let dependencies = consume_dependencies_pre_wave(&prepared.unit, view);
+    let worker_conn = if language.worker_read_mode() == WorkerReadMode::DriverManaged {
+        let uri = match readonly_sqlite_uri(&pass.path) {
+            Ok(uri) => uri,
+            Err(error) => return WindowOutcome::Abort(error),
+        };
+        match Connection::open_with_flags(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        ) {
+            Ok(conn) => match conn.busy_timeout(Duration::from_secs(30)) {
+                Ok(()) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        let open = WORKER_READ_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+                        WORKER_READ_CONNECTIONS_MAX.fetch_max(open, Ordering::Relaxed);
+                    }
+                    Some(conn)
+                }
+                Err(error) => {
+                    return WindowOutcome::Abort(StoreError::new(format!(
+                        "batch worker connection: {error}"
+                    )));
+                }
+            },
+            Err(error) => {
+                return WindowOutcome::Abort(StoreError::new(format!(
+                    "batch worker connection: {error}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let _worker_trace = worker_conn
+        .as_ref()
+        .map(|conn| StatementCount::register(conn, &pass.statements));
+    #[cfg(any(test, feature = "test-support"))]
+    let _batch_trace = worker_conn.as_ref().and_then(|conn| {
+        pass.listener.clone().map(|listener| {
+            brokk_bifrost_core::cache_db::sql_profile::attach_listener(conn, listener)
+        })
+    });
+    let mut run = || -> Result<StagedWorker<L::TurnPayload>> {
+        let (outputs, payload, recorded) =
+            if let Some(result) = language.derive_batch_without_reads(&prepared, &dependencies) {
+                (result?, Default::default(), RecordedReads::default())
+            } else {
+                let conn = worker_conn
+                    .as_ref()
+                    .expect("reader path opened a connection");
+                if !conn.is_readonly("main")? {
+                    return Err(StoreError::new(
+                        "batch worker main database is not read-only",
+                    ));
+                }
+                let guard = WorkerConnectionGuard {
+                    conn,
+                    language,
+                    active: true,
+                };
+                language.prepare_worker_connection(conn, &prepared)?;
+                conn.execute_batch("BEGIN")?;
+                let mut reader = SnapshotForeignReader::new(
+                    conn,
+                    &pass.snapshot,
+                    language,
+                    &pass.epoch,
+                    view,
+                    unit_id,
+                    &dependencies,
+                )
+                .with_product_context(pass.budget.clone(), pass.cancellation.clone());
+                if let Some(reads) = prepared.topology_reads.take() {
+                    reader = reader.with_topology_reads(reads);
+                }
+                if let Some(selections) = prepared.topology_selections.take() {
+                    reader = reader.with_topology_selections(selections);
+                }
+                let attempt = (|| -> Result<_> {
+                    let (outputs, payload) = language.derive_batch(&prepared, &mut reader)?;
+                    Ok((outputs, payload, reader.recorded()))
+                })();
+                match &attempt {
+                    Ok(_) => conn.execute_batch("COMMIT")?,
+                    Err(_) => conn.execute_batch("ROLLBACK")?,
+                }
+                let cleanup = guard.finish();
+                match (attempt, cleanup) {
+                    (Ok(value), Ok(())) => value,
+                    (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+                    (Err(error), Err(cleanup)) => {
+                        return Err(StoreError::new(format!(
+                            "{error}; batch worker cleanup: {cleanup}"
+                        )));
+                    }
+                }
+            };
+        let lookup = lookup_digest(
+            language,
+            &pass.snapshot,
+            &pass.epoch,
+            &prepared.unit,
+            &prepared.member_inputs,
+            &dependencies,
+        )?;
+        let output_charge =
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                &pass.budget.owner,
+                output_bytes(&outputs)
+                    .saturating_add(language.payload_bytes(&payload))
+                    .saturating_add(
+                        prepared.unit.dependencies.len() * std::mem::size_of::<[u8; 32]>(),
+                    ),
+            );
+        Ok(StagedWorker {
+            charge: prepared.charge.take(),
+            output_charge: Some(output_charge),
+            payload_charge: None,
+            unit_id,
+            unit_key,
+            outputs,
+            recorded,
+            lookup_digest: lookup,
+            retry_keys: prepared
+                .unit
+                .dependencies
+                .iter()
+                .map(|dependency| dependency.unit_key)
+                .collect(),
+            payload,
+        })
+    };
+    let outcome = match run() {
+        Ok(staged) => WindowOutcome::Staged(Box::new(staged)),
+        Err(error) if error.is_busy() || error.is_stale_resolution() => WindowOutcome::Abort(error),
+        Err(error) if error.is_cancelled() => WindowOutcome::Cancelled,
+        Err(error) => {
+            let cause = if error.is_missing_required_source_facts() {
+                UnitSummaryFailureCause::MissingRequiredSourceFacts
+            } else {
+                UnitSummaryFailureCause::Other(error.kind)
+            };
+            WindowOutcome::Refused {
+                unit_id,
+                label,
+                message: error.to_string(),
+                cause,
+            }
+        }
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    if worker_conn.is_some() {
+        WORKER_READ_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+    outcome
+}
+
+/// Whether the unit's pass slot advertises a summary: settled and available.
+fn unit_slot_available(conn: &Connection, unit_id: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT unit_key IS NOT NULL AND publication_available = 1
+             FROM temp.unit_summary_order WHERE unit_id = ?1",
+        )?
+        .query_row([unit_id], |row| row.get(0))?)
+}
+
+/// Commit one unit's worker output (or reuse proof) in its own fenced writer
+/// transaction. A stale snapshot commits nothing and reports `Stale`; the
+/// commit never derives.
+fn commit_unit<L: BatchSummaryLanguage>(
+    conn: &mut Connection,
+    bs: &mut BatchState,
+    worker: &WorkerPass<L>,
+    item: CommitItem<L::TurnPayload>,
+) -> Result<Committed> {
+    let (unit_id, staged_output, expected) = match item {
+        CommitItem::Staged(staged) => {
+            // Any combined commit hook has already run; drop the remaining
+            // payload and its charge here before publishing the summary.
+            let StagedWorker {
+                charge,
+                output_charge,
+                payload_charge,
+                unit_id,
+                unit_key,
+                outputs,
+                recorded,
+                lookup_digest,
+                retry_keys,
+                payload,
+            } = *staged;
+            drop(payload);
+            let staged = StagedWorker {
+                charge,
+                output_charge,
+                payload_charge,
+                unit_id,
+                unit_key,
+                outputs,
+                recorded,
+                lookup_digest,
+                retry_keys,
+                payload: (),
+            };
+            let expected = staged.lookup_digest;
+            (staged.unit_id, Some(staged), expected)
+        }
+        CommitItem::Reuse { unit_id, lookup } => (unit_id, None, lookup),
+    };
+    let failures = bs.pass.report.failed.len();
+    let was_available = unit_slot_available(conn, unit_id)?;
+    bs.pass.invalidate_carried_certificates();
+    let unit_key = bs.staged_keys[&unit_id];
+    let retry_witness = bs.pass.topology_reads.get(&unit_key).cloned();
+    let state = &mut bs.pass;
+    let producer_epoch = state
+        .producer_epoch
+        .as_deref()
+        .expect("staged units have an epoch");
+    let mut pass = UnitSummaryPass {
+        fence: state.fence,
+        witness_budget: state.witness_budget.as_ref(),
+        snapshot: &worker.snapshot,
+        language: &*worker.language,
+        producer_epoch,
+        cancellation: &worker.cancellation,
+        report: &mut state.report,
+        topology_reads: &mut state.topology_reads,
+        needs_topology: &mut state.needs_topology,
+        scheduler_updates: &mut state.scheduler_updates,
+        staged_output,
+        expected_lookup: Some(expected),
+    };
+    let before = worker.statements.count();
+    match publish_unit(conn, &mut pass, unit_id) {
+        Ok(published) => {
+            drop(pass);
+            state.report.max_unit_statements = state
+                .report
+                .max_unit_statements
+                .max(worker.statements.count() - before);
+            let failed = state.report.failed.len() != failures;
+            Ok(Committed::Published {
+                published,
+                failed,
+                slot_changed: was_available != unit_slot_available(conn, unit_id)?,
+            })
+        }
+        Err(error) if error.is_stale_resolution() => {
+            drop(pass);
+            if let Some(witness) = retry_witness {
+                state.topology_reads.entry(unit_key).or_insert(witness);
+            }
+            crate::profiling::note_with(|| {
+                format!("unit_summaries.batch.stale unit={unit_id} {error}")
+            });
+            Ok(Committed::Stale)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+enum CombinedValidation {
+    Current,
+    Stale(Vec<[u8; 32]>),
+    Cancelled,
+    Refused(StoreError),
+}
+
+fn verify_combined_reads<L: BatchSummaryLanguage>(
+    conn: &Connection,
+    bs: &BatchState,
+    worker: &WorkerPass<L>,
+    staged: &StagedWorker<L::TurnPayload>,
+    witness: Option<&CombinedTopologyWitness>,
+) -> Result<CombinedValidation> {
+    let epoch = bs
+        .pass
+        .producer_epoch
+        .as_deref()
+        .expect("staged units have an epoch");
+    let mut retry_keys = recorded_keys(&staged.recorded);
+    retry_keys.extend_from_slice(&staged.retry_keys);
+    extend_retry_witness(
+        &mut retry_keys,
+        witness
+            .map(|w| &w.0)
+            .or_else(|| bs.pass.topology_reads.get(&staged.unit_key)),
+    );
+    for consumed in &staged.recorded.consumed {
+        let current = consume_unit(
+            conn,
+            &worker.snapshot,
+            &*worker.language,
+            epoch,
+            &consumed.unit_key,
+        )?;
+        let observed = match current {
+            Some((id, digest)) => (Some(id), digest),
+            None if worker
+                .language
+                .live_summary(conn, &worker.snapshot, epoch, &consumed.unit_key)?
+                .is_none() =>
+            {
+                (None, ABSENT_DIGEST)
+            }
+            None => (None, unavailable_digest(&consumed.unit_key)),
+        };
+        if observed != (consumed.summary_id, consumed.interface_digest) {
+            return Ok(CombinedValidation::Stale(retry_keys));
+        }
+    }
+    for (key, was_unavailable) in &staged.recorded.scheduling {
+        if consume_unit(conn, &worker.snapshot, &*worker.language, epoch, key)?.is_none()
+            != *was_unavailable
+        {
+            return Ok(CombinedValidation::Stale(retry_keys));
+        }
+    }
+    if worker.language.rust_batch_worker().is_some() {
+        let Some(witness) = witness
+            .map(|w| &w.0)
+            .or_else(|| bs.pass.topology_reads.get(&staged.unit_key))
+        else {
+            return Ok(CombinedValidation::Stale(retry_keys));
+        };
+        let mut reader = ForeignReader::new(
+            conn,
+            &worker.snapshot,
+            &*worker.language,
+            epoch,
+            staged.unit_id,
+            &[],
+        );
+        reader.product_context = bs
+            .pass
+            .witness_budget
+            .as_ref()
+            .map(|budget| (budget.clone(), worker.cancellation.clone()));
+        if let Err(error) =
+            super::rust_unit_summaries::replay_topology_reads(conn, &mut reader, witness.reads())
+        {
+            if error.is_busy() {
+                return Err(error);
+            }
+            if error.is_cancelled() {
+                return Ok(CombinedValidation::Cancelled);
+            }
+            if error.is_stale_resolution() {
+                return Ok(CombinedValidation::Stale(retry_keys));
+            }
+            return Err(error);
+        }
+    }
+    Ok(CombinedValidation::Current)
+}
+
+fn verify_staged_before_combined<L: BatchSummaryLanguage>(
+    conn: &Connection,
+    bs: &BatchState,
+    worker: &WorkerPass<L>,
+    staged: &StagedWorker<L::TurnPayload>,
+    witness: Option<&CombinedTopologyWitness>,
+) -> Result<CombinedValidation> {
+    let epoch = bs
+        .pass
+        .producer_epoch
+        .as_deref()
+        .expect("staged units have an epoch");
+    let mut retry_keys = recorded_keys(&staged.recorded);
+    retry_keys.extend_from_slice(&staged.retry_keys);
+    extend_retry_witness(
+        &mut retry_keys,
+        witness
+            .map(|w| &w.0)
+            .or_else(|| bs.pass.topology_reads.get(&staged.unit_key)),
+    );
+    #[cfg(any(test, feature = "test-support"))]
+    if worker.language.rust_batch_worker().is_some()
+        && let Some(budget) = &bs.pass.batch_budget
+    {
+        let mut injected = budget.rust_step_c_failure.lock().unwrap();
+        if *injected == Some(staged.unit_key) {
+            *injected = None;
+            return Ok(CombinedValidation::Refused(
+                StoreError::missing_required_source_facts("injected Step C inputs failure"),
+            ));
+        }
+    }
+    let mut unit = match worker
+        .language
+        .inputs(conn, &worker.snapshot, staged.unit_id)
+    {
+        Ok(unit) => unit,
+        Err(error) if error.is_busy() => return Err(error),
+        Err(error) if error.is_cancelled() => return Ok(CombinedValidation::Cancelled),
+        Err(error) if error.is_stale_resolution() => {
+            return Ok(CombinedValidation::Stale(retry_keys));
+        }
+        Err(error) => return Ok(CombinedValidation::Refused(error)),
+    };
+    normalize_unit_inputs(&mut unit);
+    retry_keys.extend(
+        unit.dependencies
+            .iter()
+            .map(|dependency| dependency.unit_key),
+    );
+    retry_keys.sort_unstable();
+    retry_keys.dedup();
+    let context = StagedLookupContext {
+        snapshot: &worker.snapshot,
+        language: &*worker.language,
+        producer_epoch: epoch,
+        cancellation: &worker.cancellation,
+    };
+    let freshness = verify_staged_lookup_and_settled(
+        conn,
+        &context,
+        &unit,
+        staged.lookup_digest,
+        &staged.recorded.settled,
+    )?;
+    Ok(match freshness {
+        StagedFreshness::Current => CombinedValidation::Current,
+        StagedFreshness::Cancelled => CombinedValidation::Cancelled,
+        StagedFreshness::StaleLookup | StagedFreshness::StaleSettled(_) => {
+            CombinedValidation::Stale(retry_keys)
+        }
+    })
+}
+
+fn publish_combined_attested<L: BatchSummaryLanguage>(
+    conn: &mut Connection,
+    bs: &mut BatchState,
+    worker: &WorkerPass<L>,
+    context: &mut L::PassContext,
+    staged: StagedWorker<L::TurnPayload>,
+    token: L::AttestedToken,
+) -> Result<CombinedOutcome<L>> {
+    if worker.cancellation.is_cancelled() {
+        bs.pass.report.cancelled = true;
+        return Ok(CombinedOutcome::Cancelled);
+    }
+    let failures = bs.pass.report.failed.len();
+    let was_available = unit_slot_available(conn, staged.unit_id)?;
+    let mut publish = AttestedPublishContext {
+        state: &mut bs.pass,
+        snapshot: &worker.snapshot,
+        cancellation: &worker.cancellation,
+        statements: &worker.statements,
+    };
+    let outcome =
+        match worker
+            .language
+            .publish_attested(&mut publish, conn, context, staged.unit_id, token)
+        {
+            Ok(outcome) => outcome,
+            Err(error) if error.is_cancelled() => {
+                bs.pass.report.cancelled = true;
+                return Ok(CombinedOutcome::Cancelled);
+            }
+            Err(error) => return Err(error),
+        };
+    let published = match outcome.0 {
+        AttestedResult::Stale => {
+            return Ok(CombinedOutcome::Stale(StaleUnit {
+                unit_id: staged.unit_id,
+                unit_key: staged.unit_key,
+                retry_keys: staged.retry_keys,
+            }));
+        }
+        AttestedResult::Published(Some(published)) => published,
+        AttestedResult::Published(None) => {
+            bs.pass.topology_reads.remove(&staged.unit_key);
+            return Ok(if bs.pass.report.cancelled {
+                CombinedOutcome::Cancelled
+            } else {
+                CombinedOutcome::Refused
+            });
+        }
+    };
+    Ok(CombinedOutcome::Attested {
+        unit_id: staged.unit_id,
+        unit_key: staged.unit_key,
+        published,
+        failed: bs.pass.report.failed.len() != failures,
+        slot_changed: was_available != unit_slot_available(conn, staged.unit_id)?,
+        recorded: staged.recorded.clone(),
+    })
+}
+
+/// Refresh the shared view for `keys` from the writer's current state. No
+/// worker holds the view between turns, so it is uniquely owned here.
+fn refresh_shared_view<L: BatchSummaryLanguage>(
+    conn: &Connection,
+    bs: &mut BatchState,
+    worker: &WorkerPass<L>,
+    keys: &[[u8; 32]],
+) -> Result<()> {
+    let view = Arc::get_mut(&mut bs.view).expect("no worker holds the view between turns");
+    refresh_view_for_keys(
+        conn,
+        &worker.snapshot,
+        &*worker.language,
+        &worker.epoch,
+        keys,
+        view,
+    )
+}
+
+fn capture_rust_worker_topology<L: BatchSummaryLanguage>(
+    conn: &Connection,
+    state: &UnitSummaryPassState,
+    worker: &WorkerPass<L>,
+    prepared: &mut PreparedWorkerInput<L::WorkerInput>,
+) -> Result<()> {
+    if worker.language.rust_batch_worker().is_none()
+        || worker.language.worker_read_mode() == WorkerReadMode::LanguageManaged
+    {
+        return Ok(());
+    }
+    let witness = state
+        .topology_reads
+        .get(&prepared.unit.unit_key)
+        .ok_or_else(|| StoreError::stale_resolution("Rust worker has no topology witness"))?;
+    let reads = witness.reads().to_vec();
+    let mut selections = Vec::with_capacity(reads.len());
+    for read in &reads {
+        if worker.cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Rust topology capture cancelled"));
+        }
+        let actual = super::rust_unit_summaries::barrier_topology_read(
+            conn,
+            &worker.snapshot,
+            &*worker.language,
+            &worker.epoch,
+            read.unit_key,
+        )?;
+        if actual.selected != read.selected
+            || actual.summary != read.summary
+            || actual.availability != read.availability
+        {
+            return Err(StoreError::stale_resolution(format!(
+                "Rust topology changed before worker extraction: {read:?}"
+            )));
+        }
+        let selection = conn.prepare_cached("SELECT units.pending,units.selected_unit_id,carried.summary_id FROM temp.rust_unit_summary_units units LEFT JOIN temp.rust_unit_summary_carried carried ON carried.unit_id=units.unit_id AND carried.selected_unit_id=units.selected_unit_id WHERE units.crate_key=?1")?
+            .query_row([read.unit_key.as_slice()], |row| Ok(FrozenRustTopologySelection { pending: row.get(0)?, selected_unit_id: row.get(1)?, carried_summary_id: row.get(2)? })).optional()?;
+        selections.push(selection);
+    }
+    prepared.topology_reads = Some(reads);
+    prepared.topology_selections = Some(selections);
+    Ok(())
+}
+
+/// Writer half of a turn: refresh the view for everything committed since the
+/// last turn plus the retry keys, then extract the unit's worker input from the
+/// current writer state. `None` means the unit failed and the failure is
+/// recorded.
+fn prepare_turn<L: BatchSummaryLanguage>(
+    conn: &Connection,
+    bs: &mut BatchState,
+    worker: &WorkerPass<L>,
+    context: &mut L::PassContext,
+    unit_id: i64,
+    allow_reuse: bool,
+    retry_keys: &[[u8; 32]],
+) -> Result<Option<ExtractedUnit<L::WorkerInput>>> {
+    let mut keys = std::mem::take(&mut bs.dirty);
+    keys.extend_from_slice(retry_keys);
+    keys.sort_unstable();
+    keys.dedup();
+    refresh_shared_view(conn, bs, worker, &keys)?;
+    let mut prepared = match worker.language.extract_worker_input(
+        context,
+        conn,
+        &worker.snapshot,
+        &worker.epoch,
+        &bs.view,
+        allow_reuse,
+        unit_id,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) if error.is_busy() || error.is_stale_resolution() => return Err(error),
+        Err(error) if error.is_cancelled() => {
+            bs.pass.report.cancelled = true;
+            return Ok(None);
+        }
+        Err(error) => {
+            record_batch_unit_failure(&mut bs.pass, &*worker.language, unit_id, error);
+            let key = bs.staged_keys[&unit_id];
+            bs.pass.topology_reads.remove(&key);
+            bs.pass.report.failed_unit_keys.push(key);
+            return Ok(None);
+        }
+    };
+    if let Some(lookup) = prepared.reusable {
+        return Ok(Some(ExtractedUnit::Reuse {
+            unit_id,
+            unit_key: prepared.unit.unit_key,
+            lookup,
+        }));
+    }
+    capture_rust_worker_topology(conn, &bs.pass, worker, &mut prepared)?;
+    let mut dependency_keys: Vec<[u8; 32]> = prepared
+        .unit
+        .dependencies
+        .iter()
+        .map(|dependency| dependency.unit_key)
+        .collect();
+    dependency_keys.sort_unstable();
+    dependency_keys.dedup();
+    refresh_shared_view(conn, bs, worker, &dependency_keys)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if !allow_reuse {
+        let mut refreshed = retry_keys.to_vec();
+        refreshed.extend_from_slice(&dependency_keys);
+        refreshed.sort_unstable();
+        refreshed.dedup();
+        RETRY_VIEW_ENTRIES_COPIED.fetch_add(refreshed.len(), Ordering::Relaxed);
+    }
+    let bytes = worker.language.worker_input_bytes(&prepared);
+    prepared.charge = Some(
+        brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+            &worker.budget.owner,
+            bytes,
+        ),
+    );
+    Ok(Some(ExtractedUnit::Prepared(Box::new(prepared))))
+}
+
+/// Bookkeeping after a window unit committed: schedule its readers when its
+/// output moved, record what it read, and remember it for the next turn.
+#[allow(clippy::too_many_arguments)]
+fn window_bookkeeping(
+    conn: &Connection,
+    bs: &mut BatchState,
+    language: &dyn UnitSummaryLanguage,
+    unit_id: i64,
+    unit_key: [u8; 32],
+    slot_changed: bool,
+    failed: bool,
+    published: &Published,
+    recorded: &RecordedReads,
+) -> Result<()> {
+    if failed && language.rust_batch_worker().is_some() {
+        bs.pass.topology_reads.remove(&unit_key);
+        bs.pass.failed_units.insert(unit_id);
+        bs.pass.report.failed_unit_keys.push(unit_key);
+    }
+    let moved = published.output_moved || slot_changed;
+    if language.rust_batch_worker().is_some() {
+        // Rust's topology barrier propagates moved and unavailable providers
+        // after publication. Marking all existing readers here would schedule
+        // the same carried readers a second time.
+        merge_worker_reads(conn, unit_id, recorded)?;
+        // A peer in this same window may have moved after this worker's
+        // snapshot; retain the shared driver's self-retry for that race.
+        mark_self_when_consumed_moved(conn, unit_id, recorded, &bs.wave_moved)?;
+    } else {
+        if moved {
+            mark_readers_of(conn, &unit_key)?;
+        }
+        merge_worker_reads(conn, unit_id, recorded)?;
+        // Defense in depth for peers frozen LiveUnsettled in the same wave.
+        mark_self_when_consumed_moved(conn, unit_id, recorded, &bs.wave_moved)?;
+    }
+    bs.wave_moved.insert(unit_key, moved);
+    bs.dirty.push(unit_key);
+    Ok(())
+}
+
+impl<'a, 'env, L: BatchSummaryLanguage + 'static> BatchPass<'a, 'env, L> {
+    /// The sole `BatchPass` construction site, shared by `begin` and the Rust
+    /// summary window so both passes start from identical fields.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_with(
+        store: &'a AnalyzerStore,
+        worker: Arc<WorkerPass<L>>,
+        state: UnitSummaryPassState,
+        context: L::PassContext,
+        worker_env: &'env L::WorkerEnv<'env>,
+        view: PreWaveView,
+        staged_keys: Arc<std::collections::HashMap<i64, [u8; 32]>>,
+        window_units: usize,
+        view_loads: usize,
+        started: Instant,
+        statements_before: usize,
+    ) -> Self {
+        Self {
+            store,
+            worker,
+            worker_env,
+            context: Arc::new(std::sync::Mutex::new(context)),
+            bs: Some(BatchState {
+                pass: state,
+                view: Arc::new(view),
+                wave_moved: Default::default(),
+                dirty: Vec::new(),
+                staged_keys: Arc::clone(&staged_keys),
+            }),
+            staged_keys,
+            window_units,
+            view_loads,
+            started,
+            statements_before,
+            #[cfg(any(test, feature = "test-support"))]
+            attempted_units: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            summary_hook_started: false,
+        }
+    }
+
+    /// Setup writer job: stage, certify unchanged units, freeze the pre-wave
+    /// view and plan the waves.
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        store: &'a AnalyzerStore,
+        snapshot: &WorkspaceSnapshotId,
+        fence: SummaryWriteFence,
+        guard: Arc<SummaryPassGuard>,
+        budget: super::cache_budget::StoreCacheBudget,
+        language: Arc<L>,
+        cancellation: &CancellationToken,
+        worker_env: &'env L::WorkerEnv<'env>,
+    ) -> Result<(Self, Vec<BatchWave>)> {
+        let statements = store.statement_counter();
         #[cfg(any(test, feature = "test-support"))]
-        let batch_listener = self.batch_summary_listener.lock().unwrap().clone();
+        let listener = store.batch_summary_listener.lock().unwrap().clone();
         let started = Instant::now();
         let statements_before = statements.count();
-
-        let setup_statements = statements.clone();
         let setup = {
             let snapshot = snapshot.clone();
             let language = Arc::clone(&language);
-            let guard = Arc::clone(&guard);
-            let cache_budget = self.cache_budget.clone();
-            self.execute_selection_publication(move |conn| -> Result<_> {
-                let incarnation = match captured {
-                    Some(incarnation) => {
-                        require_workspace_projection_incarnation(conn, &snapshot, incarnation)?;
-                        incarnation
-                    }
-                    None => super::workspace_inputs::capture_workspace_projection_incarnation(
-                        conn, &snapshot,
-                    )?,
-                };
-                let _trace = StatementCount::register(conn, &setup_statements);
+            let budget = budget.clone();
+            let statements = statements.clone();
+            store.execute_selection_publication(move |conn| -> Result<_> {
+                let _trace = StatementCount::register(conn, &statements);
                 initialize_staging(conn)?;
-                let mut state = begin_staged_pass_fenced(
-                    conn,
-                    &snapshot,
-                    SummaryWriteFence::Projection(incarnation),
-                    &*language,
-                    guard,
-                )?;
+                // The pass state owns the lease for as long as the pass runs: it
+                // is dropped only after the final report, on every path.
+                let mut state =
+                    begin_staged_pass_fenced(conn, &snapshot, fence, &*language, guard)?;
                 if language.lang() == "rust" {
-                    state.witness_budget = Some(cache_budget.clone());
+                    state.witness_budget = Some(budget.clone());
                 }
-                state.batch_budget = Some(cache_budget.clone());
+                state.batch_budget = Some(budget);
                 let epoch = state.producer_epoch.clone().unwrap_or_default();
                 // Certified-unchanged fast path before any extraction: a warm
                 // retained pass settles these units without reading their
-                // language rows.
-                // Certification only records each candidate's summary. A
-                // certified unit stays a normal unsettled unit of its wave;
-                // its turn checks the certificate before settling it as
-                // unchanged, so cancellation leaves it unsettled and no stale
-                // importer can be retired.
-                let _certified = language.stage_unchanged(conn, &snapshot, &epoch)?;
-                let failed_units = state.failed_units.clone();
-                let keys = language.staged_unit_keys(conn)?;
+                // language rows. Certification only records each candidate's
+                // summary. A certified unit stays a normal unsettled unit of
+                // its wave; its turn checks the certificate before settling it
+                // as unchanged, so cancellation leaves it unsettled and no
+                // stale importer can be retired.
+                language.stage_unchanged(conn, &snapshot, &epoch)?;
+                let keys = conn
+                    .prepare_cached(
+                        "SELECT unit_id, unit_key FROM temp.unit_schedule_keys ORDER BY unit_id",
+                    )?
+                    .query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|(unit_id, key)| Ok((unit_id, digest_from_row(key)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let unkeyed: i64 = conn.query_row(
+                    "SELECT count(*) FROM temp.unit_summary_order AS ordered
+                     WHERE NOT EXISTS(SELECT 1 FROM temp.unit_schedule_keys AS keys
+                                      WHERE keys.unit_id = ordered.unit_id)",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(
+                    unkeyed, 0,
+                    "a batch language stages a logical key for every unit"
+                );
                 let key_map: std::collections::HashMap<i64, [u8; 32]> =
                     keys.iter().copied().collect();
                 let (view, view_loads) =
@@ -6921,1000 +8917,1266 @@ impl AnalyzerStore {
                 let path = super::reader_source_path(conn).ok_or_else(|| {
                     StoreError::new("batch summary driver needs a file-backed analyzer store")
                 })?;
-                Ok((
-                    state,
-                    waves,
-                    path,
-                    epoch,
-                    Arc::new(view),
-                    failed_units,
-                    view_loads,
-                    key_map,
-                ))
+                Ok((state, waves, path, epoch, view, view_loads, key_map))
             })?
         };
-        let (mut state, waves, path, epoch, mut view, _failed_units, mut view_loads, key_map) =
-            setup;
+        let (state, waves, path, epoch, view, view_loads, key_map) = setup;
         let staged_keys = Arc::new(key_map);
-        let window_units = batch_window_units(self.retention_budget().capacity_bytes());
+        let window_units =
+            batch_window_units(budget.owner.capacity_bytes(), language.max_window_units());
+        let mut state = state;
         state.report.batch_window_units = window_units;
         #[cfg(any(test, feature = "test-support"))]
-        BATCH_WINDOW_UNITS_SEEN.store(window_units, std::sync::atomic::Ordering::Relaxed);
-
-        #[cfg(any(test, feature = "test-support"))]
-        let mut attempted_units = std::collections::HashSet::new();
-        'waves: for wave in waves {
-            let ordered: Vec<(i64, bool)> = wave.ordered;
-            let mut wave_moved: std::collections::HashMap<[u8; 32], bool> =
-                std::collections::HashMap::new();
-            let mut index = 0;
-            while index < ordered.len() {
-                if cancellation.is_cancelled() {
-                    state.report.cancelled = true;
-                    break 'waves;
-                }
-                if ordered[index].1 {
-                    let unit_id = ordered[index].0;
-                    let job_statements = statements.clone();
-                    let next = self.execute_selection_publication({
-                        let mut state = state;
-                        let snapshot = snapshot.clone();
-                        let language = Arc::clone(&language);
-                        let cancellation = cancellation.clone();
-                        let staged_keys = Arc::clone(&staged_keys);
-                        move |conn| -> Result<_> {
-                            let _trace = StatementCount::register(conn, &job_statements);
-                            let failures = state.report.failed.len();
-                            let unit_before = job_statements.count();
-                            // Cyclic units take the serial writer path: the
-                            // publish derives inside the writer transaction,
-                            // so a later member sees every already-settled
-                            // peer instead of a frozen pre-wave view.
-                            {
-                                let mut pass = state.context(&snapshot, &*language, &cancellation);
-                                let published = publish_unit(conn, &mut pass, unit_id)?;
-                                drop(pass);
-                                let failed = state.report.failed.len() != failures;
-                                if failed {
-                                    state.failed_units.insert(unit_id);
-                                }
-                                if published.output_moved || failed {
-                                    let unit_key = if failed {
-                                        #[cfg(any(test, feature = "test-support"))]
-                                        CYCLIC_KEY_LOOKUPS
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        staged_keys.get(&unit_id).copied()
-                                    } else {
-                                        conn.query_row(
-                                            "SELECT unit_key FROM temp.unit_summary_order
-                                             WHERE unit_id = ?1",
-                                            [unit_id],
-                                            |row| row.get::<_, Vec<u8>>(0),
-                                        )
-                                        .optional()?
-                                        .and_then(|key| key.try_into().ok())
-                                    };
-                                    if let Some(unit_key) = unit_key {
-                                        mark_readers_of(conn, &unit_key)?;
-                                    }
-                                    conn.prepare_cached(MARK_DEPENDENTS_SQL)?
-                                        .execute(params![unit_id, 1])?;
-                                }
-                            }
-                            state.report.max_unit_statements = state
-                                .report
-                                .max_unit_statements
-                                .max(job_statements.count() - unit_before);
-                            Ok(state)
-                        }
-                    })?;
-                    state = next;
-                    #[cfg(any(test, feature = "test-support"))]
-                    attempted_units.insert(unit_id);
-                    index += 1;
-                    continue;
-                }
-                let start = index;
-                while index < ordered.len() && !ordered[index].1 {
-                    index += 1;
-                }
-                let mut windows: std::collections::VecDeque<Vec<(i64, bool)>> = ordered
-                    [start..index]
-                    .chunks(window_units)
-                    .map(|chunk| chunk.to_vec())
-                    .collect();
-                while let Some(window) = windows.pop_front() {
-                    if cancellation.is_cancelled() {
-                        state.report.cancelled = true;
-                        break 'waves;
-                    }
-                    let unit_ids: Vec<i64> = window.iter().map(|(id, _)| *id).collect();
-                    let job_statements = statements.clone();
-                    #[cfg(any(test, feature = "test-support"))]
-                    let extraction_listener = batch_listener.clone();
-                    let (next, extracted, processed) = self.execute_selection_publication({
-                        let mut state = state;
-                        let snapshot = snapshot.clone();
-                        let language = Arc::clone(&language);
-                        let unit_ids = unit_ids.clone();
-                        let epoch = epoch.clone();
-                        let view = Arc::clone(&view);
-                        move |conn| -> Result<_> {
-                            let _trace = StatementCount::register(conn, &job_statements);
-                            #[cfg(any(test, feature = "test-support"))]
-                            let _batch_trace = extraction_listener.map(|listener| brokk_bifrost_core::cache_db::sql_profile::attach_listener(conn, listener));
-                            let mut extracted = Vec::with_capacity(unit_ids.len());
-                            let mut processed = 0;
-                            for unit_id in unit_ids {
-                                let certified: Option<i64> = conn
-                                    .query_row(
-                                        "SELECT summary_id FROM temp.unit_summary_candidates
-                                         WHERE unit_id = ?1",
-                                        [unit_id],
-                                        |row| row.get(0),
-                                    )
-                                    .optional()?
-                                    .flatten();
-                                if let Some(summary_id) = certified {
-                                    state.report.certificate_checks += 1;
-                                    let (holds, rows) = certificate_holds(
-                                        conn,
-                                        &snapshot,
-                                        &*language,
-                                        &epoch,
-                                        unit_id,
-                                        summary_id,
-                                        &state.failed_units,
-                                    )?;
-                                    state.report.certificate_dependency_rows += rows;
-                                    if holds {
-                                        settle_unchanged_direct(conn, unit_id, summary_id)?;
-                                        state.report.unchanged += 1;
-                                        processed += 1;
-                                        continue;
-                                    }
-                                }
-                                match language.extract_worker_input(
-                                    conn, &snapshot, &epoch, &view, true, unit_id,
-                                ) {
-                                    Ok(mut prepared) => match prepared.reusable {
-                                        Some(lookup) => {
-                                            processed += 1;
-                                            extracted.push(Ok(ExtractedUnit::Reuse {
-                                                unit_id,
-                                                unit_key: prepared.unit.unit_key,
-                                                label: prepared.unit.label.clone(),
-                                                lookup,
-                                            }));
-                                        }
-                                        None => {
-                                            let bytes = language.worker_input_bytes(&prepared);
-                                            let charge = match state.batch_budget.as_ref() {
-                                                Some(budget) if processed == 0 => {
-                                                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                                                        &budget.owner,
-                                                        bytes,
-                                                    )
-                                                }
-                                                Some(budget) => {
-                                                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
-                                                        &budget.owner,
-                                                        bytes,
-                                                    )
-                                                }
-                                                None => Default::default(),
-                                            };
-                                            if processed > 0 && charge.resident_refused() {
-                                                break;
-                                            }
-                                            #[cfg(any(test, feature = "test-support"))]
-                                            BUDGET_CHARGES.fetch_add(
-                                                1,
-                                                std::sync::atomic::Ordering::Relaxed,
-                                            );
-                                            prepared.charge = Some(charge);
-                                            processed += 1;
-                                            extracted
-                                                .push(Ok(ExtractedUnit::Prepared(Box::new(prepared))));
-                                        }
-                                    },
-                                    Err(error) => {
-                                        if error.is_busy() || error.is_stale_resolution() {
-                                            return Err(error);
-                                        }
-                                        let cause = if error.is_missing_required_source_facts() {
-                                            UnitSummaryFailureCause::MissingRequiredSourceFacts
-                                        } else {
-                                            UnitSummaryFailureCause::Other(error.kind)
-                                        };
-                                        processed += 1;
-                                        extracted.push(Err((
-                                            unit_id,
-                                            format!("{} unit {unit_id}", language.lang()),
-                                            error.to_string(),
-                                            cause,
-                                        )));
-                                    }
-                                }
-                            }
-                            Ok((state, extracted, processed))
-                        }
-                    })?;
-                    state = next;
-
-                    let outcomes = {
-                        use rayon::prelude::*;
-                        let language = Arc::clone(&language);
-                        let view = Arc::clone(&view);
-                        let snapshot = snapshot.clone();
-                        let epoch = epoch.clone();
-                        let path = path.clone();
-                        let output_budget = state.batch_budget.clone();
-                        let worker_statements = statements.clone();
-                        #[cfg(any(test, feature = "test-support"))]
-                        let worker_listener = batch_listener.clone();
-                        let mut extracted = extracted;
-                        let read_workers = if language.needs_worker_reads() {
-                            extracted.len()
-                        } else {
-                            0
-                        };
-                        let permits = self.acquire_worker_reader_permits(read_workers)?;
-                        // Permits bound only units that borrow a reader
-                        // connection. A no-read language (Go) can run a whole
-                        // window in parallel; the pool width bounds it.
-                        let chunk = if permits.is_empty() {
-                            extracted.len().max(1)
-                        } else {
-                            permits.len().max(1)
-                        };
-                        let mut chunks = Vec::new();
-                        while !extracted.is_empty() {
-                            let take = chunk.min(extracted.len());
-                            chunks.push(extracted.drain(..take).collect::<Vec<_>>());
-                        }
-                        #[cfg(any(test, feature = "test-support"))]
-                        {
-                            let prepared = chunks
-                                .iter()
-                                .map(|chunk| {
-                                    chunk
-                                        .iter()
-                                        .filter(|item| {
-                                            matches!(item, Ok(ExtractedUnit::Prepared(_)))
-                                        })
-                                        .count()
-                                })
-                                .max()
-                                .unwrap_or(0);
-                            BATCH_WINDOW_PREPARED_UNITS_MAX
-                                .fetch_max(prepared, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let work = move || {
-                            let mut outcomes = Vec::new();
-                            for chunk in chunks {
-                                outcomes.extend(
-                                        chunk
-                                    .into_par_iter()
-                                    .map(|item| match item {
-                                        Ok(ExtractedUnit::Reuse {
-                                            unit_id,
-                                            unit_key,
-                                            label,
-                                            lookup,
-                                        }) => WindowOutcome::Reuse {
-                                            unit_id,
-                                            unit_key,
-                                            label,
-                                            lookup,
-                                        },
-                                        Err((unit_id, label, message, cause)) => {
-                                            WindowOutcome::Refused {
-                                                unit_id,
-                                                label,
-                                                message,
-                                                cause,
-                                            }
-                                        }
-                                        Ok(ExtractedUnit::Prepared(prepared)) => {
-                                            let mut prepared = *prepared;
-                                            let unit_id = prepared.unit.unit_id;
-                                            let unit_key = prepared.unit.unit_key;
-                                            let label = prepared.unit.label.clone();
-                                            let dependencies = consume_dependencies_pre_wave(
-                                                &prepared.unit,
-                                                &view,
-                                            );
-                                            let worker_conn = if language.needs_worker_reads() {
-                                                match Connection::open_with_flags(
-                                                    &path,
-                                                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                                                ) {
-                                                    Ok(conn) => match conn
-                                                        .busy_timeout(Duration::from_secs(30))
-                                                    {
-                                                        Ok(()) => {
-                                                            #[cfg(any(
-                                                                test,
-                                                                feature = "test-support"
-                                                            ))]
-                                                            {
-                                                                let open = WORKER_READ_CONNECTIONS
-                                                                    .fetch_add(
-                                                                        1,
-                                                                        std::sync::atomic::Ordering::Relaxed,
-                                                                    )
-                                                                    + 1;
-                                                                WORKER_READ_CONNECTIONS_MAX
-                                                                    .fetch_max(
-                                                                        open,
-                                                                        std::sync::atomic::Ordering::Relaxed,
-                                                                    );
-                                                            }
-                                                            Some(conn)
-                                                        }
-                                                        Err(error) => {
-                                                            return WindowOutcome::Abort(
-                                                                StoreError::new(format!(
-                                                                    "batch worker connection: {error}"
-                                                                )),
-                                                            );
-                                                        }
-                                                    },
-                                                    Err(error) => {
-                                                        return WindowOutcome::Abort(StoreError::new(
-                                                            format!("batch worker connection: {error}"),
-                                                        ));
-                                                    }
-                                                }
-                                            } else {
-                                                None
-                                            };
-                                            let _worker_trace = worker_conn.as_ref().map(|conn| StatementCount::register(conn, &worker_statements));
-                                            #[cfg(any(test, feature = "test-support"))]
-                                            let _batch_trace = worker_conn.as_ref().and_then(|conn| worker_listener.clone().map(|listener| brokk_bifrost_core::cache_db::sql_profile::attach_listener(conn, listener)));
-                                            let mut run = || -> Result<StagedWorker> {
-                                                let (outputs, recorded) =
-                                                    if let Some(result) = language
-                                                        .derive_batch_without_reads(
-                                                            &prepared,
-                                                            &dependencies,
-                                                        )
-                                                    {
-                                                        (result?, RecordedReads::default())
-                                                    } else {
-                                                        let conn = worker_conn
-                                                            .as_ref()
-                                                            .expect("reader path opened a connection");
-                                                        conn.execute_batch("BEGIN")?;
-                                                        let mut reader = SnapshotForeignReader::new(
-                                                            conn,
-                                                            &snapshot,
-                                                            &*language,
-                                                            &epoch,
-                                                            &view,
-                                                            unit_id,
-                                                            &dependencies,
-                                                        );
-                                                        let attempt = (|| -> Result<_> {
-                                                            let outputs = language.derive_batch(
-                                                                &prepared,
-                                                                &mut reader,
-                                                            )?;
-                                                            Ok((outputs, reader.recorded()))
-                                                        })(
-                                                        );
-                                                        match &attempt {
-                                                            Ok(_) => {
-                                                                conn.execute_batch("COMMIT")?
-                                                            }
-                                                            Err(_) => {
-                                                                conn.execute_batch("ROLLBACK")?
-                                                            }
-                                                        }
-                                                        attempt?
-                                                    };
-                                                let lookup = lookup_digest(
-                                                    &*language,
-                                                    &snapshot,
-                                                    &epoch,
-                                                    &prepared.unit,
-                                                    &prepared.member_inputs,
-                                                    &dependencies,
-                                                )?;
-                                                let output_charge = output_budget.as_ref().map(|budget| {
-                                                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
-                                                        &budget.owner,
-                                                        output_bytes(&outputs),
-                                                    )
-                                                });
-                                                Ok(StagedWorker {
-                                                    charge: prepared.charge.take(),
-                                                    output_charge,
-                                                    unit_id,
-                                                    unit_key,
-                                                    label: prepared.unit.label.clone(),
-                                                    outputs,
-                                                    recorded,
-                                                    lookup_digest: lookup,
-                                                })
-                                            };
-                                            let outcome = match run() {
-                                                Ok(staged) => WindowOutcome::Staged(Box::new(staged)),
-                                                Err(error)
-                                                    if error.is_busy()
-                                                        || error.is_stale_resolution() =>
-                                                {
-                                                    WindowOutcome::Abort(error)
-                                                }
-                                                Err(error) => {
-                                                    let cause =
-                                                        if error.is_missing_required_source_facts()
-                                                        {
-                                                            UnitSummaryFailureCause::MissingRequiredSourceFacts
-                                                        } else {
-                                                            UnitSummaryFailureCause::Other(error.kind)
-                                                        };
-                                                    WindowOutcome::Refused {
-                                                        unit_id,
-                                                        label,
-                                                        message: error.to_string(),
-                                                        cause,
-                                                    }
-                                                }
-                                            };
-                                            #[cfg(any(test, feature = "test-support"))]
-                                            if worker_conn.is_some() {
-                                                WORKER_READ_CONNECTIONS.fetch_sub(
-                                                    1,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                            }
-                                            outcome
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    );
-                            }
-                            outcomes
-                        };
-                        // Running the pool dispatch from a Rayon worker must
-                        // not block that worker: Rayon would service its own
-                        // pool's jobs while waiting, and a stolen Rust
-                        // reconcile waits on the summary-pass gate this batch
-                        // holds. A plain OS thread join does not run Rayon jobs.
-                        if rayon::current_thread_index().is_some() {
-                            std::thread::scope(|scope| {
-                                scope
-                                    .spawn(move || {
-                                        brokk_bifrost_core::analyzer::pool_memo::install_on_summary_batch_pool(work)
-                                    })
-                                    .join()
-                                    .expect("summary batch dispatch thread")
-                            })
-                        } else {
-                            brokk_bifrost_core::analyzer::pool_memo::install_on_summary_batch_pool(
-                                work,
-                            )
-                        }
-                    };
-
-                    if cancellation.is_cancelled() {
-                        state.report.cancelled = true;
-                        break 'waves;
-                    }
-
-                    let job_statements = statements.clone();
-                    let (next, moved_after_window) = self.execute_selection_publication({
-                        let mut state = state;
-                        let snapshot = snapshot.clone();
-                        let language = Arc::clone(&language);
-                        let view = Arc::clone(&view);
-                        let epoch = epoch.clone();
-                        let cancellation = cancellation.clone();
-                        let mut wave_moved = wave_moved;
-                        move |conn| -> Result<_> {
-                            let _trace = StatementCount::register(conn, &job_statements);
-                            for outcome in outcomes {
-                                if cancellation.is_cancelled() {
-                                    state.report.cancelled = true;
-                                    break;
-                                }
-                                match outcome {
-                                    WindowOutcome::Abort(error) => return Err(error),
-                                    WindowOutcome::Reuse {
-                                        unit_id,
-                                        unit_key,
-                                        label: _label,
-                                        lookup,
-                                    } => {
-                                        let moved_before = matches!(
-                                            view.state(&unit_key),
-                                            Some(PreWaveKeyState::Settled { .. })
-                                        );
-                                        state.invalidate_carried_certificates();
-                                        let mut published = None;
-                                        let mut reuse_refused = false;
-                                        let mut retry_worker: Option<StagedWorker> = None;
-                                        for attempt in 0..2 {
-                                            state.invalidate_carried_certificates();
-                                            let producer_epoch = state
-                                                .producer_epoch
-                                                .as_deref()
-                                                .expect("staged units have an epoch");
-                                            let (staged_output, expected_lookup) = match retry_worker
-                                                .take()
-                                            {
-                                                Some(worker) => {
-                                                    let lookup = worker.lookup_digest;
-                                                    (Some(worker), lookup)
-                                                }
-                                                None => (None, lookup),
-                                            };
-                                            let mut pass = UnitSummaryPass {
-                                                fence: state.fence,
-                                                witness_budget: state.witness_budget.as_ref(),
-                                                snapshot: &snapshot,
-                                                language: &*language,
-                                                producer_epoch,
-                                                cancellation: &cancellation,
-                                                report: &mut state.report,
-                                                topology_reads: &mut state.topology_reads,
-                                                needs_topology: &mut state.needs_topology,
-                                                scheduler_updates: &mut state.scheduler_updates,
-                                                staged_output,
-                                                expected_lookup: Some(expected_lookup),
-                                            };
-                                            let unit_before = job_statements.count();
-                                            match publish_unit(conn, &mut pass, unit_id) {
-                                                Ok(value) => {
-                                                    state.report.max_unit_statements = state
-                                                        .report
-                                                        .max_unit_statements
-                                                        .max(job_statements.count() - unit_before);
-                                                    published = Some(value);
-                                                    break;
-                                                }
-                                                Err(error)
-                                                    if attempt == 0
-                                                        && error.is_stale_resolution() =>
-                                                {
-                                                    let prepared = match language.extract_worker_input(
-                                                        conn,
-                                                        &snapshot,
-                                                        &epoch,
-                                                        &view,
-                                                        false,
-                                                        unit_id,
-                                                    ) {
-                                                        Ok(prepared) => prepared,
-                                                        Err(error)
-                                                            if error
-                                                                .is_missing_required_source_facts() =>
-                                                        {
-                                                            record_batch_unit_failure(
-                                                                &mut state,
-                                                                &*language,
-                                                                unit_id,
-                                                                error,
-                                                            );
-                                                            reuse_refused = true;
-                                                            break;
-                                                        }
-                                                        Err(error) => return Err(error),
-                                                    };
-                                                    let mut refreshed = view.overlay_view();
-                                                    let mut retry_keys: Vec<[u8; 32]> = prepared
-                                                        .unit
-                                                        .dependencies
-                                                        .iter()
-                                                        .map(|dependency| dependency.unit_key)
-                                                        .collect();
-                                                    retry_keys.sort_unstable();
-                                                    retry_keys.dedup();
-                                                    refresh_view_for_keys(
-                                                        conn,
-                                                        &snapshot,
-                                                        &*language,
-                                                        &epoch,
-                                                        &retry_keys,
-                                                        &mut refreshed,
-                                                    )?;
-                                                    let dependencies =
-                                                        consume_dependencies_pre_wave(
-                                                            &prepared.unit,
-                                                            &refreshed,
-                                                        );
-                                                    let mut reader = SnapshotForeignReader::new(
-                                                        conn,
-                                                        &snapshot,
-                                                        &*language,
-                                                        &epoch,
-                                                        &refreshed,
-                                                        unit_id,
-                                                        &dependencies,
-                                                    );
-                                                    let outputs = match language
-                                                        .derive_batch(&prepared, &mut reader)
-                                                    {
-                                                        Ok(outputs) => outputs,
-                                                        Err(error)
-                                                            if error
-                                                                .is_missing_required_source_facts() =>
-                                                        {
-                                                            record_batch_unit_failure(
-                                                                &mut state,
-                                                                &*language,
-                                                                unit_id,
-                                                                error,
-                                                            );
-                                                            reuse_refused = true;
-                                                            break;
-                                                        }
-                                                        Err(error) => return Err(error),
-                                                    };
-                                                    let lookup = lookup_digest(
-                                                        &*language,
-                                                        &snapshot,
-                                                        &epoch,
-                                                        &prepared.unit,
-                                                        &prepared.member_inputs,
-                                                        &dependencies,
-                                                    )?;
-                                                    retry_worker = Some(StagedWorker {
-                                                        charge: None,
-                                                        output_charge: None,
-                                                        unit_id,
-                                                        unit_key,
-                                                        label: prepared.unit.label.clone(),
-                                                        outputs,
-                                                        recorded: reader.recorded(),
-                                                        lookup_digest: lookup,
-                                                    });
-                                                }
-                                                Err(error) => return Err(error),
-                                            }
-                                        }
-                                        if reuse_refused {
-                                            continue;
-                                        }
-                                        let published = published.expect("reuse either binds or retries");
-                                        let recorded = recorded_reads_from_temp(conn, unit_id)?;
-                                        let moved = published.output_moved || !moved_before;
-                                        if moved {
-                                            mark_readers_of(conn, &unit_key)?;
-                                        }
-                                        merge_worker_reads(conn, unit_id, &recorded)?;
-                                        mark_self_when_consumed_moved(
-                                            conn,
-                                            unit_id,
-                                            &recorded,
-                                            &wave_moved,
-                                        )?;
-                                        wave_moved.insert(unit_key, moved);
-                                    }
-                                    WindowOutcome::Refused {
-                                        unit_id,
-                                        label,
-                                        message,
-                                        cause,
-                                    } => {
-                                        state.failed_units.insert(unit_id);
-                                        state.report.failed.push((label.clone(), message));
-                                        state.report.failed_causes.push((label, cause));
-                                    }
-                                    WindowOutcome::Staged(staged) => {
-                                        let mut staged = *staged;
-                                        let unit_id = staged.unit_id;
-                                        let unit_key = staged.unit_key;
-                                        let moved_before = matches!(
-                                            view.state(&unit_key),
-                                            Some(PreWaveKeyState::Settled { .. })
-                                        );
-                                        let mut published = None;
-                                        let mut retry_refused = false;
-                                        let mut recorded = staged.recorded.clone();
-                                        for attempt in 0..2 {
-                                            if attempt == 1 {
-                                                let prepared = match language.extract_worker_input(
-                                                    conn,
-                                                    &snapshot,
-                                                    &epoch,
-                                                    &view,
-                                                    false,
-                                                    unit_id,
-                                                ) {
-                                                    Ok(prepared) => prepared,
-                                                    Err(error)
-                                                        if error
-                                                            .is_missing_required_source_facts() =>
-                                                    {
-                                                        record_batch_unit_failure(
-                                                            &mut state,
-                                                            &*language,
-                                                            unit_id,
-                                                            error,
-                                                        );
-                                                        retry_refused = true;
-                                                        break;
-                                                    }
-                                                    Err(error) => return Err(error),
-                                                };
-                                                let mut refreshed = view.overlay_view();
-                                                let mut retry_keys: Vec<[u8; 32]> = recorded
-                                                    .consumed
-                                                    .iter()
-                                                    .map(|read| read.unit_key)
-                                                    .chain(
-                                                        recorded
-                                                            .scheduling
-                                                            .iter()
-                                                            .map(|(key, _)| *key),
-                                                    )
-                                                    .chain(
-                                                        prepared
-                                                            .unit
-                                                            .dependencies
-                                                            .iter()
-                                                            .map(|dependency| dependency.unit_key),
-                                                    )
-                                                    .collect();
-                                                retry_keys.sort_unstable();
-                                                retry_keys.dedup();
-                                                refresh_view_for_keys(
-                                                    conn,
-                                                    &snapshot,
-                                                    &*language,
-                                                    &epoch,
-                                                    &retry_keys,
-                                                    &mut refreshed,
-                                                )?;
-                                                #[cfg(any(test, feature = "test-support"))]
-                                                RETRY_VIEW_ENTRIES_COPIED.fetch_add(
-                                                    refreshed.overlay_len(),
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                                let dependencies = consume_dependencies_pre_wave(
-                                                    &prepared.unit,
-                                                    &refreshed,
-                                                );
-                                                let mut reader = SnapshotForeignReader::new(
-                                                    conn,
-                                                    &snapshot,
-                                                    &*language,
-                                                    &epoch,
-                                                    &refreshed,
-                                                    unit_id,
-                                                    &dependencies,
-                                                );
-                                                let outputs = match language
-                                                    .derive_batch(&prepared, &mut reader)
-                                                {
-                                                    Ok(outputs) => outputs,
-                                                    Err(error)
-                                                        if error
-                                                            .is_missing_required_source_facts() =>
-                                                    {
-                                                        state.failed_units.insert(unit_id);
-                                                        let label = format!(
-                                                            "{} unit {unit_id}",
-                                                            language.lang()
-                                                        );
-                                                        state.report.failed.push((
-                                                            label.clone(),
-                                                            error.to_string(),
-                                                        ));
-                                                        state.report.failed_causes.push((
-                                                            label,
-                                                            UnitSummaryFailureCause::MissingRequiredSourceFacts,
-                                                        ));
-                                                        retry_refused = true;
-                                                        break;
-                                                    }
-                                                    Err(error) => return Err(error),
-                                                };
-                                                let lookup = lookup_digest(
-                                                    &*language,
-                                                    &snapshot,
-                                                    &epoch,
-                                                    &prepared.unit,
-                                                    &prepared.member_inputs,
-                                                    &dependencies,
-                                                )?;
-                                                staged = StagedWorker {
-                                                    charge: None,
-                                                    output_charge: None,
-                                                    unit_id,
-                                                    unit_key,
-                                                    label: prepared.unit.label.clone(),
-                                                    outputs,
-                                                    recorded: reader.recorded(),
-                                                    lookup_digest: lookup,
-                                                };
-                                                recorded = staged.recorded.clone();
-                                            }
-                                            let staged_output = std::mem::replace(
-                                                &mut staged,
-                                                StagedWorker {
-                                                    charge: None,
-                                                    output_charge: None,
-                                                    unit_id,
-                                                    unit_key,
-                                                    label: String::new(),
-                                                    outputs: UnitOutputs {
-                                                        exports: Vec::new(),
-                                                        imports: Vec::new(),
-                                                        gaps: Vec::new(),
-                                                        complete: true,
-                                                        rust_attestation: None,
-                                                        public_surface_digest: None,
-                                                        derived_rows: None,
-                                                    },
-                                                    recorded: RecordedReads::default(),
-                                                    lookup_digest: [0; 32],
-                                                },
-                                            );
-                                            let expected = staged_output.lookup_digest;
-                                            let label = staged_output.label.clone();
-                                            state.invalidate_carried_certificates();
-                                            let producer_epoch = state
-                                                .producer_epoch
-                                                .as_deref()
-                                                .expect("staged units have an epoch");
-                                            let mut pass = UnitSummaryPass {
-                                                fence: state.fence,
-                                                witness_budget: state.witness_budget.as_ref(),
-                                                snapshot: &snapshot,
-                                                language: &*language,
-                                                producer_epoch,
-                                                cancellation: &cancellation,
-                                                report: &mut state.report,
-                                                topology_reads: &mut state.topology_reads,
-                                                needs_topology: &mut state.needs_topology,
-                                                scheduler_updates: &mut state.scheduler_updates,
-                                                staged_output: None,
-                                                expected_lookup: None,
-                                            };
-                                            pass.staged_output = Some(staged_output);
-                                            pass.expected_lookup = Some(expected);
-                                            let unit_before = job_statements.count();
-                                            match publish_unit(conn, &mut pass, unit_id) {
-                                                Ok(value) => {
-                                                    state.report.max_unit_statements = state
-                                                        .report
-                                                        .max_unit_statements
-                                                        .max(job_statements.count() - unit_before);
-                                                    published = Some(value);
-                                                    break;
-                                                }
-                                                Err(error) if error.is_stale_resolution() && attempt == 0 => {
-                                                    crate::profiling::note_with(|| {
-                                                        format!(
-                                                            "unit_summaries.batch.retry unit={} {error}",
-                                                            label
-                                                        )
-                                                    });
-                                                }
-                                                Err(error) => {
-                                                    return Err(error);
-                                                }
-                                            }
-                                        }
-                                        if retry_refused {
-                                            continue;
-                                        }
-                                        let published = published.unwrap_or(Published {
-                                            republished: false,
-                                            output_moved: false,
-                                            consumed_turn: false,
-                                        });
-                                        let moved = published.output_moved || !moved_before;
-                                        if moved {
-                                            mark_readers_of(conn, &unit_key)?;
-                                        }
-                                        merge_worker_reads(conn, unit_id, &recorded)?;
-                                        // Defense in depth: every staged peer is
-                                        // frozen LiveUnsettled, so SEED_FIXPOINT
-                                        // and consumed-witness currentness already
-                                        // cover this same-wave race today.
-                                        mark_self_when_consumed_moved(
-                                            conn,
-                                            unit_id,
-                                            &recorded,
-                                            &wave_moved,
-                                        )?;
-                                        wave_moved.insert(unit_key, moved);
-                                    }
-                                }
-                            }
-                            Ok((state, wave_moved))
-                        }
-                    })?;
-                    state = next;
-                    wave_moved = moved_after_window;
-                    #[cfg(any(test, feature = "test-support"))]
-                    attempted_units.extend(window[..processed].iter().map(|(id, _)| *id));
-                    if processed < window.len() {
-                        // A mid-window allocation refusal leaves a prefix
-                        // extracted. Put only that remainder at the front of
-                        // the next window; later windows stay where they are.
-                        let rest = window[processed..].to_vec();
-                        #[cfg(any(test, feature = "test-support"))]
-                        WINDOW_REMAINDER_UNITS_REQUEUED
-                            .fetch_add(rest.len(), std::sync::atomic::Ordering::Relaxed);
-                        windows.push_front(rest);
-                    }
-                }
-            }
-            // Refresh only the keys this wave settled; the map persists.
-            let unit_ids: Vec<i64> = ordered.iter().map(|(id, _)| *id).collect();
-            let job_statements = statements.clone();
-            let (next, next_view, refresh_loads) = self.execute_selection_publication({
-                let state = state;
-                let snapshot = snapshot.clone();
-                let language = Arc::clone(&language);
-                let epoch = epoch.clone();
-                let mut view = view;
-                move |conn| -> Result<_> {
-                    let _trace = StatementCount::register(conn, &job_statements);
-                    let view_mut = Arc::get_mut(&mut view)
-                        .expect("all window workers released the pre-wave view");
-                    let loads = refresh_pre_wave_view(
-                        conn, &snapshot, &*language, &epoch, &unit_ids, view_mut,
-                    )?;
-                    Ok((state, view, loads))
-                }
-            })?;
-            state = next;
-            view = next_view;
-            view_loads += refresh_loads;
+        BATCH_WINDOW_UNITS_SEEN.store(window_units, Ordering::Relaxed);
+        let worker = Arc::new(WorkerPass {
+            language,
+            snapshot: snapshot.clone(),
+            epoch,
+            path,
+            budget,
+            cancellation: cancellation.clone(),
+            statements,
             #[cfg(any(test, feature = "test-support"))]
-            for (unit_id, _) in &ordered {
-                assert!(
-                    attempted_units.contains(unit_id),
-                    "wave unit {unit_id} ended without a publication attempt or failure report"
-                );
+            listener,
+        });
+        Ok((
+            Self::begin_with(
+                store,
+                worker,
+                state,
+                Default::default(),
+                worker_env,
+                view,
+                staged_keys,
+                window_units,
+                view_loads,
+                started,
+                statements_before,
+            ),
+            waves,
+        ))
+    }
+
+    fn bs(&self) -> &BatchState {
+        self.bs.as_ref().expect("the pass state is between jobs")
+    }
+
+    fn bs_mut(&mut self) -> &mut BatchState {
+        self.bs.as_mut().expect("the pass state is between jobs")
+    }
+
+    fn view(&self) -> Arc<PreWaveView> {
+        Arc::clone(&self.bs().view)
+    }
+
+    /// Whether the pass must stop: the token fired, or a publication already
+    /// observed cancellation.
+    fn cancelled(&mut self) -> bool {
+        if self.bs().pass.report.cancelled || self.worker.cancellation.is_cancelled() {
+            self.bs_mut().pass.report.cancelled = true;
+            return true;
+        }
+        false
+    }
+
+    /// Run one writer job over the pass state. The pass state travels into the
+    /// job and back, so no job runs while a worker holds it.
+    fn writer<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce(&mut Connection, &mut BatchState) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let mut bs = self.bs.take().expect("the pass state is between jobs");
+        let statements = self.worker.statements.clone();
+        let cancellation = self.worker.cancellation.clone();
+        let (bs, result) = self.store.execute_selection_publication(move |conn| {
+            let _cancellation =
+                super::rust_unit_summaries::staged::CancellationScope::enter(&cancellation);
+            let _trace = StatementCount::register(conn, &statements);
+            let result = job(conn, &mut bs);
+            (bs, result)
+        });
+        self.bs = Some(bs);
+        result
+    }
+
+    /// One wave in logical-key order. Returns `true` when the pass must stop.
+    fn run_wave(&mut self, wave: BatchWave) -> Result<bool> {
+        let ordered: Vec<(i64, bool)> = wave.ordered;
+        self.bs_mut().wave_moved.clear();
+        let mut index = 0;
+        while index < ordered.len() {
+            if self.cancelled() {
+                return Ok(true);
+            }
+            if ordered[index].1 {
+                let unit_id = ordered[index].0;
+                if self.cyclic_unit(unit_id)? {
+                    return Ok(true);
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                self.attempted_units.insert(unit_id);
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < ordered.len() && !ordered[index].1 {
+                index += 1;
+            }
+            let mut windows: std::collections::VecDeque<Vec<(i64, bool)>> = ordered[start..index]
+                .chunks(self.window_units)
+                .map(|chunk| chunk.to_vec())
+                .collect();
+            while let Some(window) = windows.pop_front() {
+                if self.cancelled() {
+                    return Ok(true);
+                }
+                let (processed, stop) = self.execute_window(&window)?;
+                #[cfg(any(test, feature = "test-support"))]
+                self.attempted_units
+                    .extend(window[..processed].iter().map(|(id, _)| *id));
+                if stop {
+                    return Ok(true);
+                }
+                if processed < window.len() {
+                    // A mid-window allocation refusal leaves a prefix
+                    // extracted. Put only that remainder at the front of the
+                    // next window; later windows stay where they are.
+                    let rest = window[processed..].to_vec();
+                    #[cfg(any(test, feature = "test-support"))]
+                    WINDOW_REMAINDER_UNITS_REQUEUED.fetch_add(rest.len(), Ordering::Relaxed);
+                    windows.push_front(rest);
+                }
             }
         }
+        // Refresh only the keys this wave settled; the map persists.
+        let unit_ids: Vec<i64> = ordered.iter().map(|(id, _)| *id).collect();
+        let worker = Arc::clone(&self.worker);
+        let loads = self.writer(move |conn, bs| {
+            // A key a turn already refreshed to Settled is skipped below, so
+            // reload every committed key that holds a Settled entry: its
+            // summary may have changed since.
+            let mut dirty = std::mem::take(&mut bs.dirty);
+            dirty.sort_unstable();
+            dirty.dedup();
+            dirty.retain(|key| matches!(bs.view.state(key), Some(PreWaveKeyState::Settled { .. })));
+            let view =
+                Arc::get_mut(&mut bs.view).expect("all window workers released the pre-wave view");
+            let loads = refresh_pre_wave_view(
+                conn,
+                &worker.snapshot,
+                &*worker.language,
+                &worker.epoch,
+                &unit_ids,
+                view,
+            )?;
+            refresh_view_for_keys(
+                conn,
+                &worker.snapshot,
+                &*worker.language,
+                &worker.epoch,
+                &dirty,
+                view,
+            )?;
+            Ok(loads)
+        })?;
+        self.view_loads += loads;
+        #[cfg(any(test, feature = "test-support"))]
+        for (unit_id, _) in &ordered {
+            assert!(
+                self.attempted_units.contains(unit_id),
+                "wave unit {unit_id} ended without a publication attempt or failure report"
+            );
+        }
+        Ok(false)
+    }
 
-        let report = self.execute_selection_publication({
-            let mut state = state;
-            let snapshot = snapshot.clone();
-            let language = Arc::clone(&language);
-            let cancellation = cancellation.clone();
-            let statements = statements.clone();
-            let staged_keys = Arc::clone(&staged_keys);
-            move |conn| -> Result<UnitSummaryReconciliation> {
-                let _trace = StatementCount::register(conn, &statements);
-                let mut report = finish_pass(
-                    conn,
-                    &mut state,
-                    &snapshot,
-                    &*language,
-                    &cancellation,
-                    &statements,
-                )?;
-                if !report.cancelled && state.needs_topology.is_empty() {
-                    let mut unsettled = conn.prepare_cached(
-                        "SELECT unit_key IS NULL FROM temp.unit_summary_order WHERE unit_id = ?1",
-                    )?;
-                    for unit_id in &state.failed_units {
-                        if unsettled.query_row([unit_id], |row| row.get::<_, bool>(0))?
-                            && let Some(key) = staged_keys.get(unit_id)
-                        {
-                            report.failed_unit_keys.push(*key);
+    /// One window: extract on the writer, derive on workers outside it, commit
+    /// in logical-key order. Returns the units processed and whether the pass
+    /// must stop.
+    fn execute_window(&mut self, window: &[(i64, bool)]) -> Result<(usize, bool)> {
+        let unit_ids: Vec<i64> = window.iter().map(|(id, _)| *id).collect();
+        let (extracted, processed) = self.extract_window(unit_ids)?;
+        if self.bs().pass.report.cancelled {
+            return Ok((processed, true));
+        }
+        let outcomes = self.derive_window(extracted)?;
+        if self.cancelled() {
+            return Ok((processed, true));
+        }
+        // Commit in logical-key order. The first stale unit stops the batch
+        // commit and gets its fresh turn now, so no later unit of the window
+        // commits before it.
+        let stopped = self.commit_derived_window(outcomes)?;
+        Ok((processed, stopped))
+    }
+
+    /// Combined turns call prepare before opening the fenced Immediate transaction;
+    /// `CombinedKind::None` calls neither prepare nor commit. The test hook
+    /// runs immediately before writer submission, after the initial cancellation check.
+    fn run_combined_commit(
+        &mut self,
+        staged: Box<StagedWorker<L::TurnPayload>>,
+    ) -> Result<CombinedOutcome<L>> {
+        let produced = match self.worker.language.combined_kind(&staged.payload) {
+            CombinedKind::None => return Ok(CombinedOutcome::Produced(staged)),
+            CombinedKind::Produced { .. } => true,
+            CombinedKind::NativeThenWriterPublish => false,
+        };
+        if self.cancelled() {
+            return Ok(CombinedOutcome::Cancelled);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.worker
+            .language
+            .before_commit_combined(self.store, &staged.payload);
+        let context = Arc::clone(&self.context);
+        let worker = Arc::clone(&self.worker);
+        #[cfg(any(test, feature = "test-support"))]
+        let mut tx1_hook = combined_tx1_test_hook::take();
+        let outcome = self.writer(move |conn, bs| {
+            let mut staged = staged;
+            if worker.cancellation.is_cancelled() || bs.pass.report.cancelled {
+                bs.pass.report.cancelled = true;
+                return Ok(CombinedOutcome::Cancelled);
+            }
+            let timing = worker
+                .language
+                .prepare_combined_commit(conn, &staged.payload)?;
+            #[cfg(any(test, feature = "test-support"))]
+            let mut test_hook_armed = false;
+            let result = run_fenced_writer_tx(
+                conn,
+                bs.pass.fence,
+                &worker.snapshot,
+                &worker.cancellation,
+                |tx| {
+                    let witness = match worker.language.combined_kind(&staged.payload) {
+                        CombinedKind::Produced { witness } => {
+                            assert!(produced, "combined kind changed");
+                            witness
+                        }
+                        CombinedKind::NativeThenWriterPublish => {
+                            assert!(!produced, "combined kind changed");
+                            None
+                        }
+                        CombinedKind::None => panic!("combined kind changed"),
+                    };
+                    if produced {
+                        let validation = verify_combined_reads(tx, bs, &worker, &staged, witness)?;
+                        if !matches!(validation, CombinedValidation::Current) {
+                            return Ok(FencedDecision::Rollback(CombinedTxResult::Invalid(
+                                validation,
+                            )));
                         }
                     }
-                    report.failed_unit_keys.sort_unstable();
-                    report.failed_unit_keys.dedup();
+                    let result = worker.language.commit_combined(
+                        tx,
+                        &mut context.lock().unwrap(),
+                        &mut staged.payload,
+                    )?;
+                    if matches!(result.decision, CombinedCommitDecision::Rollback) {
+                        return Ok(FencedDecision::Rollback(CombinedTxResult::NativeFailure));
+                    }
+                    let mut summary_error = None;
+                    if produced {
+                        let witness = match worker.language.combined_kind(&staged.payload) {
+                            CombinedKind::Produced { witness } => witness,
+                            _ => unreachable!(),
+                        };
+                        let validation =
+                            verify_staged_before_combined(tx, bs, &worker, &staged, witness)?;
+                        match validation {
+                            CombinedValidation::Current => {}
+                            CombinedValidation::Refused(error)
+                                if worker.language.rust_batch_worker().is_some() =>
+                            {
+                                summary_error = Some(error);
+                            }
+                            other => {
+                                return Ok(FencedDecision::Rollback(CombinedTxResult::Invalid(
+                                    other,
+                                )));
+                            }
+                        }
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(hook) = tx1_hook.take() {
+                        hook(tx);
+                        test_hook_armed = true;
+                    }
+                    Ok(FencedDecision::Commit(CombinedTxResult::Committed(
+                        result,
+                        summary_error,
+                    )))
+                },
+            );
+            #[cfg(any(test, feature = "test-support"))]
+            if test_hook_armed {
+                conn.commit_hook(None::<fn() -> bool>)?;
+            }
+            let result = result?;
+            match result {
+                FencedDecision::Rollback(CombinedTxResult::NativeFailure) => {
+                    drop(timing);
+                    Ok(CombinedOutcome::Refused)
                 }
-                report.elapsed = started.elapsed();
-                report.statements = statements.count().saturating_sub(statements_before);
-                report.batch_view_loads = view_loads;
-                Ok(report)
+                FencedDecision::Cancelled
+                | FencedDecision::Rollback(CombinedTxResult::Invalid(
+                    CombinedValidation::Cancelled,
+                )) => {
+                    bs.pass.report.cancelled = true;
+                    drop(timing);
+                    Ok(CombinedOutcome::Cancelled)
+                }
+                FencedDecision::Rollback(CombinedTxResult::Invalid(CombinedValidation::Stale(
+                    retry_keys,
+                ))) => {
+                    let stale = StaleUnit {
+                        unit_id: staged.unit_id,
+                        unit_key: staged.unit_key,
+                        retry_keys,
+                    };
+                    drop(timing);
+                    drop(staged);
+                    Ok(CombinedOutcome::Stale(stale))
+                }
+                FencedDecision::Rollback(CombinedTxResult::Invalid(
+                    CombinedValidation::Refused(error),
+                )) => {
+                    let label = format!("{} unit {}", worker.language.lang(), staged.unit_id);
+                    let cause = if error.is_missing_required_source_facts() {
+                        UnitSummaryFailureCause::MissingRequiredSourceFacts
+                    } else {
+                        UnitSummaryFailureCause::Other(error.kind)
+                    };
+                    drop(timing);
+                    record_refusal(bs, staged.unit_id, label, error.to_string(), cause);
+                    Ok(CombinedOutcome::Refused)
+                }
+                FencedDecision::Commit(CombinedTxResult::Committed(result, summary_error)) => {
+                    let witness = match worker.language.combined_kind(&staged.payload) {
+                        CombinedKind::Produced { witness } => {
+                            witness.map(|w| (staged.unit_key, w.0.clone()))
+                        }
+                        _ => None,
+                    };
+                    let payload = std::mem::take(&mut staged.payload);
+                    let mut context = context.lock().unwrap();
+                    let token = if let Some(tail) = result.tail {
+                        let mut publish = AttestedPublishContext {
+                            state: &mut bs.pass,
+                            snapshot: &worker.snapshot,
+                            cancellation: &worker.cancellation,
+                            statements: &worker.statements,
+                        };
+                        worker.language.after_combined_commit(
+                            &mut publish,
+                            conn,
+                            &mut context,
+                            tail,
+                            payload,
+                            summary_error,
+                            timing,
+                        )?
+                    } else {
+                        drop(timing);
+                        None
+                    };
+                    // The handoff changed this key even if summary publication fails or retries.
+                    bs.dirty.push(staged.unit_key);
+                    #[cfg(any(test, feature = "test-support"))]
+                    if produced {
+                        let mut publish = AttestedPublishContext {
+                            state: &mut bs.pass,
+                            snapshot: &worker.snapshot,
+                            cancellation: &worker.cancellation,
+                            statements: &worker.statements,
+                        };
+                        if worker.language.check_forced_refusal_after_combined_commit(
+                            &mut publish,
+                            &mut context,
+                            staged.unit_key,
+                        ) == CombinedPostCommitAction::Refused
+                        {
+                            bs.pass.topology_reads.remove(&staged.unit_key);
+                            return Ok(CombinedOutcome::Refused);
+                        }
+                    }
+                    if let Some((key, witness)) = witness {
+                        bs.pass.topology_reads.insert(key, witness);
+                    }
+                    if let Some(token) = token {
+                        #[cfg(any(test, feature = "test-support"))]
+                        return Ok(CombinedOutcome::PendingAttested(staged, token));
+                        #[cfg(not(any(test, feature = "test-support")))]
+                        return publish_combined_attested(
+                            conn,
+                            bs,
+                            &worker,
+                            &mut context,
+                            *staged,
+                            token,
+                        );
+                    }
+                    Ok(CombinedOutcome::Produced(staged))
+                }
+                _ => unreachable!("invalid combined transaction decision"),
             }
         })?;
-        Ok(report)
+        #[cfg(any(test, feature = "test-support"))]
+        let outcome = match outcome {
+            CombinedOutcome::Produced(staged) => {
+                if !self.summary_hook_started {
+                    self.worker
+                        .language
+                        .before_combined_summary_publish(self.store, &self.worker.snapshot);
+                    self.summary_hook_started = true;
+                }
+                CombinedOutcome::Produced(staged)
+            }
+            CombinedOutcome::PendingAttested(staged, token) => {
+                if !self.summary_hook_started {
+                    self.worker
+                        .language
+                        .before_combined_summary_publish(self.store, &self.worker.snapshot);
+                    self.summary_hook_started = true;
+                }
+                let context = Arc::clone(&self.context);
+                let worker = Arc::clone(&self.worker);
+                self.writer(move |conn, bs| {
+                    publish_combined_attested(
+                        conn,
+                        bs,
+                        &worker,
+                        &mut context.lock().unwrap(),
+                        *staged,
+                        token,
+                    )
+                })?
+            }
+            other => other,
+        };
+        Ok(outcome)
+    }
+
+    fn retry_stale_turn(&mut self, stale: StaleUnit) -> Result<bool> {
+        let StaleUnit {
+            unit_id,
+            unit_key,
+            retry_keys,
+        } = stale;
+        match self.turn(unit_id, false, retry_keys)? {
+            TurnOutcome::Committed {
+                published,
+                slot_changed,
+                recorded,
+                failed,
+                ..
+            } => {
+                let worker = Arc::clone(&self.worker);
+                self.writer(move |conn, bs| {
+                    window_bookkeeping(
+                        conn,
+                        bs,
+                        &*worker.language,
+                        unit_id,
+                        unit_key,
+                        slot_changed,
+                        failed,
+                        &published,
+                        &recorded,
+                    )
+                })?;
+            }
+            TurnOutcome::Refused => {}
+            TurnOutcome::Cancelled => return Ok(true),
+            TurnOutcome::Stale(_) => {
+                return Err(StoreError::stale_resolution(format!(
+                    "{} unit {unit_id} stayed stale after a refreshed retry",
+                    self.worker.language.lang()
+                )));
+            }
+        }
+        Ok(false)
+    }
+
+    fn commit_derived_window(
+        &mut self,
+        outcomes: Vec<WindowOutcome<L::TurnPayload>>,
+    ) -> Result<bool> {
+        let mut pending: std::collections::VecDeque<_> = outcomes.into();
+        while !pending.is_empty() {
+            let mut prefix = std::collections::VecDeque::new();
+            let mut combined = None;
+            while let Some(outcome) = pending.pop_front() {
+                match outcome {
+                    WindowOutcome::Staged(staged)
+                        if !matches!(
+                            self.worker.language.combined_kind(&staged.payload),
+                            CombinedKind::None
+                        ) =>
+                    {
+                        combined = Some(staged);
+                        break;
+                    }
+                    other => prefix.push_back(other),
+                }
+            }
+            if !prefix.is_empty() {
+                let (stale, rest) = self.commit_window(prefix)?;
+                if self.bs().pass.report.cancelled {
+                    return Ok(true);
+                }
+                if let Some(stale) = stale {
+                    if self.retry_stale_turn(stale)? {
+                        return Ok(true);
+                    }
+                    if let Some(staged) = combined {
+                        pending.push_front(WindowOutcome::Staged(staged));
+                    }
+                    for outcome in rest.into_iter().rev() {
+                        pending.push_front(outcome);
+                    }
+                    continue;
+                }
+            }
+            if let Some(staged) = combined {
+                match self.run_combined_commit(staged)? {
+                    CombinedOutcome::Cancelled => return Ok(true),
+                    CombinedOutcome::Refused => {}
+                    CombinedOutcome::Stale(stale) => {
+                        if self.retry_stale_turn(stale)? {
+                            return Ok(true);
+                        }
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    CombinedOutcome::PendingAttested(..) => {
+                        unreachable!("attested handoff completed")
+                    }
+                    CombinedOutcome::Attested {
+                        unit_id,
+                        unit_key,
+                        published,
+                        failed,
+                        slot_changed,
+                        recorded,
+                    } => {
+                        let worker = Arc::clone(&self.worker);
+                        self.writer(move |conn, bs| {
+                            window_bookkeeping(
+                                conn,
+                                bs,
+                                &*worker.language,
+                                unit_id,
+                                unit_key,
+                                slot_changed,
+                                failed,
+                                &published,
+                                &recorded,
+                            )
+                        })?;
+                    }
+                    CombinedOutcome::Produced(staged) => {
+                        let (stale, rest) =
+                            self.commit_window([WindowOutcome::Staged(staged)].into())?;
+                        if self.bs().pass.report.cancelled {
+                            return Ok(true);
+                        }
+                        if let Some(stale) = stale
+                            && self.retry_stale_turn(stale)?
+                        {
+                            return Ok(true);
+                        }
+                        for outcome in rest.into_iter().rev() {
+                            pending.push_front(outcome);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn extract_window(
+        &mut self,
+        unit_ids: Vec<i64>,
+    ) -> Result<(Vec<Extraction<L::WorkerInput>>, usize)> {
+        let worker = Arc::clone(&self.worker);
+        let context = Arc::clone(&self.context);
+        self.writer(move |conn, bs| {
+            let context = context.lock().unwrap();
+            #[cfg(any(test, feature = "test-support"))]
+            let _batch_trace = worker.listener.clone().map(|listener| {
+                brokk_bifrost_core::cache_db::sql_profile::attach_listener(conn, listener)
+            });
+            let mut extracted = Vec::with_capacity(unit_ids.len());
+            let mut processed = 0;
+            for unit_id in unit_ids {
+                let certified: Option<i64> = if worker.language.rust_batch_worker().is_some() { None } else { conn
+                    .query_row(
+                        "SELECT summary_id FROM temp.unit_summary_candidates
+                         WHERE unit_id = ?1",
+                        [unit_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten() };
+                if let Some(summary_id) = certified {
+                    bs.pass.report.certificate_checks += 1;
+                    let (holds, rows) = certificate_holds(
+                        conn,
+                        &worker.snapshot,
+                        &*worker.language,
+                        &worker.epoch,
+                        unit_id,
+                        summary_id,
+                        &bs.pass.failed_units,
+                    )?;
+                    bs.pass.report.certificate_dependency_rows += rows;
+                    if holds {
+                        // A later turn of this wave must see the settled unit.
+                        let unit_key = settle_unchanged_direct(conn, unit_id, summary_id)?;
+                        bs.dirty.push(unit_key);
+                        bs.pass.report.unchanged += 1;
+                        processed += 1;
+                        continue;
+                    }
+                }
+                match worker.language.extract_worker_input(
+                    &context,
+                    conn,
+                    &worker.snapshot,
+                    &worker.epoch,
+                    &bs.view,
+                    true,
+                    unit_id,
+                ) {
+                    Ok(mut prepared) => match prepared.reusable {
+                        Some(lookup) => {
+                            processed += 1;
+                            extracted.push(Ok(ExtractedUnit::Reuse {
+                                unit_id,
+                                unit_key: prepared.unit.unit_key,
+                                lookup,
+                            }));
+                        }
+                        None => {
+                            capture_rust_worker_topology(conn, &bs.pass, &worker, &mut prepared)?;
+                            let bytes = worker.language.worker_input_bytes(&prepared);
+                            let charge = if processed == 0 {
+                                brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                                    &worker.budget.owner,
+                                    bytes,
+                                )
+                            } else {
+                                brokk_bifrost_core::retention_budget::AllocationCharge::acquire(
+                                    &worker.budget.owner,
+                                    bytes,
+                                )
+                            };
+                            if processed > 0 && charge.resident_refused() {
+                                break;
+                            }
+                            #[cfg(any(test, feature = "test-support"))]
+                            BUDGET_CHARGES.fetch_add(1, Ordering::Relaxed);
+                            prepared.charge = Some(charge);
+                            processed += 1;
+                            extracted.push(Ok(ExtractedUnit::Prepared(Box::new(prepared))));
+                        }
+                    },
+                    Err(error) => {
+                        if error.is_busy() || error.is_stale_resolution() {
+                            return Err(error);
+                        }
+                        if error.is_cancelled() {
+                            bs.pass.report.cancelled = true;
+                            break;
+                        }
+                        let cause = if error.is_missing_required_source_facts() {
+                            UnitSummaryFailureCause::MissingRequiredSourceFacts
+                        } else {
+                            UnitSummaryFailureCause::Other(error.kind)
+                        };
+                        processed += 1;
+                        extracted.push(Err((
+                            unit_id,
+                            format!("{} unit {unit_id}", worker.language.lang()),
+                            error.to_string(),
+                            cause,
+                        )));
+                    }
+                }
+            }
+            Ok((extracted, processed))
+        })
+    }
+
+    /// Derive a window's prepared units on the batch pool, outside the writer.
+    /// Reader permits bound only units that borrow a reader connection; they
+    /// return before the commit job starts.
+    fn derive_window(
+        &self,
+        extracted: Vec<Extraction<L::WorkerInput>>,
+    ) -> Result<Vec<WindowOutcome<L::TurnPayload>>> {
+        use rayon::prelude::*;
+        let worker = Arc::clone(&self.worker);
+        let worker_env = self.worker_env;
+        let view = self.view();
+        let mut extracted = extracted;
+        let read_workers = if worker.language.worker_read_mode() == WorkerReadMode::DriverManaged {
+            extracted.len()
+        } else {
+            0
+        };
+        let permits = self.store.acquire_worker_reader_permits(read_workers)?;
+        // A no-read language (Go) can run a whole window in parallel; the pool
+        // width bounds it.
+        let chunk = if permits.is_empty() {
+            extracted.len().max(1)
+        } else {
+            permits.len().max(1)
+        };
+        let mut chunks = Vec::new();
+        while !extracted.is_empty() {
+            let take = chunk.min(extracted.len());
+            chunks.push(extracted.drain(..take).collect::<Vec<_>>());
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let prepared = chunks
+                .iter()
+                .map(|chunk| {
+                    chunk
+                        .iter()
+                        .filter(|item| matches!(item, Ok(ExtractedUnit::Prepared(_))))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            BATCH_WINDOW_PREPARED_UNITS_MAX.fetch_max(prepared, Ordering::Relaxed);
+        }
+        let outcomes = dispatch_on_batch_pool(move || {
+            let mut outcomes = Vec::new();
+            for chunk in chunks {
+                let chunk_outcomes = chunk
+                    .into_par_iter()
+                    .map(|item| match item {
+                        Ok(ExtractedUnit::Reuse {
+                            unit_id,
+                            unit_key,
+                            lookup,
+                        }) => WindowOutcome::Reuse {
+                            unit_id,
+                            unit_key,
+                            lookup,
+                        },
+                        Err((unit_id, label, message, cause)) => WindowOutcome::Refused {
+                            unit_id,
+                            label,
+                            message,
+                            cause,
+                        },
+                        Ok(ExtractedUnit::Prepared(prepared)) => {
+                            derive_prepared_unit(worker_env, &worker, &view, *prepared)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                outcomes.extend(chunk_outcomes);
+            }
+            outcomes
+        });
+        drop(permits);
+        Ok(outcomes)
+    }
+
+    /// Commit a window's outcomes in order, stopping at the first unit whose
+    /// snapshot went stale. That unit commits nothing; it comes back with the
+    /// outcomes after it, none of which was touched, for a fresh turn.
+    fn commit_window(
+        &mut self,
+        outcomes: std::collections::VecDeque<WindowOutcome<L::TurnPayload>>,
+    ) -> Result<CommitWindowOutcome<L::TurnPayload>> {
+        let worker = Arc::clone(&self.worker);
+        self.writer(move |conn, bs| {
+            let mut outcomes = outcomes;
+            while let Some(outcome) = outcomes.pop_front() {
+                if worker.cancellation.is_cancelled() {
+                    bs.pass.report.cancelled = true;
+                    break;
+                }
+                match outcome {
+                    WindowOutcome::Retry {
+                        unit_id,
+                        unit_key,
+                        retry_keys,
+                    } => {
+                        return Ok((
+                            Some(StaleUnit {
+                                unit_id,
+                                unit_key,
+                                retry_keys,
+                            }),
+                            outcomes,
+                        ));
+                    }
+                    WindowOutcome::Abort(error) => return Err(error),
+                    WindowOutcome::Skipped => {}
+                    WindowOutcome::Cancelled => {
+                        bs.pass.report.cancelled = true;
+                        break;
+                    }
+                    WindowOutcome::Refused {
+                        unit_id,
+                        label,
+                        message,
+                        cause,
+                    } => record_refusal(bs, unit_id, label, message, cause),
+                    WindowOutcome::Reuse {
+                        unit_id,
+                        unit_key,
+                        lookup,
+                        ..
+                    } => {
+                        match commit_unit(conn, bs, &worker, CommitItem::Reuse { unit_id, lookup })?
+                        {
+                            Committed::Published {
+                                published,
+                                slot_changed,
+                                failed,
+                            } => {
+                                let recorded = recorded_reads_from_temp(conn, unit_id)?;
+                                window_bookkeeping(
+                                    conn,
+                                    bs,
+                                    &*worker.language,
+                                    unit_id,
+                                    unit_key,
+                                    slot_changed,
+                                    failed,
+                                    &published,
+                                    &recorded,
+                                )?;
+                            }
+                            Committed::Stale => {
+                                let mut retry_keys =
+                                    recorded_keys(&recorded_reads_from_temp(conn, unit_id)?);
+                                extend_retry_witness(
+                                    &mut retry_keys,
+                                    bs.pass.topology_reads.get(&unit_key),
+                                );
+                                return Ok((
+                                    Some(StaleUnit {
+                                        unit_id,
+                                        unit_key,
+                                        retry_keys,
+                                    }),
+                                    outcomes,
+                                ));
+                            }
+                        }
+                    }
+                    WindowOutcome::Staged(staged) => {
+                        let unit_id = staged.unit_id;
+                        let unit_key = staged.unit_key;
+                        let recorded = staged.recorded.clone();
+                        match commit_unit(conn, bs, &worker, CommitItem::Staged(staged))? {
+                            Committed::Published {
+                                published,
+                                slot_changed,
+                                failed,
+                            } => {
+                                window_bookkeeping(
+                                    conn,
+                                    bs,
+                                    &*worker.language,
+                                    unit_id,
+                                    unit_key,
+                                    slot_changed,
+                                    failed,
+                                    &published,
+                                    &recorded,
+                                )?;
+                            }
+                            Committed::Stale => {
+                                let mut retry_keys = recorded_keys(&recorded);
+                                extend_retry_witness(
+                                    &mut retry_keys,
+                                    bs.pass.topology_reads.get(&unit_key),
+                                );
+                                return Ok((
+                                    Some(StaleUnit {
+                                        unit_id,
+                                        unit_key,
+                                        retry_keys,
+                                    }),
+                                    outcomes,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((None, outcomes))
+        })
+    }
+
+    /// One unit as writer prepare, one worker turn outside the writer on the
+    /// latest settled view, and a fenced writer commit. The writer is never
+    /// held while the worker derives, and a stale snapshot is never committed.
+    fn turn(
+        &mut self,
+        unit_id: i64,
+        allow_reuse: bool,
+        retry_keys: Vec<[u8; 32]>,
+    ) -> Result<TurnOutcome> {
+        if self.cancelled() {
+            return Ok(TurnOutcome::Cancelled);
+        }
+        let worker = Arc::clone(&self.worker);
+        let prepared = self.writer({
+            let worker = Arc::clone(&worker);
+            let context = Arc::clone(&self.context);
+            move |conn, bs| {
+                prepare_turn(
+                    conn,
+                    bs,
+                    &worker,
+                    &mut context.lock().unwrap(),
+                    unit_id,
+                    allow_reuse,
+                    &retry_keys,
+                )
+            }
+        })?;
+        let item = match prepared {
+            None if self.bs().pass.report.cancelled => return Ok(TurnOutcome::Cancelled),
+            None => return Ok(TurnOutcome::Refused),
+            Some(ExtractedUnit::Reuse {
+                unit_id, lookup, ..
+            }) => CommitItem::Reuse { unit_id, lookup },
+            Some(ExtractedUnit::Prepared(prepared)) => {
+                let view = self.view();
+                let permits = self.store.acquire_worker_reader_permits(usize::from(
+                    worker.language.worker_read_mode() == WorkerReadMode::DriverManaged,
+                ))?;
+                let outcome = {
+                    let worker = Arc::clone(&worker);
+                    let worker_env = self.worker_env;
+                    dispatch_on_batch_pool(move || {
+                        derive_prepared_unit(worker_env, &worker, &view, *prepared)
+                    })
+                };
+                drop(permits);
+                match outcome {
+                    WindowOutcome::Abort(error) => return Err(error),
+                    WindowOutcome::Skipped => return Ok(TurnOutcome::Refused),
+                    WindowOutcome::Cancelled => {
+                        self.bs_mut().pass.report.cancelled = true;
+                        return Ok(TurnOutcome::Cancelled);
+                    }
+                    WindowOutcome::Refused {
+                        unit_id,
+                        label,
+                        message,
+                        cause,
+                    } => {
+                        self.writer(move |_, bs| {
+                            record_refusal(bs, unit_id, label, message, cause);
+                            Ok(())
+                        })?;
+                        return Ok(TurnOutcome::Refused);
+                    }
+                    WindowOutcome::Staged(staged) => CommitItem::Staged(staged),
+                    WindowOutcome::Retry { retry_keys, .. } => {
+                        return Ok(TurnOutcome::Stale(retry_keys));
+                    }
+                    WindowOutcome::Reuse { .. } => {
+                        unreachable!("a derived worker never reports a reuse hit")
+                    }
+                }
+            }
+        };
+        if self.cancelled() {
+            return Ok(TurnOutcome::Cancelled);
+        }
+        let item = match item {
+            CommitItem::Staged(staged)
+                if !matches!(
+                    worker.language.combined_kind(&staged.payload),
+                    CombinedKind::None
+                ) =>
+            {
+                match self.run_combined_commit(staged)? {
+                    CombinedOutcome::Produced(staged) => CommitItem::Staged(staged),
+                    CombinedOutcome::Attested {
+                        unit_key,
+                        published,
+                        failed,
+                        slot_changed,
+                        recorded,
+                        ..
+                    } => {
+                        return Ok(TurnOutcome::Committed {
+                            unit_key,
+                            published,
+                            failed,
+                            slot_changed,
+                            recorded,
+                        });
+                    }
+                    CombinedOutcome::Stale(stale) => {
+                        return Ok(TurnOutcome::Stale(stale.retry_keys));
+                    }
+                    CombinedOutcome::Cancelled => return Ok(TurnOutcome::Cancelled),
+                    CombinedOutcome::Refused => return Ok(TurnOutcome::Refused),
+                    #[cfg(any(test, feature = "test-support"))]
+                    CombinedOutcome::PendingAttested(..) => {
+                        unreachable!("attested handoff completed")
+                    }
+                }
+            }
+            other => other,
+        };
+        let (unit_key, staged_recorded) = match &item {
+            CommitItem::Staged(staged) => (staged.unit_key, Some(staged.recorded.clone())),
+            CommitItem::Reuse { unit_id, .. } => (self.staged_keys[unit_id], None),
+        };
+        self.writer(move |conn, bs| {
+            Ok(match commit_unit(conn, bs, &worker, item)? {
+                Committed::Published {
+                    published,
+                    failed,
+                    slot_changed,
+                } => TurnOutcome::Committed {
+                    unit_key,
+                    published,
+                    failed,
+                    slot_changed,
+                    recorded: match staged_recorded {
+                        Some(recorded) => recorded,
+                        None => recorded_reads_from_temp(conn, unit_id)?,
+                    },
+                },
+                Committed::Stale => {
+                    let mut keys = match &staged_recorded {
+                        Some(recorded) => recorded_keys(recorded),
+                        None => recorded_keys(&recorded_reads_from_temp(conn, unit_id)?),
+                    };
+                    extend_retry_witness(&mut keys, bs.pass.topology_reads.get(&unit_key));
+                    TurnOutcome::Stale(keys)
+                }
+            })
+        })
+    }
+
+    /// A turn on the latest view, with one fresh turn when the first commit
+    /// found its snapshot stale. A second stale commit is an error.
+    fn settled_turn(&mut self, unit_id: i64) -> Result<TurnOutcome> {
+        match self.turn(unit_id, true, Vec::new())? {
+            TurnOutcome::Stale(retry_keys) => match self.turn(unit_id, false, retry_keys)? {
+                TurnOutcome::Stale(_) => Err(StoreError::stale_resolution(format!(
+                    "{} unit {unit_id} stayed stale after a refreshed retry",
+                    self.worker.language.lang()
+                ))),
+                outcome => Ok(outcome),
+            },
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// A cyclic unit: its members commit one at a time, each deriving on the
+    /// view that already holds the peers committed before it. Returns `true`
+    /// when the pass must stop.
+    fn cyclic_unit(&mut self, unit_id: i64) -> Result<bool> {
+        let outcome = self.settled_turn(unit_id)?;
+        let staged_keys = Arc::clone(&self.staged_keys);
+        let (published, failed, slot_changed) = match outcome {
+            TurnOutcome::Cancelled => return Ok(true),
+            TurnOutcome::Stale(_) => unreachable!("a settled turn reports stale as an error"),
+            TurnOutcome::Committed {
+                published,
+                failed,
+                slot_changed,
+                ..
+            } => (Some(published), failed, slot_changed),
+            TurnOutcome::Refused => (None, true, false),
+        };
+        self.writer(move |conn, bs| {
+            if failed {
+                bs.pass.failed_units.insert(unit_id);
+            }
+            let output_moved = published.is_some_and(|published| published.output_moved);
+            let unit_key = staged_keys.get(&unit_id).copied();
+            if output_moved || failed {
+                if failed {
+                    #[cfg(any(test, feature = "test-support"))]
+                    CYCLIC_KEY_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(unit_key) = unit_key {
+                    mark_readers_of(conn, &unit_key)?;
+                }
+                conn.prepare_cached(MARK_DEPENDENTS_SQL)?
+                    .execute(params![unit_id, 1])?;
+            } else if slot_changed && let Some(unit_key) = unit_key {
+                // The unit became available with an unchanged output: a peer
+                // that already ran and read it unavailable must run again. A
+                // dependent that has not run yet is untouched.
+                mark_readers_of(conn, &unit_key)?;
+            }
+            bs.dirty.extend(unit_key);
+            Ok(())
+        })?;
+        Ok(false)
+    }
+
+    /// The fixpoint rounds, each re-derivation a turn. The rounds, the
+    /// stranded-unit withdrawal and the dependents marking are the serial
+    /// driver's.
+    fn fixpoint(&mut self) -> Result<()> {
+        let rounds = self.worker.language.fixpoint_rounds();
+        let mut min_round = 1_i64;
+        while min_round <= rounds {
+            let next_round: Option<i64> = self.writer(move |conn, _| {
+                Ok(conn
+                    .prepare_cached(NEXT_FIXPOINT_ROUND_SQL)?
+                    .query_row([min_round], |row| row.get(0))?)
+            })?;
+            let Some(round) = next_round else {
+                return Ok(());
+            };
+            if round > rounds {
+                break;
+            }
+            {
+                let report = &mut self.bs_mut().pass.report;
+                report.fixpoint_rounds = report.fixpoint_rounds.max(round as usize);
+            }
+            let mut after = 0_i64;
+            loop {
+                if self.cancelled() {
+                    return Ok(());
+                }
+                let next: Option<(i64, i64)> = self.writer(move |conn, _| {
+                    Ok(conn
+                        .prepare_cached(NEXT_FIXPOINT_UNIT_SQL)?
+                        .query_row(params![round, after], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?)
+                })?;
+                let Some((ordinal, unit_id)) = next else {
+                    break;
+                };
+                after = ordinal;
+                let outcome = self.settled_turn(unit_id)?;
+                let staged_keys = Arc::clone(&self.staged_keys);
+                let (published, unit_key, refused, slot_changed) = match outcome {
+                    TurnOutcome::Cancelled => return Ok(()),
+                    TurnOutcome::Stale(_) => {
+                        unreachable!("a settled turn reports stale as an error")
+                    }
+                    TurnOutcome::Committed {
+                        published,
+                        unit_key,
+                        failed,
+                        slot_changed,
+                        ..
+                    } => (published, Some(unit_key), failed, slot_changed),
+                    // A refused unit's turn is consumed; its failure is recorded.
+                    TurnOutcome::Refused => (
+                        Published {
+                            republished: false,
+                            output_moved: false,
+                            consumed_turn: true,
+                        },
+                        staged_keys.get(&unit_id).copied(),
+                        true,
+                        false,
+                    ),
+                };
+                self.writer(move |conn, bs| {
+                    // Dependency-deferred turns retain their marker until the
+                    // scheduler retries them.
+                    if published.consumed_turn {
+                        conn.prepare_cached(
+                            "DELETE FROM temp.unit_summary_fixpoint WHERE round=?1 AND unit_id=?2",
+                        )?
+                        .execute(params![round, unit_id])?;
+                    }
+                    bs.pass.report.rederived += usize::from(published.republished);
+                    if refused {
+                        // The unit's prior summary describes obsolete inputs:
+                        // withdraw it and requeue everything that read it.
+                        if let Some(unit_key) = unit_key {
+                            bs.pass.report.failed_unit_keys.push(unit_key);
+                        }
+                        withdraw_refused_unit(conn, unit_id, round + 1)?;
+                    } else if published.output_moved || slot_changed {
+                        conn.prepare_cached(MARK_DEPENDENTS_SQL)?
+                            .execute(params![unit_id, round + 1])?;
+                    }
+                    bs.dirty.extend(unit_key);
+                    Ok(())
+                })?;
+                if self.cancelled() {
+                    return Ok(());
+                }
+            }
+            min_round = round + 1;
+        }
+        if !self.bs().pass.needs_topology.is_empty() {
+            return Ok(());
+        }
+        let worker = Arc::clone(&self.worker);
+        self.writer(move |conn, bs| {
+            withdraw_stranded(conn, &mut bs.pass.report, &*worker.language, rounds)
+        })
+    }
+
+    /// Settle the pass: seed the fixpoint, run its rounds as turns, then retire
+    /// what the pass did not settle and assemble the report.
+    fn finish(mut self) -> Result<UnitSummaryReconciliation> {
+        let worker = Arc::clone(&self.worker);
+        self.writer({
+            let worker = Arc::clone(&worker);
+            move |conn, bs| begin_settle(conn, &mut bs.pass, &worker.snapshot)
+        })?;
+        {
+            let report = &self.bs().pass.report;
+            if report.units > 0 && !report.cancelled {
+                self.fixpoint()?;
+            }
+        }
+        let staged_keys = Arc::clone(&self.staged_keys);
+        let view_loads = self.view_loads;
+        let started = self.started;
+        let statements_before = self.statements_before;
+        self.writer(move |conn, bs| {
+            end_settle(&mut bs.pass, &*worker.language);
+            let mut report = retire_pass(
+                conn,
+                &mut bs.pass,
+                &worker.snapshot,
+                &*worker.language,
+                &worker.cancellation,
+            )?;
+            if !report.cancelled && bs.pass.needs_topology.is_empty() {
+                let mut unsettled = conn.prepare_cached(
+                    "SELECT unit_key IS NULL FROM temp.unit_summary_order WHERE unit_id = ?1",
+                )?;
+                for unit_id in &bs.pass.failed_units {
+                    if unsettled.query_row([unit_id], |row| row.get::<_, bool>(0))?
+                        && let Some(key) = staged_keys.get(unit_id)
+                    {
+                        report.failed_unit_keys.push(*key);
+                    }
+                }
+                report.failed_unit_keys.sort_unstable();
+                report.failed_unit_keys.dedup();
+            }
+            report.elapsed = started.elapsed();
+            report.statements = worker.statements.count().saturating_sub(statements_before);
+            report.batch_view_loads = view_loads;
+            Ok(report)
+        })
     }
 }
 
@@ -8874,7 +11136,7 @@ mod consumed_set_tests {
                 let mut reader = ForeignReader::new(conn, &snapshot, &fixture, "fixture", 1, &[]);
                 write_summary(
                     conn, &fixture, &snapshot, "fixture", &[lookup; 32], &unit, &[], &[],
-                    &mut reader, outputs, &[0; 32], rows_written, None,
+                    &mut reader, outputs, &[0; 32], rows_written, None, &mut Vec::new(),
                 )
             };
             let mut rows_written = 0;
@@ -9186,6 +11448,52 @@ mod consumed_set_tests {
             .unwrap();
         let again = run(&store, &fixture, 2);
         assert_eq!((again.unchanged, again.derived), (1, 0), "{again:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#3737: serial Rust summary reuse is workspace scoped but shared in-place repair invalidates siblings"
+    )]
+    fn serial_shared_summary_repair_advances_sibling_epoch() {
+        let store = open_store();
+        let mut consumer = producer(2, 1);
+        consumer.consumes = vec![1];
+        let fixture = Fixture::new(vec![producer(1, 1), consumer]);
+        assert_eq!(run(&store, &fixture, 1).derived, 2);
+        let summary_id = live_id(&store, 2);
+        let mut sibling = snapshot(1);
+        sibling.workspace_id = super::super::WorkspaceId("b".repeat(64));
+        certify_no_selected_rust_units(&store, &sibling);
+        let id = sibling.workspace_id.as_str().to_owned();
+        store.conn.execute_fixture(move |conn| {
+            assert_eq!(conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id) SELECT ?1,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id FROM resolution_unit_summary_versions WHERE workspace_id=?2 AND summary_id=?3", params![id, "a".repeat(64), summary_id]).unwrap(), 1);
+        });
+        let a = snapshot(1).workspace_id;
+        let b = sibling.workspace_id;
+        let a0 = store.rust_resolution_write_epoch_for_workspace(&a).unwrap();
+        let b0 = store.rust_resolution_write_epoch_for_workspace(&b).unwrap();
+        assert_eq!(run(&store, &fixture, 1).derived, 0);
+        assert!(store.rust_resolution_write_epoch_for_workspace(&a).unwrap() > a0);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&b),
+            Some(b0)
+        );
+        store.conn.execute_fixture(move |conn| {
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM resolution_unit_summary_consumed_units WHERE summary_id=?1",
+                    [summary_id]
+                )
+                .unwrap(),
+                1
+            );
+        });
+        let report = run(&store, &fixture, 1);
+        assert_eq!(report.derived, 1, "{report:?}");
+        assert_eq!(live_id(&store, 2), summary_id);
+        assert!(store.rust_resolution_write_epoch_for_workspace(&b).unwrap() > b0);
+        let selected: bool = store.conn.execute(move |conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM resolution_unit_summary_versions WHERE workspace_id=?1 AND summary_id=?2)", params!["b".repeat(64), summary_id], |row| row.get(0)).unwrap());
+        assert!(selected);
     }
 
     #[test]
@@ -11589,7 +13897,8 @@ mod derivation_live_tests {
             staged_output: None,
             expected_lookup: None,
         };
-        let published = publish_unit_with_expected_reuse(&mut conn, &mut pass, 1, None).unwrap();
+        let published =
+            publish_unit_with_expected_reuse(&mut conn, &mut pass, 1, None, &mut None).unwrap();
         assert!(!published.republished);
         assert!(
             topology_reads
@@ -11823,6 +14132,81 @@ mod batch_gate_tests {
             )
             .unwrap()
         })
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: batch Rust summary reuse is workspace scoped but shared in-place repair invalidates siblings"
+    )]
+    fn batch_shared_summary_repair_advances_sibling_epoch() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let scenario = scenario();
+        let make = || {
+            FixtureLanguage::new(
+                Arc::clone(&scenario),
+                0,
+                CancellationToken::default(),
+                Arc::new(NoFixtureHooks),
+            )
+        };
+        let first = store
+            .reconcile_unit_summaries_batch(&snapshot, make(), &CancellationToken::default())
+            .unwrap();
+        assert_eq!(first.derived, 2, "{first:?}");
+        let summary_id: i64 = store.conn.execute(|conn| conn.query_row("SELECT summary_id FROM resolution_unit_summary_versions WHERE workspace_id=?1 ORDER BY summary_id LIMIT 1", ["a".repeat(64)], |row| row.get(0)).unwrap());
+        let mut sibling = snapshot.clone();
+        sibling.workspace_id = super::super::WorkspaceId("b".repeat(64));
+        prepare_fixture_workspace(&store, &sibling);
+        let id = sibling.workspace_id.as_str().to_owned();
+        store.conn.execute_fixture(move |conn| {
+            assert_eq!(conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id) SELECT ?1,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id FROM resolution_unit_summary_versions WHERE workspace_id=?2 AND summary_id=?3", params![id, "a".repeat(64), summary_id]).unwrap(), 1);
+        });
+        let a0 = store
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            .unwrap();
+        let b0 = store
+            .rust_resolution_write_epoch_for_workspace(&sibling.workspace_id)
+            .unwrap();
+        let unchanged = store
+            .reconcile_unit_summaries_batch(&snapshot, make(), &CancellationToken::default())
+            .unwrap();
+        assert_eq!(unchanged.derived, 0, "{unchanged:?}");
+        assert!(
+            store
+                .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+                .unwrap()
+                > a0
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling.workspace_id),
+            Some(b0)
+        );
+        store.conn.execute_fixture(move |conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE resolution_unit_summaries SET consumed_count=NULL WHERE summary_id=?1",
+                    [summary_id]
+                )
+                .unwrap(),
+                1
+            );
+        });
+        let repaired = store
+            .reconcile_unit_summaries_batch(&snapshot, make(), &CancellationToken::default())
+            .unwrap();
+        assert_eq!(repaired.derived, 1, "{repaired:?}");
+        let id_after: i64 = store.conn.execute(move |conn| conn.query_row("SELECT summary_id FROM resolution_unit_summary_versions WHERE workspace_id=?1 AND summary_id=?2", params!["a".repeat(64), summary_id], |row| row.get(0)).unwrap());
+        assert_eq!(id_after, summary_id);
+        assert!(
+            store
+                .rust_resolution_write_epoch_for_workspace(&sibling.workspace_id)
+                .unwrap()
+                > b0
+        );
+        let selected: bool = store.conn.execute(move |conn| conn.query_row("SELECT EXISTS(SELECT 1 FROM resolution_unit_summary_versions WHERE workspace_id=?1 AND summary_id=?2)", params!["b".repeat(64), summary_id], |row| row.get(0)).unwrap());
+        assert!(selected);
     }
 
     #[test]
@@ -12275,5 +14659,2373 @@ mod rust_frontier_publication_tests {
             )
             .unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+pub(super) mod batch_turn_tests {
+    use super::*;
+    use crate::analyzer::store::batch_fixture_language::{
+        FixtureHooks, FixtureHooksContext, FixtureLanguage, FixtureRead, FixtureReadKind,
+        FixtureScenario, FixtureUnit, NoFixtureHooks, PermitPool, canonical_workload,
+        fixture_snapshot, prepare_fixture_workspace,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::{Arc, Mutex};
+
+    fn unit(
+        key: u8,
+        label: &'static str,
+        input: u8,
+        dependencies: Vec<i64>,
+        reads: Vec<FixtureRead>,
+        cycles: bool,
+    ) -> FixtureUnit {
+        FixtureUnit {
+            key: [key; 32],
+            label,
+            input,
+            next_input: None,
+            surface: key,
+            next_surface: None,
+            interface_ignores_input: false,
+            dependencies,
+            reads,
+            refuse: false,
+            next_refuse: false,
+            oscillates: false,
+            cycles,
+        }
+    }
+
+    fn language(scenario: &Arc<FixtureScenario>, hooks: Arc<dyn FixtureHooks>) -> FixtureLanguage {
+        FixtureLanguage::new(Arc::clone(scenario), 0, CancellationToken::default(), hooks)
+    }
+
+    struct CombinedFixture {
+        rust_worker: bool,
+        real_writer_stale: bool,
+        inner: FixtureLanguage,
+        after: Arc<std::sync::atomic::AtomicUsize>,
+        fail_first: bool,
+        fail_both: bool,
+        step_c_error: Option<super::super::StoreErrorKind>,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+        snapshots: Option<Arc<Mutex<SnapshotObservations>>>,
+    }
+    #[derive(Default)]
+    struct SnapshotObservations {
+        items: Vec<(
+            i64,
+            std::sync::Weak<super::super::rust_unit_summaries::staged::UnitStageSnapshot>,
+            std::path::PathBuf,
+        )>,
+        peak: usize,
+        retries: usize,
+    }
+    impl UnitSummaryLanguage for CombinedFixture {
+        fn rust_batch_worker(
+            &self,
+        ) -> Option<super::super::rust_unit_summaries::RustUnitSummaries> {
+            self.rust_worker
+                .then_some(super::super::rust_unit_summaries::RustUnitSummaries)
+        }
+
+        fn lang(&self) -> &'static str {
+            self.inner.lang()
+        }
+        fn unit_kind(&self) -> &'static str {
+            self.inner.unit_kind()
+        }
+        fn derivation_identity(&self) -> [u8; 32] {
+            self.inner.derivation_identity()
+        }
+        fn uses_rust_feature_roster(&self) -> bool {
+            false
+        }
+        fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
+            self.inner.stage(conn, snapshot)
+        }
+        fn stage_schedule_keys(&self, conn: &Connection) -> Result<()> {
+            self.inner.stage_schedule_keys(conn)
+        }
+        fn inputs(
+            &self,
+            conn: &Connection,
+            snapshot: &WorkspaceSnapshotId,
+            id: i64,
+        ) -> Result<UnitInputs> {
+            if id == 1
+                && self.attempts.load(Ordering::Relaxed) > 0
+                && let Some(kind) = self.step_c_error
+            {
+                return Err(match kind {
+                    super::super::StoreErrorKind::Cancelled => {
+                        StoreError::cancelled("injected Step-C cancellation")
+                    }
+                    super::super::StoreErrorKind::StaleResolution => {
+                        StoreError::stale_resolution("injected Step-C stale")
+                    }
+                    _ => StoreError::missing_required_source_facts("injected Step-C refusal"),
+                });
+            }
+            self.inner.inputs(conn, snapshot, id)
+        }
+        fn derive(
+            &self,
+            conn: &Connection,
+            snapshot: &WorkspaceSnapshotId,
+            unit: &UnitInputs,
+            dependencies: &[ConsumedDependency],
+            epoch: &str,
+            reader: &mut ForeignReader<'_>,
+        ) -> Result<UnitOutputs> {
+            self.inner
+                .derive(conn, snapshot, unit, dependencies, epoch, reader)
+        }
+        fn write_language_rows(
+            &self,
+            conn: &Connection,
+            snapshot: &WorkspaceSnapshotId,
+            unit: &UnitInputs,
+            dependencies: &[ConsumedDependency],
+            id: i64,
+            outputs: &UnitOutputs,
+            reader: &mut ForeignReader<'_>,
+        ) -> Result<usize> {
+            self.inner
+                .write_language_rows(conn, snapshot, unit, dependencies, id, outputs, reader)
+        }
+        fn publication_digests(
+            &self,
+            conn: &Connection,
+            id: i64,
+            hash: CanonicalHasher,
+            budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+        ) -> Result<PublicationDigests> {
+            self.inner.publication_digests(conn, id, hash, budget)
+        }
+        fn write_language_version(
+            &self,
+            conn: &Connection,
+            snapshot: &WorkspaceSnapshotId,
+            unit: &UnitInputs,
+            id: i64,
+        ) -> Result<usize> {
+            self.inner.write_language_version(conn, snapshot, unit, id)
+        }
+    }
+    impl BatchSummaryLanguage for CombinedFixture {
+        type WorkerInput = ();
+        type WorkerEnv<'env> = ();
+        type PassContext = BTreeMap<[u8; 32], StoreError>;
+        type TurnPayload =
+            Option<Arc<super::super::rust_unit_summaries::staged::UnitStageSnapshot>>;
+        type CommitTail = ();
+        type AttestedToken = Option<StoreError>;
+        fn combined_kind<'a>(&self, _: &'a Self::TurnPayload) -> CombinedKind<'a> {
+            if self.real_writer_stale {
+                CombinedKind::NativeThenWriterPublish
+            } else {
+                static EMPTY: std::sync::OnceLock<CombinedTopologyWitness> =
+                    std::sync::OnceLock::new();
+                CombinedKind::Produced {
+                    witness: self.rust_worker.then(|| {
+                        EMPTY.get_or_init(|| {
+                            CombinedTopologyWitness(RustTopologyWitness::Produced(Vec::new()))
+                        })
+                    }),
+                }
+            }
+        }
+        fn extract_worker_input(
+            &self,
+            _: &Self::PassContext,
+            conn: &Connection,
+            snapshot: &WorkspaceSnapshotId,
+            epoch: &str,
+            view: &PreWaveView,
+            reuse: bool,
+            id: i64,
+        ) -> Result<PreparedWorkerInput<()>> {
+            self.inner
+                .extract_worker_input(&(), conn, snapshot, epoch, view, reuse, id)
+        }
+        fn worker_read_mode(&self) -> WorkerReadMode {
+            if self.real_writer_stale {
+                WorkerReadMode::LanguageManaged
+            } else {
+                WorkerReadMode::DriverManaged
+            }
+        }
+        fn derive_batch_managed(
+            &self,
+            _: &(),
+            mut input: PreparedWorkerInput<()>,
+            _: &PreWaveView,
+        ) -> ManagedDeriveOutcome<Self::TurnPayload> {
+            assert!(self.real_writer_stale);
+            ManagedDeriveOutcome(WindowOutcome::Staged(Box::new(StagedWorker {
+                charge: input.charge.take(),
+                output_charge: None,
+                payload_charge: None,
+                unit_id: input.unit.unit_id,
+                unit_key: input.unit.unit_key,
+                outputs: UnitOutputs {
+                    exports: Vec::new(),
+                    imports: Vec::new(),
+                    gaps: Vec::new(),
+                    complete: false,
+                    rust_attestation: None,
+                    public_surface_digest: None,
+                    derived_rows: None,
+                },
+                recorded: RecordedReads::default(),
+                lookup_digest: [0; 32],
+                retry_keys: vec![[0x90; 32]],
+                payload: None,
+            })))
+        }
+        fn derive_batch(
+            &self,
+            input: &PreparedWorkerInput<()>,
+            reader: &mut SnapshotForeignReader<'_>,
+        ) -> Result<(UnitOutputs, Self::TurnPayload)> {
+            let (outputs, ()) = self.inner.derive_batch(input, reader)?;
+            let Some(observations) = &self.snapshots else {
+                return Ok((outputs, None));
+            };
+            let mut observations = observations.lock().unwrap();
+            if let Some((_, weak, path)) = observations
+                .items
+                .iter()
+                .find(|(id, _, _)| *id == input.unit.unit_id)
+            {
+                assert!(weak.upgrade().is_none());
+                assert!(!path.exists());
+                observations.retries += 1;
+            }
+            let conn = Connection::open_in_memory()?;
+            let _stage =
+                super::super::rust_unit_summaries::staged::PlannerPinStage::prepare(&conn)?;
+            let key = [1u8; 32];
+            conn.execute(&super::super::rust_unit_summaries::staged::sql("INSERT INTO $stage.attempts VALUES(?1,'w',1,2,zeroblob(32),zeroblob(32),zeroblob(32))"), [key.as_slice()])?;
+            let snapshot = Arc::new(super::super::rust_unit_summaries::staged::UnitStageSnapshot::copy_unit_from_staging(&conn, &key)?);
+            observations.items.push((
+                input.unit.unit_id,
+                Arc::downgrade(&snapshot),
+                snapshot.test_path().to_owned(),
+            ));
+            let live = observations
+                .items
+                .iter()
+                .filter(|(_, weak, _)| weak.strong_count() > 0)
+                .count();
+            let files = observations
+                .items
+                .iter()
+                .filter(|(_, _, path)| path.exists())
+                .count();
+            assert_eq!(live, files);
+            observations.peak = observations.peak.max(live);
+            Ok((outputs, Some(snapshot)))
+        }
+        fn payload_bytes(&self, payload: &Self::TurnPayload) -> usize {
+            super::super::rust_crates::combined_stage_bytes(payload.as_deref())
+        }
+        fn max_window_units(&self) -> Option<usize> {
+            self.snapshots.as_ref().map(|_| 2)
+        }
+        fn commit_combined(
+            &self,
+            tx: &Transaction<'_>,
+            failures: &mut Self::PassContext,
+            _: &mut Self::TurnPayload,
+        ) -> Result<CombinedCommitResult<()>> {
+            let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+            tx.prepare_cached("INSERT INTO temp.combined_rollback_marker VALUES(?1)")?
+                .execute([attempt as i64])?;
+            if (self.fail_first && attempt == 1) || self.fail_both {
+                failures.insert(
+                    [0x50 + attempt as u8; 32],
+                    StoreError::new(format!("injected native failure {attempt}")),
+                );
+                return Ok(CombinedCommitResult::rolled_back());
+            }
+            Ok(CombinedCommitResult {
+                decision: CombinedCommitDecision::Commit,
+                tail: Some(()),
+            })
+        }
+        fn after_combined_commit(
+            &self,
+            _: &mut AttestedPublishContext<'_>,
+            _: &Connection,
+            _: &mut Self::PassContext,
+            _: (),
+            _: Self::TurnPayload,
+            summary_error: Option<StoreError>,
+            _: Option<brokk_bifrost_core::profiling::Scope>,
+        ) -> Result<Option<Self::AttestedToken>> {
+            self.after.fetch_add(1, Ordering::Relaxed);
+            Ok(self.rust_worker.then_some(summary_error))
+        }
+        fn publish_attested(
+            &self,
+            publish: &mut AttestedPublishContext<'_>,
+            _conn: &mut Connection,
+            _: &mut Self::PassContext,
+            _unit_id: i64,
+            error: Option<StoreError>,
+        ) -> Result<AttestedPublishOutcome> {
+            if let Some(error) = error {
+                publish
+                    .state
+                    .report
+                    .failed
+                    .push(("fixture".into(), error.to_string()));
+                return Ok(AttestedPublishOutcome(AttestedResult::Published(None)));
+            }
+            if self.real_writer_stale {
+                use super::super::rust_crates::{
+                    RustCombinedAttested, RustCombinedPassContext,
+                    derivation::{TopologyAvailability, TopologyRead},
+                };
+                let mut context = RustCombinedPassContext::default();
+                let token = RustCombinedAttested::WriterSummary {
+                    key: [0x51; 32],
+                    witness: CombinedTopologyWitness(RustTopologyWitness::Produced(vec![
+                        TopologyRead {
+                            unit_key: [0x90; 32],
+                            selected: Some(77),
+                            summary: Some(77),
+                            availability: TopologyAvailability::Present,
+                            kind: ReadKind::ClosureBindings,
+                        },
+                    ])),
+                    error: StoreError::stale_resolution("fixture writer replay stale"),
+                };
+                let result = super::super::rust_unit_summaries::RustBatchUnitSummaries
+                    .publish_attested(publish, _conn, &mut context, _unit_id, token);
+                assert!(
+                    context.unadmitted.is_empty(),
+                    "failed={:?} needs_topology={:?}",
+                    publish.state.report.failed,
+                    publish.state.needs_topology
+                );
+                return result;
+            }
+            publish
+                .state
+                .report
+                .failed
+                .push(("fixture".into(), "retry refusal".into()));
+            Ok(AttestedPublishOutcome(AttestedResult::Published(Some(
+                Published::deferred(),
+            ))))
+        }
+    }
+
+    #[test]
+    fn combined_stale_active_attempt_rejects_native_write() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x51,
+            "first",
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let active =
+            super::super::rust_crates::claim_active_attempt_for_test(&store, &snapshot).unwrap();
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let language = CombinedFixture {
+            rust_worker: false,
+            real_writer_stale: false,
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: Arc::default(),
+            fail_first: false,
+            fail_both: false,
+            step_c_error: None,
+            attempts: attempts.clone(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            SummaryWriteFence::RustActive(active),
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        batch
+            .writer(|conn, _| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        let (extracted, _) = batch.extract_window(vec![1]).unwrap();
+        let mut outcomes = batch.derive_window(extracted).unwrap();
+        let WindowOutcome::Staged(staged) = outcomes.pop().unwrap() else {
+            panic!("worker must stage output")
+        };
+        super::super::rust_crates::claim_active_attempt_for_test(&store, &snapshot).unwrap();
+        let error = match batch.run_combined_commit(staged) {
+            Err(error) => error,
+            Ok(_) => panic!("superseded attempt must fail"),
+        };
+        assert!(error.is_stale_generation(), "{error}");
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        let rows = batch
+            .writer(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM temp.combined_rollback_marker",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn combined_stale_rolls_back_and_releases_permit_before_retry() {
+        for stale_after_write in [false, true] {
+            let scenario = Arc::new(FixtureScenario::new(vec![unit(
+                0x51,
+                "combined-rollback",
+                1,
+                Vec::new(),
+                Vec::new(),
+                false,
+            )]));
+            let store = open();
+            let snapshot = fixture_snapshot(1);
+            prepare_fixture_workspace(&store, &snapshot);
+            let token = CancellationToken::default();
+            let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+            let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+            let budget = store
+                .cache_budget
+                .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+            let pool = PermitPool::new(1);
+            let after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let language = CombinedFixture {
+                rust_worker: false,
+                real_writer_stale: false,
+                inner: language(&scenario, Arc::new(NoFixtureHooks))
+                    .with_output_permits(pool.clone()),
+                after: after.clone(),
+                fail_first: false,
+                fail_both: false,
+                step_c_error: None,
+                attempts: Arc::default(),
+                snapshots: None,
+            };
+            let (mut batch, _) = BatchPass::begin(
+                &store,
+                &snapshot,
+                fence,
+                guard,
+                budget,
+                Arc::new(language),
+                &token,
+                &(),
+            )
+            .unwrap();
+            batch
+                .writer(|conn, _| {
+                    conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                    Ok(())
+                })
+                .unwrap();
+            let (extracted, _) = batch.extract_window(vec![1]).unwrap();
+            let mut outcomes = batch.derive_window(extracted).unwrap();
+            let WindowOutcome::Staged(mut staged) = outcomes.pop().unwrap() else {
+                panic!("worker must stage output");
+            };
+            assert_eq!(pool.available(), 0);
+            if stale_after_write {
+                staged.lookup_digest = [0xff; 32];
+            } else {
+                staged.recorded.consumed.push(ConsumedUnit {
+                    unit_key: [0xee; 32],
+                    interface_digest: [0x99; 32],
+                    summary_id: None,
+                    kinds: Default::default(),
+                });
+            }
+            let CombinedOutcome::Stale(stale) = batch.run_combined_commit(staged).unwrap() else {
+                panic!("staged validation must be stale");
+            };
+            assert_eq!(
+                pool.available(),
+                1,
+                "stale output permit must be released before retry"
+            );
+            assert_eq!(after.load(Ordering::Relaxed), 0);
+            let count = batch
+                .writer(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT count(*) FROM temp.combined_rollback_marker",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "uncommitted native write must roll back");
+            assert!(matches!(
+                batch.turn(1, false, stale.retry_keys).unwrap(),
+                TurnOutcome::Committed { .. }
+            ));
+            assert_eq!(after.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn combined_step_c_cancelled_and_second_stale_fail_closed() {
+        for kind in [
+            super::super::StoreErrorKind::Cancelled,
+            super::super::StoreErrorKind::StaleResolution,
+        ] {
+            let scenario = Arc::new(FixtureScenario::new(vec![unit(
+                0x51,
+                "first",
+                1,
+                Vec::new(),
+                Vec::new(),
+                false,
+            )]));
+            let store = open();
+            let snapshot = fixture_snapshot(1);
+            prepare_fixture_workspace(&store, &snapshot);
+            let token = CancellationToken::default();
+            let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+            let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+            let budget = store
+                .cache_budget
+                .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let language = CombinedFixture {
+                rust_worker: false,
+                real_writer_stale: false,
+                inner: language(&scenario, Arc::new(NoFixtureHooks)),
+                after: Arc::default(),
+                fail_first: false,
+                fail_both: false,
+                step_c_error: Some(kind),
+                attempts: attempts.clone(),
+                snapshots: None,
+            };
+            let (mut batch, _) = BatchPass::begin(
+                &store,
+                &snapshot,
+                fence,
+                guard,
+                budget,
+                Arc::new(language),
+                &token,
+                &(),
+            )
+            .unwrap();
+            batch
+                .writer(|conn, _| {
+                    conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                    Ok(())
+                })
+                .unwrap();
+            if kind == super::super::StoreErrorKind::Cancelled {
+                assert!(matches!(
+                    batch.settled_turn(1).unwrap(),
+                    TurnOutcome::Cancelled
+                ));
+                assert!(batch.bs().pass.report.cancelled);
+                assert!(batch.bs().pass.report.failed_causes.is_empty());
+                assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            } else {
+                let error = match batch.settled_turn(1) {
+                    Err(error) => error,
+                    Ok(_) => panic!("second stale must fail"),
+                };
+                assert_eq!(error.kind(), super::super::StoreErrorKind::StaleResolution);
+                assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            }
+            let rows = batch
+                .writer(|conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT count(*) FROM temp.combined_rollback_marker",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(rows, 0);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: a committed Step C refusal left a settled view stale"
+    )]
+    fn committed_step_c_refusal_refreshes_previously_settled_view() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x51,
+            "first",
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let language = CombinedFixture {
+            rust_worker: true,
+            real_writer_stale: false,
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: Arc::default(),
+            fail_first: false,
+            fail_both: false,
+            step_c_error: Some(super::super::StoreErrorKind::Generic),
+            attempts: Arc::default(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        let key = [0x51; 32];
+        batch
+            .writer(move |conn, bs| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                bs.pass
+                    .topology_reads
+                    .insert(key, RustTopologyWitness::Produced(Vec::new()));
+                Ok(())
+            })
+            .unwrap();
+        let (extracted, _) = batch.extract_window(vec![1]).unwrap();
+        let outcomes = batch.derive_window(extracted).unwrap();
+        Arc::get_mut(&mut batch.bs_mut().view).unwrap().set(
+            key,
+            PreWaveKeyState::Settled {
+                summary_id: 999,
+                summary_digest: [1; 32],
+                interface_digest: [2; 32],
+            },
+        );
+        assert!(!batch.commit_derived_window(outcomes).unwrap());
+        assert!(
+            !batch.bs().pass.topology_reads.contains_key(&key),
+            "refused unit must release its topology witness"
+        );
+        let worker = Arc::clone(&batch.worker);
+        batch
+            .writer(move |conn, bs| {
+                let dirty = std::mem::take(&mut bs.dirty);
+                refresh_shared_view(conn, bs, &worker, &dirty)?;
+                assert_eq!(bs.view.state(&key), Some(PreWaveKeyState::LiveUnsettled));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn combined_step_c_refusal_rolls_back_and_records_structured_failure() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x51,
+            "first",
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let language = CombinedFixture {
+            rust_worker: false,
+            real_writer_stale: false,
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: after.clone(),
+            fail_first: false,
+            fail_both: false,
+            step_c_error: Some(super::super::StoreErrorKind::Generic),
+            attempts: Arc::default(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        batch
+            .writer(|conn, _| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        let (extracted, _) = batch.extract_window(vec![1]).unwrap();
+        let outcomes = batch.derive_window(extracted).unwrap();
+        assert!(!batch.commit_derived_window(outcomes).unwrap());
+        assert_eq!(after.load(Ordering::Relaxed), 0);
+        batch
+            .writer(|conn, bs| {
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT count(*) FROM temp.combined_rollback_marker",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )?,
+                    0
+                );
+                assert!(bs.pass.failed_units.contains(&1));
+                assert_eq!(bs.pass.report.failed_unit_keys, vec![[0x51; 32]]);
+                assert_eq!(bs.pass.report.failed.len(), 1);
+                assert!(matches!(
+                    bs.pass.report.failed_causes[0].1,
+                    UnitSummaryFailureCause::MissingRequiredSourceFacts
+                ));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_prefix_keeps_remaining_units_in_commit_order() {
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            unit(0x51, "first", 1, Vec::new(), Vec::new(), false),
+            unit(0x52, "second", 1, Vec::new(), Vec::new(), false),
+            unit(0x53, "third", 1, Vec::new(), Vec::new(), false),
+        ]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let language = CombinedFixture {
+            rust_worker: false,
+            real_writer_stale: false,
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: Arc::default(),
+            fail_first: false,
+            fail_both: false,
+            step_c_error: None,
+            attempts: Arc::default(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        batch
+            .writer(|conn, _| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        let (extracted, _) = batch.extract_window(vec![3]).unwrap();
+        let mut staged = batch.derive_window(extracted).unwrap();
+        let mut outcomes = vec![
+            WindowOutcome::Retry {
+                unit_id: 1,
+                unit_key: [0x51; 32],
+                retry_keys: Vec::new(),
+            },
+            WindowOutcome::Retry {
+                unit_id: 2,
+                unit_key: [0x52; 32],
+                retry_keys: Vec::new(),
+            },
+        ];
+        outcomes.append(&mut staged);
+        assert!(!batch.commit_derived_window(outcomes).unwrap());
+        let keys = batch
+            .writer(|conn, _| {
+                Ok(conn
+                    .prepare_cached(
+                        "SELECT unit_key FROM resolution_unit_summaries ORDER BY summary_id",
+                    )?
+                    .query_map([], |row| row.get::<_, [u8; 32]>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(keys, vec![[0x51; 32], [0x52; 32], [0x53; 32]]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "36c293f15763: retry_stale_turn discarded TurnOutcome::Committed.failed and omitted failed_units and failed_unit_keys for Rust"
+    )]
+    fn retry_stale_turn_records_rust_failed_unit() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x51,
+            "first",
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let language = CombinedFixture {
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: Arc::default(),
+            fail_first: false,
+            fail_both: false,
+            step_c_error: None,
+            rust_worker: true,
+            real_writer_stale: false,
+            attempts: Arc::default(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        batch
+            .writer(|conn, bs| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                bs.pass
+                    .topology_reads
+                    .insert([0x51; 32], RustTopologyWitness::Produced(Vec::new()));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !batch
+                .retry_stale_turn(StaleUnit {
+                    unit_id: 1,
+                    unit_key: [0x51; 32],
+                    retry_keys: Vec::new()
+                })
+                .unwrap()
+        );
+        assert!(batch.bs().pass.failed_units.contains(&1));
+        assert!(
+            batch
+                .bs()
+                .pass
+                .report
+                .failed_unit_keys
+                .contains(&[0x51; 32])
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "c383767dd9e9: WriterSummary publish_scheduled_unit swallowed replay_topology_reads StaleResolution as a failed unit instead of retrying"
+    )]
+    fn writer_summary_replay_stale_retries_once_without_failure() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x51,
+            "first",
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let language = CombinedFixture {
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: Arc::default(),
+            fail_first: false,
+            fail_both: false,
+            step_c_error: None,
+            rust_worker: true,
+            real_writer_stale: true,
+            attempts: attempts.clone(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        let setup_snapshot = snapshot.clone();
+        batch.writer(move |conn, _| {
+            use super::super::rust_unit_summaries as rust;
+            rust::prepare_feature_stage(conn, None)?;
+            rust::staged::prepare(conn)?;
+            conn.execute("INSERT INTO temp.rust_summary_snapshot_inputs VALUES(1,?1,?2,?3,zeroblob(32),zeroblob(32),0)", params![setup_snapshot.workspace_id.as_str(), setup_snapshot.generation.get(), setup_snapshot.revision])?;
+            conn.execute("INSERT INTO temp.rust_summary_host_inputs VALUES('',zeroblob(32))", [])?;
+            conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+            let key = [0x51; 32];
+            rust::declared_inputs::stage(conn, &key, rust::declared_inputs::WalkState { forced: false, unbounded: false, capped: false }, BTreeMap::new())?;
+            rust::declared_inputs::stage_placed(conn, &key, &Default::default())?;
+            conn.execute("INSERT INTO temp.rust_unit_summary_units(unit_id,selected_unit_id,crate_key,label,content_witness) VALUES(1,1,?1,'fixture [lib]',zeroblob(32))", [key.as_slice()])?;
+            conn.execute("INSERT INTO temp.rust_discovery_features VALUES(?1,zeroblob(32),1,NULL,'Cargo.toml','')", [key.as_slice()])?;
+            rust::declared_inputs::note_worker_reads(conn, &setup_snapshot, &key)?;
+            conn.execute(&rust::staged::sql("INSERT INTO $stage.attempts VALUES(?1,'fixture',0,1,?2,zeroblob(32),zeroblob(32))"), params![key.as_slice(),rust::rust_unit_summary_derivation_identity().as_slice()])?;
+            conn.execute(&rust::staged::sql("INSERT INTO $stage.context(unit_key,row_ordinal,inventory_complete,public_surface_digest,broad_complete) VALUES(?1,0,1,zeroblob(32),1)"), [key.as_slice()])?;
+            Ok(())
+        }).unwrap();
+        let (extracted, _) = batch.extract_window(vec![1]).unwrap();
+        let outcomes = batch.derive_window(extracted).unwrap();
+        let error = batch.commit_derived_window(outcomes).unwrap_err();
+        assert!(error.is_stale_resolution(), "{error}");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        let events = batch
+            .bs()
+            .pass
+            .witness_budget
+            .as_ref()
+            .unwrap()
+            .rust_s1_events
+            .lock()
+            .unwrap();
+        assert_eq!(events.iter().filter(|event| matches!(event, super::super::rust_crates::S1Event::SummaryDeriveStarted(key) if *key == [0x51; 32])).count(), 2);
+        drop(events);
+        assert!(batch.bs().pass.report.failed.is_empty());
+        assert!(batch.bs().pass.report.failed_unit_keys.is_empty());
+        assert!(batch.bs().pass.report.failed_causes.is_empty());
+        assert!(batch.bs().pass.failed_units.is_empty());
+        assert!(!batch.bs().pass.topology_reads.contains_key(&[0x51; 32]));
+    }
+
+    #[test]
+    fn combined_native_failure_rolls_back_and_commits_completed_sibling() {
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            unit(0x51, "first", 1, Vec::new(), Vec::new(), false),
+            unit(0x52, "second", 1, Vec::new(), Vec::new(), false),
+        ]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let language = CombinedFixture {
+            rust_worker: false,
+            real_writer_stale: false,
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: after.clone(),
+            fail_first: true,
+            fail_both: false,
+            step_c_error: None,
+            attempts: Arc::default(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        batch
+            .writer(|conn, _| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        let (extracted, _) = batch.extract_window(vec![1, 2]).unwrap();
+        let outcomes = batch.derive_window(extracted).unwrap();
+        assert!(!batch.commit_derived_window(outcomes).unwrap());
+        assert_eq!(after.load(Ordering::Relaxed), 1);
+        let (rows, failed) = batch
+            .writer(|conn, bs| {
+                let mut stmt =
+                    conn.prepare_cached("SELECT n FROM temp.combined_rollback_marker ORDER BY n")?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok((rows, bs.pass.report.failed.len()))
+            })
+            .unwrap();
+        assert_eq!(rows, vec![2]);
+        assert_eq!(failed, 0);
+        let failures = std::mem::take(&mut *batch.context.lock().unwrap());
+        let mut report = UnitSummaryReconciliation::default();
+        let error =
+            super::super::rust_crates::resolve_combined_wave_outcome(failures, Ok(()), &mut report)
+                .unwrap_err();
+        assert!(error.to_string().contains("injected native failure"));
+    }
+
+    #[test]
+    fn two_native_rollbacks_aggregate_sibling_errors() {
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            unit(0x51, "first", 1, Vec::new(), Vec::new(), false),
+            unit(0x52, "second", 1, Vec::new(), Vec::new(), false),
+        ]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let language = CombinedFixture {
+            inner: language(&scenario, Arc::new(NoFixtureHooks)),
+            after: Arc::default(),
+            fail_first: false,
+            fail_both: true,
+            step_c_error: None,
+            rust_worker: false,
+            real_writer_stale: false,
+            attempts: Arc::default(),
+            snapshots: None,
+        };
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        batch
+            .writer(|conn, _| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        let (extracted, _) = batch.extract_window(vec![1, 2]).unwrap();
+        let outcomes = batch.derive_window(extracted).unwrap();
+        assert!(!batch.commit_derived_window(outcomes).unwrap());
+        let rows = batch
+            .writer(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM temp.combined_rollback_marker",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+        let failures = std::mem::take(&mut *batch.context.lock().unwrap());
+        assert_eq!(failures.len(), 2);
+        let error = super::super::rust_crates::resolve_combined_wave_outcome(
+            failures,
+            Ok(()),
+            &mut UnitSummaryReconciliation::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("injected native failure 1")
+                && error.contains("injected native failure 2")
+        );
+    }
+
+    pub(in crate::analyzer::store) fn check_snapshot_window_bounds() {
+        let scenario = Arc::new(FixtureScenario::new(
+            ["one", "two", "three", "four", "five"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| unit(0x51 + i as u8, label, 1, Vec::new(), Vec::new(), false))
+                .collect(),
+        ));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let observations = Arc::new(Mutex::new(SnapshotObservations::default()));
+        let hook = StaleAfterDerive::new(1, Some(1), 90);
+        let language = CombinedFixture {
+            rust_worker: false,
+            real_writer_stale: false,
+            inner: language(&scenario, hook),
+            after: Arc::default(),
+            fail_first: false,
+            fail_both: false,
+            step_c_error: None,
+            attempts: Arc::default(),
+            snapshots: Some(observations.clone()),
+        };
+        let (mut batch, waves) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        batch.window_units = 2;
+        batch
+            .writer(|conn, _| {
+                conn.execute_batch("CREATE TEMP TABLE combined_rollback_marker(n INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        for wave in waves {
+            assert!(!batch.run_wave(wave).unwrap());
+        }
+        drop(batch);
+        let observations = observations.lock().unwrap();
+        assert_eq!(observations.retries, 1);
+        assert!(
+            observations.peak <= 2,
+            "peak live snapshots exceeded the window: {}",
+            observations.peak
+        );
+        assert_eq!(
+            observations
+                .items
+                .iter()
+                .filter(|(_, weak, _)| weak.strong_count() > 0)
+                .count(),
+            0
+        );
+        assert_eq!(
+            observations
+                .items
+                .iter()
+                .filter(|(_, _, path)| path.exists())
+                .count(),
+            0
+        );
+    }
+
+    /// Changes `target`'s own input after its derivation `trigger_on` (every
+    /// derivation when `None`), so the worker's lookup digest is stale by the
+    /// time its commit recomputes it.
+    struct StaleAfterDerive {
+        target: i64,
+        trigger_on: Option<u32>,
+        value: u8,
+        derivations: Mutex<HashMap<i64, u32>>,
+    }
+
+    impl StaleAfterDerive {
+        fn new(target: i64, trigger_on: Option<u32>, value: u8) -> Arc<Self> {
+            Arc::new(Self {
+                target,
+                trigger_on,
+                value,
+                derivations: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn derivations_of(&self, unit_id: i64) -> u32 {
+            self.derivations
+                .lock()
+                .unwrap()
+                .get(&unit_id)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl FixtureHooks for StaleAfterDerive {
+        fn after_unit_derived(
+            &self,
+            unit_id: i64,
+            _answer: &crate::analyzer::store::batch_fixture_language::FixtureAnswer,
+            context: &FixtureHooksContext,
+        ) {
+            let attempt = {
+                let mut derivations = self.derivations.lock().unwrap();
+                let attempt = derivations.entry(unit_id).or_insert(0);
+                *attempt += 1;
+                *attempt
+            };
+            if unit_id == self.target && self.trigger_on.is_none_or(|trigger| trigger == attempt) {
+                // A distinct value per attempt keeps every retry stale.
+                let value = self.value.wrapping_add(attempt as u8);
+                context.overrides.lock().unwrap().insert(unit_id, value);
+            }
+        }
+    }
+
+    fn open() -> AnalyzerStore {
+        AnalyzerStore::open_ephemeral().unwrap()
+    }
+
+    fn run_batch(
+        store: &AnalyzerStore,
+        scenario: &Arc<FixtureScenario>,
+        hooks: Arc<dyn FixtureHooks>,
+    ) -> Result<UnitSummaryReconciliation> {
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(store, &snapshot);
+        store.reconcile_unit_summaries_batch(
+            &snapshot,
+            language(scenario, hooks),
+            &CancellationToken::default(),
+        )
+    }
+
+    fn answers(
+        store: &AnalyzerStore,
+        scenario: &FixtureScenario,
+        label: &str,
+    ) -> (
+        Option<crate::analyzer::store::batch_fixture_language::FixtureAnswer>,
+        usize,
+    ) {
+        let workload = canonical_workload(store, scenario, &fixture_snapshot(1), Vec::new());
+        let unit = workload.unit(label);
+        (unit.answer.clone(), unit.versions.len())
+    }
+
+    fn cycle_scenario(input: u8) -> Arc<FixtureScenario> {
+        Arc::new(FixtureScenario::new(vec![
+            unit(0x61, "turn-cycle-a", input, vec![2], Vec::new(), true),
+            unit(0x62, "turn-cycle-b", 2, vec![1], Vec::new(), true),
+        ]))
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: a stale batch commit consumed the retry topology witness"
+    )]
+    fn stale_batch_commit_retains_witness_and_refusal_retires_it() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x61,
+            "witness-retry",
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )]));
+        let hook = StaleAfterDerive::new(1, Some(1), 90);
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let memory = Arc::clone(&budget.rust_staged_memory);
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language(&scenario, hook.clone())),
+            &token,
+            &(),
+        )
+        .unwrap();
+        let key = [0x61; 32];
+        use super::super::rust_unit_summaries::staged::{PendingFrontier, PendingProducedFrontier};
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        memory.stage_frontier(
+            key,
+            PendingFrontier::Produced(PendingProducedFrontier {
+                raw_input: [1; 32],
+                content_key: super::super::rust_crates::derivation::TopologyDigest([2; 32]),
+                reads: Vec::new(),
+                witnesses: Vec::new(),
+                _witness_charge: AllocationCharge::acquire_required(store.retention_budget(), 128),
+                _reads_charge: AllocationCharge::acquire_required(store.retention_budget(), 128),
+            }),
+        );
+        batch
+            .bs_mut()
+            .pass
+            .topology_reads
+            .insert(key, RustTopologyWitness::Produced(Vec::new()));
+        let (extracted, count) = batch.extract_window(vec![1]).unwrap();
+        assert_eq!(count, 1);
+        let outcomes = batch.derive_window(extracted).unwrap();
+        let (stale, remaining) = batch.commit_window(outcomes.into()).unwrap();
+        let stale = stale.expect("the changed input must reject the staged commit");
+        assert!(remaining.is_empty());
+        assert!(
+            batch.bs().pass.topology_reads.contains_key(&key),
+            "the stale commit must restore the witness"
+        );
+        let frontier = memory
+            .take_frontier(&key)
+            .expect("the stale commit must restore the frontier");
+        memory.stage_frontier(key, frontier);
+        assert!(matches!(
+            batch.turn(1, false, stale.retry_keys).unwrap(),
+            TurnOutcome::Committed { .. }
+        ));
+        assert!(
+            !batch.bs().pass.topology_reads.contains_key(&key),
+            "the successful retry consumes the witness"
+        );
+        assert!(
+            memory.take_frontier(&key).is_none(),
+            "the successful retry consumes the frontier"
+        );
+        batch
+            .bs_mut()
+            .pass
+            .topology_reads
+            .insert(key, RustTopologyWitness::Produced(Vec::new()));
+        let worker = Arc::clone(&batch.worker);
+        let reuse = batch
+            .writer(move |conn, bs| {
+                commit_unit(
+                    conn,
+                    bs,
+                    &worker,
+                    CommitItem::Reuse {
+                        unit_id: 1,
+                        lookup: [0; 32],
+                    },
+                )
+            })
+            .unwrap();
+        assert!(matches!(reuse, Committed::Stale));
+        assert!(
+            batch.bs().pass.topology_reads.contains_key(&key),
+            "a stale reuse commit restores the witness"
+        );
+        assert!(matches!(
+            batch.turn(1, false, Vec::new()).unwrap(),
+            TurnOutcome::Committed { .. }
+        ));
+        assert!(!batch.bs().pass.topology_reads.contains_key(&key));
+        batch
+            .bs_mut()
+            .pass
+            .topology_reads
+            .insert(key, RustTopologyWitness::Produced(Vec::new()));
+        let refused = WindowOutcome::Refused {
+            unit_id: 1,
+            label: "refused".into(),
+            message: "fixture refusal".into(),
+            cause: UnitSummaryFailureCause::Other(
+                brokk_bifrost_core::analyzer::store_error::StoreErrorKind::Generic,
+            ),
+        };
+        batch
+            .commit_window(std::collections::VecDeque::from([refused]))
+            .unwrap();
+        assert!(
+            batch
+                .bs_mut()
+                .pass
+                .topology_reads
+                .insert(key, RustTopologyWitness::Produced(Vec::new()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: extraction refusal left a topology witness for a later wave"
+    )]
+    fn extraction_refusal_retires_batch_witness() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x62,
+            "refused",
+            1,
+            Vec::new(),
+            Vec::new(),
+            false,
+        )]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let language =
+            language(&scenario, Arc::new(NoFixtureHooks)).with_extraction_refusal_on_retry(1);
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        let (first, _) = batch.extract_window(vec![1]).unwrap();
+        drop(first);
+        let key = [0x62; 32];
+        batch
+            .bs_mut()
+            .pass
+            .topology_reads
+            .insert(key, RustTopologyWitness::Produced(Vec::new()));
+        assert!(matches!(
+            batch.turn(1, false, Vec::new()).unwrap(),
+            TurnOutcome::Refused
+        ));
+        assert!(
+            batch
+                .bs_mut()
+                .pass
+                .topology_reads
+                .insert(key, RustTopologyWitness::Produced(Vec::new()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: worker refusal left a topology witness for a later wave"
+    )]
+    fn worker_refusal_retires_batch_witness() {
+        let mut target = unit(0x63, "worker-refused", 1, Vec::new(), Vec::new(), false);
+        target.refuse = true;
+        let scenario = Arc::new(FixtureScenario::new(vec![target]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        let guard = Arc::new(store.summary_pass_gate.acquire(&token).unwrap().unwrap());
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let budget = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let language = language(&scenario, Arc::new(NoFixtureHooks));
+        let (mut batch, _) = BatchPass::begin(
+            &store,
+            &snapshot,
+            fence,
+            guard,
+            budget,
+            Arc::new(language),
+            &token,
+            &(),
+        )
+        .unwrap();
+        let key = [0x63; 32];
+        batch
+            .bs_mut()
+            .pass
+            .topology_reads
+            .insert(key, RustTopologyWitness::Produced(Vec::new()));
+        let (processed, stopped) = batch.execute_window(&[(1, false)]).unwrap();
+        assert_eq!((processed, stopped), (1, false));
+        assert_eq!(batch.bs().pass.report.failed.len(), 1);
+        assert!(
+            batch
+                .bs_mut()
+                .pass
+                .topology_reads
+                .insert(key, RustTopologyWitness::Produced(Vec::new()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_stale_cyclic_turn_commits_only_the_refreshed_snapshot() {
+        let hook = StaleAfterDerive::new(1, Some(1), 90);
+        let store = open();
+        run_batch(&store, &cycle_scenario(1), hook.clone()).unwrap();
+        // The refreshed turn reads the new input (the hook sets 91).
+        let baseline = open();
+        run_batch(&baseline, &cycle_scenario(91), Arc::new(NoFixtureHooks)).unwrap();
+        let scenario = cycle_scenario(1);
+        let (answer, versions) = answers(&store, &scenario, "turn-cycle-a");
+        assert!(
+            hook.derivations_of(1) >= 2,
+            "a stale derivation and its retry"
+        );
+        assert_eq!(versions, 1, "the stale snapshot was never committed");
+        assert_eq!(answer, answers(&baseline, &scenario, "turn-cycle-a").0);
+        assert!(answer.is_some());
+    }
+
+    #[test]
+    fn a_cyclic_turn_that_stays_stale_is_a_typed_error_and_commits_nothing() {
+        let hook = StaleAfterDerive::new(1, None, 90);
+        let store = open();
+        let error = run_batch(&store, &cycle_scenario(1), hook.clone()).unwrap_err();
+        assert!(error.is_stale_resolution(), "{error}");
+        assert_eq!(hook.derivations_of(1), 2);
+        let (answer, versions) = answers(&store, &cycle_scenario(1), "turn-cycle-a");
+        assert_eq!((answer, versions), (None, 0), "nothing stale committed");
+    }
+
+    #[test]
+    fn a_stale_fixpoint_turn_commits_only_the_refreshed_snapshot() {
+        // The consumer derives with the producer unavailable in the cold
+        // window; its fixpoint turn is derivation 2 and goes stale.
+        let scenario = |input: u8| {
+            Arc::new(FixtureScenario::new(vec![
+                unit(0x51, "turn-producer", 1, Vec::new(), Vec::new(), false),
+                unit(
+                    0x52,
+                    "turn-consumer",
+                    input,
+                    Vec::new(),
+                    vec![FixtureRead {
+                        kind: FixtureReadKind::Unavailable,
+                        target_unit: 1,
+                        absent_key: [0; 32],
+                    }],
+                    false,
+                ),
+            ]))
+        };
+        let hook = StaleAfterDerive::new(2, Some(2), 70);
+        let store = open();
+        let report = run_batch(&store, &scenario(2), hook.clone()).unwrap();
+        assert!(
+            report.fixpoint_rounds >= 1,
+            "the consumer re-derived: {report:?}"
+        );
+        assert_eq!(hook.derivations_of(2), 3, "cold, stale fixpoint, retry");
+        let baseline = open();
+        // The hook sets 70 + attempt 2.
+        run_batch(&baseline, &scenario(72), Arc::new(NoFixtureHooks)).unwrap();
+        assert_eq!(
+            answers(&store, &scenario(2), "turn-consumer").0,
+            answers(&baseline, &scenario(2), "turn-consumer").0,
+            "the committed answer comes from the refreshed input"
+        );
+    }
+
+    /// Invalidates the summary `key` the first time `target` derives, as an
+    /// outside writer would between the worker's read and its commit.
+    struct InvalidateReadOnce {
+        store: Arc<AnalyzerStore>,
+        target: i64,
+        key: [u8; 32],
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl FixtureHooks for InvalidateReadOnce {
+        fn after_unit_derived(
+            &self,
+            unit_id: i64,
+            _answer: &crate::analyzer::store::batch_fixture_language::FixtureAnswer,
+            _context: &FixtureHooksContext,
+        ) {
+            if unit_id == self.target && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let key = self.key;
+                let changed = self.store.conn.execute_fixture(move |conn| {
+                    conn.execute(
+                        "UPDATE resolution_unit_summaries SET summary_digest = randomblob(32)
+                         WHERE unit_key = ?1",
+                        [key.as_slice()],
+                    )
+                    .unwrap()
+                });
+                assert_eq!(changed, 1, "the read summary exists");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_nonlocal_read_is_refreshed_by_the_retry_turn() {
+        // The cyclic member reads a settled unit nonlocally. That unit's summary
+        // changes between the worker's read and the commit: the retry must
+        // refresh the nonlocal key, not repeat the stale view entry.
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            unit(0x31, "read-target", 1, Vec::new(), Vec::new(), false),
+            unit(
+                0x32,
+                "read-cycle-a",
+                2,
+                vec![3],
+                vec![FixtureRead {
+                    kind: FixtureReadKind::Successful,
+                    target_unit: 1,
+                    absent_key: [0; 32],
+                }],
+                true,
+            ),
+            unit(0x33, "read-cycle-b", 3, vec![2], Vec::new(), true),
+        ]));
+        let store = Arc::new(open());
+        let hook = Arc::new(InvalidateReadOnce {
+            store: Arc::clone(&store),
+            target: 2,
+            key: [0x31; 32],
+            fired: std::sync::atomic::AtomicBool::new(false),
+        });
+        let report = run_batch(&store, &scenario, hook.clone()).unwrap();
+        assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(report.failed.is_empty(), "{report:?}");
+        let (answer, versions) = answers(&store, &scenario, "read-cycle-a");
+        assert!(answer.is_some(), "the retried member published");
+        assert_eq!(versions, 1, "only the refreshed derivation committed");
+    }
+
+    #[test]
+    fn a_unit_retried_in_a_mixed_wave_reaches_the_next_wave_with_its_new_summary() {
+        // X goes stale in its window and commits on a retry turn; cyclic turns
+        // of the same wave run around it. Z in the next wave depends on X and
+        // must read X's committed summary, not an older view entry.
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            unit(0x31, "mixed-x", 1, Vec::new(), Vec::new(), false),
+            unit(0x32, "mixed-a", 2, vec![3], Vec::new(), true),
+            unit(0x33, "mixed-b", 3, vec![2], Vec::new(), true),
+            unit(0x34, "mixed-z", 4, vec![1], Vec::new(), false),
+        ]));
+        let hook = StaleAfterDerive::new(1, Some(1), 40);
+        let store = open();
+        let report = run_batch(&store, &scenario, hook.clone()).unwrap();
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(hook.derivations_of(1) >= 2, "X retried");
+        let workload = canonical_workload(&store, &scenario, &fixture_snapshot(1), Vec::new());
+        let x = workload.unit("mixed-x");
+        let consumed = workload
+            .unit("mixed-z")
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.unit_key == x.unit_key)
+            .expect("Z records its dependency on X");
+        assert_eq!(
+            Some(&consumed.interface_digest),
+            x.live.as_ref().map(|live| &live.interface_digest),
+            "Z read X's committed summary"
+        );
+    }
+
+    /// P is the producer; C reads P nonlocally and refuses its second
+    /// derivation (so it settles cold and is refused in fixpoint round one); D
+    /// is a direct dependent of C and R a nonlocal reader of C.
+    fn refusal_scenario() -> Arc<FixtureScenario> {
+        let read = |kind, target_unit| FixtureRead {
+            kind,
+            target_unit,
+            absent_key: [0; 32],
+        };
+        Arc::new(FixtureScenario::new(vec![
+            unit(0x51, "refuse-producer", 1, Vec::new(), Vec::new(), false),
+            unit(
+                0x52,
+                "refuse-consumer",
+                2,
+                Vec::new(),
+                vec![read(FixtureReadKind::Unavailable, 1)],
+                false,
+            ),
+            unit(0x53, "refuse-dependent", 3, vec![2], Vec::new(), false),
+            unit(
+                0x54,
+                "refuse-reader",
+                4,
+                Vec::new(),
+                vec![read(FixtureReadKind::Successful, 2)],
+                false,
+            ),
+        ]))
+    }
+
+    fn run_refusal(
+        language: impl FnOnce(FixtureLanguage) -> FixtureLanguage,
+    ) -> (
+        UnitSummaryReconciliation,
+        crate::analyzer::store::batch_fixture_language::CanonicalWorkload,
+    ) {
+        let scenario = refusal_scenario();
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let language = language(self::language(&scenario, Arc::new(NoFixtureHooks)));
+        let report = store
+            .reconcile_unit_summaries_batch(&snapshot, language, &CancellationToken::default())
+            .unwrap();
+        let workload = canonical_workload(&store, &scenario, &snapshot, Vec::new());
+        (report, workload)
+    }
+
+    fn degraded(
+        workload: &crate::analyzer::store::batch_fixture_language::CanonicalWorkload,
+        label: &str,
+    ) -> bool {
+        workload.unit(label).answer.clone().unwrap().degraded
+    }
+
+    #[test]
+    fn a_fixpoint_refusal_withdraws_the_prior_publication_and_requeues_its_readers() {
+        let (report, workload) = run_refusal(|language| {
+            *language.hook_context().refuse_on_retry.lock().unwrap() = Some(2);
+            language
+        });
+        assert!(report.fixpoint_rounds >= 2, "{report:?}");
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert!(
+            report.failed_unit_keys.contains(&[0x52_u8; 32]),
+            "the refused consumer is named although it settled earlier: {report:?}"
+        );
+        assert!(
+            workload.unit("refuse-consumer").live.is_none(),
+            "the refused unit's prior summary is withdrawn"
+        );
+        // The direct dependent and the nonlocal reader re-derived, seeing the
+        // refused unit unavailable.
+        assert!(degraded(&workload, "refuse-dependent"));
+        assert!(degraded(&workload, "refuse-reader"));
+    }
+
+    #[test]
+    fn an_extraction_refusal_in_fixpoint_withdraws_the_prior_publication_too() {
+        let (report, workload) =
+            run_refusal(|language| language.with_extraction_refusal_on_retry(2));
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert!(
+            report.failed_unit_keys.contains(&[0x52_u8; 32]),
+            "{report:?}"
+        );
+        assert!(workload.unit("refuse-consumer").live.is_none());
+        assert!(degraded(&workload, "refuse-dependent"));
+        assert!(degraded(&workload, "refuse-reader"));
+    }
+
+    #[test]
+    fn a_refusal_in_the_last_round_withdraws_its_readers_as_stranded() {
+        let (report, workload) = run_refusal(|language| {
+            *language.hook_context().refuse_on_retry.lock().unwrap() = Some(2);
+            language.with_fixpoint_rounds(1)
+        });
+        assert!(workload.unit("refuse-consumer").live.is_none());
+        for label in ["refuse-dependent", "refuse-reader"] {
+            assert!(
+                workload.unit(label).live.is_none(),
+                "{label} is withdrawn with the refused provider: {report:?}"
+            );
+        }
+        assert!(
+            report
+                .failed_causes
+                .iter()
+                .any(|(_, cause)| matches!(cause, UnitSummaryFailureCause::FixpointExhausted)),
+            "{report:?}"
+        );
+        assert!(report.fixpoint_unsettled >= 2, "{report:?}");
+    }
+
+    #[test]
+    fn a_refused_self_loop_in_fixpoint_is_withdrawn_and_fails_once() {
+        let scenario = Arc::new(FixtureScenario::new(vec![unit(
+            0x61,
+            "refuse-self-loop",
+            1,
+            vec![1],
+            Vec::new(),
+            true,
+        )]));
+        let store = open();
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let language = language(&scenario, Arc::new(NoFixtureHooks));
+        *language.hook_context().refuse_on_retry.lock().unwrap() = Some(1);
+        let report = store
+            .reconcile_unit_summaries_batch(&snapshot, language, &CancellationToken::default())
+            .unwrap();
+        assert!(report.fixpoint_rounds >= 1, "{report:?}");
+        assert_eq!(report.failed.len(), 1, "one failure row: {report:?}");
+        assert!(
+            report.failed_unit_keys.contains(&[0x61_u8; 32]),
+            "{report:?}"
+        );
+        let workload = canonical_workload(&store, &scenario, &snapshot, Vec::new());
+        assert!(workload.unit("refuse-self-loop").live.is_none());
+    }
+
+    #[test]
+    fn a_stale_unit_stops_the_window_before_any_later_unit_commits() {
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            unit(0x41, "window-first", 1, Vec::new(), Vec::new(), false),
+            unit(0x42, "window-second", 2, Vec::new(), Vec::new(), false),
+        ]));
+        let hook = StaleAfterDerive::new(1, None, 30);
+        let store = open();
+        let error = run_batch(&store, &scenario, hook).unwrap_err();
+        assert!(error.is_stale_resolution(), "{error}");
+        let workload = canonical_workload(&store, &scenario, &fixture_snapshot(1), Vec::new());
+        for label in ["window-first", "window-second"] {
+            let unit = workload.unit(label);
+            assert!(unit.live.is_none() && unit.versions.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_derivation_that_observes_cancellation_cancels_the_pass_without_a_failure() {
+        // A window unit and a cyclic unit (a turn) each fail with a cancelled
+        // error from the worker: neither is a refusal, neither commits.
+        let window = Arc::new(FixtureScenario::new(vec![
+            unit(0x91, "cancel-error-first", 1, Vec::new(), Vec::new(), false),
+            unit(
+                0x92,
+                "cancel-error-second",
+                2,
+                Vec::new(),
+                Vec::new(),
+                false,
+            ),
+        ]));
+        for (scenario, labels) in [
+            (window, ["cancel-error-first", "cancel-error-second"]),
+            (cycle_scenario(1), ["turn-cycle-a", "turn-cycle-b"]),
+        ] {
+            let store = open();
+            let snapshot = fixture_snapshot(1);
+            prepare_fixture_workspace(&store, &snapshot);
+            let report = store
+                .reconcile_unit_summaries_batch(
+                    &snapshot,
+                    language(&scenario, Arc::new(NoFixtureHooks)).with_cancel_error_on_unit(1),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            assert!(report.cancelled, "{report:?}");
+            assert!(report.failed.is_empty(), "{report:?}");
+            let workload = canonical_workload(&store, &scenario, &snapshot, Vec::new());
+            assert!(workload.unit(labels[0]).live.is_none(), "{labels:?}");
+        }
+    }
+
+    /// Z moves P into the first round; P (whose output never changes) is
+    /// refused there, so D (a direct dependent) and N (a nonlocal reader)
+    /// requeue and degrade; D moves, which requeues P (it reads D), and P
+    /// recovers with exactly its earlier output.
+    fn recovery_scenario() -> Arc<FixtureScenario> {
+        let read = |kind, target_unit| FixtureRead {
+            kind,
+            target_unit,
+            absent_key: [0; 32],
+        };
+        Arc::new(FixtureScenario::new(vec![
+            unit(0x70, "recover-z", 1, Vec::new(), Vec::new(), false),
+            unit(
+                0x71,
+                "recover-provider",
+                2,
+                Vec::new(),
+                vec![
+                    read(FixtureReadKind::Unavailable, 1),
+                    read(FixtureReadKind::Unavailable, 3),
+                ],
+                false,
+            ),
+            unit(0x72, "recover-dependent", 3, vec![2], Vec::new(), false),
+            unit(
+                0x73,
+                "recover-reader",
+                4,
+                Vec::new(),
+                vec![read(FixtureReadKind::Successful, 2)],
+                false,
+            ),
+        ]))
+    }
+
+    #[test]
+    fn a_refused_fixpoint_unit_that_recovers_with_the_same_output_requeues_its_readers() {
+        let run = |refuse: bool| {
+            let scenario = recovery_scenario();
+            let store = open();
+            let snapshot = fixture_snapshot(1);
+            prepare_fixture_workspace(&store, &snapshot);
+            let mut language = language(&scenario, Arc::new(NoFixtureHooks))
+                .with_stable_answer(2)
+                .with_fixpoint_rounds(8);
+            if refuse {
+                language = language.with_refusal_on_attempt(2, 2);
+            }
+            let report = store
+                .reconcile_unit_summaries_batch(&snapshot, language, &CancellationToken::default())
+                .unwrap();
+            (
+                report,
+                canonical_workload(&store, &scenario, &snapshot, Vec::new()),
+            )
+        };
+        let (_, baseline) = run(false);
+        let (report, workload) = run(true);
+        assert_eq!(report.failed.len(), 1, "one refusal row: {report:?}");
+        assert!(report.fixpoint_rounds >= 3, "{report:?}");
+        assert!(
+            report.failed_unit_keys.is_empty(),
+            "the recovered unit is no longer failed: {report:?}"
+        );
+        let provider =
+            |workload: &crate::analyzer::store::batch_fixture_language::CanonicalWorkload| {
+                workload
+                    .unit("recover-provider")
+                    .live
+                    .as_ref()
+                    .expect("the provider is live")
+                    .interface_digest
+                    .clone()
+            };
+        assert_eq!(provider(&workload), provider(&baseline), "same output");
+        // Both readers re-derived after the recovery and see the provider.
+        assert!(!degraded(&workload, "recover-dependent"));
+        assert!(!degraded(&workload, "recover-reader"));
+    }
+
+    #[test]
+    fn a_warm_wave_refusal_that_recovers_in_fixpoint_with_the_same_output_requeues_its_reader() {
+        // X (a self-loop) changes in the second pass and queues its dependent P
+        // for fixpoint round one. P is refused in its wave, so its reader R runs
+        // with P unavailable; P then recovers with exactly its warm output.
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            FixtureUnit {
+                next_input: Some(9),
+                ..unit(0x70, "warm-x", 1, vec![1], Vec::new(), true)
+            },
+            unit(0x71, "warm-provider", 2, vec![1], Vec::new(), false),
+            unit(0x72, "warm-reader", 3, vec![2], Vec::new(), false),
+        ]));
+        let store = open();
+        let first = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &first);
+        store
+            .reconcile_unit_summaries_batch(
+                &first,
+                language(&scenario, Arc::new(NoFixtureHooks)).with_stable_answer(2),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        let warm = canonical_workload(&store, &scenario, &first, Vec::new());
+        let second = fixture_snapshot(2);
+        prepare_fixture_workspace(&store, &second);
+        let report = store
+            .reconcile_unit_summaries_batch(
+                &second,
+                FixtureLanguage::new(
+                    Arc::clone(&scenario),
+                    1,
+                    CancellationToken::default(),
+                    Arc::new(NoFixtureHooks),
+                )
+                .with_stable_answer(2)
+                .with_refusal_on_attempt(2, 1),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        assert_eq!(report.failed.len(), 1, "one refusal row: {report:?}");
+        assert!(report.fixpoint_rounds >= 1, "{report:?}");
+        assert!(report.failed_unit_keys.is_empty(), "{report:?}");
+        let workload = canonical_workload(&store, &scenario, &second, Vec::new());
+        let interface =
+            |workload: &crate::analyzer::store::batch_fixture_language::CanonicalWorkload| {
+                workload
+                    .unit("warm-provider")
+                    .live
+                    .as_ref()
+                    .expect("the provider is live")
+                    .interface_digest
+                    .clone()
+            };
+        assert_eq!(interface(&workload), interface(&warm), "same warm output");
+        assert!(!degraded(&workload, "warm-reader"), "the reader re-derived");
+    }
+
+    #[test]
+    fn staging_schedule_keys_costs_a_fixed_number_of_statements() {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        let keyed_statements = |units: u8| {
+            let conn = Connection::open_in_memory().unwrap();
+            initialize_staging(&conn).unwrap();
+            for id in 1..=i64::from(units) {
+                conn.execute(
+                    "INSERT INTO temp.unit_summary_work(unit_id) VALUES(?1)",
+                    [id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO temp.unit_summary_candidates(unit_id, unit_key, summary_id)
+                     VALUES(?1, ?2, NULL)",
+                    params![id, [id as u8; 32].as_slice()],
+                )
+                .unwrap();
+            }
+            let scenario = cycle_scenario(1);
+            let language = language(&scenario, Arc::new(NoFixtureHooks));
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&count);
+            let _listener = attach_listener(
+                &conn,
+                Arc::new(move |event| {
+                    if let ListenerEvent::Statement { sql: Some(sql), .. } = event
+                        && sql.contains("unit_schedule_keys")
+                    {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            );
+            order_units(&conn, &language).unwrap();
+            let keyed: i64 = conn
+                .query_row("SELECT count(*) FROM temp.unit_schedule_keys", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(keyed, i64::from(units));
+            count.load(Ordering::Relaxed)
+        };
+        let small = keyed_statements(4);
+        assert_eq!(small, keyed_statements(64), "independent of the unit count");
+        assert!(small <= 6, "{small} statements");
+    }
+
+    #[test]
+    fn a_cancelled_window_releases_permits_charges_and_outputs() {
+        let store = open();
+        let scenario = Arc::new(FixtureScenario::new(
+            (1..=4)
+                .map(|seed| {
+                    unit(
+                        0x90 + seed,
+                        "cancel-unit",
+                        seed,
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                    )
+                })
+                .collect(),
+        ));
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let pool = PermitPool::new(8);
+        let token = CancellationToken::default();
+        let charged = store.cache_budget.owner.accounted_bytes();
+        let report = store
+            .reconcile_unit_summaries_batch(
+                &snapshot,
+                FixtureLanguage::new(
+                    Arc::clone(&scenario),
+                    0,
+                    token.clone(),
+                    Arc::new(NoFixtureHooks),
+                )
+                .with_output_permits(Arc::clone(&pool))
+                .with_cancel_on_unit(2),
+                &token,
+            )
+            .unwrap();
+        assert!(report.cancelled, "{report:?}");
+        assert_eq!(
+            pool.available(),
+            pool.capacity(),
+            "held outputs were dropped"
+        );
+        assert_eq!(store.cache_budget.owner.accounted_bytes(), charged);
+        let permits = store
+            .acquire_worker_reader_permits(store.readers.capacity)
+            .unwrap();
+        assert_eq!(
+            permits.len(),
+            store.readers.capacity,
+            "reader permits returned"
+        );
+    }
+
+    #[test]
+    fn the_guarded_entry_runs_under_the_callers_lease_and_request_budget() {
+        let store = open();
+        let scenario = cycle_scenario(1);
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let token = CancellationToken::default();
+        // The caller holds the summary-pass lease the way Rust's outer pass does.
+        let guard = Arc::new(
+            store
+                .summary_pass_gate
+                .acquire(&token)
+                .unwrap()
+                .expect("an idle gate is acquired"),
+        );
+        let fence = store.capture_batch_fence(&snapshot, None).unwrap();
+        let request = store
+            .cache_budget
+            .for_rust_request_with_memory(store.retention_budget(), Arc::default());
+        let language = Arc::new(language(&scenario, Arc::new(NoFixtureHooks)));
+        let report = store
+            .reconcile_unit_summaries_batch_guarded(
+                &snapshot,
+                fence,
+                Arc::clone(&guard),
+                request.clone(),
+                Arc::clone(&language),
+                &token,
+            )
+            .unwrap();
+        assert!(
+            report.failed.is_empty() && report.derived >= 2,
+            "{report:?}"
+        );
+        let contexts = language.product_contexts();
+        assert!(!contexts.is_empty(), "workers carried a product context");
+        for (memory, _) in &contexts {
+            assert!(Arc::ptr_eq(memory, &request.rust_staged_memory));
+            assert!(!Arc::ptr_eq(memory, &store.cache_budget.rust_staged_memory));
+        }
+        // The caller owns the staging cleanup and the lease.
+        store
+            .execute_selection_publication({
+                let language = Arc::clone(&language);
+                move |conn| clear_pass(conn, &*language)
+            })
+            .unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn a_dependency_live_override_decides_what_a_direct_dependent_sees() {
+        let scenario = Arc::new(FixtureScenario::new(vec![
+            unit(0x71, "dep-provider", 1, Vec::new(), Vec::new(), false),
+            unit(0x72, "dep-consumer", 2, vec![1], Vec::new(), false),
+        ]));
+        let degraded = |hidden: bool| {
+            let store = open();
+            let snapshot = fixture_snapshot(1);
+            prepare_fixture_workspace(&store, &snapshot);
+            let mut language = language(&scenario, Arc::new(NoFixtureHooks));
+            if hidden {
+                language = language.with_dependency_live([0x71; 32], None);
+            }
+            store
+                .reconcile_unit_summaries_batch(&snapshot, language, &CancellationToken::default())
+                .unwrap();
+            let workload = canonical_workload(&store, &scenario, &snapshot, Vec::new());
+            assert!(workload.unit("dep-provider").live.is_some());
+            workload
+                .unit("dep-consumer")
+                .answer
+                .clone()
+                .unwrap()
+                .degraded
+        };
+        assert!(!degraded(false));
+        assert!(
+            degraded(true),
+            "a provider hidden by dependency_live_summary is unavailable to its dependent"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_slot_never_falls_back_to_an_older_live_summary() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_staging(&conn).unwrap();
+        let snapshot = fixture_snapshot(1);
+        let key = [0x33_u8; 32];
+        let interface = vec![9_u8; 32];
+        let scenario = cycle_scenario(1);
+        // `live_summary` knows no such unit: only the dependency predicate answers.
+        let language = |answer| {
+            language(&scenario, Arc::new(NoFixtureHooks))
+                .with_dependency_live(key, Some((7, answer)))
+        };
+        let slot = |language: &FixtureLanguage| {
+            settled_slot_summary(&conn, &snapshot, language, "epoch", &key).unwrap()
+        };
+        conn.execute(
+            "INSERT INTO temp.unit_summary_order(ordinal,unit_id) VALUES(1,1)",
+            [],
+        )
+        .unwrap();
+        assert!(slot(&language(interface.clone())).is_none(), "unsettled");
+        let settle = |summary: i64| {
+            conn.prepare_cached(SETTLE_UNIT_SQL)
+                .unwrap()
+                .execute(params![1, key.as_slice(), summary])
+                .unwrap();
+        };
+        settle(7);
+        assert_eq!(
+            slot(&language(interface.clone())),
+            Some((7, interface.clone())),
+            "the dependency predicate, not live_summary, answers"
+        );
+        settle(8);
+        assert!(
+            slot(&language(interface.clone())).is_none(),
+            "a slot publishing another summary is unavailable"
+        );
+        settle(7);
+        conn.execute(
+            "UPDATE temp.unit_summary_order SET publication_available=0 WHERE unit_id=1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            slot(&language(interface)).is_none(),
+            "an unavailable slot reports unavailable"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_reader_carries_the_product_context_and_topology_reads() {
+        use crate::analyzer::store::rust_crates::derivation::{TopologyAvailability, TopologyRead};
+        let store = open();
+        let conn = Connection::open_in_memory().unwrap();
+        let snapshot = fixture_snapshot(1);
+        let scenario = cycle_scenario(1);
+        let language = language(&scenario, Arc::new(NoFixtureHooks));
+        let view = PreWaveView::default();
+        let token = CancellationToken::default();
+        let read = TopologyRead {
+            unit_key: [1; 32],
+            selected: None,
+            summary: None,
+            availability: TopologyAvailability::Absent,
+            kind: ReadKind::Absence,
+        };
+        let mut reader =
+            SnapshotForeignReader::new(&conn, &snapshot, &language, "epoch", &view, 1, &[])
+                .with_product_context(store.cache_budget.clone(), token)
+                .with_topology_reads(vec![read]);
+        let (budget, _) = reader.product_context().expect("product context");
+        assert!(Arc::ptr_eq(
+            &budget.rust_staged_memory,
+            &store.cache_budget.rust_staged_memory
+        ));
+        assert_eq!(
+            reader.take_topology_reads().map(|reads| reads.len()),
+            Some(1)
+        );
+        assert!(reader.take_topology_reads().is_none());
+    }
+}
+
+#[cfg(test)]
+mod worker_uri_tests {
+    use super::readonly_sqlite_uri;
+    use rusqlite::{Connection, OpenFlags};
+
+    #[test]
+    fn readonly_worker_uri_preserves_special_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("main #% file.sqlite");
+        let stage = directory.path().join("stage #% file.sqlite");
+        // `?` is forbidden in a Win32 file name, so prove its URI escaping
+        // without materializing it.
+        let escaped = readonly_sqlite_uri(&directory.path().join("probe ?#% file.sqlite")).unwrap();
+        assert!(
+            escaped.contains("%20")
+                && escaped.contains("%3F")
+                && escaped.contains("%23")
+                && escaped.contains("%25"),
+            "{escaped}"
+        );
+        for path in [&main, &stage] {
+            Connection::open(path)
+                .unwrap()
+                .execute_batch("CREATE TABLE data(value INTEGER); INSERT INTO data VALUES(7);")
+                .unwrap();
+        }
+        let conn = Connection::open_with_flags(
+            readonly_sqlite_uri(&main).unwrap(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        assert!(conn.is_readonly("main").unwrap());
+        conn.execute(
+            "ATTACH DATABASE ?1 AS rust_summary_staging",
+            [readonly_sqlite_uri(&stage).unwrap()],
+        )
+        .unwrap();
+        assert!(conn.is_readonly("rust_summary_staging").unwrap());
+        assert_eq!(
+            conn.prepare_cached("SELECT value FROM rust_summary_staging.data")
+                .unwrap()
+                .query_row([], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        assert!(
+            conn.execute("INSERT INTO rust_summary_staging.data VALUES(8)", [])
+                .is_err()
+        );
+        conn.flush_prepared_statement_cache();
+        conn.execute_batch("DETACH DATABASE rust_summary_staging")
+            .unwrap();
     }
 }

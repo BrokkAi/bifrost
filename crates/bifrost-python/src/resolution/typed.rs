@@ -1000,6 +1000,7 @@ pub(super) fn produce(
     formal_lists: &HashSet<usize>,
     units: &HashMap<SourceDeclarationId, &CodeUnit>,
     receiver_fields: &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
+    receiver_witnesses: &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
     hazards: &crate::source_facts::PythonDynamicHazards,
 ) {
     // Retain each embedded tree for this file's typed production. Its node IDs
@@ -1340,7 +1341,10 @@ pub(super) fn produce(
     for node in nodes.iter().copied() {
         if node.kind() == "future_import_statement" {
             // Compiler-mode evidence is known, but the runtime _Feature binding
-            // is not yet supplied by the native import producer.
+            // is not yet supplied by the native import producer. This is a
+            // forward binding gap, not a reference-enumeration omission: the
+            // statement itself contains no user reference, so usage answers
+            // must not refuse every caller that merely postpones annotations.
             let site = t.p.site(
                 node,
                 t.scopes[&node.id()],
@@ -1348,8 +1352,6 @@ pub(super) fn produce(
             );
             t.p.facts
                 .add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
-            t.p.facts
-                .add_reference_enumeration_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
         }
         if node.kind() == "decorated_definition" {
             let Some(declaration_node) = node.child_by_field_name("definition") else {
@@ -1772,16 +1774,64 @@ pub(super) fn produce(
                 )
             })
             .collect::<HashMap<_, _>>();
+    // Class dictionary bindings, including properties, take precedence over
+    // a bare annotation. Only classify an annotation with no competing binder.
+    let bound_slots = events
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event.kind,
+                ResolutionBindingEventKind::Annotation | ResolutionBindingEventKind::Delete
+            )
+        })
+        .map(|event| event.slot)
+        .collect::<HashSet<_>>();
+    let annotation_units = units
+        .iter()
+        .filter(|(_, unit)| receiver_witnesses.contains_key(*unit))
+        .filter_map(|(declaration, unit)| {
+            let name = t.p.collector.declaration(*declaration).name?;
+            let range = t.p.collector.occurrence(name).range;
+            Some(((range.start_byte, range.end_byte), *unit))
+        })
+        .collect::<HashMap<_, _>>();
+    let mut annotation_fields = HashMap::default();
+    for event in &events {
+        if event.kind != ResolutionBindingEventKind::Annotation || bound_slots.contains(&event.slot)
+        {
+            continue;
+        }
+        let site = t.p.facts.sites[event.target.index()];
+        let Some(unit) = annotation_units.get(&(site.start_byte, site.end_byte)) else {
+            continue;
+        };
+        let Some((owner_unit, _)) = receiver_witnesses.get(*unit) else {
+            continue;
+        };
+        let Some((_, scope)) = owner_definitions.get(owner_unit) else {
+            continue;
+        };
+        if *scope == t.p.facts.sites[event.slot.index()].scope {
+            annotation_fields.insert(event.slot, *unit);
+        }
+    }
     let receiver_initializers =
         t.p.facts
             .python_receiver_writes
             .iter()
             .map(|write| (write.site, write.value))
             .collect::<HashMap<_, _>>();
+    let annotated_units = annotation_fields.values().copied().collect::<HashSet<_>>();
     // Preserve source order for deterministic definition and crosswalk keys.
     let mut receiver_fields = receiver_fields.values().collect::<Vec<_>>();
     receiver_fields.sort_unstable_by_key(|(declaration, _)| declaration.get());
     for (declaration, owner_unit) in receiver_fields {
+        if units
+            .get(declaration)
+            .is_some_and(|unit| annotated_units.contains(unit))
+        {
+            continue;
+        }
         let Some(unit) = units.get(declaration) else {
             // Replacing a class can withdraw its public descendants.
             continue;
@@ -1831,6 +1881,7 @@ pub(super) fn produce(
                 receiver_parameter: None,
             });
     }
+    let mut annotated_initializers = Vec::new();
     for event in events {
         let scope = t.p.facts.sites[event.slot.index()].scope;
         let Some(owner) = t.p.facts.scopes[scope.index()].owner else {
@@ -1887,16 +1938,26 @@ pub(super) fn produce(
             t.p.facts.binding_events[event.ordinal as usize].authored_declaration = Some(member);
             (member, ResolutionMemberKind::Field)
         };
+        if let Some(unit) = annotation_fields.get(&event.slot) {
+            let (_, range) = receiver_witnesses[*unit];
+            annotated_initializers.push((member, range));
+        }
         t.p.facts.member_owners.push(ResolutionMemberOwnerFact {
             member,
             owner,
             kind,
-            access: if kind == ResolutionMemberKind::Method {
+            access: if kind == ResolutionMemberKind::Method
+                || annotation_fields.contains_key(&event.slot)
+            {
                 ResolutionMemberAccess::Instance
             } else {
                 ResolutionMemberAccess::Type
             },
-            qualifier_compatibility: ResolutionMemberQualifierCompatibility::RuntimeOrType,
+            qualifier_compatibility: if annotation_fields.contains_key(&event.slot) {
+                ResolutionMemberQualifierCompatibility::RuntimeOnly
+            } else {
+                ResolutionMemberQualifierCompatibility::RuntimeOrType
+            },
         });
         let decorator =
             t.p.facts
@@ -2116,6 +2177,69 @@ pub(super) fn produce(
                         slot: value,
                         role: DeclarationTypeRole::Value,
                     });
+            }
+        }
+    }
+    // Preserve the collector's receiver initializer on the single annotation
+    // identity. The annotation and runtime write contribute to the same value.
+    if !annotated_initializers.is_empty() {
+        let declared_values =
+            t.p.facts
+                .declaration_type_slots
+                .iter()
+                .filter(|row| row.role == DeclarationTypeRole::Value)
+                .map(|row| (row.declaration, row.slot))
+                .collect::<HashMap<_, _>>();
+        let annotation_transfers =
+            t.p.facts
+                .type_transfers
+                .iter()
+                .enumerate()
+                .filter(|(_, transfer)| transfer.kind == ResolutionTypeTransferKind::DeclaredType)
+                .map(|(index, transfer)| (transfer.output, index))
+                .collect::<HashMap<_, _>>();
+        for (member, range) in annotated_initializers {
+            let token = by_range[&range];
+            let reference = t.references[&range];
+            let input = receiver_initializers
+                .get(&reference)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| t.unknown(token));
+            if let Some(&value) = declared_values.get(&member) {
+                let annotation_value =
+                    t.p.facts
+                        .allocate_type_slot(member, ResolutionTypeSlotRole::DeclaredValue);
+                let transfer = annotation_transfers[&value];
+                t.p.facts.type_transfers[transfer].output = annotation_value;
+                let annotation_expression =
+                    t.p.facts
+                        .allocate_type_slot(member, ResolutionTypeSlotRole::ExpressionValue);
+                t.transfer(
+                    annotation_value,
+                    annotation_expression,
+                    ResolutionTypeTransferKind::Contextual,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                );
+                let joined =
+                    t.p.facts
+                        .allocate_type_slot(member, ResolutionTypeSlotRole::ExpressionValue);
+                for source in [annotation_expression, input] {
+                    t.transfer(
+                        source,
+                        joined,
+                        ResolutionTypeTransferKind::ValueJoin,
+                        ResolutionTypeTransferValueTransform::Preserve,
+                    );
+                }
+                t.transfer(
+                    joined,
+                    value,
+                    ResolutionTypeTransferKind::Initialization,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                );
+            } else {
+                t.initialize_value(member, input);
             }
         }
     }
@@ -2368,13 +2492,26 @@ pub(super) fn produce(
             })
             .map(|row| row.site)
             .collect::<HashSet<_>>();
-    let type_prefixes =
+    // A dotted type path nests root references: `a.b.C` records the Type
+    // reference at C with prefix b, and b's own root reference names a. Every
+    // prefix in the chain is that type expression's value operand, so retire
+    // the obsolete annotation-binder gaps transitively rather than only at the
+    // innermost prefix.
+    let root_prefixes =
         t.p.facts
             .root_references
             .iter()
-            .filter(|root| type_references.contains(&root.reference))
-            .filter_map(|root| root.prefix_reference)
-            .collect::<HashSet<_>>();
+            .filter_map(|root| root.prefix_reference.map(|prefix| (root.reference, prefix)))
+            .collect::<HashMap<_, _>>();
+    let mut type_prefixes = HashSet::default();
+    let mut pending = type_references.iter().copied().collect::<Vec<_>>();
+    while let Some(reference) = pending.pop() {
+        if let Some(&prefix) = root_prefixes.get(&reference)
+            && type_prefixes.insert(prefix)
+        {
+            pending.push(prefix);
+        }
+    }
     let structured = t
         .p
         .facts

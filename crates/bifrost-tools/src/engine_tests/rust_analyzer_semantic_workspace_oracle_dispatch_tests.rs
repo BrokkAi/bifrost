@@ -26,6 +26,7 @@ mod rust_departing_tests_tests {
             Language::Rust,
             &[("lib.rs", RUST_EXTERNAL_CALL_SOURCE)],
         );
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         activate_rust_declaration_pack(&fixture);
         let identities = external_call_identities_in(&fixture, "lib.rs", RUST_EXTERNAL_CALL_SOURCE);
         assert_eq!(
@@ -69,6 +70,7 @@ pub fn imported(value: &str) {
 }
 "#;
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", SOURCE)]);
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         activate_rust_declaration_pack(&fixture);
         let identities = external_call_identities_in(&fixture, "lib.rs", SOURCE);
 

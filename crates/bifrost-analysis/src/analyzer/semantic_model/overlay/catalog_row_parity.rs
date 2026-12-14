@@ -18852,3 +18852,42 @@ fn member_publication_partitions_extracted_foreign_realm() {
     let rust = families.iter().filter(|(realm, _)| realm == "rust").count();
     assert_eq!((python, rust), (2, 1));
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20744: an unaccounted JVM producer loss must not certify an empty acquisition gap listing"
+)]
+fn jvm_acquisition_gap_uses_existing_extraction_loss_receipt() {
+    use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+    let source = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/semantic-model-packs/declarations-v1.json"
+    ));
+    let pack = compile_source(SourceFormat::Json, source, &CompilerOptions::default()).unwrap();
+    assert_eq!(pack.manifest.language, "java");
+    let (mut active, _reader) = catalog_fixture_active(&[pack], "20744-loss-receipt");
+    let digest = active.shards[0].manifest.semantic_sha256.clone();
+    assert!(
+        dependency_gaps(&[], &active).is_empty(),
+        "fixture starts complete"
+    );
+    Arc::get_mut(&mut active)
+        .unwrap()
+        .packs_requiring_loss_receipt
+        .insert(digest.clone());
+    let gaps = dependency_gaps(&[], &active);
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].cause, brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause::PartialCoverage);
+    assert_eq!(
+        gaps[0].partial_pack_id.as_deref(),
+        Some(active.shards[0].manifest.pack_id.as_str())
+    );
+    Arc::get_mut(&mut active)
+        .unwrap()
+        .packs_naming_every_loss
+        .insert(digest);
+    assert!(
+        dependency_gaps(&[], &active).is_empty(),
+        "accounted receipt closes the gap"
+    );
+}

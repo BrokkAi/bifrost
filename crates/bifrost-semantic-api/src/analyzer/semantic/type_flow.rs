@@ -63,6 +63,8 @@ pub enum UnknownReason {
     /// say what, so neither arm's set is bounded. Unlike
     /// [`UnmodeledGuard`](Self::UnmodeledGuard), no class is named: the
     /// condition spelled a callable, not a class.
+    /// Also covers an open receiver hierarchy at a reviewed normal-return
+    /// refinement candidate whose selected implementation is unknown.
     UnmodeledPredicate,
 }
 

@@ -701,8 +701,11 @@ mod tests {
         fn external_inventory_providers(
             &self,
             _: &super::super::active_models::ResolvedActiveSemanticModels,
-        ) -> Vec<String> {
-            Vec::new()
+        ) -> std::result::Result<
+            Vec<String>,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        > {
+            Ok(Vec::new())
         }
         fn active_models(
             &self,

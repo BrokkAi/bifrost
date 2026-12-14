@@ -51,6 +51,9 @@ use brokk_bifrost_semantic::analyzer::semantic::service::ProgramSemanticsLowerer
 
 use brokk_bifrost_semantic::analyzer::semantic::service::SemanticAdapterIdentity;
 
+use brokk_bifrost_analysis::analyzer::semantic::structural_identity::{
+    StructuralNodeIndex, index_for_lowering,
+};
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
@@ -267,6 +270,22 @@ impl ProgramSemanticsLowerer for KotlinSemanticLowerer {
                 }
             };
 
+        let remaining = budget
+            .limits()
+            .nested_entries
+            .saturating_sub(initial_work.nested_entries);
+        let structural_node_index = match index_for_lowering(
+            &brokk_bifrost_jvm::kotlin::structural::KOTLIN_STRUCTURAL_SPEC,
+            prepared,
+            remaining,
+            budget,
+            cancellation,
+            &mut initial_work,
+        )? {
+            Ok(index) => index,
+            Err(outcome) => return Ok(outcome),
+        };
+
         // A nested callable's capture slot only has a lexical-parent binding
         // when that parent publishes one while lowering its own closure
         // creation. Kotlin lowers a local `fun` as a direct call and never
@@ -285,6 +304,7 @@ impl ProgramSemanticsLowerer for KotlinSemanticLowerer {
                     prepared,
                     spec,
                     &procedure_targets,
+                    &structural_node_index,
                     &constructible_types,
                     &value_classes,
                     &properties,
@@ -463,6 +483,7 @@ struct CleanupRegion<'tree> {
 
 struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
+    structural_node_index: &'targets StructuralNodeIndex,
     properties: &'targets properties::PropertyIndex<'tree>,
     session: ProcedureLoweringSession<'targets>,
     expression_values: HashMap<usize, ValueId>,

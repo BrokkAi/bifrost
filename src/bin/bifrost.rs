@@ -3398,14 +3398,21 @@ fn run_tool(
 
 /// Print the structured `isError` object a failed one-shot tool run reports on
 /// stdout, and hand the failure back for the exit path.
+fn tool_failure_json(failure: &str) -> String {
+    serde_json::to_string(&json!({ "isError": true, "error": failure }))
+        .expect("an object of two strings serializes")
+}
+
 fn report_tool_failure(failure: String) -> String {
-    let encoded = serde_json::to_string(&json!({
-        "isError": true,
-        "error": failure,
-    }))
-    .expect("an object of two strings serializes");
-    outln!("{encoded}");
+    outln!("{}", tool_failure_json(&failure));
     failure
+}
+
+fn format_service_tool_error(error: brokk_bifrost_mcp::SearchToolsServiceError) -> String {
+    match error.workspace_incomplete_reason() {
+        Some(reason) => format!("{reason}: {error}"),
+        None => error.to_string(),
+    }
 }
 
 fn run_dispatched_tool(
@@ -3469,7 +3476,7 @@ fn run_dispatched_tool(
         output
     };
     drop(progress);
-    let output = output.map_err(|err| err.to_string())?;
+    let output = output.map_err(format_service_tool_error)?;
 
     write_dispatched_tool_output(&mut report_stdout(), &output)
 }
@@ -4785,6 +4792,142 @@ mod dispatched_output_tests {
     use brokk_bifrost::rql::{CodeQueryResponse, CodeQueryResult};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
+
+    fn rust_resolution_error_fixture() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='cli_wait'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        temp
+    }
+
+    fn assert_cli_tool_refusal(error: brokk_bifrost_mcp::SearchToolsServiceError, reason: &str) {
+        assert_eq!(
+            error.workspace_incomplete_reason(),
+            Some(reason),
+            "{error:?}"
+        );
+        let formatted = format_service_tool_error(error);
+        assert!(formatted.starts_with(&format!("{reason}: ")), "{formatted}");
+        let envelope: serde_json::Value =
+            serde_json::from_str(&tool_failure_json(&formatted)).unwrap();
+        assert_eq!(envelope["isError"], true);
+        assert_eq!(envelope["error"], formatted);
+    }
+
+    #[test]
+    fn cli_read_only_resolution_refusal_preserves_reason() {
+        const CHILD: &str = "BIFROST_CLI_READ_ONLY_REFUSAL_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dispatched_output_tests::cli_read_only_resolution_refusal_preserves_reason",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove(brokk_bifrost_core::hosted_resident::ENV)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = rust_resolution_error_fixture();
+        let service = brokk_bifrost_mcp::SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
+            temp.path().to_path_buf(), HostActivationContext::library_none(), false, false,
+        ).unwrap();
+        let error = service
+            .call_tool_value("search_symbols", json!({"patterns":["Marker"]}))
+            .unwrap_err();
+        assert_cli_tool_refusal(error, "resolution_not_prepared");
+        for operation in ["documentSymbol", "workspaceSymbol"] {
+            let error = service.call_tool_value("lsp", json!({"operation":operation,"filePath":"src/lib.rs","line":1,"character":1,"query":"Marker"})).unwrap_err();
+            assert_cli_tool_refusal(error, "resolution_not_prepared");
+        }
+    }
+
+    #[test]
+    fn cli_still_preparing_resolution_refusal_preserves_reason() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate;
+        use std::sync::{Mutex, mpsc};
+        for (tool, args) in [
+            ("list_symbols", json!({"file_patterns":["src/lib.rs"]})),
+            ("search_symbols", json!({"patterns":["Marker"]})),
+        ] {
+            let temp = rust_resolution_error_fixture();
+            let service = brokk_bifrost_mcp::SearchToolsService::new_manual_ephemeral(
+                temp.path().to_path_buf(),
+            )
+            .unwrap();
+            let workspace = service.analyzer_snapshot().unwrap();
+            let store = workspace.store().unwrap().clone();
+            let (started_tx, started_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let release_rx = Mutex::new(release_rx);
+            let _gate = test_gate::pause(&store, move || {
+                started_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            });
+            let wait = brokk_bifrost_core::CancellationToken::new()
+                .with_timeout(std::time::Duration::from_millis(500));
+            let result = service.call_tool_output_with_cancellation(
+                tool,
+                args,
+                Default::default(),
+                Some(&wait),
+            );
+            let started = started_rx.recv_timeout(std::time::Duration::from_secs(10));
+            if started.is_ok() {
+                release_tx.send(()).unwrap();
+            }
+            assert!(started.is_ok(), "resolution worker never reached its gate");
+            assert_cli_tool_refusal(result.unwrap_err(), "resolution_still_preparing");
+        }
+    }
+
+    #[test]
+    fn cli_lsp_still_preparing_refusal_preserves_reason() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate;
+        use std::sync::{Mutex, mpsc};
+        let temp = rust_resolution_error_fixture();
+        let service =
+            brokk_bifrost_mcp::SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf())
+                .unwrap();
+        let workspace = service.analyzer_snapshot().unwrap();
+        let store = workspace.store().unwrap().clone();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let release_rx = Mutex::new(release_rx);
+        let _gate = test_gate::pause(&store, move || {
+            started_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        });
+        let wait = brokk_bifrost_core::CancellationToken::new()
+            .with_timeout(std::time::Duration::from_millis(500));
+        let result = service.call_tool_output_with_cancellation(
+            "lsp",
+            json!({"operation":"documentSymbol","filePath":"src/lib.rs","line":1,"character":1}),
+            Default::default(),
+            Some(&wait),
+        );
+        let started = started_rx.recv_timeout(std::time::Duration::from_secs(10));
+        if started.is_ok() {
+            release_tx.send(()).unwrap();
+        }
+        assert!(started.is_ok(), "resolution worker never reached its gate");
+        assert_cli_tool_refusal(result.unwrap_err(), "resolution_still_preparing");
+    }
 
     #[test]
     #[hardwon("#14068: CLI query output erased shared backing before the final write")]

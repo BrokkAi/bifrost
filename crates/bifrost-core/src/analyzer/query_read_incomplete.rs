@@ -610,6 +610,7 @@ pub const DETERMINISTIC_PROOF_STOP_LABELS: &[&str] = &[
     "standard_root_configuration_unmodeled",
     SELECTED_PATTERN_ALIAS_LIMIT_REASON,
     CERTIFIED_GAP_ORIGIN_STOP,
+    "candidate-access-denied",
     "resolution_unprojected_definition",
     "resolution_unowned_caller",
     "fixed_limit",
@@ -717,6 +718,100 @@ pub enum ProofStopScope {
     PerSiteResolutionLimit,
 }
 
+/// Presentation metadata for a native reason. `json` remains the identity text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeReason {
+    pub json: Box<str>,
+    pub metadata: NativeReasonMetadata,
+}
+
+/// Bounded-output fields selected from a native reason.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeReasonMetadata {
+    pub determinism: &'static str,
+    pub request_cause: Option<&'static str>,
+    pub operation: Option<Box<str>>,
+    pub operands: Box<[Box<str>]>,
+    pub producer: Option<Box<str>>,
+    pub evidence: Option<Box<str>>,
+    pub lowering: Option<Box<NativeReasonLowering>>,
+    pub type_transfer: Option<Box<NativeReasonTransfer>>,
+    pub snapshot_inputs: Option<&'static str>,
+}
+
+/// A source location retained from the selected diagnostic source.
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NativeReasonSite {
+    pub path: Box<str>,
+    pub line: usize,
+    pub column: usize,
+    pub spelling: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spelling_omitted_bytes: Option<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeReasonLowering {
+    pub origin: &'static str,
+    pub path: Box<str>,
+    pub site: Option<NativeReasonSite>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeReasonTransfer {
+    pub kind: &'static str,
+    pub path: Box<str>,
+    pub indirection_delta: i64,
+    pub reference_indirection_delta: i64,
+}
+
+impl NativeReasonMetadata {
+    fn retained_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.dynamic_bytes()
+    }
+
+    fn dynamic_bytes(&self) -> usize {
+        self.evidence.as_ref().map_or(0, |x| x.len())
+            + self.operation.as_ref().map_or(0, |x| x.len())
+            + self.producer.as_ref().map_or(0, |x| x.len())
+            + std::mem::size_of_val(self.operands.as_ref())
+            + self.operands.iter().map(|x| x.len()).sum::<usize>()
+            + self.lowering.as_ref().map_or(0, |x| {
+                std::mem::size_of::<NativeReasonLowering>()
+                    + x.path.len()
+                    + x.site.as_ref().map_or(0, |site| {
+                        site.path.len()
+                            + site.spelling.as_ref().map_or(0, |spelling| spelling.len())
+                    })
+            })
+            + self.type_transfer.as_ref().map_or(0, |x| {
+                std::mem::size_of::<NativeReasonTransfer>() + x.path.len()
+            })
+    }
+    fn allocated_dynamic_bytes(&self) -> usize {
+        use crate::allocation_size::allocation_size as alloc;
+        self.evidence.as_ref().map_or(0, |x| alloc(x.len()))
+            + self.operation.as_ref().map_or(0, |x| alloc(x.len()))
+            + self.producer.as_ref().map_or(0, |x| alloc(x.len()))
+            + alloc(std::mem::size_of_val(self.operands.as_ref()))
+            + self.operands.iter().map(|x| alloc(x.len())).sum::<usize>()
+            + self.lowering.as_ref().map_or(0, |x| {
+                alloc(std::mem::size_of::<NativeReasonLowering>())
+                    + alloc(x.path.len())
+                    + x.site.as_ref().map_or(0, |site| {
+                        alloc(site.path.len())
+                            + site
+                                .spelling
+                                .as_ref()
+                                .map_or(0, |spelling| alloc(spelling.len()))
+                    })
+            })
+            + self.type_transfer.as_ref().map_or(0, |x| {
+                alloc(std::mem::size_of::<NativeReasonTransfer>()) + alloc(x.path.len())
+            })
+    }
+}
+
 /// Typed cause for [`QueryReadIncomplete::SemanticEvidenceUnavailable`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum SemanticEvidenceUnavailableCause {
@@ -726,6 +821,8 @@ pub enum SemanticEvidenceUnavailableCause {
     GoPackageInventoryIncomplete,
     /// A selected file has an incomplete retained parse.
     CppParseIncomplete(Box<str>),
+    /// Native reason with its original canonical identity text.
+    NativeReason(Box<NativeReason>),
     /// Other provider or semantic-evidence unavailability.
     Detail(Box<str>),
 }
@@ -736,6 +833,7 @@ impl SemanticEvidenceUnavailableCause {
             Self::PackActivationFailed(cause)
             | Self::CppParseIncomplete(cause)
             | Self::Detail(cause) => cause,
+            Self::NativeReason(reason) => &reason.json,
             Self::GoPackageInventoryIncomplete => "Go package inventory is incomplete",
         }
     }
@@ -745,6 +843,7 @@ impl SemanticEvidenceUnavailableCause {
             Self::PackActivationFailed(cause)
             | Self::CppParseIncomplete(cause)
             | Self::Detail(cause) => cause.into_string(),
+            Self::NativeReason(reason) => reason.json.into_string(),
             Self::GoPackageInventoryIncomplete => "Go package inventory is incomplete".to_owned(),
         }
     }
@@ -798,6 +897,7 @@ impl std::fmt::Debug for SemanticEvidenceUnavailableCause {
             Self::Detail(detail) | Self::CppParseIncomplete(detail) => {
                 std::fmt::Debug::fmt(detail, formatter)
             }
+            Self::NativeReason(reason) => std::fmt::Debug::fmt(&reason.json, formatter),
             Self::GoPackageInventoryIncomplete => std::fmt::Debug::fmt(self.as_str(), formatter),
         }
     }
@@ -867,9 +967,8 @@ impl RustRouteEvidenceGap {
     }
 
     pub fn render(&self) -> String {
-        use RustRouteEvidenceGap::*;
         match self {
-            Units(units) => crate::bounded_output::bounded_diagnostic_items(
+            Self::Units(units) => crate::bounded_output::bounded_diagnostic_items(
                 format_args!(
                     "Rust route evidence is incomplete for units {:02x?}",
                     units.0
@@ -878,54 +977,7 @@ impl RustRouteEvidenceGap {
                 units.0.iter(),
             )
             .into_string(),
-            SelectedUnitInventory => {
-                "Rust route evidence is incomplete: selected unit inventory is incomplete".into()
-            }
-            InactivePlacement(file) => format!(
-                "Rust route evidence is incomplete for a file placed only under an inactive or unknown cfg: {file:?}"
-            ),
-            UnrootedReachability(file) => format!(
-                "Rust route reachability is incomplete for a file with no Cargo target roots: {file:?}"
-            ),
-            FileUnitListing(x) => {
-                format!("Rust route evidence is incomplete: file unit listing for {x:?}")
-            }
-            BroadFileUnitListing(x) => {
-                format!(
-                    "Rust route evidence is incomplete: broad file placement unit listing for {x:?}"
-                )
-            }
-            OverlayFileOwnership(x) => {
-                format!("Rust route evidence is incomplete: overlay file ownership for {x:?}")
-            }
-            RootUnitListing(x) => {
-                format!("Rust route evidence is incomplete: root unit listing for {x:?}")
-            }
-            PackageUnitListing(x) => {
-                format!("Rust route evidence is incomplete: package unit listing for {x:?}")
-            }
-            CrateNameUnitListing(x) => {
-                format!("Rust route evidence is incomplete: crate name unit listing for {x:?}")
-            }
-            AddedEdgeMembership(x) => {
-                format!("Rust route evidence is incomplete: added edge membership for {x:?}")
-            }
-            CfgRoutes(x) => format!("Rust route evidence is incomplete: cfg routes for {x:?}"),
-            CfgTargetMembership(x) => {
-                format!("Rust route evidence is incomplete: cfg target membership for {x:?}")
-            }
-            CfgNoTargets(x) => {
-                format!("Rust route evidence is incomplete: no cfg targets for {x:?}")
-            }
-            CfgBuildScript(x) => {
-                format!("Rust route evidence is incomplete: build-script cfg for {x}")
-            }
-            CfgConfigurationIncomplete(x) => {
-                format!("Rust route evidence is incomplete: cfg configuration incomplete for {x}")
-            }
-            CfgConfigurationUnavailable(x) => {
-                format!("Rust route evidence is incomplete: cfg configuration unavailable for {x}")
-            }
+            _ => format!("{}", RouteGapDisplay(self)),
         }
     }
 
@@ -957,6 +1009,7 @@ impl RustRouteEvidenceGap {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticEvidenceGapKind {
     Detail,
+    NativeReason,
     UnresolvedImport,
     UnanalyzedImportTarget,
     CrossLanguageImportTarget,
@@ -967,13 +1020,24 @@ pub enum SemanticEvidenceGapKind {
 pub struct SemanticEvidenceGap {
     pub kind: SemanticEvidenceGapKind,
     pub detail: Box<str>,
+    native_reason: Option<Box<NativeReasonMetadata>>,
 }
 
 impl SemanticEvidenceGap {
+    /// Preserve the native reason's identity text with its presentation metadata.
+    pub fn native_reason(reason: NativeReason) -> Self {
+        Self {
+            kind: SemanticEvidenceGapKind::NativeReason,
+            detail: reason.json,
+            native_reason: Some(Box::new(reason.metadata)),
+        }
+    }
+
     pub fn unresolved_import(detail: impl Into<Box<str>>) -> Self {
         Self {
             kind: SemanticEvidenceGapKind::UnresolvedImport,
             detail: detail.into(),
+            native_reason: None,
         }
     }
 
@@ -981,6 +1045,7 @@ impl SemanticEvidenceGap {
         Self {
             kind: SemanticEvidenceGapKind::UnanalyzedImportTarget,
             detail: detail.into(),
+            native_reason: None,
         }
     }
 
@@ -988,6 +1053,7 @@ impl SemanticEvidenceGap {
         Self {
             kind: SemanticEvidenceGapKind::CrossLanguageImportTarget,
             detail: detail.into(),
+            native_reason: None,
         }
     }
 
@@ -1001,6 +1067,7 @@ impl From<Box<str>> for SemanticEvidenceGap {
         Self {
             kind: SemanticEvidenceGapKind::Detail,
             detail,
+            native_reason: None,
         }
     }
 }
@@ -1018,6 +1085,10 @@ impl From<&str> for SemanticEvidenceGap {
 impl crate::retention_budget::RetainedBytes for SemanticEvidenceGap {
     fn retained_bytes(&self) -> usize {
         self.detail.len()
+            + self
+                .native_reason
+                .as_ref()
+                .map_or(0, |reason| reason.retained_heap_bytes())
     }
 }
 
@@ -1040,7 +1111,9 @@ impl std::fmt::Display for SemanticEvidenceGap {
 impl std::fmt::Debug for SemanticEvidenceGap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.kind {
-            SemanticEvidenceGapKind::Detail => std::fmt::Debug::fmt(&self.detail, f),
+            SemanticEvidenceGapKind::Detail | SemanticEvidenceGapKind::NativeReason => {
+                std::fmt::Debug::fmt(&self.detail, f)
+            }
             SemanticEvidenceGapKind::UnresolvedImport => f
                 .debug_struct("UnresolvedImport")
                 .field("detail", &self.detail)
@@ -1073,6 +1146,8 @@ pub enum QueryReadIncomplete {
     BudgetRefusal,
     /// An engine producer violated an internal contract. Never content or reusable.
     InternalInvariant(&'static str),
+    /// An external provider is not prepared for this execution.
+    ProviderNotPrepared,
     /// A language proof stopped before establishing its result. The optional
     /// cause distinguishes operational failure from a deterministic semantic gap.
     ProofStopped {
@@ -1117,6 +1192,7 @@ impl std::fmt::Debug for QueryReadIncomplete {
         match self {
             Self::Attributed(data) => f.debug_tuple("Attributed").field(data).finish(),
             Self::Cancelled => f.write_str("Cancelled"),
+            Self::ProviderNotPrepared => f.write_str("ProviderNotPrepared"),
             Self::BudgetRefusal => f.write_str("BudgetRefusal"),
             Self::InternalInvariant(detail) => {
                 f.debug_tuple("InternalInvariant").field(detail).finish()
@@ -1151,6 +1227,295 @@ impl std::fmt::Debug for QueryReadIncomplete {
                 .finish(),
             Self::StoreFailure(error) => f.debug_tuple("StoreFailure").field(error).finish(),
             Self::GapOrigin(origin) => f.debug_tuple("GapOrigin").field(origin).finish(),
+        }
+    }
+}
+
+/// A borrowed, streaming presentation of a read cause for bounded diagnostics.
+pub struct ReadCauseDisplay<'a>(pub &'a QueryReadIncomplete);
+
+impl std::fmt::Debug for ReadCauseDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Display for ReadCauseDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use QueryReadIncomplete::*;
+        match self.0 {
+            Attributed(data) => {
+                let lookup = &data.lookup;
+                write!(
+                    f,
+                    "attributed(file={:?}, span={}..{}, name={:?}, tier={}, cause={})",
+                    lookup.file,
+                    lookup.byte_span.start,
+                    lookup.byte_span.end,
+                    lookup.name,
+                    lookup.tier,
+                    ReadCauseDisplay(&data.cause)
+                )
+            }
+            Cancelled => f.write_str("cancelled"),
+            BudgetRefusal => f.write_str("budget_refusal"),
+            InternalInvariant(detail) => write!(f, "internal_invariant(detail={detail:?})"),
+            ProofStopped { stop, scope } => {
+                write!(f, "proof_stopped(reason={:?}, cause=", stop.reason())?;
+                match stop.cause() {
+                    Some(cause) => write!(f, "{cause:?}")?,
+                    None => f.write_str("none")?,
+                }
+                if *scope == ProofStopScope::PerSiteResolutionLimit {
+                    f.write_str(", scope=per_site_resolution_limit")?;
+                }
+                f.write_str(")")
+            }
+            StructureUnavailable(file) => write!(f, "structure_unavailable(file={file:?})"),
+            SemanticEvidenceUnavailable(cause) => {
+                f.write_str("semantic_evidence_unavailable(")?;
+                match cause {
+                    SemanticEvidenceUnavailableCause::NativeReason(reason) => {
+                        write_native_reason(f, &reason.metadata)?
+                    }
+                    SemanticEvidenceUnavailableCause::PackActivationFailed(text) => {
+                        write!(f, "pack_activation_failed, detail={text:?}")?
+                    }
+                    SemanticEvidenceUnavailableCause::CppParseIncomplete(text) => {
+                        write!(f, "cpp_parse_incomplete, detail={text:?}")?
+                    }
+                    SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete => {
+                        f.write_str("go_package_inventory_incomplete, detail=\"Go package inventory is incomplete\"")?
+                    }
+                    SemanticEvidenceUnavailableCause::Detail(text) => write!(f, "detail={text:?}")?,
+                }
+                f.write_str(")")
+            }
+            ProviderNotPrepared => f.write_str("provider_not_prepared"),
+            SemanticModelsPending => f.write_str("semantic_models_pending"),
+            ArtifactUnavailable(text) => write!(f, "artifact_unavailable(detail={text:?})"),
+            SemanticEvidenceGap(gap) => {
+                f.write_str("semantic_evidence_gap(")?;
+                if let Some(reason) = &gap.native_reason {
+                    write_native_reason(f, reason)?;
+                } else {
+                    let kind = match gap.kind {
+                        SemanticEvidenceGapKind::Detail => "detail",
+                        SemanticEvidenceGapKind::UnresolvedImport => "unresolved_import",
+                        SemanticEvidenceGapKind::UnanalyzedImportTarget => {
+                            "unanalyzed_import_target"
+                        }
+                        SemanticEvidenceGapKind::CrossLanguageImportTarget => {
+                            "cross_language_import_target"
+                        }
+                        SemanticEvidenceGapKind::NativeReason => {
+                            unreachable!("native reason requires metadata")
+                        }
+                    };
+                    write!(f, "kind={kind}, detail={:?}", gap.detail)?;
+                }
+                f.write_str(")")
+            }
+            RouteEvidenceGap(gap) => {
+                write!(
+                    f,
+                    "route_evidence_gap(detail={})",
+                    DebugText(RouteGapDisplay(gap))
+                )
+            }
+            StoreFailure(error) => write!(
+                f,
+                "store_failure(message={:?}, kind={:?}, missing_required_source_facts={})",
+                error.message(),
+                error.kind,
+                error.missing_required_source_facts
+            ),
+            GapOrigin(origin) => {
+                use crate::analyzer::structural::resolution::ResolutionGapOrigin::*;
+                match origin {
+                    Extracted(kind) => write!(f, "gap_origin(extracted, kind={})", kind.label()),
+                    UnsupportedActivation(hoisting) => write!(
+                        f,
+                        "gap_origin(unsupported_activation, hoisting={})",
+                        hoisting.label()
+                    ),
+                    QualifiedReference => f.write_str("gap_origin(qualified_reference)"),
+                    MissingBinder => f.write_str("gap_origin(missing_binder)"),
+                    ExternalPreludeBoundary => f.write_str("gap_origin(external_prelude_boundary)"),
+                }
+            }
+        }
+    }
+}
+
+fn write_native_reason(
+    f: &mut std::fmt::Formatter<'_>,
+    reason: &NativeReasonMetadata,
+) -> std::fmt::Result {
+    write!(f, "native_reason, determinism={}", reason.determinism)?;
+    if let Some(cause) = reason.request_cause {
+        write!(f, ", request_cause={cause}")?;
+    }
+    if let Some(producer) = &reason.producer {
+        write!(f, ", producer={producer:?}")?;
+    }
+    if reason.producer.is_some() {
+        match &reason.evidence {
+            Some(evidence) => {
+                f.write_str(", evidence=")?;
+                crate::bounded_output::write_bounded_single_line(
+                    f,
+                    evidence,
+                    MAX_NATIVE_REASON_EVIDENCE_BYTES,
+                )?;
+            }
+            None => f.write_str(", evidence=omitted")?,
+        }
+    }
+    if let Some(operation) = &reason.operation {
+        write!(f, ", operation={operation:?}, operands=[")?;
+        for (index, operand) in reason.operands.iter().enumerate() {
+            if index != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{operand:?}")?;
+        }
+        f.write_str("]")?;
+    }
+    if let Some(lowering) = &reason.lowering {
+        write!(
+            f,
+            ", lowering(origin={}, path={:?}, site=",
+            lowering.origin, lowering.path
+        )?;
+        if let Some(site) = &lowering.site {
+            write!(
+                f,
+                "site(path={:?}, line={}, column={}, spelling=",
+                site.path, site.line, site.column
+            )?;
+            match &site.spelling {
+                Some(spelling) => write!(f, "{spelling:?}")?,
+                None => f.write_str("none")?,
+            }
+            if let Some(bytes) = site.spelling_omitted_bytes {
+                write!(f, ", spelling_omitted_bytes={bytes}")?;
+            }
+            f.write_str(")")?;
+        } else {
+            f.write_str("none")?;
+        }
+        f.write_str(")")?;
+    }
+    if let Some(transfer) = &reason.type_transfer {
+        write!(
+            f,
+            ", type_transfer(kind={}, path={:?}, indirection_delta={}, reference_indirection_delta={})",
+            transfer.kind,
+            transfer.path,
+            transfer.indirection_delta,
+            transfer.reference_indirection_delta
+        )?;
+    }
+    if let Some(inputs) = reason.snapshot_inputs {
+        write!(f, ", snapshot_inputs={inputs}")?;
+    }
+    Ok(())
+}
+
+const MAX_NATIVE_REASON_EVIDENCE_BYTES: usize = 1024;
+
+/// Streams a `Display` value the way `Debug` writes a `str`: quoted and escaped.
+pub struct DebugText<T>(pub T);
+impl<T: std::fmt::Display> std::fmt::Display for DebugText<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Escape<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+        impl std::fmt::Write for Escape<'_, '_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                for c in text.chars() {
+                    match c {
+                        // `str` Debug leaves a single quote bare; `char` Debug escapes it.
+                        '\'' => self.0.write_char(c)?,
+                        _ => write!(self.0, "{}", c.escape_debug())?,
+                    }
+                }
+                Ok(())
+            }
+        }
+        use std::fmt::Write as _;
+        f.write_char('"')?;
+        write!(Escape(f), "{}", self.0)?;
+        f.write_char('"')
+    }
+}
+
+struct RouteGapDisplay<'a>(&'a RustRouteEvidenceGap);
+impl std::fmt::Display for RouteGapDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use RustRouteEvidenceGap::*;
+        match self.0 {
+            // The bounded rendering, as before: total, retained sample and omitted count.
+            Units(_) => f.write_str(&self.0.render()),
+            SelectedUnitInventory => f.write_str(
+                "Rust route evidence is incomplete: selected unit inventory is incomplete",
+            ),
+            InactivePlacement(x) => write!(
+                f,
+                "Rust route evidence is incomplete for a file placed only under an inactive or unknown cfg: {x:?}"
+            ),
+            UnrootedReachability(x) => write!(
+                f,
+                "Rust route reachability is incomplete for a file with no Cargo target roots: {x:?}"
+            ),
+            FileUnitListing(x) => write!(
+                f,
+                "Rust route evidence is incomplete: file unit listing for {x:?}"
+            ),
+            BroadFileUnitListing(x) => write!(
+                f,
+                "Rust route evidence is incomplete: broad file placement unit listing for {x:?}"
+            ),
+            OverlayFileOwnership(x) => write!(
+                f,
+                "Rust route evidence is incomplete: overlay file ownership for {x:?}"
+            ),
+            RootUnitListing(x) => write!(
+                f,
+                "Rust route evidence is incomplete: root unit listing for {x:?}"
+            ),
+            PackageUnitListing(x) => write!(
+                f,
+                "Rust route evidence is incomplete: package unit listing for {x:?}"
+            ),
+            CrateNameUnitListing(x) => write!(
+                f,
+                "Rust route evidence is incomplete: crate name unit listing for {x:?}"
+            ),
+            AddedEdgeMembership(x) => write!(
+                f,
+                "Rust route evidence is incomplete: added edge membership for {x:?}"
+            ),
+            CfgRoutes(x) => write!(f, "Rust route evidence is incomplete: cfg routes for {x:?}"),
+            CfgTargetMembership(x) => write!(
+                f,
+                "Rust route evidence is incomplete: cfg target membership for {x:?}"
+            ),
+            CfgNoTargets(x) => write!(
+                f,
+                "Rust route evidence is incomplete: no cfg targets for {x:?}"
+            ),
+            CfgBuildScript(x) => write!(
+                f,
+                "Rust route evidence is incomplete: build-script cfg for {x}"
+            ),
+            CfgConfigurationIncomplete(x) => write!(
+                f,
+                "Rust route evidence is incomplete: cfg configuration incomplete for {x}"
+            ),
+            CfgConfigurationUnavailable(x) => write!(
+                f,
+                "Rust route evidence is incomplete: cfg configuration unavailable for {x}"
+            ),
         }
     }
 }
@@ -1207,14 +1572,22 @@ impl QueryReadIncomplete {
                     + data.cause.retained_payload_bytes()
             }
             Self::ArtifactUnavailable(text) => text.len(),
-            Self::SemanticEvidenceGap(text) => text.len(),
+            Self::SemanticEvidenceGap(text) => text.retained_bytes(),
             Self::RouteEvidenceGap(gap) => {
                 std::mem::size_of::<RustRouteEvidenceGap>() + gap.payload_bytes()
+            }
+            Self::SemanticEvidenceUnavailable(SemanticEvidenceUnavailableCause::NativeReason(
+                reason,
+            )) => {
+                reason.json.len()
+                    + std::mem::size_of::<NativeReason>()
+                    + reason.metadata.dynamic_bytes()
             }
             Self::SemanticEvidenceUnavailable(cause) => cause.as_str().len(),
             Self::StructureUnavailable(file) => file.retained_heap_bytes(),
             Self::StoreFailure(error) => error.retained_bytes() - std::mem::size_of::<StoreError>(),
             Self::Cancelled
+            | Self::ProviderNotPrepared
             | Self::BudgetRefusal
             | Self::InternalInvariant(_)
             | Self::SemanticModelsPending
@@ -1238,15 +1611,29 @@ impl QueryReadIncomplete {
                     + data.cause.allocated_payload_bytes()
             }
             Self::ArtifactUnavailable(text) => allocation_size(text.len()),
-            Self::SemanticEvidenceGap(text) => allocation_size(text.len()),
+            Self::SemanticEvidenceGap(text) => {
+                allocation_size(text.len())
+                    + text.native_reason.as_ref().map_or(0, |reason| {
+                        allocation_size(std::mem::size_of::<NativeReasonMetadata>())
+                            + reason.allocated_dynamic_bytes()
+                    })
+            }
             Self::RouteEvidenceGap(gap) => {
                 allocation_size(std::mem::size_of::<RustRouteEvidenceGap>())
                     + allocation_size(gap.payload_bytes())
+            }
+            Self::SemanticEvidenceUnavailable(SemanticEvidenceUnavailableCause::NativeReason(
+                reason,
+            )) => {
+                allocation_size(reason.json.len())
+                    + allocation_size(std::mem::size_of::<NativeReason>())
+                    + reason.metadata.allocated_dynamic_bytes()
             }
             Self::SemanticEvidenceUnavailable(cause) => allocation_size(cause.as_str().len()),
             Self::StructureUnavailable(file) => file.allocated_heap_bytes(),
             Self::StoreFailure(error) => allocation_size(error.retained_message_capacity()),
             Self::Cancelled
+            | Self::ProviderNotPrepared
             | Self::BudgetRefusal
             | Self::InternalInvariant(_)
             | Self::SemanticModelsPending
@@ -1296,7 +1683,9 @@ impl QueryReadIncomplete {
             Self::ArtifactUnavailable(body) => ("artifact", body.as_ref()),
             Self::SemanticEvidenceGap(body) => (
                 match body.kind {
-                    SemanticEvidenceGapKind::Detail => "gap",
+                    SemanticEvidenceGapKind::Detail | SemanticEvidenceGapKind::NativeReason => {
+                        "gap"
+                    }
                     SemanticEvidenceGapKind::UnresolvedImport => "unresolved-import",
                     SemanticEvidenceGapKind::UnanalyzedImportTarget => "unanalyzed-import-target",
                     SemanticEvidenceGapKind::CrossLanguageImportTarget => {
@@ -1311,6 +1700,7 @@ impl QueryReadIncomplete {
             } if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason) => ("proof", *reason),
             Self::Attributed(_)
             | Self::Cancelled
+            | Self::ProviderNotPrepared
             | Self::BudgetRefusal
             | Self::InternalInvariant(_)
             | Self::ProofStopped { .. }
@@ -1366,6 +1756,7 @@ impl QueryReadIncomplete {
         let (kind, body) = match self.base_cause() {
             Self::Attributed(_) => unreachable!("lookup provenance cannot nest"),
             Self::Cancelled => ("cancelled", String::new()),
+            Self::ProviderNotPrepared => ("provider_not_prepared", String::new()),
             Self::BudgetRefusal => ("budget_refusal", String::new()),
             Self::InternalInvariant(detail) => ("internal_invariant", (*detail).to_owned()),
             Self::ProofStopped { stop, .. } => {
@@ -1380,7 +1771,8 @@ impl QueryReadIncomplete {
                 | SemanticEvidenceUnavailableCause::CppParseIncomplete(text) => {
                     ("unavailable", text.to_string())
                 }
-                SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete => {
+                SemanticEvidenceUnavailableCause::NativeReason(_)
+                | SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete => {
                     ("unavailable", cause.as_str().to_owned())
                 }
             },
@@ -1453,7 +1845,9 @@ impl QueryReadIncomplete {
             Self::ArtifactUnavailable(value) => Some(("artifact", value)),
             Self::SemanticEvidenceGap(value) => Some((
                 match value.kind {
-                    SemanticEvidenceGapKind::Detail => "gap",
+                    SemanticEvidenceGapKind::Detail | SemanticEvidenceGapKind::NativeReason => {
+                        "gap"
+                    }
                     SemanticEvidenceGapKind::UnresolvedImport => "unresolved-import",
                     SemanticEvidenceGapKind::UnanalyzedImportTarget => "unanalyzed-import-target",
                     SemanticEvidenceGapKind::CrossLanguageImportTarget => {
@@ -1481,6 +1875,7 @@ impl QueryReadIncomplete {
                 }
                 Some(_) => "semantic_evidence_unavailable",
             },
+            Self::ProviderNotPrepared => "semantic_evidence_unavailable",
             Self::SemanticModelsPending => "semantic_models_pending",
             Self::Cancelled => "cancelled",
             Self::BudgetRefusal => "semantic_evidence_unavailable",
@@ -1552,6 +1947,7 @@ impl QueryReadIncomplete {
             Self::Cancelled => Some(DerivationExecutionCause::Cancelled),
             Self::BudgetRefusal => Some(DerivationExecutionCause::Budget),
             Self::StoreFailure(_)
+            | Self::ProviderNotPrepared
             | Self::InternalInvariant(_)
             | Self::SemanticEvidenceUnavailable(_)
             | Self::SemanticModelsPending => Some(DerivationExecutionCause::Provider),
@@ -1615,6 +2011,150 @@ impl std::error::Error for QueryReadIncomplete {}
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn readable_causes_keep_provenance_and_bound_large_store_errors() {
+        use crate::bounded_output::{MAX_DIAGNOSTIC_MESSAGE_BYTES, bounded_diagnostic_items};
+        let file = ProjectFile::new(std::env::temp_dir(), "src/lib.rs");
+        let lookup = |start| QueryLookupProvenance {
+            file: file.clone(),
+            byte_span: start..start + 1,
+            name: "thing".into(),
+            tier: "lexical",
+        };
+        let gap = QueryReadIncomplete::ArtifactUnavailable("missing".into());
+        let reads = [gap.clone().attributed(lookup(1)), gap.attributed(lookup(2))];
+        let text = format!(
+            "{:?}",
+            reads.iter().map(ReadCauseDisplay).collect::<Vec<_>>()
+        );
+        assert_eq!(text.matches("artifact_unavailable").count(), 2);
+        assert!(text.contains("span=1..2") && text.contains("span=2..3"));
+        let native = QueryReadIncomplete::SemanticEvidenceUnavailable(
+            SemanticEvidenceUnavailableCause::NativeReason(Box::new(NativeReason {
+                json: "{\"lowering\":\"secret\"}".into(),
+                metadata: NativeReasonMetadata {
+                    determinism: "unaudited",
+                    request_cause: None,
+                    operation: Some("lookup".into()),
+                    operands: vec![Box::<str>::from("Result")].into_boxed_slice(),
+                    producer: Some("prelude".into()),
+                    evidence: Some(r#"[{"invocation":{"path":"src/lib.rs","column":5}}]"#.into()),
+                    lowering: Some(Box::new(NativeReasonLowering {
+                        origin: "unexpanded_item_macro",
+                        path: "src/lib.rs".into(),
+                        site: Some(NativeReasonSite {
+                            path: "src/lib.rs".into(),
+                            line: 4,
+                            column: 7,
+                            spelling: Some("item".into()),
+                            spelling_omitted_bytes: None,
+                        }),
+                    })),
+                    type_transfer: Some(Box::new(NativeReasonTransfer {
+                        kind: "unwrap",
+                        path: "src/lib.rs".into(),
+                        indirection_delta: -1,
+                        reference_indirection_delta: 0,
+                    })),
+                    snapshot_inputs: None,
+                },
+            })),
+        );
+        let original = QueryReadIncomplete::SemanticEvidenceUnavailable(
+            SemanticEvidenceUnavailableCause::Detail("{\"lowering\":\"secret\"}".into()),
+        );
+        assert_eq!(native.answer_order_key(), original.answer_order_key());
+        let text = format!("{}", ReadCauseDisplay(&native));
+        assert!(text.contains("producer=\"prelude\""));
+        assert!(text.contains("operands=[\"Result\"]"));
+        assert!(text.contains("lowering(origin=unexpanded_item_macro, path=\"src/lib.rs\", site=site(path=\"src/lib.rs\", line=4, column=7, spelling=\"item\"))"));
+        assert!(text.contains("type_transfer(kind=unwrap, path=\"src/lib.rs\", indirection_delta=-1, reference_indirection_delta=0)"));
+        assert!(
+            text.contains("invocation") && text.contains("column") && text.contains("src/lib.rs")
+        );
+        assert!(
+            !text.contains("member_blob")
+                && !text.contains("declaration_site")
+                && !text.contains("invocation_occurrence")
+        );
+        assert!(!text.contains("secret"));
+        let large = QueryReadIncomplete::StoreFailure(StoreError::new("x".repeat(100_000)));
+        let units: Vec<[u8; 32]> = (0..2_000u16)
+            .map(|index| {
+                let mut key = [0; 32];
+                key[..2].copy_from_slice(&index.to_be_bytes());
+                key
+            })
+            .collect();
+        let route =
+            QueryReadIncomplete::RouteEvidenceGap(Box::new(RustRouteEvidenceGap::units(&units)));
+        let route_text = format!("{}", ReadCauseDisplay(&route));
+        assert!(route_text.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        assert!(route_text.contains("total_items=2000"));
+        assert!(route_text.contains("omitted_items="));
+        let build_script = QueryReadIncomplete::RouteEvidenceGap(Box::new(
+            RustRouteEvidenceGap::CfgBuildScript("a\nb".into()),
+        ));
+        assert!(format!("{}", ReadCauseDisplay(&build_script)).ends_with("for a\\nb\")"));
+        let items = [native, large];
+        let output = bounded_diagnostic_items(
+            format_args!(
+                "read causes: {:?}",
+                items.iter().map(ReadCauseDisplay).collect::<Vec<_>>()
+            ),
+            format_args!("read causes"),
+            items.iter().map(ReadCauseDisplay),
+        );
+        assert!(output.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        assert!(output.contains("native_reason"));
+        assert!(output.contains("omitted_items=1"));
+    }
+
+    #[test]
+    fn native_evidence_budget_preserves_following_causes() {
+        use crate::bounded_output::bounded_diagnostic_items;
+        let evidence = format!("{}\né{}", "x".repeat(941), "z".repeat(10000));
+        let native = QueryReadIncomplete::SemanticEvidenceUnavailable(
+            SemanticEvidenceUnavailableCause::NativeReason(Box::new(NativeReason {
+                json: "{}".into(),
+                metadata: NativeReasonMetadata {
+                    determinism: "unaudited",
+                    request_cause: None,
+                    operation: Some("lookup".into()),
+                    operands: Box::new([]),
+                    producer: Some("producer-name".into()),
+                    evidence: Some(evidence.clone().into()),
+                    lowering: None,
+                    type_transfer: None,
+                    snapshot_inputs: None,
+                },
+            })),
+        );
+        let other = QueryReadIncomplete::ArtifactUnavailable("later-cause".into());
+        let items = [native, other];
+        let display = items.iter().map(ReadCauseDisplay).collect::<Vec<_>>();
+        let output = bounded_diagnostic_items(
+            format_args!("read causes: {display:?}"),
+            format_args!("read causes"),
+            items.iter().map(ReadCauseDisplay),
+        );
+        assert!(output.contains("producer-name") && output.contains("lookup"));
+        assert!(output.contains("later-cause"));
+        assert!(output.contains("\\n"));
+        assert!(output.contains(&format!("context_bytes={}", evidence.len())));
+        assert!(output.contains("\\n... (context_bytes=10944, context_digest=5483ddd4e7661645)"));
+        assert!(!output.contains('é'));
+        assert_eq!(&*output, format!("read causes: {display:?}"));
+        let mut separators = String::new();
+        crate::bounded_output::write_bounded_single_line(
+            &mut separators,
+            "a\u{2028}b\u{2029}c",
+            MAX_NATIVE_REASON_EVIDENCE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(separators, "a\\u{2028}b\\u{2029}c");
+    }
 
     #[test]
     #[hardwon("#8560: typed C++ parse gaps retain operational classification and accounting")]

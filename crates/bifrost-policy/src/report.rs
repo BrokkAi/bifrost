@@ -54,7 +54,7 @@ use brokk_bifrost_policy_api::MAX_REPORT_TEXT_BYTES;
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_policy_api::default_test_evaluation_context;
 #[cfg(test)]
-const MAX_POLICY_EXECUTION_PROGRESS_IDS: usize = 256;
+const MAX_POLICY_EXECUTION_PROGRESS_IDS: usize = brokk_bifrost_policy_api::MAX_POLICIES_PER_BATCH;
 
 pub use brokk_bifrost_policy_api::SelectorSchemaVersionResolution;
 
@@ -2699,6 +2699,90 @@ mod tests {
                 <= PolicyExecutionMetadata::maximum_retained_size(
                     MAX_POLICY_EXECUTION_PROGRESS_IDS
                 )
+        );
+    }
+
+    #[test]
+    fn execution_metadata_admits_1024_progress_ids_across_all_lists_and_rejects_1025_or_overlap() {
+        let max = MAX_POLICY_EXECUTION_PROGRESS_IDS;
+        assert_eq!(max, 1_024);
+        let id = |index: usize| PolicyId::new(format!("test.progress-{index:04}")).unwrap();
+        let completed = (0..256).map(id).collect::<Vec<_>>();
+        let interrupted = (256..512).map(id).collect::<Vec<_>>();
+        let timed_out = (512..768).map(id).collect::<Vec<_>>();
+        let pending = (768..max).map(id).collect::<Vec<_>>();
+        let active = interrupted[0].clone();
+        let execution = PolicyExecutionMetadata::try_new(
+            42,
+            Vec::new(),
+            Some(PolicyExecutionTermination::DeadlineExceeded),
+            Some(PolicyExecutionStage::PolicyEvaluation),
+            Some(active.clone()),
+            PolicyExecutionProgress {
+                completed: completed.clone(),
+                interrupted: interrupted.clone(),
+                timed_out: timed_out.clone(),
+                pending: pending.clone(),
+            },
+        )
+        .expect("1,024 progress IDs distributed across all lists must be accepted");
+        assert!(execution.retained_size() <= PolicyExecutionMetadata::maximum_retained_size(max));
+
+        let mut too_many_pending = pending.clone();
+        too_many_pending.push(id(max));
+        assert_eq!(
+            PolicyExecutionMetadata::try_new(
+                42,
+                Vec::new(),
+                Some(PolicyExecutionTermination::DeadlineExceeded),
+                Some(PolicyExecutionStage::PolicyEvaluation),
+                Some(active.clone()),
+                PolicyExecutionProgress {
+                    completed: completed.clone(),
+                    interrupted: interrupted.clone(),
+                    timed_out: timed_out.clone(),
+                    pending: too_many_pending,
+                },
+            ),
+            Err(PolicyExecutionMetadataError::TooManyPolicyProgressIds { max })
+        );
+
+        let mut dup_completed = completed.clone();
+        dup_completed[1] = dup_completed[0].clone();
+        assert_eq!(
+            PolicyExecutionMetadata::try_new(
+                42,
+                Vec::new(),
+                Some(PolicyExecutionTermination::DeadlineExceeded),
+                Some(PolicyExecutionStage::PolicyEvaluation),
+                Some(active.clone()),
+                PolicyExecutionProgress {
+                    completed: dup_completed,
+                    interrupted: interrupted.clone(),
+                    timed_out: timed_out.clone(),
+                    pending: pending.clone(),
+                },
+            ),
+            Err(PolicyExecutionMetadataError::DuplicatePolicyProgress)
+        );
+
+        let mut overlap_pending = pending;
+        overlap_pending[0] = completed[0].clone();
+        assert_eq!(
+            PolicyExecutionMetadata::try_new(
+                42,
+                Vec::new(),
+                Some(PolicyExecutionTermination::DeadlineExceeded),
+                Some(PolicyExecutionStage::PolicyEvaluation),
+                Some(active),
+                PolicyExecutionProgress {
+                    completed,
+                    interrupted,
+                    timed_out,
+                    pending: overlap_pending,
+                },
+            ),
+            Err(PolicyExecutionMetadataError::OverlappingPolicyProgress)
         );
     }
 

@@ -23,7 +23,10 @@ use serde_json::ser::{CharEscape, Formatter};
 
 use super::PolicyReportDocument;
 
-pub use brokk_bifrost_policy_api::{EscapedTerminalText, escape_terminal_text, is_bidi_control};
+pub use brokk_bifrost_policy_api::{
+    EscapedTerminalText, escape_single_line, escape_terminal_text, is_bidi_control,
+    push_terminal_safe_char,
+};
 pub use human::{HumanRenderColor, HumanRenderDetail, HumanRenderOptions, write_policy_human};
 pub use sarif::{SarifToolIdentity, write_policy_sarif, write_policy_sarif_for_outcome};
 

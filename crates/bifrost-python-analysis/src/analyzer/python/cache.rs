@@ -113,53 +113,6 @@ where
     Arc::clone(&value)
 }
 
-pub(crate) fn syntax_memo<V: Send + Sync + 'static>(
-    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    name: &'static str,
-) -> brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<ProjectFile, V> {
-    brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_entry_cap(
-        budget,
-        name,
-        Some(128),
-        |file: &ProjectFile| {
-            brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file)
-        },
-    )
-}
-
-pub(crate) fn read_optional_memo<K, V>(
-    analyzer: &PythonAnalyzer,
-    memo: &brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<K, V>,
-    key: K,
-    build: impl FnOnce() -> Option<Arc<V>>,
-    weight: impl Fn(&K, &Arc<V>) -> u32,
-) -> Option<Arc<brokk_bifrost_core::retention_budget::Accounted<V>>>
-where
-    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
-    V: Send + Sync + 'static,
-{
-    let value = memo.read(&memo_attribution(analyzer), |region, capture| {
-        if let Some(entry) = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::get_entry(region, &key) { return Ok(entry); }
-        #[allow(clippy::result_large_err)]
-        let (attempt, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(analyzer, || {
-            brokk_bifrost_analysis::analyzer::common::complete_query_cache_fill(analyzer, || {
-                capture.try_build(|| {
-                    let value = build().ok_or(())?;
-                    let bytes = weight(&key, &value) as usize;
-                    let value = Arc::try_unwrap(value).ok().expect("memo builder returns a uniquely owned value");
-                    Ok::<_, ()>(Arc::new(brokk_bifrost_core::retention_budget::Accounted::charged_with_bytes(memo.budget(), value, bytes)))
-                })
-            })
-        });
-        match attempt {
-            Ok(Ok(entry)) => Ok(memo.retain_entry(region, key, entry)),
-            Err(Ok(entry)) => { receipt.replay(); Ok(Arc::new(entry)) },
-            Ok(Err(())) | Err(Err(())) => { receipt.replay(); Err(()) },
-        }
-    }).ok()?;
-    Some(Arc::clone(&value))
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -360,48 +313,6 @@ mod tests {
             })
         );
         assert_eq!(4, scans.load(Ordering::Relaxed));
-    }
-    #[test]
-    #[hardwon(
-        "ddf65ec23b34: repeated graph queries rebuilt generation-stable Python binding facts"
-    )]
-    fn module_binding_timeline_is_reused_within_index_generation() {
-        let root = tempfile::tempdir().expect("temporary project root");
-        let file = ProjectFile::new(root.path(), "consumer.py");
-        file.write("value = 0\n")
-            .expect("write syntax memo fixture");
-        let index = PythonAnalyzer::new(Arc::new(TestProject::new(
-            root.path().to_path_buf(),
-            Language::Python,
-        )));
-        index.isolate_input_epoch_for_test();
-        let first = index.module_binding_timeline(&file, &mut || {
-            brokk_bifrost_python::usage_index::ModuleBindingTimeline::from_iter([(
-                "target".to_string(),
-                vec![brokk_bifrost_python::usage_index::ModuleBindingEvent {
-                    visible_from: 12,
-                    conditional: false,
-                    kind: brokk_bifrost_python::usage_index::ModuleBindingEventKind::Other,
-                }],
-            )])
-        });
-        let second = index.module_binding_timeline(&file, &mut || {
-            panic!("cached timeline should avoid rebuilding the file")
-        });
-
-        assert!(Arc::ptr_eq(&first, &second));
-
-        let first_facts = index
-            .scope_facts(&file, &mut || {
-                Some(brokk_bifrost_python::usage_index::PythonScopeFacts::default())
-            })
-            .unwrap();
-        let second_facts = index
-            .scope_facts(&file, &mut || {
-                panic!("cached scope facts should avoid rebuilding the file")
-            })
-            .unwrap();
-        assert!(Arc::ptr_eq(&first_facts, &second_facts));
     }
 }
 

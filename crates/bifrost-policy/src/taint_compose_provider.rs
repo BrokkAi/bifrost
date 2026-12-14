@@ -5546,12 +5546,14 @@ impl brokk_bifrost_flow_lib::composition::CallModelSource for PolicyCompositionP
         &self,
         call: &CallSiteHandle,
         answer: &SemanticOutcome<DispatchResult>,
+        absent_variants: &[PartialFlowPort],
     ) -> Result<brokk_bifrost_flow_lib::composition::CallModelDecision<Self::Function>, Self::Error>
     {
         if self.inputs.store_calls.contains(&call.exact_key()) {
             // A selected store end replaces this call's value transfer.
             return Ok(brokk_bifrost_flow_lib::composition::CallModelDecision {
                 model: Some(CallModel {
+                    absent_returned_variants: Box::default(),
                     endpoint_projections: false,
                     summary: None,
                     summary_target: None,
@@ -5614,6 +5616,7 @@ impl brokk_bifrost_flow_lib::composition::CallModelSource for PolicyCompositionP
             call,
             answer.available_value(),
             self.plan.universe(),
+            absent_variants,
         );
         let continuation =
             continuation_quality(&models, model.as_ref(), call, answer.available_value());
@@ -5634,6 +5637,7 @@ impl brokk_bifrost_flow_lib::composition::CallModelSource for PolicyCompositionP
             call,
             answer.available_value(),
             self.plan.universe(),
+            &[],
         )
         .is_some_and(|model| !model.retains_dispatch))
     }
@@ -8494,6 +8498,36 @@ fn continuation_quality(
     best
 }
 
+// Only a call-replacing model can use the exclusive-constructor receipt.
+fn attach_absent_variants(
+    model: &mut CallModel,
+    result: Option<&DispatchResult>,
+    absent_variants: &[PartialFlowPort],
+) {
+    if !model.retains_dispatch
+        && result.is_some_and(|dispatch| {
+            !dispatch.coverage().is_truncated()
+                && dispatch.candidates().is_empty()
+                && dispatch
+                    .boundaries()
+                    .iter()
+                    .all(|boundary| match &boundary.kind {
+                        DispatchBoundaryKind::External(None) | DispatchBoundaryKind::Unresolved => {
+                            true
+                        }
+                        DispatchBoundaryKind::External(Some(_))
+                        | DispatchBoundaryKind::Unmaterialized(_)
+                        | DispatchBoundaryKind::Deferred { .. }
+                        | DispatchBoundaryKind::HierarchyUnenumerated
+                        | DispatchBoundaryKind::Truncated => false,
+                    })
+        })
+    {
+        model.absent_returned_variants = absent_variants.into();
+    }
+    assert!(!model.retains_dispatch || model.absent_returned_variants.is_empty());
+}
+
 /// The selected model for a call, if any.
 ///
 /// A curated model of the call replaces the call outright, as the ICFG
@@ -8507,9 +8541,12 @@ fn covering_model(
     call: &CallSiteHandle,
     result: Option<&DispatchResult>,
     universe: &TaintUniverse,
+    absent_variants: &[PartialFlowPort],
 ) -> Option<CallModel> {
     if let Some(curated) = &models.curated {
-        return Some(models.with_receiver_storage(call_model(
+        // Only a curated model replacing the call may use the constructor's
+        // absence proof; retained dispatch could include another return shape.
+        let mut model = models.with_receiver_storage(call_model(
             call,
             curated.transfers(),
             curated.effects(),
@@ -8517,7 +8554,9 @@ fn covering_model(
             curated.is_proven_complete(),
             None,
             universe,
-        )));
+        ));
+        attach_absent_variants(&mut model, result, absent_variants);
+        return Some(model);
     }
     let result = result?;
     // A partial summary states usable positive edges, but cannot cover the
@@ -8862,6 +8901,7 @@ fn call_model(
         });
     }
     CallModel {
+        absent_returned_variants: Box::default(),
         endpoint_projections: transfers.iter().any(|transfer| {
             transfer.input().projection().is_some() || transfer.exit().port().projection().is_some()
         }),
@@ -8929,6 +8969,100 @@ mod partition_memo_tests {
     use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason;
     use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
     use brokk_bifrost_flow_lib::taint::compose::{BudgetLane, IncompleteCause, OperationalCause};
+
+    #[test]
+    fn curated_retained_dispatch_drops_absence_witness() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, OracleLimits, SemanticBudget,
+        };
+        use brokk_bifrost_flow_api::dataflow::summary_key::{
+            ExternalSummaryContentHash, ExternalSummaryModelId,
+        };
+        use brokk_bifrost_flow_lib::taint::SourceClassId;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", "fn caller() { missing(); }")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let caller = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let call = caller
+            .call_site_handle(caller.semantics().call_sites()[0].id)
+            .unwrap();
+        let models = CallModels {
+            curated: Some(
+                CuratedCallModel::try_new(
+                    ExternalSummaryModelId::new("test.curated").unwrap(),
+                    ExternalSummaryContentHash::hash_bytes(b"test"),
+                    Vec::new(),
+                )
+                .unwrap(),
+            ),
+            summaries: None,
+            resolved_external: false,
+            receiver_storage_available: true,
+        };
+        let universe = TaintUniverse::new(vec![SourceClassId::new("input").unwrap()]).unwrap();
+        let absent = vec![PartialFlowPort::CallResult {
+            call: call.id(),
+            ordinal: None,
+        }];
+        let result = |kind, coverage| {
+            let mut boundaries = vec![DispatchBoundary {
+                kind,
+                from_import_boundary: false,
+                external_callee_identity: None,
+                exact_external_target: None,
+                unmaterialized_external_target: None,
+                executed_external_target: None,
+                proof: ProofStatus::Proven,
+                completeness: EvidenceCompleteness::Partial("test".into()),
+                partial_cause: None,
+                provenance: Box::default(),
+            }];
+            brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::attach_dispatch_provenance(
+                &call, &mut [], &mut boundaries, None, None, OracleLimits::default(),
+            ).unwrap();
+            DispatchResult::new(&call, vec![], boundaries, coverage, OracleLimits::default())
+                .unwrap()
+        };
+        let open = result(
+            DispatchBoundaryKind::External(None),
+            CandidateCoverage::Open,
+        );
+        let admitted = covering_model(&models, &call, Some(&open), &universe, &absent).unwrap();
+        assert_eq!(&*admitted.absent_returned_variants, absent.as_slice());
+        let mut retained = covering_model(&models, &call, Some(&open), &universe, &[]).unwrap();
+        retained.retains_dispatch = true;
+        attach_absent_variants(&mut retained, Some(&open), &absent);
+        assert!(retained.absent_returned_variants.is_empty());
+        for conflict in [
+            result(
+                DispatchBoundaryKind::External(None),
+                CandidateCoverage::Truncated,
+            ),
+            result(
+                DispatchBoundaryKind::External(Some(caller.semantics().locator().clone())),
+                CandidateCoverage::Open,
+            ),
+        ] {
+            let rejected =
+                covering_model(&models, &call, Some(&conflict), &universe, &absent).unwrap();
+            assert!(rejected.absent_returned_variants.is_empty());
+        }
+    }
 
     #[test]
     #[should_panic(expected = "memo scope does not match")]

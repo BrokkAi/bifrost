@@ -1083,6 +1083,7 @@ fn an_unchanged_reopen_reads_unit_tails_only_for_files_it_refills() {
 )]
 fn listing_omissions_that_can_hide_a_source_make_the_inventory_unknown() {
     let omission = |path: &str, reason| WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from(path),
         reason,
@@ -1202,6 +1203,7 @@ fn a_listing_proof_names_only_the_snapshots_its_own_sync_published() {
     // The first build's listing reports a walk error: its snapshot can be
     // missing a whole source.
     project.set_omissions(vec![WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("pkg/Hidden.java"),
         reason: WorkspaceFileOmissionReason::WalkError,
@@ -1555,6 +1557,7 @@ fn an_omission_only_update_withdraws_a_java_listing_proof() {
         Some(Vec::new())
     );
     project.set_omissions(vec![WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("hidden"),
         reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
@@ -1577,6 +1580,7 @@ fn an_omission_only_update_withdraws_a_java_listing_proof() {
 
 fn hiding_omission() -> WorkspaceFileOmission {
     WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("hidden"),
         reason: WorkspaceFileOmissionReason::SymlinkToDirectory,

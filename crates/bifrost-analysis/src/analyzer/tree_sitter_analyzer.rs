@@ -904,20 +904,13 @@ const SLOW_FILE_ANALYSIS_NOTE_NANOS: usize = 5_000_000_000;
 /// batch, because a pool per language multiplied the thread count by the number
 /// of languages parsed: twelve languages on a 120-core host held 1440 parse
 /// threads (#11801). A batch bounds its own width inside the pool with
-/// [`map_on_parse_pool`], so `AnalyzerConfig::parallelism` still limits it.
+/// [`map_on_parse_pool`] and [`run_bounded_on_parse_pool`], so
+/// `AnalyzerConfig::parallelism` still limits it.
 ///
-/// Sharing is safe because no parse worker waits for anything that needs a
-/// parse worker. The one wait a worker has on another thread is the bounded
-/// channel `send` of a result to the persist consumer
-/// ([`TreeSitterAnalyzer::analyze_prepare_and_persist_files`]); the consumer
-/// runs on the batch's calling thread and never on this pool, and it is
-/// released by the single writer, not by parsing. Progress callbacks and
-/// project reads run on a worker, but they only take leaf locks or read files;
-/// none waits for another build. Concurrent batches therefore share the
-/// workers and serialize at worst, and cannot deadlock. Both batch functions
-/// assert the two ways to break that rule: a caller that is itself a parse
-/// worker, and a persist consumer that starts another batch while its own
-/// producers hold every worker blocked on `send` to it.
+/// Parse workers never block on another thread except for brief leaf locks.
+/// They never wait on channel sends, condition variables, or another parse
+/// batch. Dispatch and result consumption run outside the pool, so concurrent
+/// batches can share its workers without a consumer holding them hostage.
 ///
 /// This is deliberately not the dedicated index-build pool. A background
 /// catch-up occupies a worker of that pool while its parse producer, which
@@ -1002,53 +995,229 @@ pub fn spawn_parse_pool_probe_for_test(job: impl FnOnce() + Send + 'static) {
     parse_pool().spawn(job);
 }
 
-thread_local! {
-    /// Set while this thread runs a persist consumer loop. A consumer that
-    /// started another parse batch would wait on workers that its own producers
-    /// hold blocked on `send` to it.
-    static IN_PARSE_CONSUMER: Cell<bool> = const { Cell::new(false) };
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn abort_build_for_test(build_abort: &BuildAbort) {
+    build_abort.abort();
 }
 
-struct ParseConsumerScope(bool);
-
-impl ParseConsumerScope {
-    fn enter() -> Self {
-        Self(IN_PARSE_CONSUMER.with(|flag| flag.replace(true)))
-    }
-}
-
-impl Drop for ParseConsumerScope {
-    fn drop(&mut self) {
-        IN_PARSE_CONSUMER.with(|flag| flag.set(self.0));
-    }
-}
-
-/// The checks both parse batch functions make before they touch the pool.
+/// A parse worker cannot wait for a batch on its own pool.
 fn assert_parse_batch_may_start(pool: &rayon::ThreadPool) {
-    debug_assert!(
+    assert!(
         pool.current_thread_index().is_none(),
         "a parse batch started on a parse worker, which would wait for its own pool"
     );
-    debug_assert!(
-        !IN_PARSE_CONSUMER.with(Cell::get),
-        "a parse batch started from inside a persist consumer, whose producers hold the pool"
-    );
 }
 
-/// Apply `work` to every item on at most `width` workers of `pool`, returning
-/// the results in input order. `init` builds each worker's private state once.
-///
-/// The same pull-by-index loop as `map_bounded` in the policy crate, but on the
-/// shared pool's workers instead of fresh threads: a policy runs for seconds
-/// and fans out on the global pool itself, so it must not be a pool worker,
-/// while a parse batch must reuse threads. The calling thread waits in
-/// `in_place_scope` and is not a pool worker, so every worker only ever runs
-/// leaf loops. An `install` closure would occupy a worker that waits for its
-/// tasks while stealing another batch's loops, and could not resume until a
-/// stolen loop it cannot influence had finished. A loop never waits for a
-/// queued loop of its own batch, so a batch that finds the pool busy only
-/// waits. A panic in `work` surfaces from the scope after the other loops
-/// finish, as it did from `par_iter`.
+enum ParsePoolEvent<R> {
+    AllStarted,
+    Item { index: usize, output: R },
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+#[derive(Default)]
+struct DispatchState {
+    active_tasks: usize,
+    in_flight_items: usize,
+    stop: bool,
+}
+
+struct ActiveTaskGuard<'a> {
+    dispatch: &'a (Mutex<DispatchState>, std::sync::Condvar),
+}
+
+impl Drop for ActiveTaskGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .dispatch
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_tasks -= 1;
+        self.dispatch.1.notify_one();
+    }
+}
+
+struct ParsePoolReceiver<'a, R> {
+    rx: Option<std::sync::mpsc::Receiver<ParsePoolEvent<R>>>,
+    dispatch: &'a (Mutex<DispatchState>, std::sync::Condvar),
+}
+
+impl<R> ParsePoolReceiver<'_, R> {
+    fn account(&self, event: &ParsePoolEvent<R>) {
+        if !matches!(event, ParsePoolEvent::AllStarted) {
+            let mut state = self
+                .dispatch
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight_items -= 1;
+            if matches!(event, ParsePoolEvent::Panicked(_)) {
+                state.stop = true;
+                self.dispatch.1.notify_all();
+            } else {
+                self.dispatch.1.notify_one();
+            }
+        }
+    }
+
+    fn recv(&mut self) -> Option<ParsePoolEvent<R>> {
+        let event = self.rx.as_ref().expect("receiver is present").recv().ok()?;
+        self.account(&event);
+        Some(event)
+    }
+
+    fn try_recv(&mut self) -> Result<ParsePoolEvent<R>, std::sync::mpsc::TryRecvError> {
+        let event = self.rx.as_ref().expect("receiver is present").try_recv()?;
+        self.account(&event);
+        Ok(event)
+    }
+
+    fn stop_dispatch(&mut self) {
+        let mut state = self
+            .dispatch
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stop = true;
+        self.dispatch.1.notify_all();
+    }
+}
+
+impl<R> Drop for ParsePoolReceiver<'_, R> {
+    fn drop(&mut self) {
+        drop(self.rx.take());
+        self.stop_dispatch();
+    }
+}
+
+struct ParsePoolDispatchLimits {
+    width: usize,
+    max_in_flight: usize,
+}
+
+/// Dispatch individual leaf tasks from outside the pool, bounded by both
+/// active workers and results that the consumer has not yet received.
+fn run_bounded_on_parse_pool<T, S, R>(
+    pool: &rayon::ThreadPool,
+    limits: ParsePoolDispatchLimits,
+    items: Vec<T>,
+    should_stop: impl Fn() -> bool + Sync,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, T) -> R + Sync,
+    consume: impl FnOnce(&mut ParsePoolReceiver<'_, R>),
+) where
+    T: Send,
+    S: Send,
+    R: Send,
+{
+    let total = items.len();
+    let workers = limits
+        .width
+        .min(pool.current_num_threads())
+        .min(total)
+        .max(1);
+    let max_in_flight = limits.max_in_flight.max(workers);
+    let dispatch = (
+        Mutex::new(DispatchState::default()),
+        std::sync::Condvar::new(),
+    );
+    let states = Mutex::<Vec<S>>::new(Vec::new());
+    let started = AtomicUsize::new(0);
+    let queue_wait_sum_nanos = std::sync::atomic::AtomicU64::new(0);
+    let queue_wait_max_nanos = std::sync::atomic::AtomicU64::new(0);
+    let dispatched_count = AtomicUsize::new(0);
+    let timing_enabled = profiling::enabled();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|thread_scope| {
+        let dispatch = &dispatch;
+        let states = &states;
+        let started = &started;
+        let queue_wait_sum_nanos = &queue_wait_sum_nanos;
+        let queue_wait_max_nanos = &queue_wait_max_nanos;
+        let dispatched_count = &dispatched_count;
+        let should_stop = &should_stop;
+        let init = &init;
+        let work = &work;
+        thread_scope.spawn(move || {
+            pool.in_place_scope(|scope| {
+                for (index, item) in items.into_iter().enumerate() {
+                    let mut state = dispatch
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !state.stop
+                        && !should_stop()
+                        && (state.active_tasks >= workers || state.in_flight_items >= max_in_flight)
+                    {
+                        state = dispatch
+                            .1
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if state.stop || should_stop() {
+                        break;
+                    }
+                    state.active_tasks += 1;
+                    state.in_flight_items += 1;
+                    drop(state);
+                    let submitted_at = timing_enabled.then(std::time::Instant::now);
+                    let tx = tx.clone();
+                    scope.spawn(move |_| {
+                        let _active = ActiveTaskGuard { dispatch };
+                        if let Some(submitted_at) = submitted_at {
+                            let nanos = submitted_at.elapsed().as_nanos() as u64;
+                            queue_wait_sum_nanos.fetch_add(nanos, Ordering::Relaxed);
+                            queue_wait_max_nanos.fetch_max(nanos, Ordering::Relaxed);
+                            dispatched_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if started.fetch_add(1, Ordering::SeqCst) + 1 == total
+                            && tx.send(ParsePoolEvent::AllStarted).is_err()
+                        {
+                            // The consumer already returned or unwound.
+                        }
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let state = states
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .pop();
+                            let mut state = state.unwrap_or_else(init);
+                            let output = work(&mut state, item);
+                            states
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(state);
+                            output
+                        }));
+                        let event = match result {
+                            Ok(output) => ParsePoolEvent::Item { index, output },
+                            Err(payload) => ParsePoolEvent::Panicked(payload),
+                        };
+                        if tx.send(event).is_err() {
+                            // The consumer already returned or unwound.
+                        }
+                    });
+                }
+            });
+            drop(tx);
+        });
+        let mut receiver = ParsePoolReceiver {
+            rx: Some(rx),
+            dispatch,
+        };
+        consume(&mut receiver);
+    });
+    if timing_enabled && total > 0 {
+        profiling::note(format!(
+            "parse_pool_queue_wait items={} width={workers} max_in_flight={max_in_flight} sum_ms={:.1} max_ms={:.1}",
+            dispatched_count.load(Ordering::Relaxed),
+            queue_wait_sum_nanos.load(Ordering::Relaxed) as f64 / 1.0e6,
+            queue_wait_max_nanos.load(Ordering::Relaxed) as f64 / 1.0e6,
+        ));
+    }
+}
+
+/// Apply work on the shared pool and return results in input order.
 fn map_on_parse_pool<T, S, R>(
     pool: &rayon::ThreadPool,
     width: usize,
@@ -1058,43 +1227,37 @@ fn map_on_parse_pool<T, S, R>(
 ) -> Vec<R>
 where
     T: Send,
+    S: Send,
     R: Send,
 {
-    let workers = width
-        .min(pool.current_num_threads())
-        .min(items.len())
-        .max(1);
-    let slots: Vec<Mutex<Option<T>>> = items
-        .into_iter()
-        .map(|item| Mutex::new(Some(item)))
-        .collect();
-    let next = AtomicUsize::new(0);
-    let collected = Mutex::new(Vec::with_capacity(slots.len()));
-    pool.in_place_scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|_| {
-                let mut state = init();
-                let mut local = Vec::new();
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(slot) = slots.get(index) else {
+    let mut collected = Vec::with_capacity(items.len());
+    let mut panic = None;
+    run_bounded_on_parse_pool(
+        pool,
+        ParsePoolDispatchLimits {
+            width,
+            max_in_flight: width,
+        },
+        items,
+        || false,
+        init,
+        work,
+        |rx| {
+            while let Some(event) = rx.recv() {
+                match event {
+                    ParsePoolEvent::AllStarted => {}
+                    ParsePoolEvent::Item { index, output } => collected.push((index, output)),
+                    ParsePoolEvent::Panicked(payload) => {
+                        panic = Some(payload);
                         break;
-                    };
-                    let item = slot
-                        .lock()
-                        .expect("parse item slot poisoned")
-                        .take()
-                        .expect("each parse item is taken once");
-                    local.push((index, work(&mut state, item)));
+                    }
                 }
-                collected
-                    .lock()
-                    .expect("parse results poisoned")
-                    .append(&mut local);
-            });
-        }
-    });
-    let mut collected = collected.into_inner().expect("parse results poisoned");
+            }
+        },
+    );
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
     collected.sort_unstable_by_key(|(index, _)| *index);
     collected.into_iter().map(|(_, result)| result).collect()
 }
@@ -1537,10 +1700,10 @@ pub fn full_update_count_for_test(root: &std::path::Path) -> usize {
 
 #[cfg(any(test, feature = "test-support"))]
 type RustListingReconcileObserver =
-    Box<dyn FnOnce(&brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId)>;
+    Box<dyn FnOnce(&brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId) + Send>;
 
 #[cfg(any(test, feature = "test-support"))]
-static RUST_CONTEXT_PREPARE_FAULTS: Mutex<Option<HashMap<std::path::PathBuf, bool>>> =
+static RUST_CONTEXT_PREPARE_FAULTS: Mutex<Option<HashMap<std::path::PathBuf, (bool, usize)>>> =
     Mutex::new(None);
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1564,39 +1727,80 @@ pub fn fail_next_rust_context_preflight_for_test(root: &std::path::Path) {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn fail_next_rust_context_prepare_for_test(root: &std::path::Path, force_prepare: bool) {
+    fail_rust_context_prepares_for_test(root, force_prepare, 1);
+}
+
+/// Fail the next `count` Rust context preparations for one workspace.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_rust_context_prepares_for_test(
+    root: &std::path::Path,
+    force_prepare: bool,
+    count: usize,
+) {
+    assert!(count > 0);
     let mut faults = RUST_CONTEXT_PREPARE_FAULTS.lock().unwrap();
     assert!(
         faults
             .get_or_insert_with(HashMap::default)
-            .insert(root.to_path_buf(), force_prepare)
+            .insert(root.to_path_buf(), (force_prepare, count))
+            .is_none()
+    );
+}
+
+/// Consume a fault at the lazy Rust context preparation boundary.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_rust_context_prepare_failure_for_test(root: &std::path::Path) -> bool {
+    let preflight = RUST_CONTEXT_PREFLIGHT_FAULTS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|faults| faults.remove(root));
+    let prepare = RUST_CONTEXT_PREPARE_FAULTS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|faults| {
+            let Some((_, remaining)) = faults.get_mut(root) else {
+                return false;
+            };
+            *remaining -= 1;
+            if *remaining == 0 {
+                faults.remove(root);
+            }
+            true
+        });
+    preflight || prepare
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static BEFORE_RUST_LISTING_RECONCILE: Mutex<Option<RustListingReconcileObserver>> =
+    Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn observe_next_rust_listing_reconcile_for_test(
+    observe: impl FnOnce(&brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId) + Send + 'static,
+) {
+    assert!(
+        BEFORE_RUST_LISTING_RECONCILE
+            .lock()
+            .unwrap()
+            .replace(Box::new(observe))
             .is_none()
     );
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn rust_context_unchanged_override_for_test(root: &std::path::Path) -> Option<bool> {
-    RUST_CONTEXT_PREPARE_FAULTS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|faults| faults.get(root))
-        .map(|force_prepare| !force_prepare)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static BEFORE_RUST_LISTING_RECONCILE: std::cell::RefCell<Option<RustListingReconcileObserver>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn observe_next_rust_listing_reconcile_for_test(
-    observe: impl FnOnce(&brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId) + 'static,
+pub fn run_rust_listing_reconcile_observer_for_test(
+    snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
 ) {
-    BEFORE_RUST_LISTING_RECONCILE.with(|slot| {
-        assert!(slot.borrow_mut().replace(Box::new(observe)).is_none());
-    });
+    let observer = BEFORE_RUST_LISTING_RECONCILE.lock().unwrap().take();
+    if let Some(observer) = observer {
+        observer(snapshot);
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3069,7 +3273,7 @@ impl GenerationWorkspaceMembership {
                     previous.filter(|(old, _)| Arc::ptr_eq(old.omissions(), omissions)).map(|(_, storage)| &storage.omissions),
                     || metadata + std::mem::size_of_val(omissions.as_ref())
                         + omissions.capacity() * std::mem::size_of::<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>()
-                        + omissions.iter().map(|omission| omission.path.capacity()
+                        + omissions.iter().map(|omission| omission.path.capacity() + omission.directory_entries_retained_bytes()
                             + omission.bounded.as_ref().map_or(0, |bounded| bounded.retained_bytes())).sum::<usize>(),
                     budget,
                 ),
@@ -5810,8 +6014,6 @@ pub struct AnalyzerRuntimeState {
 #[derive(Debug, Clone)]
 enum UpdateResolutionFailure {
     SourcePaths(StoreError),
-    /// Retryable source-path failure while preparing Rust workspace context.
-    RustContext(StoreError),
     SourcePublication(StoreError),
     WorkspaceSync(Box<UpdateResolutionFailure>),
 }
@@ -5819,26 +6021,16 @@ enum UpdateResolutionFailure {
 impl UpdateResolutionFailure {
     fn into_error(self) -> StoreError {
         match self {
-            Self::SourcePaths(error)
-            | Self::RustContext(error)
-            | Self::SourcePublication(error) => error,
+            Self::SourcePaths(error) | Self::SourcePublication(error) => error,
             Self::WorkspaceSync(failure) => failure.into_error(),
         }
     }
 
     fn publication_error(&self) -> Option<&StoreError> {
         match self {
-            Self::SourcePublication(error) | Self::RustContext(error) => Some(error),
+            Self::SourcePublication(error) => Some(error),
             Self::WorkspaceSync(failure) => failure.publication_error(),
             Self::SourcePaths(_) => None,
-        }
-    }
-
-    fn rust_context_error(&self) -> Option<&StoreError> {
-        match self {
-            Self::RustContext(error) => Some(error),
-            Self::WorkspaceSync(failure) => failure.rust_context_error(),
-            Self::SourcePaths(_) | Self::SourcePublication(_) => None,
         }
     }
 }
@@ -9205,6 +9397,7 @@ pub(crate) fn install_python_runtime_snapshot_on(
 }
 
 pub struct TreeSitterAnalyzerCore {
+    declaration_placement_readiness: Option<Arc<dyn super::i_analyzer::DeclarationPlacementReadiness>>,
     usage_parse_counts: Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
     #[doc(hidden)]
     pub project: Arc<dyn Project>,
@@ -9450,6 +9643,7 @@ impl Clone for TreeSitterAnalyzerCore {
     fn clone(&self) -> Self {
         let attached_read_ledgers = Arc::new(AtomicUsize::new(0));
         Self {
+            declaration_placement_readiness: self.declaration_placement_readiness.clone(),
             usage_parse_counts: Arc::clone(&self.usage_parse_counts),
             project: Arc::clone(&self.project),
             adapter: Arc::clone(&self.adapter),
@@ -9551,6 +9745,90 @@ impl Clone for TreeSitterAnalyzerCore {
 }
 
 impl TreeSitterAnalyzerCore {
+    #[doc(hidden)]
+    pub fn set_declaration_placement_readiness(
+        &mut self,
+        readiness: Arc<dyn super::i_analyzer::DeclarationPlacementReadiness>,
+    ) {
+        self.declaration_placement_readiness = Some(readiness);
+    }
+
+    fn record_rust_placement_unpublished(&self) {
+        super::i_analyzer::observe_rust_placement_unpublished();
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        });
+    }
+
+    /// Inspect placement readiness without waiting, allocating or recording a read.
+    #[doc(hidden)]
+    pub fn declaration_placement_is_ready_without_recording(&self) -> bool {
+        let Some(readiness) = &self.declaration_placement_readiness else {
+            return true;
+        };
+        let snapshots = if let Some(request) = crate::analyzer::current_outer_request() {
+            let Ok(cache) = self.query_read_cache.try_read() else {
+                return false;
+            };
+            let domain = crate::analyzer::i_analyzer::current_request_cache_domain();
+            let cache = match domain {
+                Some(domain) => match cache.domains.get(&domain) {
+                    Some(cache) => cache.as_ref(),
+                    None => return false,
+                },
+                None => &cache,
+            };
+            if cache
+                .contexts
+                .iter()
+                .any(|context| context.same_outer_request(&request))
+            {
+                let Some(snapshots) = crate::analyzer::i_analyzer::try_request_workspace_snapshots(
+                    &self.relational_workspace_snapshots,
+                ) else {
+                    return false;
+                };
+                snapshots
+            } else {
+                self.selected_workspace_snapshots()
+            }
+        } else {
+            self.selected_workspace_snapshots()
+        };
+        readiness.is_ready(self.store_context.store.as_ref(), &snapshots)
+    }
+
+    /// Check the selected placement witness before entering a route reader.
+    #[doc(hidden)]
+    pub fn declaration_placement_ready_for_query(&self) -> bool {
+        let Some(readiness) = &self.declaration_placement_readiness else {
+            return true;
+        };
+        let Ok(snapshots) = self.placement_workspace_snapshots() else {
+            return false;
+        };
+        if readiness.is_ready(self.store_context.store.as_ref(), &snapshots) {
+            true
+        } else {
+            self.record_rust_placement_unpublished();
+            false
+        }
+    }
+
+    fn invalidate_rust_placement_if_unpublished(
+        &self,
+        reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop,
+    ) {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop;
+        if reason == ProviderProofStop::RustPlacementUnpublished {
+            super::i_analyzer::observe_rust_placement_unpublished();
+            if let Some(readiness) = &self.declaration_placement_readiness {
+                readiness.invalidate_verified();
+            }
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_pending_update_paths(&self) -> &BTreeSet<ProjectFile> {
         &self.pending_updates
@@ -10127,15 +10405,6 @@ impl TreeSitterAnalyzerCore {
             if !snapshots_complete {
                 state.mark_workspace_package_inventory_incomplete();
             }
-            if let Some(snapshot) = relational_workspace_snapshots.get("rust").cloned()
-                && self.adapter.language() == Language::Rust
-                && let Err(error) =
-                    self.prepare_rust_context(&store_context, snapshot, None, None, Vec::new())
-            {
-                state
-                    .update_resolution_error
-                    .get_or_insert(UpdateResolutionFailure::RustContext(error));
-            }
             if let Err(error) = store_context.prepare_jvm_contexts(&relational_workspace_snapshots)
             {
                 state.record_workspace_package_inventory_error(
@@ -10181,7 +10450,6 @@ impl TreeSitterAnalyzerCore {
         // Only a workspace build snapshot delegates crate publication to the
         // WorkspaceAnalyzer boundary after its language workers finish.
         let mut store_context = store_context;
-        let standalone = store_context.workspace_snapshot.is_none();
         // A workspace marks the membership it captured before its language
         // fan-out as prepared. A membership left in a store context without
         // that mark belongs to the analyzer that supplied the context;
@@ -10366,20 +10634,6 @@ impl TreeSitterAnalyzerCore {
             }
         }
         let state = Arc::new(state);
-        // WorkspaceAnalyzer reconciles after all delegates have published.
-        // A directly constructed Rust analyzer owns that build boundary itself.
-        if standalone
-            && adapter.language() == Language::Rust
-            && let Some(snapshot) = relational_workspace_snapshots.get("rust")
-        {
-            let store = &store_context.store;
-            let incarnation = store.capture_workspace_projection_incarnation(snapshot)?;
-            store.reconcile_rust_crates_unless_current_with_probe(
-                snapshot,
-                incarnation,
-                Some(&|rel_path| project.probe_exact_path_absence(rel_path)),
-            )?;
-        }
         store_context
             .prepare_jvm_contexts(&relational_workspace_snapshots)
             .map_err(|error| error.context("reconciling JVM package contexts"))?;
@@ -12357,6 +12611,7 @@ impl TreeSitterAnalyzerCore {
             .clone();
         let request_memo_budget = store_context.store.retention_budget().clone();
         let mut analyzer = Self {
+            declaration_placement_readiness: None,
             project,
             adapter,
             config,
@@ -12921,10 +13176,8 @@ impl TreeSitterAnalyzerCore {
         let total = targets.len();
         let language = adapter.parser_language();
         let completed = AtomicUsize::new(0);
-        let started = AtomicUsize::new(0);
         // Source publication is maintenance, including catch-up inside a query.
         // Every parser worker suppresses its own project-input recording.
-        let (prepared_tx, prepared_rx) = std::sync::mpsc::sync_channel(PREPARED_CHANNEL_CAPACITY);
         let producer_progress = progress.clone();
         let in_flight = Arc::new(Mutex::new(PreparedInFlight::default()));
         let mut stats = PersistBatchStats::default();
@@ -12939,42 +13192,26 @@ impl TreeSitterAnalyzerCore {
             .saturating_add(PREPARED_CHANNEL_CAPACITY)
             .saturating_add(limits.max_blobs);
 
-        // The producer's panic is captured rather than left to the scope's own
-        // join. `std::thread::scope` reports a panicked child by panicking with
-        // its own `&str` "a scoped thread panicked", which replaces the parse
-        // failure's real message and location: on microsoft/PowerToys that is
-        // all a caller saw of an FqName boundary assert (issue #2359). Catching
-        // it here and re-raising it from inside the scope's own closure sends
-        // the original payload up instead.
-        let producer_panic: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
-        // Where this phase's wall time went, reported below. The clocks run
-        // whether or not timing is on: two `Instant::now` calls against a
-        // multi-millisecond parse are unmeasurable, and always collecting them
-        // means the reported split is the one the ordinary build produced
-        // rather than one a measurement mode perturbed. `send_block_nanos` is
-        // summed over all workers, so divide by parallelism to compare it with
-        // the wall clock.
+        let mut worker_panic = None;
         let phase_start = std::time::Instant::now();
         let writer_before =
             brokk_bifrost_resolution_api::backend::store_backend().writer_attribution_snapshot();
-        let send_block_nanos = AtomicUsize::new(0);
         let analyze_nanos = AtomicUsize::new(0);
         let recv_wait_nanos = std::cell::Cell::new(0u128);
         let persist_call_nanos = std::cell::Cell::new(0u128);
-        std::thread::scope(|scope| {
-            let producer_tx = prepared_tx.clone();
-            let producer_in_flight = Arc::clone(&in_flight);
-            let producer_panic = &producer_panic;
-            let send_block_nanos = &send_block_nanos;
-            let analyze_nanos = &analyze_nanos;
-            scope.spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    map_on_parse_pool(
-                            pool,
-                            config.parallelism(),
-                            targets,
-                            || carried_context.run(|| Self::build_parser(language.clone())),
-                            |parser, target| carried_context.run(|| without_project_reads(|| {
+        let width = config.parallelism().min(pool.current_num_threads()).max(1);
+        let max_in_flight = width.saturating_add(PREPARED_CHANNEL_CAPACITY);
+        run_bounded_on_parse_pool(
+            pool,
+            ParsePoolDispatchLimits {
+                width,
+                max_in_flight,
+            },
+            targets,
+            || store_context.build_abort.is_aborted(),
+            || carried_context.run(|| Self::build_parser(language.clone())),
+            |parser, target| {
+                carried_context.run(|| without_project_reads(|| {
                                 let PreparedAnalysisTarget {
                                     source_publications,
                                     input,
@@ -12988,19 +13225,13 @@ impl TreeSitterAnalyzerCore {
                                 } = target;
                                 let oid = key.oid;
                                 let storage_key = key.lang.clone();
-                                let current_started = started.fetch_add(1, Ordering::SeqCst) + 1;
-                                if current_started == total {
-                                    producer_tx
-                                        .send(PreparedAnalysis::AllStarted)
-                                        .expect("persistence receiver should remain connected");
-                                }
                                 // Another language's worker has already panicked and
                                 // the whole build is being torn down, so parsing this
                                 // file can only delay the panic reaching its caller.
                                 // Leaving it unpersisted is the ordinary state of a
                                 // file nobody has indexed yet (#2359).
                                 if store_context.build_abort.is_aborted() {
-                                    return;
+                                    return None;
                                 }
                                 Self::block_until_build_abort_for_test(&file, store_context);
                                 Self::panic_during_analysis_for_test(&file);
@@ -13158,7 +13389,7 @@ impl TreeSitterAnalyzerCore {
                                                     }
                                                 }
                                                 Ok(PreparedParsedBlobPreparation::Cancelled) => {
-                                                    return;
+                                                    return None;
                                                 }
                                                 Err(error) => PreparedAnalysis::PreparationFailed {
                                                     file,
@@ -13193,239 +13424,216 @@ impl TreeSitterAnalyzerCore {
                                     ));
                                 }
                                 if let PreparedAnalysis::Ready { prepared, .. } = &result {
-                                    producer_in_flight
+                                    in_flight
                                         .lock()
                                         .expect("prepared in-flight mutex poisoned")
                                         .add(prepared.mutation_payload_bytes());
                                 }
-                                let send_start = std::time::Instant::now();
-                                producer_tx
-                                    .send(result)
-                                    .expect("persistence receiver should remain connected");
-                                send_block_nanos.fetch_add(
-                                    send_start.elapsed().as_nanos() as usize,
-                                    Ordering::Relaxed,
-                                );
-                            })),
-                    );
-                }));
-                if let Err(payload) = outcome {
-                    *producer_panic
-                        .lock()
-                        .expect("producer panic mutex poisoned") = Some(payload);
-                }
-            });
-            drop(prepared_tx);
-            // Owned by this scope body, so a panic in the consumer drops the
-            // receiver before the scope joins the producer: its sends then
-            // fail instead of blocking on a channel nobody drains.
-            let prepared_rx = prepared_rx;
-            // Everything below, the flush, progress and outcome callbacks
-            // included, is the consumer: it must not start another parse batch.
-            let _consumer = ParseConsumerScope::enter();
-
-            let mut pending = Vec::new();
-            let mut pending_files = HashMap::default();
-            // Running totals for `pending`, carried instead of refolded: the
-            // fold ran on every push, which is quadratic over a 256-blob batch
-            // on the serial persist consumer (#2267).
-            let mut pending_rows = 0usize;
-            let mut pending_bytes = 0usize;
-            let mut persist_completed = 0usize;
-            let mut tail_mode = false;
-            let flush = |pending: &mut Vec<PreparedAnalysisPublication>,
-                         pending_files: &mut HashMap<BlobKey, (ProjectFile, Vec<String>)>,
-                         pending_rows: &mut usize,
-                         pending_bytes: &mut usize,
-                         stats: &mut PersistBatchStats,
-                         persist_completed: &mut usize,
-                         on_outcome: &mut PreparedOutcomeHandler<'_>| {
-                if pending.is_empty() {
-                    return;
-                }
-                let prepared = std::mem::take(pending);
-                *pending_rows = 0;
-                *pending_bytes = 0;
-                let persist_start = std::time::Instant::now();
-                let recovery = prepared
-                    .iter()
-                    .map(|handle| {
-                        (
-                            handle.key().clone(),
-                            Arc::clone(handle.state()),
-                            handle.mutation_payload_bytes(),
-                            handle.fragment_count(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let persisted = store_context
-                    .store
-                    .persist_prepared_analysis_publications_with_cancellation(
-                        prepared,
-                        store_context.build_abort.cancellation(),
-                        limits,
-                    );
-                let (outcomes, batch_stats) = match persisted {
-                    Ok(result) => result,
-                    Err(error) => {
-                        stats.failed_blobs = stats.failed_blobs.saturating_add(recovery.len());
-                        *persist_completed = persist_completed.saturating_add(recovery.len());
-                        for (key, state, bytes, fragments) in recovery {
-                            stats.failed_fragments =
-                                stats.failed_fragments.saturating_add(fragments);
+                                Some(result)
+            }))
+            },
+            |prepared_rx| {
+                let mut pending = Vec::new();
+                let mut pending_files = HashMap::default();
+                // Running totals for `pending`, carried instead of refolded: the
+                // fold ran on every push, which is quadratic over a 256-blob batch
+                // on the serial persist consumer (#2267).
+                let mut pending_rows = 0usize;
+                let mut pending_bytes = 0usize;
+                let mut persist_completed = 0usize;
+                let mut tail_mode = false;
+                let flush =
+                    |pending: &mut Vec<PreparedAnalysisPublication>,
+                     pending_files: &mut HashMap<BlobKey, (ProjectFile, Vec<String>)>,
+                     pending_rows: &mut usize,
+                     pending_bytes: &mut usize,
+                     stats: &mut PersistBatchStats,
+                     persist_completed: &mut usize,
+                     on_outcome: &mut PreparedOutcomeHandler<'_>| {
+                        if pending.is_empty() {
+                            return;
+                        }
+                        let prepared = std::mem::take(pending);
+                        *pending_rows = 0;
+                        *pending_bytes = 0;
+                        let persist_start = std::time::Instant::now();
+                        let recovery = prepared
+                            .iter()
+                            .map(|handle| {
+                                (
+                                    handle.key().clone(),
+                                    Arc::clone(handle.state()),
+                                    handle.mutation_payload_bytes(),
+                                    handle.fragment_count(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let persisted = store_context
+                            .store
+                            .persist_prepared_analysis_publications_with_cancellation(
+                                prepared,
+                                store_context.build_abort.cancellation(),
+                                limits,
+                            );
+                        let (outcomes, batch_stats) = match persisted {
+                            Ok(result) => result,
+                            Err(error) => {
+                                stats.failed_blobs =
+                                    stats.failed_blobs.saturating_add(recovery.len());
+                                *persist_completed =
+                                    persist_completed.saturating_add(recovery.len());
+                                for (key, state, bytes, fragments) in recovery {
+                                    stats.failed_fragments =
+                                        stats.failed_fragments.saturating_add(fragments);
+                                    in_flight
+                                        .lock()
+                                        .expect("prepared in-flight mutex poisoned")
+                                        .remove(bytes);
+                                    let (file, projections) = pending_files
+                                        .remove(&key)
+                                        .expect("prepared handle retains file envelope");
+                                    on_outcome(
+                                        file,
+                                        Ok(Some((
+                                            state,
+                                            projections,
+                                            Some(PreparedPersistenceFailure::Publication(
+                                                error.clone(),
+                                            )),
+                                        ))),
+                                    );
+                                }
+                                return;
+                            }
+                        };
+                        // One clock feeds both reports: the phase split below and the
+                        // profiling line's per-batch persistence total.
+                        let persist_elapsed = persist_start.elapsed();
+                        persist_call_nanos
+                            .set(persist_call_nanos.get() + persist_elapsed.as_nanos());
+                        blob_persistence_elapsed.set(
+                            blob_persistence_elapsed
+                                .get()
+                                .saturating_add(persist_elapsed),
+                        );
+                        blob_persistence_batches
+                            .set(blob_persistence_batches.get().saturating_add(1));
+                        *persist_completed = persist_completed.saturating_add(
+                            batch_stats
+                                .committed_blobs
+                                .saturating_add(batch_stats.failed_blobs),
+                        );
+                        if let Some(progress) = progress.as_ref() {
+                            progress(BuildProgressEvent::new(
+                                adapter.language(),
+                                BuildProgressPhase::Persist,
+                                *persist_completed,
+                                total,
+                                None,
+                            ));
+                        }
+                        stats.merge(batch_stats);
+                        for outcome in outcomes {
                             in_flight
                                 .lock()
                                 .expect("prepared in-flight mutex poisoned")
-                                .remove(bytes);
-                            let (file, projections) = pending_files
-                                .remove(&key)
-                                .expect("prepared handle retains file envelope");
+                                .remove(outcome.prepared.mutation_payload_bytes());
+                            let key = outcome.prepared.key().clone();
+                            let (file, required_existing_additional_storage_languages) =
+                                pending_files
+                                    .remove(&key)
+                                    .expect("prepared outcome must retain its file envelope");
+                            if let Some(error) = &outcome.error {
+                                profiling::note_with(|| {
+                                    format!(
+                                        "parsed blob publication failed for {file:?}: {error:?}"
+                                    )
+                                });
+                            }
                             on_outcome(
                                 file,
                                 Ok(Some((
-                                    state,
-                                    projections,
-                                    Some(PreparedPersistenceFailure::Publication(error.clone())),
+                                    Arc::clone(outcome.prepared.state()),
+                                    required_existing_additional_storage_languages,
+                                    outcome.error.map(PreparedPersistenceFailure::Publication),
                                 ))),
                             );
                         }
-                        return;
-                    }
-                };
-                // One clock feeds both reports: the phase split below and the
-                // profiling line's per-batch persistence total.
-                let persist_elapsed = persist_start.elapsed();
-                persist_call_nanos.set(persist_call_nanos.get() + persist_elapsed.as_nanos());
-                blob_persistence_elapsed.set(
-                    blob_persistence_elapsed
-                        .get()
-                        .saturating_add(persist_elapsed),
-                );
-                blob_persistence_batches.set(blob_persistence_batches.get().saturating_add(1));
-                *persist_completed = persist_completed.saturating_add(
-                    batch_stats
-                        .committed_blobs
-                        .saturating_add(batch_stats.failed_blobs),
-                );
-                if let Some(progress) = progress.as_ref() {
-                    progress(BuildProgressEvent::new(
-                        adapter.language(),
-                        BuildProgressPhase::Persist,
-                        *persist_completed,
-                        total,
-                        None,
-                    ));
-                }
-                stats.merge(batch_stats);
-                for outcome in outcomes {
-                    in_flight
-                        .lock()
-                        .expect("prepared in-flight mutex poisoned")
-                        .remove(outcome.prepared.mutation_payload_bytes());
-                    let key = outcome.prepared.key().clone();
-                    let (file, required_existing_additional_storage_languages) = pending_files
-                        .remove(&key)
-                        .expect("prepared outcome must retain its file envelope");
-                    if let Some(error) = &outcome.error {
-                        profiling::note_with(|| {
-                            format!("parsed blob publication failed for {file:?}: {error:?}")
-                        });
-                    }
-                    on_outcome(
-                        file,
-                        Ok(Some((
-                            Arc::clone(outcome.prepared.state()),
-                            required_existing_additional_storage_languages,
-                            outcome.error.map(PreparedPersistenceFailure::Publication),
-                        ))),
-                    );
-                }
-            };
+                    };
 
-            let add_ready = |file: ProjectFile,
-                             prepared: Box<PreparedAnalysisPublication>,
-                             required_existing_additional_storage_languages: Vec<String>,
-                             pending: &mut Vec<PreparedAnalysisPublication>,
-                             pending_files: &mut HashMap<BlobKey, (ProjectFile, Vec<String>)>,
-                             pending_rows: &mut usize,
-                             pending_bytes: &mut usize| {
-                let key = prepared.key().clone();
-                if pending_files
-                    .insert(key, (file, required_existing_additional_storage_languages))
-                    .is_some()
-                {
-                    panic!("duplicate prepared blob key in reconcile batch");
-                }
-                let rows = prepared.logical_rows();
-                let bytes = prepared.payload_bytes();
-                pending.push(*prepared);
-                *pending_rows = pending_rows.saturating_add(rows);
-                *pending_bytes = pending_bytes.saturating_add(bytes);
-                // The totals only stay correct while every drain resets
-                // them, so debug builds pay for the fold this replaced and
-                // compare, rather than trusting the invariant silently.
-                debug_assert_eq!(
-                    *pending_rows,
-                    pending.iter().fold(0usize, |total, blob| {
-                        total.saturating_add(blob.logical_rows())
-                    }),
-                    "pending row total drifted from the pending batch"
-                );
-                debug_assert_eq!(
-                    *pending_bytes,
-                    pending.iter().fold(0usize, |total, blob| {
-                        total.saturating_add(blob.payload_bytes())
-                    }),
-                    "pending payload byte total drifted from the pending batch"
-                );
-                pending.len() >= limits.max_blobs
-                    || *pending_rows >= limits.max_rows
-                    || *pending_bytes >= limits.max_payload_bytes
-            };
-
-            let mut deferred = None;
-            loop {
-                let message = match deferred.take() {
-                    Some(message) => Ok(message),
-                    None => {
-                        let recv_start = std::time::Instant::now();
-                        let received = prepared_rx.recv();
-                        // As above: one clock, both reports.
-                        let recv_elapsed = recv_start.elapsed();
-                        recv_wait_nanos.set(recv_wait_nanos.get() + recv_elapsed.as_nanos());
-                        prepared_channel_recv_elapsed =
-                            prepared_channel_recv_elapsed.saturating_add(recv_elapsed);
-                        prepared_channel_recvs = prepared_channel_recvs.saturating_add(1);
-                        received
-                    }
-                };
-                match message {
-                    Ok(PreparedAnalysis::AllStarted) => {
-                        flush(
-                            &mut pending,
-                            &mut pending_files,
-                            &mut pending_rows,
-                            &mut pending_bytes,
-                            &mut stats,
-                            &mut persist_completed,
-                            &mut on_outcome,
+                let add_ready =
+                    |file: ProjectFile,
+                     prepared: Box<PreparedAnalysisPublication>,
+                     required_existing_additional_storage_languages: Vec<String>,
+                     pending: &mut Vec<PreparedAnalysisPublication>,
+                     pending_files: &mut HashMap<BlobKey, (ProjectFile, Vec<String>)>,
+                     pending_rows: &mut usize,
+                     pending_bytes: &mut usize| {
+                        let key = prepared.key().clone();
+                        if pending_files
+                            .insert(key, (file, required_existing_additional_storage_languages))
+                            .is_some()
+                        {
+                            panic!("duplicate prepared blob key in reconcile batch");
+                        }
+                        let rows = prepared.logical_rows();
+                        let bytes = prepared.payload_bytes();
+                        pending.push(*prepared);
+                        *pending_rows = pending_rows.saturating_add(rows);
+                        *pending_bytes = pending_bytes.saturating_add(bytes);
+                        // The totals only stay correct while every drain resets
+                        // them, so debug builds pay for the fold this replaced and
+                        // compare, rather than trusting the invariant silently.
+                        debug_assert_eq!(
+                            *pending_rows,
+                            pending.iter().fold(0usize, |total, blob| {
+                                total.saturating_add(blob.logical_rows())
+                            }),
+                            "pending row total drifted from the pending batch"
                         );
-                        tail_mode = true;
-                    }
-                    Ok(PreparedAnalysis::Ready {
-                        file,
-                        prepared,
-                        required_existing_additional_storage_languages,
-                    }) => {
-                        if add_ready(
-                            file,
-                            prepared,
-                            required_existing_additional_storage_languages,
-                            &mut pending,
-                            &mut pending_files,
-                            &mut pending_rows,
-                            &mut pending_bytes,
-                        ) {
+                        debug_assert_eq!(
+                            *pending_bytes,
+                            pending.iter().fold(0usize, |total, blob| {
+                                total.saturating_add(blob.payload_bytes())
+                            }),
+                            "pending payload byte total drifted from the pending batch"
+                        );
+                        pending.len() >= limits.max_blobs
+                            || *pending_rows >= limits.max_rows
+                            || *pending_bytes >= limits.max_payload_bytes
+                    };
+
+                let mut deferred = None;
+                'consumer: loop {
+                    let message = match deferred.take() {
+                        Some(message) => Some(message),
+                        None => {
+                            let recv_start = std::time::Instant::now();
+                            let received = prepared_rx.recv();
+                            let recv_elapsed = recv_start.elapsed();
+                            recv_wait_nanos.set(recv_wait_nanos.get() + recv_elapsed.as_nanos());
+                            prepared_channel_recv_elapsed =
+                                prepared_channel_recv_elapsed.saturating_add(recv_elapsed);
+                            prepared_channel_recvs = prepared_channel_recvs.saturating_add(1);
+                            match received {
+                                Some(ParsePoolEvent::AllStarted) => {
+                                    Some(PreparedAnalysis::AllStarted)
+                                }
+                                Some(ParsePoolEvent::Item {
+                                    output: Some(message),
+                                    ..
+                                }) => Some(message),
+                                Some(ParsePoolEvent::Item { output: None, .. }) => continue,
+                                Some(ParsePoolEvent::Panicked(payload)) => {
+                                    worker_panic = Some(payload);
+                                    break;
+                                }
+                                None => None,
+                            }
+                        }
+                    };
+                    match message {
+                        Some(PreparedAnalysis::AllStarted) => {
                             flush(
                                 &mut pending,
                                 &mut pending_files,
@@ -13435,43 +13643,160 @@ impl TreeSitterAnalyzerCore {
                                 &mut persist_completed,
                                 &mut on_outcome,
                             );
+                            tail_mode = true;
                         }
-                        if tail_mode {
-                            loop {
-                                match prepared_rx.try_recv() {
-                                    Ok(PreparedAnalysis::Ready {
-                                        file,
-                                        prepared,
-                                        required_existing_additional_storage_languages,
-                                    }) => {
-                                        if add_ready(
-                                            file,
-                                            prepared,
-                                            required_existing_additional_storage_languages,
-                                            &mut pending,
-                                            &mut pending_files,
-                                            &mut pending_rows,
-                                            &mut pending_bytes,
-                                        ) {
-                                            flush(
+                        Some(PreparedAnalysis::Ready {
+                            file,
+                            prepared,
+                            required_existing_additional_storage_languages,
+                        }) => {
+                            if add_ready(
+                                file,
+                                prepared,
+                                required_existing_additional_storage_languages,
+                                &mut pending,
+                                &mut pending_files,
+                                &mut pending_rows,
+                                &mut pending_bytes,
+                            ) {
+                                flush(
+                                    &mut pending,
+                                    &mut pending_files,
+                                    &mut pending_rows,
+                                    &mut pending_bytes,
+                                    &mut stats,
+                                    &mut persist_completed,
+                                    &mut on_outcome,
+                                );
+                            }
+                            if tail_mode {
+                                loop {
+                                    match prepared_rx.try_recv() {
+                                        Ok(ParsePoolEvent::Item {
+                                            output:
+                                                Some(PreparedAnalysis::Ready {
+                                                    file,
+                                                    prepared,
+                                                    required_existing_additional_storage_languages,
+                                                }),
+                                            ..
+                                        }) => {
+                                            if add_ready(
+                                                file,
+                                                prepared,
+                                                required_existing_additional_storage_languages,
                                                 &mut pending,
                                                 &mut pending_files,
                                                 &mut pending_rows,
                                                 &mut pending_bytes,
-                                                &mut stats,
-                                                &mut persist_completed,
-                                                &mut on_outcome,
-                                            );
+                                            ) {
+                                                flush(
+                                                    &mut pending,
+                                                    &mut pending_files,
+                                                    &mut pending_rows,
+                                                    &mut pending_bytes,
+                                                    &mut stats,
+                                                    &mut persist_completed,
+                                                    &mut on_outcome,
+                                                );
+                                            }
                                         }
+                                        Ok(ParsePoolEvent::Item { output: None, .. }) => continue,
+                                        Ok(ParsePoolEvent::Item {
+                                            output: Some(other),
+                                            ..
+                                        }) => {
+                                            deferred = Some(other);
+                                            break;
+                                        }
+                                        Ok(ParsePoolEvent::AllStarted) => {
+                                            deferred = Some(PreparedAnalysis::AllStarted);
+                                            break;
+                                        }
+                                        Ok(ParsePoolEvent::Panicked(payload)) => {
+                                            worker_panic = Some(payload);
+                                            break 'consumer;
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty)
+                                        | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                                     }
-                                    Ok(other) => {
-                                        deferred = Some(other);
-                                        break;
-                                    }
-                                    Err(std::sync::mpsc::TryRecvError::Empty)
-                                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                                 }
+                                flush(
+                                    &mut pending,
+                                    &mut pending_files,
+                                    &mut pending_rows,
+                                    &mut pending_bytes,
+                                    &mut stats,
+                                    &mut persist_completed,
+                                    &mut on_outcome,
+                                );
                             }
+                        }
+                        Some(PreparedAnalysis::PreparationFailed {
+                            file,
+                            state,
+                            required_existing_additional_storage_languages,
+                            error,
+                        }) => {
+                            stats.failed_blobs = stats.failed_blobs.saturating_add(1);
+                            let mut projection_languages = HashSet::default();
+                            for (storage_language, _) in &state.additional_projections {
+                                assert!(
+                                    projection_languages.insert(*storage_language),
+                                    "one failed preparation must retain each actual projection once"
+                                );
+                            }
+                            projection_languages.extend(
+                                required_existing_additional_storage_languages
+                                    .iter()
+                                    .map(String::as_str),
+                            );
+                            stats.failed_fragments = stats
+                                .failed_fragments
+                                .saturating_add(1usize.saturating_add(projection_languages.len()));
+                            persist_completed = persist_completed.saturating_add(1);
+                            if let Some(progress) = progress.as_ref() {
+                                progress(BuildProgressEvent::new(
+                                    adapter.language(),
+                                    BuildProgressPhase::Persist,
+                                    persist_completed,
+                                    total,
+                                    None,
+                                ));
+                            }
+                            on_outcome(
+                                file,
+                                Ok(Some((
+                                    state,
+                                    required_existing_additional_storage_languages,
+                                    Some(PreparedPersistenceFailure::Preparation(StoreError::new(
+                                        error,
+                                    ))),
+                                ))),
+                            );
+                        }
+                        Some(
+                            outcome @ (PreparedAnalysis::Unparseable(_)
+                            | PreparedAnalysis::Unavailable(_)),
+                        ) => {
+                            let (file, result) = match outcome {
+                                PreparedAnalysis::Unparseable(file) => (file, Ok(None)),
+                                PreparedAnalysis::Unavailable(file) => (file, Err(())),
+                                _ => unreachable!(),
+                            };
+                            persist_completed = persist_completed.saturating_add(1);
+                            if let Some(progress) = progress.as_ref() {
+                                progress(BuildProgressEvent::new(
+                                    adapter.language(),
+                                    BuildProgressPhase::Persist,
+                                    persist_completed,
+                                    total,
+                                    None,
+                                ));
+                            }
+                            on_outcome(file, result);
+                        }
+                        None => {
                             flush(
                                 &mut pending,
                                 &mut pending_files,
@@ -13481,93 +13806,13 @@ impl TreeSitterAnalyzerCore {
                                 &mut persist_completed,
                                 &mut on_outcome,
                             );
+                            break;
                         }
-                    }
-                    Ok(PreparedAnalysis::PreparationFailed {
-                        file,
-                        state,
-                        required_existing_additional_storage_languages,
-                        error,
-                    }) => {
-                        stats.failed_blobs = stats.failed_blobs.saturating_add(1);
-                        let mut projection_languages = HashSet::default();
-                        for (storage_language, _) in &state.additional_projections {
-                            assert!(
-                                projection_languages.insert(*storage_language),
-                                "one failed preparation must retain each actual projection once"
-                            );
-                        }
-                        projection_languages.extend(
-                            required_existing_additional_storage_languages
-                                .iter()
-                                .map(String::as_str),
-                        );
-                        stats.failed_fragments = stats
-                            .failed_fragments
-                            .saturating_add(1usize.saturating_add(projection_languages.len()));
-                        persist_completed = persist_completed.saturating_add(1);
-                        if let Some(progress) = progress.as_ref() {
-                            progress(BuildProgressEvent::new(
-                                adapter.language(),
-                                BuildProgressPhase::Persist,
-                                persist_completed,
-                                total,
-                                None,
-                            ));
-                        }
-                        on_outcome(
-                            file,
-                            Ok(Some((
-                                state,
-                                required_existing_additional_storage_languages,
-                                Some(PreparedPersistenceFailure::Preparation(StoreError::new(
-                                    error,
-                                ))),
-                            ))),
-                        );
-                    }
-                    Ok(
-                        outcome @ (PreparedAnalysis::Unparseable(_)
-                        | PreparedAnalysis::Unavailable(_)),
-                    ) => {
-                        let (file, result) = match outcome {
-                            PreparedAnalysis::Unparseable(file) => (file, Ok(None)),
-                            PreparedAnalysis::Unavailable(file) => (file, Err(())),
-                            _ => unreachable!(),
-                        };
-                        persist_completed = persist_completed.saturating_add(1);
-                        if let Some(progress) = progress.as_ref() {
-                            progress(BuildProgressEvent::new(
-                                adapter.language(),
-                                BuildProgressPhase::Persist,
-                                persist_completed,
-                                total,
-                                None,
-                            ));
-                        }
-                        on_outcome(file, result);
-                    }
-                    Err(std::sync::mpsc::RecvError) => {
-                        flush(
-                            &mut pending,
-                            &mut pending_files,
-                            &mut pending_rows,
-                            &mut pending_bytes,
-                            &mut stats,
-                            &mut persist_completed,
-                            &mut on_outcome,
-                        );
-                        break;
                     }
                 }
-            }
-        });
-        // Raised from the parent thread, with the producer's own payload, so
-        // the parse failure's message and location reach the caller intact.
-        if let Some(payload) = producer_panic
-            .into_inner()
-            .expect("producer panic mutex poisoned")
-        {
+            },
+        );
+        if let Some(payload) = worker_panic {
             std::panic::resume_unwind(payload);
         }
         let in_flight = in_flight.lock().expect("prepared in-flight mutex poisoned");
@@ -13607,9 +13852,10 @@ impl TreeSitterAnalyzerCore {
             // Parse and persistence overlap, so neither one's own duration says
             // which of them set the phase's length. These four totals do.
             // `writer_busy` against `phase_ms` says whether the single SQLite
-            // writer was saturated; `producer_send_block` says whether workers
-            // waited on it; `analyze_ms_total` against `phase_ms * workers`
-            // says whether the parse pool was busy at all. Reading only the
+            // writer was saturated; `analyze_ms_total` against `phase_ms * workers`
+            // says whether the parse pool was busy at all. The retained
+            // `producer_send_block_ms` field is 0.0 for telemetry compatibility:
+            // workers send on an unbounded channel and do not wait on persistence. Reading only the
             // in-flight peak invites the opposite conclusion: it sits at its
             // derived bound whenever one flush is in progress, whatever the
             // pool is doing.
@@ -13626,7 +13872,7 @@ impl TreeSitterAnalyzerCore {
                 writer.jobs,
                 persist_call_nanos.get() as f64 / 1.0e6,
                 recv_wait_nanos.get() as f64 / 1.0e6,
-                send_block_nanos.load(Ordering::Relaxed) as f64 / 1.0e6,
+                0.0,
                 analyze_nanos.load(Ordering::Relaxed) as f64 / 1.0e6,
             ));
         }
@@ -14379,37 +14625,8 @@ impl TreeSitterAnalyzerCore {
     /// analyzer's own membership decision and the workspace's outer one.
     #[doc(hidden)]
     pub fn has_probed_path(&self, file: &ProjectFile) -> bool {
-        if self.adapter.language() != Language::Rust
-            || brokk_bifrost_rust::cargo_routes::is_rust_listing_path(file.rel_path())
-        {
-            return false;
-        }
-        let snapshots = self.selected_workspace_snapshots();
-        let Some(snapshot) = snapshots.get("rust") else {
-            return false;
-        };
-        let rel = crate::path_utils::rel_path_string(file);
-        let probe_key = brokk_bifrost_rust::cargo_routes::rust_case_fold_key(&rel);
-        if self
-            .store_context
-            .store
-            .has_rust_crate_path_probe(snapshot, &probe_key)
-            .unwrap_or(true)
-        {
-            return true;
-        }
-        let is_ignore_file = file
-            .rel_path()
-            .file_name()
-            .is_some_and(|name| name == ".gitignore" || name == ".bifrostignore");
-        if is_ignore_file {
-            return self
-                .store_context
-                .store
-                .has_live_partial_non_rs_crate_probes(snapshot)
-                .unwrap_or(true);
-        }
-        false
+        self.adapter.language() == Language::Rust
+            && !brokk_bifrost_rust::cargo_routes::is_rust_listing_path(file.rel_path())
     }
 
     pub fn is_configuration_input(&self, file: &ProjectFile) -> bool {
@@ -14942,12 +15159,29 @@ impl TreeSitterAnalyzerCore {
                     project,
                     file.rel_path(),
                 );
-                return owner.read_source(file).map(|source| {
-                    Some(WorkspaceConfigurationInput::new(
-                        crate::path_utils::rel_path_string(file),
-                        source.into_bytes().into_boxed_slice(),
-                    ))
-                });
+                return owner
+                    .read_source(file)
+                    .map(|source| {
+                        Some(WorkspaceConfigurationInput::new(
+                            crate::path_utils::rel_path_string(file),
+                            source.into_bytes().into_boxed_slice(),
+                        ))
+                    })
+                    .map_err(|error| {
+                        if brokk_bifrost_core::contained_read::refusal(&error).is_some()
+                            || brokk_bifrost_core::contained_read::NonRegularFile::is(&error)
+                        {
+                            error
+                        } else {
+                            std::io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "reading {}: {error}",
+                                    crate::path_utils::rel_path_string(file)
+                                ),
+                            )
+                        }
+                    });
             }
             match read_generation_input(project, file) {
                 Ok(bytes) => Ok(Some(WorkspaceConfigurationInput::new(
@@ -16602,6 +16836,7 @@ impl TreeSitterAnalyzerCore {
                 || crate::analyzer::is_language_configuration_input(adapter.language(), file);
             if !denied
                 && validated_oid.is_none()
+                && !configuration_input
                 && (snapshot.oid_for_path(file).is_some()
                     || (!configuration_input
                         && adapter_may_own_source(adapter, file)
@@ -17144,27 +17379,13 @@ impl TreeSitterAnalyzerCore {
                     })
                     .collect::<HashMap<_, _>>();
                 let _missing_scope = profiling::scope("reconcile.find_missing_blobs");
-                let missing_result =
-                    if crate::analyzer::language_defers_resolution(adapter.language()) {
-                        store_context
-                            .store
-                            .missing_source_publication_blob_keys_at_generations(
-                                &analysis_requests,
-                                store_context.generations.as_ref(),
-                                adapter.language(),
-                            )
-                    } else {
-                        store_context
-                            .store
-                            .missing_published_complete_analysis_blob_keys_at_generations_for_epoch(
-                                &analysis_requests,
-                                store_context.generations.as_ref(),
-                                adapter.language(),
-                                brokk_bifrost_resolution_api::backend::resolution_producer_epoch(
-                                    adapter,
-                                ),
-                            )
-                    };
+                let missing_result = store_context
+                    .store
+                    .missing_source_publication_blob_keys_at_generations(
+                        &analysis_requests,
+                        store_context.generations.as_ref(),
+                        adapter.language(),
+                    );
                 let missing = match missing_result {
                     Ok(missing) => missing,
                     Err(error) => {
@@ -21973,6 +22194,49 @@ impl TreeSitterAnalyzerCore {
             .flatten()
     }
 
+    /// One bounded read of an exact blob from the Git object database.
+    ///
+    /// Pinned views and lazy resolution preparation both need a specific OID
+    /// without touching the working tree. The header check keeps the byte
+    /// limit an admission decision rather than a post-allocation check.
+    fn odb_source_record_limited(
+        repo: &git2::Repository,
+        oid: Oid,
+        max_source_bytes: Option<usize>,
+    ) -> PinnedSourceLookup {
+        if let Some(limit) = max_source_bytes {
+            let Ok(odb) = repo.odb() else {
+                return PinnedSourceLookup::Unavailable;
+            };
+            let Ok((size, kind)) = odb.read_header(oid) else {
+                return PinnedSourceLookup::Unavailable;
+            };
+            if kind != ObjectType::Blob {
+                return PinnedSourceLookup::Unavailable;
+            }
+            if size > limit {
+                return PinnedSourceLookup::Exceeded;
+            }
+        }
+        let Ok(bytes) = gitblob::read_blob(repo, &oid.to_string()) else {
+            return PinnedSourceLookup::Unavailable;
+        };
+        if max_source_bytes.is_some_and(|limit| bytes.len() > limit) {
+            return PinnedSourceLookup::Exceeded;
+        }
+        match ProjectSourceSnapshot::disk_bytes(bytes) {
+            Ok(snapshot) => PinnedSourceLookup::Loaded(snapshot),
+            Err(error)
+                if error.get_ref().is_some_and(|cause| {
+                    cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
+                }) =>
+            {
+                PinnedSourceLookup::Binary
+            }
+            Err(_) => PinnedSourceLookup::Unavailable,
+        }
+    }
+
     /// The exact snapshot this pinned view holds for `file`, checking
     /// `max_source_bytes` against retained lengths or the Git ODB header
     /// before loading or decoding the blob body.
@@ -22003,37 +22267,7 @@ impl TreeSitterAnalyzerCore {
         let Some(repo) = gitblob::discover(self.project.root()) else {
             return PinnedSourceLookup::Unavailable;
         };
-        if let Some(limit) = max_source_bytes {
-            let Ok(odb) = repo.odb() else {
-                return PinnedSourceLookup::Unavailable;
-            };
-            let Ok((size, kind)) = odb.read_header(oid) else {
-                return PinnedSourceLookup::Unavailable;
-            };
-            if kind != ObjectType::Blob {
-                return PinnedSourceLookup::Unavailable;
-            }
-            if size > limit {
-                return PinnedSourceLookup::Exceeded;
-            }
-        }
-        let Ok(bytes) = gitblob::read_blob(&repo, &oid.to_string()) else {
-            return PinnedSourceLookup::Unavailable;
-        };
-        if max_source_bytes.is_some_and(|limit| bytes.len() > limit) {
-            return PinnedSourceLookup::Exceeded;
-        }
-        match ProjectSourceSnapshot::disk_bytes(bytes) {
-            Ok(snapshot) => PinnedSourceLookup::Loaded(snapshot),
-            Err(error)
-                if error.get_ref().is_some_and(|cause| {
-                    cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
-                }) =>
-            {
-                PinnedSourceLookup::Binary
-            }
-            Err(_) => PinnedSourceLookup::Unavailable,
-        }
+        Self::odb_source_record_limited(&repo, oid, max_source_bytes)
     }
 
     #[doc(hidden)]
@@ -22194,6 +22428,44 @@ impl TreeSitterAnalyzerCore {
             }
         };
         crate::analyzer::project::decode_source_bytes(bytes).ok()
+    }
+
+    /// Source bytes for the plan key's selected snapshot identity.
+    ///
+    /// Lazy resolution preparation publishes rows for the source identity the
+    /// plan selected, never for whatever the working tree currently contains.
+    /// A pinned view already retains the exact bytes; otherwise the selected
+    /// blob is reproduced from the Git object database. Checking the object
+    /// header first keeps `max_source_bytes` an admission limit rather than a
+    /// post-allocation check, and a blob the object database cannot reproduce
+    /// (an uncommitted snapshot, or a workspace outside Git) stays unavailable
+    /// so the caller fails closed.
+    fn resolution_source_for_snapshot_oid(
+        &self,
+        file: &ProjectFile,
+        oid: Oid,
+        max_source_bytes: usize,
+    ) -> Option<String> {
+        if let Some(pinned) = self.pinned_source_bytes.as_ref()
+            && let Some(source) = pinned
+                .source_for(file, oid)
+                .or_else(|| pinned.source_for_oid(oid))
+        {
+            return Some(source.to_owned());
+        }
+        let repo = gitblob::discover(self.project.root())?;
+        match Self::odb_source_record_limited(&repo, oid, Some(max_source_bytes)) {
+            PinnedSourceLookup::Loaded(snapshot) if snapshot.oid() == oid => {
+                Some(snapshot.source().to_owned())
+            }
+            PinnedSourceLookup::Binary => {
+                self.record_admission_refusal(file, SourceAdmissionRefusal::Binary);
+                None
+            }
+            PinnedSourceLookup::Loaded(_)
+            | PinnedSourceLookup::Exceeded
+            | PinnedSourceLookup::Unavailable => None,
+        }
     }
 
     fn parse_and_store_transient(
@@ -22445,46 +22717,6 @@ impl TreeSitterAnalyzerCore {
                     },
                 );
             });
-        }
-    }
-
-    /// Re-derive the Rust unit summaries that re-persisting a repaired blob
-    /// withdraws.
-    ///
-    /// Re-persisting a blob withdraws every Rust summary version that lists it
-    /// (`WITHDRAW_VERSIONS_OF_REPLACED_BLOB_SQL`). A warm start runs no other
-    /// reconcile, and the Rust route readers answer only from live summary
-    /// rows, so the units must be derived again.
-    ///
-    /// The caller must first prove that every live file has published facts. A
-    /// unit summary translates each member's sites through that member's
-    /// surface set, and a blob whose facts are not admitted has no surface
-    /// set, so a unit that lists it cannot be derived. Callers report that
-    /// publication failure instead; deriving the unit anyway would try to
-    /// write a -1 coordinate that the summary CHECK constraints reject.
-    #[doc(hidden)]
-    pub fn rederive_rust_summaries_after_live_repair(&self) {
-        let (snapshots, _) = self.capture_relational_workspace_snapshots(&self.store_context);
-        let Some(snapshot) = snapshots.get("rust") else {
-            return;
-        };
-        let store = &self.store_context.store;
-        match store
-            .capture_workspace_projection_incarnation(snapshot)
-            .and_then(|incarnation| {
-                store.reconcile_rust_crates_unless_current_with_probe(
-                    snapshot,
-                    incarnation,
-                    Some(&|rel_path| self.project.probe_exact_path_absence(rel_path)),
-                )
-            }) {
-            Ok(report) => self
-                .snapshot_caches
-                .derivations()
-                .forget_rust_units(&report),
-            Err(error) => self.record_store_error(
-                error.context("re-deriving Rust summaries after a live blob repair"),
-            ),
         }
     }
 
@@ -23261,12 +23493,23 @@ impl TreeSitterAnalyzerCore {
         provider: &'static dyn DeclarationPlacementProvider,
         snapshots: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
     ) -> Option<(StableDigest, Option<Arc<dyn DeclarationPlacementOverlay>>)> {
+        if self
+            .declaration_placement_readiness
+            .as_ref()
+            .is_some_and(|readiness| {
+                !readiness.is_ready(self.store_context.store.as_ref(), snapshots)
+            })
+        {
+            self.record_rust_placement_unpublished();
+            return None;
+        }
         let (overlay_digest, files) =
             self.declaration_placement_overlay_inputs(provider.snapshot_key())?;
         if files.is_empty() {
             return Some((overlay_digest, None));
         }
         let drifted = std::cell::Cell::new(false);
+        let unpublished = std::cell::Cell::new(false);
         let build =
             || -> brokk_bifrost_store_api::error::Result<Option<CachedDeclarationPlacementOverlay>> {
                 let reads = Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
@@ -23322,8 +23565,13 @@ impl TreeSitterAnalyzerCore {
                         file_state,
                     });
                 }
-                let overlay =
-                    provider.build_overlay(self.store_context.store.as_ref(), snapshots, &sources)?;
+                let overlay = match provider.build_overlay(self.store_context.store.as_ref(), snapshots, &sources) {
+                    Err(error) if error.rust_placement_proof_stop() == Some(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished) && provider.unpublished_reason() == brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished => {
+                        unpublished.set(true);
+                        return Ok(None);
+                    }
+                    result => result?,
+                };
                 let incompleteness = scope.captured_read_incompleteness();
                 Ok(Some(CachedDeclarationPlacementOverlay {
                     overlay,
@@ -23346,6 +23594,17 @@ impl TreeSitterAnalyzerCore {
             "computing overlay declaration placement delta",
         )?;
         let Some(entry) = cached else {
+            if unpublished.get() {
+                let reason = provider.unpublished_reason();
+                self.invalidate_rust_placement_if_unpublished(reason);
+                self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                        reason,
+                    ),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
+                });
+                return None;
+            }
             if drifted.get() {
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
                     stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
@@ -23424,8 +23683,24 @@ impl TreeSitterAnalyzerCore {
             snapshots.get(provider.snapshot_key()),
             self.active_query_cache_handle(|cache| &cache.declaration_placements),
         ) {
-            memo.cell(&(snapshot.clone(), overlay_digest, file.clone()))
-                .get_or_try_build_pool_independent_while(&|| true, read)
+            let mut gap = None;
+            let result = memo
+                .cell(&(snapshot.clone(), overlay_digest, file.clone()))
+                .get_or_try_build_pool_independent_while(&|| true, || {
+                    let value = read()?;
+                    match value {
+                        Some(FileDeclarationPlacementRead::Gap { reason }) => {
+                            gap = Some(reason);
+                            Ok(None)
+                        }
+                        other => Ok(other),
+                    }
+                });
+            result.map(|value| {
+                value.or_else(|| {
+                    gap.map(|reason| Arc::new(FileDeclarationPlacementRead::Gap { reason }))
+                })
+            })
         } else {
             read().map(|placements| placements.map(Arc::new))
         };
@@ -23439,6 +23714,7 @@ impl TreeSitterAnalyzerCore {
         let placements = match placements.as_deref() {
             Some(FileDeclarationPlacementRead::Complete(placements)) => Arc::clone(placements),
             Some(FileDeclarationPlacementRead::Gap { reason }) => {
+                self.invalidate_rust_placement_if_unpublished(*reason);
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
                     stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
                         *reason,
@@ -23449,6 +23725,7 @@ impl TreeSitterAnalyzerCore {
             }
             None => {
                 let reason = provider.unpublished_reason();
+                self.invalidate_rust_placement_if_unpublished(reason);
                 self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
                     stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
                         reason,
@@ -23604,6 +23881,7 @@ impl TreeSitterAnalyzerCore {
             return None;
         }
         let Some(mounts) = result else {
+            self.invalidate_rust_placement_if_unpublished(provider.unpublished_reason());
             self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
                 stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
                     provider.unpublished_reason(),
@@ -26012,12 +26290,6 @@ impl TreeSitterAnalyzerCore {
             .and_then(UpdateResolutionFailure::publication_error)
             .or(self.state.dirty_source_publication_error.as_ref())
             .or(self.state.workspace_package_inventory_error.as_ref())
-            .or_else(|| {
-                self.state
-                    .update_resolution_error
-                    .as_ref()
-                    .and_then(UpdateResolutionFailure::rust_context_error)
-            })
     }
 
     /// The failure that kept this build's workspace inputs from publishing.
@@ -26029,79 +26301,11 @@ impl TreeSitterAnalyzerCore {
         self.state
             .workspace_package_inventory_error
             .as_ref()
-            .or_else(|| {
-                self.state
-                    .update_resolution_error
-                    .as_ref()
-                    .and_then(UpdateResolutionFailure::rust_context_error)
-            })
             .map(|error| {
                 error
                     .clone()
                     .context("this build's workspace inputs did not publish")
             })
-    }
-
-    #[doc(hidden)]
-    fn prepare_rust_context(
-        &self,
-        context: &AnalyzerStoreContext,
-        snapshot: crate::analyzer::store::WorkspaceSnapshotId,
-        previous: Option<crate::analyzer::store::WorkspaceSnapshotId>,
-        incarnation: Option<crate::analyzer::store::WorkspaceProjectionIncarnation>,
-        changed: Vec<String>,
-    ) -> Result<(), StoreError> {
-        #[cfg(any(test, feature = "test-support"))]
-        if RUST_CONTEXT_PREPARE_FAULTS
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|faults| faults.remove(self.project.root()))
-            .is_some()
-        {
-            return Err(StoreError::new("injected Rust context preparation failure"));
-        }
-        let store = Arc::clone(&context.store);
-        let project = Arc::clone(&self.project);
-        let caches = Arc::clone(&self.snapshot_caches);
-        context.store.prepare_candidate_context(
-            &context.workspace_id,
-            Box::new(move || {
-                let probe = |path: &std::path::Path| project.probe_exact_path_absence(path);
-                let report = if let Some(previous) = previous {
-                    store.reconcile_rust_crates_after_changes_with_probe(
-                        &previous,
-                        &snapshot,
-                        incarnation.expect("scoped reconcile has a base Rust snapshot"),
-                        &changed,
-                        Some(&probe),
-                    )?
-                } else {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if let Some(observe) =
-                        BEFORE_RUST_LISTING_RECONCILE.with(|slot| slot.borrow_mut().take())
-                    {
-                        observe(&snapshot);
-                    }
-                    let incarnation = incarnation.map_or_else(
-                        || store.capture_workspace_projection_incarnation(&snapshot),
-                        Ok,
-                    )?;
-                    store.reconcile_rust_crates_unless_current_with_probe(
-                        &snapshot,
-                        incarnation,
-                        Some(&probe),
-                    )?
-                };
-                store.after_candidate_commit(
-                    &snapshot.workspace_id,
-                    Box::new(move || {
-                        caches.derivations().forget_rust_units(&report);
-                    }),
-                );
-                Ok(())
-            }),
-        )
     }
 
     #[doc(hidden)]
@@ -27176,14 +27380,9 @@ impl TreeSitterAnalyzerCore {
     }
 
     fn definition_memo_entry_is_memoizable(incomplete: &[QueryReadIncomplete]) -> bool {
-        !incomplete.iter().any(|reason| {
-            matches!(
-                reason.base_cause(),
-                QueryReadIncomplete::StoreFailure(_)
-                    | QueryReadIncomplete::InternalInvariant(_)
-                    | QueryReadIncomplete::Cancelled
-            )
-        })
+        !incomplete
+            .iter()
+            .any(QueryReadIncomplete::is_execution_dependent)
     }
 
     fn capture_definition_memo_completion<T>(
@@ -27232,6 +27431,9 @@ impl TreeSitterAnalyzerCore {
             .is_some_and(|cancellation| cancellation.is_cancelled())
         {
             self.record_query_incomplete(QueryReadIncomplete::Cancelled);
+            return Ok(Vec::new());
+        }
+        if !self.declaration_placement_ready_for_query() {
             return Ok(Vec::new());
         }
         let normalized = self.rendered_definition_lookup_name(fq_name);
@@ -28859,10 +29061,26 @@ impl TreeSitterAnalyzerCore {
         if !patterns.complete() || cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Some(SearchSymbolCandidates::incomplete(Vec::new(), 0));
         }
+        let live_snapshot = self.live_snapshot();
+        if let Some(readiness) = &self.declaration_placement_readiness
+            && live_snapshot
+                .all_paths()
+                .any(|file| live_snapshot.oid_for_path(file).is_some())
+        {
+            let ready = self
+                .placement_workspace_snapshots()
+                .ok()
+                .is_some_and(|snapshots| {
+                    readiness.is_ready(self.store_context.store.as_ref(), &snapshots)
+                });
+            if !ready {
+                self.record_rust_placement_unpublished();
+                return Some(SearchSymbolCandidates::incomplete(Vec::new(), 0));
+            }
+        }
         self.full_declaration_scan_count
             .fetch_add(1, Ordering::Relaxed);
         let langs = self.storage_language_keys_for_queries();
-        let live_snapshot = self.live_snapshot();
         let required_literals = patterns.required_storage_literals();
         let active_blobs = {
             let _scope = profiling::scope("search_symbols.candidates.active_blobs");
@@ -31424,6 +31642,17 @@ impl RelationalDefinitionLookup for TreeSitterAnalyzerCore {
                     match self.declaration_placement_overlay_for_provider(provider, &snapshots) {
                         Some((_, overlay)) => overlay,
                         None => {
+                            if self.declaration_placement_readiness.as_ref().is_some_and(
+                                |readiness| {
+                                    !readiness
+                                        .is_ready(self.store_context.store.as_ref(), &snapshots)
+                                },
+                            ) {
+                                return RelationalBatchOutcome::Failed(RelationalBatchError::proof_stopped(
+                                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished,
+                                    "rust_placement_unpublished".to_owned(),
+                                ));
+                            }
                             return RelationalBatchOutcome::Failed(RelationalBatchError::new(
                                 "Overlay declaration placement delta is unavailable".to_owned(),
                             ));
@@ -31479,6 +31708,7 @@ impl RelationalDefinitionLookup for TreeSitterAnalyzerCore {
                 }
                 Err(error) => {
                     if let Some(stop) = error.rust_placement_proof_stop() {
+                        self.invalidate_rust_placement_if_unpublished(stop);
                         use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
                         self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
                             stop: ProofStop::Provider(stop),
@@ -34551,11 +34781,6 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                     }
                 }
             }
-            let unchanged_meaning = identity_inputs
-                .iter()
-                .map(|(file, _)| file.clone())
-                .collect::<BTreeSet<_>>();
-
             let mut store_context = working.store_context.clone();
             store_context.membership = Some(Arc::clone(&membership));
             store_context.live_paths = Arc::new(
@@ -35072,7 +35297,7 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
             // their surface-changed dependents instead of every crate in the
             // workspace. The full pass still runs when the change can move crate
             // membership itself.
-            if let Some(mut snapshot) = relational_workspace_snapshots.get("rust").cloned()
+            if let Some(snapshot) = relational_workspace_snapshots.get("rust").cloned()
                 && working.adapter.language() == Language::Rust
             {
                 let store = &store_context.store;
@@ -35121,8 +35346,7 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                         acquired.clone(),
                     ) {
                         Ok(certified) => {
-                            relational_workspace_snapshots.insert("rust".into(), certified.clone());
-                            snapshot = certified;
+                            relational_workspace_snapshots.insert("rust".into(), certified);
                         }
                         Err(error) if error.is_stale_generation() => {
                             return self
@@ -35130,119 +35354,6 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                         }
                         Err(error) => state.record_workspace_package_inventory_error(error),
                     }
-                }
-                // The listing moved only when the certificate differs from the
-                // one the previous snapshot carries.
-                let listing_moved = match previous.get("rust") {
-                    Some(previous) => {
-                        match store.rust_listing_certificates_differ(previous, &snapshot) {
-                            Ok(differs) => differs,
-                            Err(error) if error.is_stale_generation() => {
-                                return self.failed_stale_incremental_update_with_observations(
-                                    error, &state,
-                                );
-                            }
-                            Err(error) => {
-                                state.record_workspace_package_inventory_error(error);
-                                true
-                            }
-                        }
-                    }
-                    None => true,
-                };
-                // A manifest whose meaning did not change places no crate
-                // differently, so it does not send the reconcile to every crate.
-                let changed_paths = workspace_paths_to_refresh
-                    .iter()
-                    .filter(|file| !unchanged_meaning.contains(*file))
-                    .map(crate::path_utils::rel_path_string)
-                    .collect::<Vec<_>>();
-                // A listing omission can hide paths in any crate, and every
-                // crate's broad completeness includes the workspace-wide
-                // certificate. So a change to the omission set reconciles every
-                // crate, even when no indexed source changed. It is rare: a
-                // symlink, walk error or path encoding must change. #10382
-                // scopes certificate failures by path so that only the crates
-                // under the changed path reconcile.
-                // A failed preparation may have left the selected context old
-                // even when this retry has no changed paths. Reconcile it fully.
-                let retry_rust_context = working
-                    .state
-                    .update_resolution_error
-                    .as_ref()
-                    .and_then(UpdateResolutionFailure::rust_context_error)
-                    .is_some();
-                let previous = snapshots
-                    .get("rust")
-                    .filter(|_| !retry_rust_context && !rust_listing_changed && !listing_moved)
-                    .cloned();
-                let preparation = (|| {
-                    if working.candidate_publication_active()
-                        && snapshots.get("rust") == Some(&snapshot)
-                    {
-                        if !retry_rust_context {
-                            #[cfg(any(test, feature = "test-support"))]
-                            if RUST_CONTEXT_PREFLIGHT_FAULTS
-                                .lock()
-                                .unwrap()
-                                .as_mut()
-                                .is_some_and(|faults| faults.remove(working.project.root()))
-                            {
-                                return Err(StoreError::new(
-                                    "injected Rust context preflight failure",
-                                ));
-                            }
-                            let probe = |path: &std::path::Path| {
-                                working.project.probe_exact_path_absence(path)
-                            };
-                            let unchanged = store.rust_candidate_context_unchanged(
-                                &snapshot,
-                                &changed_paths,
-                                &probe,
-                            )?;
-                            #[cfg(any(test, feature = "test-support"))]
-                            let unchanged =
-                                rust_context_unchanged_override_for_test(working.project.root())
-                                    .unwrap_or(unchanged);
-                            if unchanged {
-                                return Ok(());
-                            }
-                        }
-                        let carried = store.carry_rust_sources_for_candidate_context(
-                            &snapshot,
-                            base_incarnation.expect("context-only candidate has a predecessor"),
-                        )?;
-                        relational_workspace_snapshots.insert("rust".into(), carried.clone());
-                        // Source-identical re-reconciliation may be required by
-                        // a host probe that has no listed workspace path.
-                        return working.prepare_rust_context(
-                            &store_context,
-                            carried,
-                            None,
-                            base_incarnation,
-                            changed_paths,
-                        );
-                    }
-                    working.prepare_rust_context(
-                        &store_context,
-                        snapshot,
-                        previous,
-                        base_incarnation,
-                        changed_paths,
-                    )
-                })();
-                if let Err(error) = preparation {
-                    if error.is_stale_generation() {
-                        return self.failed_stale_incremental_update(error);
-                    }
-                    // A later update retries these paths and can clear this
-                    // failure without withdrawing unrelated inventory errors.
-                    state
-                        .update_resolution_error
-                        .get_or_insert(UpdateResolutionFailure::RustContext(error));
-                    state
-                        .pending_source_updates
-                        .extend(changed_files.iter().cloned());
                 }
             }
             if let Err(error) = finish_update_publication(
@@ -35443,34 +35554,32 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
         };
         let root = tree.root_node();
 
-        // Walk the declared code-unit hierarchy in preorder to enumerate functions
-        // in this file in source order (top-level + nested under classes /
-        // modules / impls). Mirrors brokk-shared's
-        // `functionCodeUnitsInFile`.
-        let mut functions: Vec<CodeUnit> = Vec::new();
-        let mut work: Vec<CodeUnit> = file_state
-            .top_level_declarations
+        // `top_level_declarations` and `children` are the rendering hierarchy,
+        // not a declaration inventory: a Rust cross-file `impl` member appears
+        // in neither, and a wrapper analyzer may prune synthetic entries from
+        // both. `file_state.declarations` is the authoritative same-file set
+        // (see `SummaryFileProjection::declarations`), and it never repeats a
+        // unit. Restore source order deterministically because that set has no
+        // order of its own.
+        let mut functions: Vec<(CodeUnit, Range)> = file_state
+            .declarations
             .iter()
-            .rev()
-            .cloned()
+            .filter(|cu| !cu.is_file_scope() && cu.is_function())
+            .filter_map(|cu| {
+                let primary = crate::analyzer::primary_range(file_state.ranges.get(cu)?)?;
+                Some((cu.clone(), primary))
+            })
             .collect();
-        while let Some(cu) = work.pop() {
-            if cu.is_function() {
-                functions.push(cu.clone());
-            }
-            if let Some(children) = file_state.children.get(&cu) {
-                work.extend(children.iter().rev().cloned());
-            }
-        }
+        functions.sort_by(|(left, left_range), (right, right_range)| {
+            left_range
+                .start_byte
+                .cmp(&right_range.start_byte)
+                .then_with(|| left_range.end_byte.cmp(&right_range.end_byte))
+                .then_with(|| left.cmp(right))
+        });
 
         let mut result = Vec::with_capacity(functions.len());
-        for cu in functions {
-            let Some(ranges) = file_state.ranges.get(&cu) else {
-                continue;
-            };
-            let Some(primary) = ranges.first() else {
-                continue;
-            };
+        for (cu, primary) in functions {
             // `descendant_for_byte_range(start, end)` returns the smallest
             // node fully containing `[start, end)`. With the analyzer's
             // primary range for the function this lands on the
@@ -35811,7 +35920,10 @@ pub fn register_after_build_enumeration_hook(
     hook: Box<dyn FnOnce() + Send>,
 ) {
     let key = (
-        workspace_root.canonicalize().unwrap_or(workspace_root),
+        workspace_root
+            .canonicalize()
+            .unwrap_or(workspace_root)
+            .normalize(),
         language,
     );
     AFTER_BUILD_ENUMERATION_HOOKS
@@ -35826,9 +35938,9 @@ pub fn clear_after_build_enumeration_hook(workspace_root: &std::path::Path, lang
     let mut guard = AFTER_BUILD_ENUMERATION_HOOKS
         .lock()
         .expect("after-build-enumeration hook lock poisoned");
-    guard.remove(&(workspace_root.to_path_buf(), language));
+    guard.remove(&(workspace_root.to_path_buf().normalize(), language));
     if let Ok(canonical) = workspace_root.canonicalize() {
-        guard.remove(&(canonical, language));
+        guard.remove(&(canonical.normalize(), language));
     }
 }
 
@@ -35839,12 +35951,12 @@ fn run_after_build_enumeration_hook(workspace_root: &std::path::Path, language: 
             .lock()
             .expect("after-build-enumeration hook lock poisoned");
         guard
-            .remove(&(workspace_root.to_path_buf(), language))
+            .remove(&(workspace_root.to_path_buf().normalize(), language))
             .or_else(|| {
                 workspace_root
                     .canonicalize()
                     .ok()
-                    .and_then(|canonical| guard.remove(&(canonical, language)))
+                    .and_then(|canonical| guard.remove(&(canonical.normalize(), language)))
             })
     };
     if let Some(hook) = hook {
@@ -38878,7 +38990,17 @@ mod shared_build_listing_tests {
         // uncertifiable although it reads the same members.
         let head = FilesystemProject::new(&root).unwrap();
         std::fs::write(root.join(".gitignore"), "hidden.rs\n").unwrap();
-        std::fs::File::open(root.join(".gitignore"))
+        // Setting a modification time needs FILE_WRITE_ATTRIBUTES on Windows;
+        // a read-only handle is refused there.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.access_mode(0x100);
+        }
+        options
+            .open(root.join(".gitignore"))
             .unwrap()
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
             .unwrap();
@@ -39405,23 +39527,42 @@ impl crate::analyzer::resolution_backfill::ResolutionBackfillProvider for TreeSi
     {
         use brokk_bifrost_core::analyzer::query_token::QueryScope;
         let scope = crate::analyzer::AnalyzerQueryScope::new(self);
-        let (oid, syntax) = match self.prepared_syntax_limited_cancellable(
+        let syntax = match self.prepared_syntax_limited_cancellable(
             scope.token(),
             file,
             max_source_bytes,
             Some(cancellation),
         ) {
-            PreparedSyntaxLimitedOutcome::Available(oid, syntax) => (oid, syntax),
-            PreparedSyntaxLimitedOutcome::Exceeded(_)
-            | PreparedSyntaxLimitedOutcome::Stopped(_)
-            | PreparedSyntaxLimitedOutcome::Refused(_)
-            | PreparedSyntaxLimitedOutcome::Cancelled
-            | PreparedSyntaxLimitedOutcome::Unavailable => return Ok(None),
+            PreparedSyntaxLimitedOutcome::Available(oid, syntax) if oid == key.oid => syntax,
+            PreparedSyntaxLimitedOutcome::Cancelled | PreparedSyntaxLimitedOutcome::Stopped(_) => {
+                return Ok(None);
+            }
+            _ => {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let Some(source) =
+                    self.resolution_source_for_snapshot_oid(file, key.oid, max_source_bytes)
+                else {
+                    return Ok(None);
+                };
+                self.record_reads(|sink| self.record_selected_file_key(sink, file, key.oid));
+                match self.prepare_exact_syntax_cancellable(
+                    file,
+                    PreparedSourceOrigin::Disk,
+                    Arc::from(source),
+                    Some(key.oid),
+                    Some(cancellation),
+                ) {
+                    Ok(PreparedSyntaxPreparation::Complete(Some(prepared))) => prepared,
+                    _ => return Ok(None),
+                }
+            }
         };
-        if oid != key.oid || syntax.parse_variant() != key.variant {
+        if syntax.parse_variant() != key.variant {
             return Ok(None);
         }
-        let parse = self.path_parse_for_source_with_oid(file, syntax.source(), Some(oid))?;
+        let parse = self.path_parse_for_source_with_oid(file, syntax.source(), Some(key.oid))?;
         if parse.variant != key.variant || cancellation.is_cancelled() {
             return Ok(None);
         }

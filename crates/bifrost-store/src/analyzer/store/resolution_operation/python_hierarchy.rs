@@ -695,9 +695,15 @@ impl SelectedResolutionOperation<'_, '_> {
                             }
                             LocatedSemantic::Cancelled => {
                                 return Ok(PythonHierarchyRead::Stopped {
-                                    stop: crate::analyzer::resolution::HierarchyStop::Cancelled(
-                                        cancelled_completion(),
-                                    ),
+                                    stop: if cancellation.is_cancelled() {
+                                        crate::analyzer::resolution::HierarchyStop::Cancelled(
+                                            cancelled_completion(),
+                                        )
+                                    } else {
+                                        crate::analyzer::resolution::HierarchyStop::Provider(
+                                            ResolutionCompletion::Complete,
+                                        )
+                                    },
                                     hierarchy: None,
                                 });
                             }

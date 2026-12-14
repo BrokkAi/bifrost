@@ -4,6 +4,7 @@ use brokk_bifrost_analysis::analyzer::operation::SelectedOperationExt;
 use brokk_bifrost_analysis::analyzer::operation::go::GoSelectedOperation;
 
 use crate::analyzer::go::GoAnalyzer;
+use brokk_bifrost_analysis::analyzer::store_bridge::{SelectedStop, open_selected};
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -15,13 +16,7 @@ use brokk_bifrost_analysis::analyzer::languages::NativeWorkspaceGraphProvider;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
-
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
@@ -139,49 +134,24 @@ pub fn build_go_native_workspace_graph_for_files(
             "selected Go package/import base profile is unavailable".into(),
         ));
     };
-    let (masks, content_mounts) = match go
-        .inner
-        .selected_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?
-    {
-        SelectedResolutionOverlayInputsOutcome::Ready {
-            masks,
-            content_mounts,
-        } => (masks, content_mounts),
-        SelectedResolutionOverlayInputsOutcome::Cancelled => {
-            return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled);
-        }
-        SelectedResolutionOverlayInputsOutcome::Stale(_) => {
-            return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Stale);
-        }
-        SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-            return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(
-                format!("{reason:?}"),
-            ));
-        }
-    };
     let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
-    let input = SelectedResolutionOperationInput::new(
-        go.inner.project(),
-        go.inner.workspace_id(),
+    let mut operation = match open_selected(
+        &go.inner,
         snapshots.as_ref(),
         &languages,
-        &masks,
-    )
-    .with_content_mounts(content_mounts)
-        .with_model_authority(super::selected_go_model_overlay(go).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>));
-    let mut operation = match go
-        .inner
-        .analyzer_store()
-        .open_selected_operation(input, cancellation)?
-    {
-        SelectedOperationOpenOutcome::Ready(operation) => operation,
-        SelectedOperationOpenOutcome::Cancelled => {
+        cancellation,
+        |input| {
+            input.with_model_authority(super::selected_go_model_overlay(go).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>))
+        },
+    )? {
+        Ok(operation) => operation,
+        Err(SelectedStop::Cancelled) => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled);
         }
-        SelectedOperationOpenOutcome::Stale(_) => {
+        Err(SelectedStop::Stale(_)) => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Stale);
         }
-        SelectedOperationOpenOutcome::Unavailable(reason) => {
+        Err(SelectedStop::Unavailable(reason)) => {
             return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(
                 format!("{reason:?}"),
             ));

@@ -380,20 +380,28 @@ impl SnapshotUsageEvidenceCache {
         content_is_current: impl Fn() -> bool,
     ) -> UsageEvidenceCacheAcquisition {
         let languages = analyzer.languages().into_iter().collect::<Vec<_>>();
-        self.values.read(
-            &crate::analyzer::workspace_authority::memo_attribution(analyzer),
-            |values| {
-                self.acquire_value(
-                    values,
-                    analyzer,
-                    key,
-                    cancellation,
-                    build,
-                    content_is_current,
+        let (result, stopped) =
+            crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+                self.values.read(
+                    &crate::analyzer::workspace_authority::memo_attribution(analyzer),
+                    |values| {
+                        self.acquire_value(
+                            values,
+                            analyzer,
+                            key,
+                            cancellation,
+                            build,
+                            content_is_current,
+                        )
+                    },
+                    |_| crate::analyzer::workspace_authority::AuthorityInputs::SourceOf(&languages),
                 )
-            },
-            |_| crate::analyzer::workspace_authority::AuthorityInputs::SourceOf(&languages),
-        )
+            });
+        if stopped {
+            UsageEvidenceCacheAcquisition::Omitted(UsageEvidenceOmission::Failed)
+        } else {
+            result
+        }
     }
 
     fn acquire_value(
@@ -425,7 +433,14 @@ impl SnapshotUsageEvidenceCache {
             }
             BudgetedValueAcquisition::Leader { permit } => {
                 self.stats.builds.fetch_add(1, Ordering::Relaxed);
-                let attempt = capture_replayable_query_cache_value(analyzer, || Ok(build()));
+                let (attempt, stopped) =
+                    crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+                        capture_replayable_query_cache_value(analyzer, || Ok(build()))
+                    });
+                if stopped {
+                    self.stats.omitted.fetch_add(1, Ordering::Relaxed);
+                    return UsageEvidenceCacheAcquisition::Omitted(UsageEvidenceOmission::Failed);
+                }
                 let admitted = attempt.is_ok();
                 let entry = attempt.unwrap_or_else(std::convert::identity);
                 match entry.replay() {
@@ -600,6 +615,46 @@ mod tests {
             UsageEvidenceCacheAcquisition::Cancelled => panic!("unexpected cancellation"),
             UsageEvidenceCacheAcquisition::Stale => panic!("unexpected stale value"),
         }
+    }
+
+    #[test]
+    fn provider_stopped_fill_is_never_returned_ready_or_published() {
+        use crate::analyzer::{AnalyzerQueryScope, IAnalyzer, QueryReadIncomplete};
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let _scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let cache = SnapshotUsageEvidenceCache::new(&RetentionBudget::for_tests());
+        let values = BudgetedValueCache::new(
+            cache
+                .budget
+                .region("analysis.java_usage_evidence.test", None),
+        );
+        let cancellation = CancellationToken::default();
+        let key = key(90);
+        let stopped = cache.acquire_value(
+            &values,
+            &analyzer,
+            key.clone(),
+            &cancellation,
+            || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProviderNotPrepared);
+                UsageEvidenceBuildOutcome::Complete(evidence(1))
+            },
+            || true,
+        );
+        assert!(matches!(stopped, UsageEvidenceCacheAcquisition::Omitted(_)));
+        assert_eq!(values.region().stats().entries, 0);
+        let recovered = cache.acquire_value(
+            &values,
+            &analyzer,
+            key,
+            &cancellation,
+            || UsageEvidenceBuildOutcome::Complete(evidence(2)),
+            || true,
+        );
+        assert!(matches!(
+            recovered,
+            UsageEvidenceCacheAcquisition::Ready { .. }
+        ));
     }
 
     #[test]

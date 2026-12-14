@@ -1094,7 +1094,7 @@ impl DerivationKind for RustUnitConfiguration {
                                             if absent_paths.contains(&path) { continue; }
                                             if present_paths.contains(&path) {
                                                 member_configuration_may_override = true;
-                                                gaps.push(Gap::UnevaluatedInvocationConfiguration(path.to_string_lossy().into_owned()));
+                                                gaps.push(Gap::UnevaluatedInvocationConfiguration(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)));
                                                 continue;
                                             }
                                             if absent_paths.len().saturating_add(present_paths.len()) >= MAX_REACHING_RELATIONS {
@@ -1114,10 +1114,10 @@ impl DerivationKind for RustUnitConfiguration {
                                                 if present {
                                                     present_paths.insert(path.clone());
                                                     member_configuration_may_override = true;
-                                                    gaps.push(Gap::UnevaluatedInvocationConfiguration(path.to_string_lossy().into_owned()));
+                                                    gaps.push(Gap::UnevaluatedInvocationConfiguration(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)));
                                                 } else {
                                                     member_configuration_may_override = true;
-                                                    gaps.push(Gap::UnevaluatedInvocationConfiguration(path.to_string_lossy().into_owned()));
+                                                    gaps.push(Gap::UnevaluatedInvocationConfiguration(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)));
                                                     cacheable_failures = false;
                                                     failures.push((directory.clone(), format!("Cargo configuration presence unavailable: {}", path.display())));
                                                 }
@@ -1695,6 +1695,7 @@ mod tests {
             .file("src/lib.rs", "pub fn subject() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -1757,6 +1758,7 @@ mod tests {
             .file("dep/src/lib.rs", "pub fn target() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -1837,6 +1839,7 @@ mod tests {
             )
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -2121,6 +2124,7 @@ mod tests {
             let workspace =
                 WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), Default::default())
                     .unwrap();
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -2370,6 +2374,9 @@ mod tests {
                     Default::default(),
                 )
                 .unwrap();
+                crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(
+                    &new_workspace,
+                );
                 let new_analyzer =
                     resolve_analyzer::<super::super::RustAnalyzer>(new_workspace.analyzer())
                         .unwrap();
@@ -2455,6 +2462,7 @@ mod tests {
                 .file("c/.cargo/config.toml", c_flags)
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -2516,6 +2524,7 @@ mod tests {
         use brokk_bifrost_rust::cargo_config::RustStandardRootConfigGap;
         use std::collections::BTreeSet;
         fn gap(workspace: &WorkspaceAnalyzer) -> Option<bool> {
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -2628,12 +2637,14 @@ mod tests {
                 .file("b/src/lib.rs", "pub fn b() {}")
                 .build();
             let mut warm = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
             assert_eq!(gap(&warm), Some(false));
             let path = format!("b/.cargo/{filename}");
             let file = ProjectFile::new(fixture.root().to_path_buf(), &path);
             file.write("[build]\nrustflags=['--extern','std=other']\n")
                 .unwrap();
             warm = warm.update(&BTreeSet::from([file.clone()]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
             assert_eq!(gap(&warm), Some(true));
             assert_eq!(
                 gap(&warm),
@@ -2641,6 +2652,7 @@ mod tests {
             );
             std::fs::remove_file(file.abs_path()).unwrap();
             warm = warm.update(&BTreeSet::from([file]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
             assert_eq!(gap(&warm), Some(false));
             assert_eq!(
                 gap(&warm),
@@ -2811,6 +2823,7 @@ mod tests {
             )
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -2897,6 +2910,7 @@ mod tests {
                 .file("other/src/lib.rs", "pub fn other() {}")
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -2965,6 +2979,7 @@ mod tests {
                 .file("b/src/lib.rs", "pub fn b() {}")
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3031,6 +3046,7 @@ mod tests {
             .file("bad/src/lib.rs", "pub fn bad() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3095,6 +3111,7 @@ mod tests {
             .file("c/.cargo/config.toml", "[build]\ntarget='x86_64-pc-windows-msvc'\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3172,6 +3189,7 @@ mod tests {
                 .file("src/main.rs", "fn main() {}")
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3234,6 +3252,7 @@ mod tests {
             .file("src/lib.rs", "pub fn a() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3293,6 +3312,7 @@ mod tests {
         }
         let project = fixture.build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3347,6 +3367,7 @@ mod tests {
             .file(".cargo/config.toml", "paths=['vendor']\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3454,6 +3475,7 @@ mod tests {
                 )
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3600,6 +3622,7 @@ mod tests {
             .file("bar/src/lib.rs", "pub fn bar() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3707,12 +3730,15 @@ mod tests {
             .file("foo/src/lib.rs", "pub fn foo() {}")
             .build();
         let mut warm = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         assert_eq!(gap(&warm), Some(false));
         let config = ProjectFile::new(fixture.root().to_path_buf(), ".cargo/config.toml");
         for (source, expected) in [("paths=['foo']\n", true), ("", false)] {
             config.write(source).unwrap();
             warm = warm.update(&BTreeSet::from([config.clone()]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
             let fresh = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fresh);
             assert_eq!(gap(&warm), gap(&fresh), "override edit {source:?}");
             assert_eq!(gap(&warm), Some(expected));
         }
@@ -3770,6 +3796,7 @@ mod tests {
             .file("b/.cargo/config.toml", "[build]\nrustflags=['--extern','std=other']\n")
             .build();
         let warm = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         assert_eq!(
             answer(&warm),
             Some(false),
@@ -3789,7 +3816,9 @@ mod tests {
         let source = ProjectFile::new(fixture.root().to_path_buf(), "missing/src/lib.rs");
         source.write("pub fn c() {}").unwrap();
         let warm = warm.update(&BTreeSet::from([manifest, source]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         let fresh = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fresh);
         assert_eq!(
             answer(&warm),
             answer(&fresh),
@@ -3894,6 +3923,7 @@ mod tests {
                 std::fs::create_dir(fixture.root().join("destination")).unwrap();
             }
             let warm = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
             let initial = answer(&warm);
             assert!(initial.0, "initial absence for {kind}");
             assert!(
@@ -3929,7 +3959,9 @@ mod tests {
                 _ => unreachable!(),
             }
             let warm = warm.update(&changes);
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
             let fresh = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fresh);
             let warm_answer = answer(&warm);
             let fresh_answer = answer(&fresh);
             assert_eq!(warm_answer, fresh_answer, "warm/fresh disagreement: {kind}");
@@ -4040,6 +4072,7 @@ mod tests {
             .file("b/src/main.rs", "fn main() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -4284,6 +4317,7 @@ mod tests {
             .file("dependent/src/lib.rs", "pub fn dependent() {}")
             .build();
         let mut warm = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
         let manifest = ProjectFile::new(fixture.root().to_path_buf(), "w/Cargo.toml");
         for (entry, expected) in [
             ("{path='x'}", true),
@@ -4294,7 +4328,9 @@ mod tests {
         ] {
             manifest.write(root(entry)).unwrap();
             warm = warm.update(&BTreeSet::from([manifest.clone()]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm);
             let fresh = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fresh);
             let reopen = || {
                 WorkspaceAnalyzer::build_persisted_for_languages(
                     crate::inline_project::certified_project_at(fixture.root()),
@@ -4304,6 +4340,7 @@ mod tests {
                 .unwrap()
             };
             let persisted = reopen();
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&persisted);
             let persisted_answers: Vec<_> = [
                 ("w/a/Cargo.toml", "a"),
                 ("w/b/Cargo.toml", "b"),
@@ -4314,6 +4351,7 @@ mod tests {
             .collect();
             drop(persisted);
             let reopened = reopen();
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&reopened);
             let reopened_answers: Vec<_> = [
                 ("w/a/Cargo.toml", "a"),
                 ("w/b/Cargo.toml", "b"),
@@ -4431,6 +4469,7 @@ mod tests {
             }
             let fixture = project.build();
             let workspace = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let _scope = AnalyzerQueryScope::new(analyzer);
@@ -4585,6 +4624,7 @@ mod tests {
             }
             let fixture = project.build();
             let workspace = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             {
@@ -4952,6 +4992,7 @@ mod tests {
             .file("src/exports.rs", "pub struct Other;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -5261,6 +5302,7 @@ mod tests {
             )
             .unwrap(),
         };
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -5323,6 +5365,7 @@ mod tests {
         };
         use brokk_bifrost_rust::graph_support::RustGlobNameAbsence;
         let row = |reason| WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: std::path::PathBuf::new(),
             reason,
@@ -5494,6 +5537,7 @@ mod tests {
             .file("src/exports.rs", "pub struct Other;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -5595,6 +5639,7 @@ mod tests {
             .file("src/exports.rs", "pub struct Other;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -5724,6 +5769,7 @@ mod tests {
             )
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -5915,6 +5961,7 @@ mod tests {
                 .file("b/src/main.rs", "fn main() {}")
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             if target != Target::Local {
                 // Keep the glob's closure fixed while changing the route lookup.
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -6181,6 +6228,7 @@ mod tests {
             .file("src/lib.rs", "pub fn f() {}\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -6275,6 +6323,7 @@ mod tests {
             .file("src/lib.rs", "pub fn f() {}\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -6363,6 +6412,7 @@ mod tests {
             .file("src/lib.rs", "pub fn f() {}\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -6612,6 +6662,7 @@ mod tests {
             .file(".cargo/config.toml", config)
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -6723,6 +6774,7 @@ mod tests {
             )
             .build();
         let mut workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let host = AnalyzerDerivations::without_declared_recipes(
             &RetentionBudget::for_test_capacity(1_000_000),
         );
@@ -6997,6 +7049,7 @@ mod tests {
         file.write(format!("{manifest}\n[dependencies]\nnew_dep = '1'\n"))
             .unwrap();
         workspace = workspace.update(&BTreeSet::from([file]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let changed = demand(&workspace, Some(original));
         assert_ne!(
             changed, original,
@@ -7056,6 +7109,7 @@ mod tests {
             .file("src/lib.rs", "pub fn f() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let rust = resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let (original_evidence, original_digest, original_snapshots) = {
             let _scope = AnalyzerQueryScope::new(rust);
@@ -7183,6 +7237,7 @@ mod tests {
             .file("src/lib.rs", "pub fn f() {}")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         for partial in [false, true] {
@@ -7253,6 +7308,7 @@ mod tests {
             )
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = CancellationToken::default();
@@ -7424,6 +7480,7 @@ mod tests {
                 .file("src/lib.rs", source)
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let cancellation = CancellationToken::default();
@@ -7948,6 +8005,7 @@ mod tests {
                 .file("src/provider/child.rs", "pub struct T;\n")
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let cancellation = CancellationToken::default();

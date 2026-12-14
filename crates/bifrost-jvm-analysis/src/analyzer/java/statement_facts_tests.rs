@@ -133,6 +133,81 @@ fn enum_switch_cache_replays_reads_and_tracks_content_changes() {
     assert!(!rows.switches[0].missing_enum_case, "{rows:?}");
 }
 
+#[test]
+fn earlier_unprepared_lookup_does_not_poison_source_statement_facts() {
+    use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+    use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
+
+    let project = InlineTestProject::with_language(Language::Java)
+        .file(
+            "Use.java",
+            "import dep.Mode; class Use { void f(Mode m) { switch (m) { case A: break; } } }",
+        )
+        .build();
+    let analyzer = JavaAnalyzer::new(project.project_arc());
+    let file = project.file("Use.java");
+    let ledger = Arc::new(ReadLedger::new());
+    let scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+    let mut reuse = ReuseVerdict::Content;
+    let source_facts = with_external_data_stop_for_test(|| {
+        use brokk_bifrost_jvm::java::graph_support::JavaSource;
+        assert!(
+            analyzer.resolved_imports(&file).is_err(),
+            "the unresolved import must reach the acquisition seam"
+        );
+        analyzer.statement_source_facts(&file, &mut reuse)
+    });
+    let source_facts = source_facts.expect("an unrelated earlier stop must not poison this fill");
+    assert!(ledger.channels().bound_to_execution());
+    assert!(ledger.publishable_keys().is_none());
+    drop(scope);
+
+    let recovered = analyzer
+        .statement_source_facts(&file, &mut ReuseVerdict::Content)
+        .expect("prepared facts");
+    let fresh = JavaAnalyzer::new(project.project_arc());
+    let expected = fresh
+        .statement_source_facts(&file, &mut ReuseVerdict::Content)
+        .expect("fresh facts");
+    assert_eq!(recovered, expected);
+    assert_eq!(source_facts, expected);
+}
+
+#[test]
+fn statement_fill_stops_when_its_selector_needs_external_data() {
+    use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+    use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
+    let project = InlineTestProject::with_language(Language::Java)
+        .file("dep/Mode.java", "package dep; public enum Mode { A, B }")
+        .file(
+            "Use.java",
+            "import dep.*; class Use { void f(Mode m) { switch (m) { case A: break; } } }",
+        )
+        .build();
+    let analyzer = JavaAnalyzer::new(project.project_arc());
+    let file = project.file("Use.java");
+    let ledger = Arc::new(ReadLedger::new());
+    let scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+    let mut reuse = ReuseVerdict::Content;
+    for _ in 0..2 {
+        let rows =
+            with_external_data_stop_for_test(|| analyzer.statement_source_facts(&file, &mut reuse));
+        assert!(
+            rows.is_none(),
+            "stopped statement fill must drop rows: {rows:?}"
+        );
+    }
+    assert!(!reuse.is_content());
+    assert!(ledger.channels().bound_to_execution());
+    assert!(ledger.publishable_keys().is_none());
+    drop(scope);
+    assert!(
+        analyzer
+            .statement_source_facts(&file, &mut ReuseVerdict::Content)
+            .is_some()
+    );
+}
+
 /// One file's statement facts are keyed by its exact blob, so a fill that ran
 /// while the file's import facts were unavailable must report that gap and
 /// must not leave a row that a later, complete fill would replay.

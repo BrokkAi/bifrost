@@ -1527,6 +1527,11 @@ impl AnalyzerFixture {
         let owner = builder.build();
         let project = owner.project().clone();
         let analyzer = owner.workspace_analyzer(config);
+        // Rust resolution is lazy since #20768. A fixture that reads declarations
+        // must prepare it; non-Rust fixtures keep their existing behavior.
+        if analyzer.analyzer().languages().contains(&Language::Rust) {
+            ensure_analyzer_resolution(analyzer.analyzer());
+        }
         Self {
             _owner: AnalyzerFixtureOwner::Inline(owner),
             analyzer,

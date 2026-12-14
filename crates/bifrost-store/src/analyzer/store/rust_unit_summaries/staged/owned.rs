@@ -40,7 +40,7 @@ pub(in crate::analyzer::store) const ROW_LIMIT: usize = 64;
 /// Variable payload (text and blob bytes) at which a chunk closes early.
 pub(in crate::analyzer::store) const BYTE_LIMIT: usize = 64 * 1024;
 /// SQLite page cache plus its sorter/temp allowance, charged once per spool.
-const PAGER_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const PAGER_BYTES: usize = 2 * 1024 * 1024;
 const PREFIX: &str = "rust_owned_";
 /// Every statement on a spool connection carries this marker. The SQL profile
 /// and listeners still observe it; the test statement pins count it apart
@@ -160,7 +160,7 @@ fn declared_columns(declaration: &str) -> Vec<String> {
         })
         .collect()
 }
-fn payload(row: &[Value]) -> usize {
+pub(super) fn payload(row: &[Value]) -> usize {
     row.iter()
         .map(|cell| match cell {
             Value::Text(text) => text.len(),
@@ -190,14 +190,14 @@ fn row_bytes(row: &[Value], capacity: usize) -> usize {
 /// admission lock and runs cache maintenance, which per row would serialize
 /// parallel producers. A filling chunk is therefore over-charged by less than
 /// one grant, never under-charged.
-struct FillCharges<'a> {
+pub(super) struct FillCharges<'a> {
     budget: &'a StoreCacheBudget,
     charges: Vec<ResidentCharge>,
     reserved: usize,
     used: usize,
 }
 impl<'a> FillCharges<'a> {
-    fn new(budget: &'a StoreCacheBudget) -> Self {
+    pub(super) fn new(budget: &'a StoreCacheBudget) -> Self {
         let charges = vec![ResidentCharge::acquire(
             budget,
             allocation_size(ROW_LIMIT * std::mem::size_of::<Vec<Value>>()),
@@ -209,7 +209,7 @@ impl<'a> FillCharges<'a> {
             used: 0,
         }
     }
-    fn row(&mut self, row: &Vec<Value>) {
+    pub(super) fn row(&mut self, row: &Vec<Value>) {
         self.used += row_bytes(row, row.capacity());
         if self.used > self.reserved {
             let grant = (self.used - self.reserved).max(BYTE_LIMIT);
@@ -219,7 +219,7 @@ impl<'a> FillCharges<'a> {
         }
     }
     /// Release the row charges after the chunk's rows were dropped.
-    fn rows_released(&mut self) {
+    pub(super) fn rows_released(&mut self) {
         self.charges.truncate(1);
         self.reserved = 0;
         self.used = 0;

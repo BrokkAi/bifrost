@@ -31,7 +31,7 @@ use super::identity::EndpointSetSemanticHash;
 
 // #11466: catalog return-value ports preserve optional typed component paths.
 // Version 5 adds resolved-value access vocabulary without changing older catalogs.
-pub const POLICY_DOCUMENT_SCHEMA_VERSION: u32 = 5;
+pub const POLICY_DOCUMENT_SCHEMA_VERSION: u32 = 6;
 
 /// First catalog schema that can represent projected return ports.
 pub(crate) const PROJECTED_RETURN_VALUE_CATALOG_SCHEMA_VERSION: u32 = 2;

@@ -4721,6 +4721,7 @@ mod integration_tests {
             root.clone(),
             [PathBuf::from("src/lib.rb")],
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::NotSelected,
                 link_target: None,

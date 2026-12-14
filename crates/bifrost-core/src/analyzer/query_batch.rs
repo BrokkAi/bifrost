@@ -101,6 +101,7 @@ pub enum QueryIncompleteReason {
 impl QueryIncompleteReason {
     pub fn unknown_inventory() -> Self {
         Self::WorkspaceFileOmission(super::project::WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: std::path::PathBuf::new(),
             reason: super::project::WorkspaceFileOmissionReason::Unknown,
@@ -216,6 +217,7 @@ mod tests {
     #[test]
     fn classify_listing_omission_rejects_hiding_omissions_and_accepts_non_hiding() {
         let hiding = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("pkg/Hidden.java"),
             reason: WorkspaceFileOmissionReason::Symlink,
@@ -228,6 +230,7 @@ mod tests {
         );
 
         let non_hiding = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("docs/notes.txt"),
             reason: WorkspaceFileOmissionReason::Symlink,
@@ -262,6 +265,7 @@ mod tests {
         assert!(merged.incomplete_reasons.is_empty());
 
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("foo.js"),
             reason: WorkspaceFileOmissionReason::Symlink,

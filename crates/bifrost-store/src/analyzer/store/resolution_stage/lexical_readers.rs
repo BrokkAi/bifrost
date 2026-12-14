@@ -1424,6 +1424,15 @@ pub(in crate::analyzer::store) fn close_completions(
     Ok(Some(result))
 }
 
+/// One staged semantic site row: semantic, node, namespace, and the
+/// producing site kind when the staged row recorded one.
+pub(crate) type SemanticSiteRows = Vec<(
+    SemanticId,
+    BindingNodeId,
+    brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace,
+    Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind>,
+)>;
+
 /// The staged semantics of one role whose site is exactly `start..end` in the
 /// host's source. A capsule parses its invocation at the host's byte offsets,
 /// so a staged site's range is the host token it lowered.
@@ -1435,19 +1444,12 @@ pub fn semantic_sites_at_range(
     end: usize,
     role: crate::analyzer::resolution::LoweredSemanticRole,
     cancellation: &CancellationToken,
-) -> Result<
-    Option<
-        Vec<(
-            SemanticId,
-            BindingNodeId,
-            brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace,
-        )>,
-    >,
-> {
+) -> Result<Option<SemanticSiteRows>> {
     use crate::analyzer::store::resolution_prepare::resolution_rows::{
-        namespace_from_code, semantic_role_code,
+        from_code, namespace_from_code, semantic_role_code,
     };
-    let sql = "SELECT s.semantic_key,s.semantic_shared,s.node,s.namespace FROM temp.selected_resolution_stage_semantics s JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=s.host_ordinal WHERE s.host_ordinal=?1 AND s.start_byte=?2 AND s.end_byte=?3 AND s.role=?4";
+    use brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_SITE_KINDS;
+    let sql = "SELECT s.semantic_key,s.semantic_shared,s.node,s.namespace,s.site_kind FROM temp.selected_resolution_stage_semantics s JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=s.host_ordinal WHERE s.host_ordinal=?1 AND s.start_byte=?2 AND s.end_byte=?3 AND s.role=?4";
     let first = i64::try_from(start).expect("source byte offset fits SQLite integer");
     let second = i64::try_from(end).expect("source byte offset fits SQLite integer");
     read_stage(
@@ -1479,6 +1481,9 @@ pub fn semantic_sites_at_range(
                     semantic,
                     codec::decode_node(row.get(2)?),
                     namespace_from_code(row.get(3)?)?,
+                    row.get::<_, Option<i64>>(4)?
+                        .map(|code| from_code(ALL_RESOLUTION_SITE_KINDS, code, "site kind"))
+                        .transpose()?,
                 ));
             }
             result.sort_unstable();
@@ -1800,28 +1805,31 @@ pub fn reference_seed_rows(
                         other => unreachable!("invalid stage reference owner kind {other}"),
                     };
                     let origin: Option<i64> = row.get(12)?;
+                    let site_kind =
+                        from_code(ALL_RESOLUTION_SITE_KINDS, kind, "stage reference site kind")?;
+                    let receiver_origin = origin
+                        .map(|origin| {
+                            from_code(
+                                ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
+                                origin,
+                                "stage reference receiver origin",
+                            )
+                        })
+                        .transpose()?;
+                    super::super::resolution_lexical::validate_reference_receiver_origin(
+                        site_kind,
+                        receiver_origin,
+                    )?;
                     Some(
                         FactReferenceSiteMetadata::new(
                             ResolutionSiteId::new(row.get(3)?),
                             namespace_from_code(row.get(4)?)?,
-                            from_code(
-                                ALL_RESOLUTION_SITE_KINDS,
-                                kind,
-                                "stage reference site kind",
-                            )?,
+                            site_kind,
                             row.get(6)?,
                             row.get(7)?,
                             row.get::<_, i64>(8)? != 0,
                             owner,
-                            origin
-                                .map(|origin| {
-                                    from_code(
-                                        ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
-                                        origin,
-                                        "stage reference receiver origin",
-                                    )
-                                })
-                                .transpose()?,
+                            receiver_origin,
                         )
                         .with_go_spelling_namespace(
                             row.get::<_, Option<i64>>(13)?

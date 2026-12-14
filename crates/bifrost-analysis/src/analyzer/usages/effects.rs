@@ -210,6 +210,8 @@ effect_enum! {
     ///   than the per-procedure bound retains.
     /// - `ProcedureUnreadable`: the subject declaration's own body could not be
     ///   read, so its call sites were never enumerated.
+    /// - `ModelSummaryIncomplete`: the selected summary is partial or fenced,
+    ///   so its result contracts cannot be claimed.
     EffectReason, ALL_EFFECT_REASONS {
         DispatchUnresolved => "dispatch_unresolved",
         DispatchTruncated => "dispatch_truncated",
@@ -222,6 +224,7 @@ effect_enum! {
         ProcedureBudgetExhausted => "procedure_budget_exhausted",
         EffectBudgetExhausted => "effect_budget_exhausted",
         ProcedureUnreadable => "procedure_unreadable",
+        ModelSummaryIncomplete => "model_summary_incomplete",
     }
 }
 
@@ -2090,6 +2093,22 @@ fn module_level_owner(unit: &CodeUnit) -> Option<String> {
     crate::analyzer::semantic::module_identity_owner(unit.source().rel_path())
 }
 
+/// The declaration-side owner and member used by procedure summary keys.
+pub fn modeled_procedure_owner_and_member(unit: &CodeUnit) -> Option<(String, String)> {
+    let fq_name = unit.fq_name();
+    match crate::analyzer::semantic::split_qualified_member(&fq_name) {
+        Some((owner, member)) => Some((owner.to_owned(), member.to_owned())),
+        None => Some((module_level_owner(unit)?, unit.terminal_name().to_owned())),
+    }
+}
+
+/// The joined Ruby owner used for member dispatch identities.
+pub fn ruby_member_owner(unit: &CodeUnit) -> Option<String> {
+    let mut segments = unit.fq_segment_texts();
+    segments.pop();
+    (!segments.is_empty()).then(|| segments.join("::"))
+}
+
 /// The canonical procedure key for one workspace declaration, or `None` when
 /// the declaration has no qualified owner at all.
 ///
@@ -2108,11 +2127,7 @@ pub fn modeled_procedure_key(
     has_receiver: Option<bool>,
     parameter_count: Option<u32>,
 ) -> Option<ModeledProcedureKey> {
-    let fq_name = unit.fq_name();
-    let (owner, member) = match crate::analyzer::semantic::split_qualified_member(&fq_name) {
-        Some((owner, member)) => (owner.to_owned(), member.to_owned()),
-        None => (module_level_owner(unit)?, unit.terminal_name().to_owned()),
-    };
+    let (owner, member) = modeled_procedure_owner_and_member(unit)?;
     Some(ModeledProcedureKey {
         ruby_is_static: None,
         ruby_workspace_source_path: None,
@@ -2162,10 +2177,8 @@ pub fn modeled_procedure_key_for_unit(
             ReceiverContract::Instance | ReceiverContract::StaticOrCompanion
         )
     {
-        let mut segments = unit.fq_segment_texts();
-        segments.pop();
-        if !segments.is_empty() {
-            key.owner = segments.join("::");
+        if let Some(owner) = ruby_member_owner(unit) {
+            key.owner = owner;
         }
         let cancellation = crate::analyzer::i_analyzer::current_query_cancellation();
         key.ruby_is_static =

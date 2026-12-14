@@ -3770,41 +3770,30 @@ pub struct CppRecoveredExportClassIndex {
 impl CppRecoveredExportClassIndex {
     pub fn allocated_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
-        let mut bytes = allocation_size(self.by_error_node.capacity().saturating_mul(
-            2 * std::mem::size_of::<(
-                (usize, usize),
-                Vec<RecoveredEmbeddedFunctionLikeExportClass>,
-            )>() + 1,
-        ));
+        let mut bytes = crate::allocated_cpp_table_bytes::<(
+            (usize, usize),
+            Vec<RecoveredEmbeddedFunctionLikeExportClass>,
+        )>(self.by_error_node.capacity());
         for recovered in self.by_error_node.values() {
-            bytes =
-                bytes.saturating_add(allocation_size(recovered.capacity().saturating_mul(
-                    std::mem::size_of::<RecoveredEmbeddedFunctionLikeExportClass>(),
-                )));
+            bytes = bytes.saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                recovered,
+            ));
             for class in recovered {
                 bytes = bytes
                     .saturating_add(allocation_size(class.name.capacity()))
-                    .saturating_add(allocation_size(
-                        class
-                            .raw_supertypes
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<String>()),
+                    .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                        &class.raw_supertypes,
                     ))
-                    .saturating_add(allocation_size(
-                        class
-                            .base_facts
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<CppBaseSpecifierFact>()),
+                    .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                        &class.base_facts,
                     ));
                 for name in &class.raw_supertypes {
                     bytes = bytes.saturating_add(allocation_size(name.capacity()));
                 }
                 for base in &class.base_facts {
-                    bytes = bytes.saturating_add(allocation_size(
-                        base.components
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<String>()),
-                    ));
+                    bytes = bytes.saturating_add(
+                        brokk_bifrost_core::hash::allocated_vec_slot_bytes(&base.components),
+                    );
                     for component in &base.components {
                         bytes = bytes.saturating_add(allocation_size(component.capacity()));
                     }

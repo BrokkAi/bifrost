@@ -8,7 +8,7 @@ use rusqlite::{Connection, ToSql, params};
 
 // All staging SQL uses this address. Changing the storage schema or table
 // prefix must not require editing individual family writers or test oracles.
-pub(super) const SCHEMA: &str = "rust_summary_staging";
+pub(in crate::analyzer::store) const SCHEMA: &str = "rust_summary_staging";
 const TABLE_PREFIX: &str = "rust_summary_stage_";
 pub(super) mod inventory;
 pub(in crate::analyzer::store) mod owned;
@@ -22,6 +22,7 @@ pub(in crate::analyzer::store) struct CleanupState {
     retry: std::sync::atomic::AtomicBool,
     // Kept until removal succeeds, even after SQLite has detached the file.
     file: std::sync::Mutex<Option<std::path::PathBuf>>,
+    deferred_snapshots: std::sync::Mutex<Vec<UnitStageSnapshot>>,
     attached: std::sync::atomic::AtomicBool,
     prepared: std::sync::atomic::AtomicBool,
     files_created: std::sync::atomic::AtomicU64,
@@ -59,7 +60,8 @@ fn cleanup_states() -> &'static std::sync::Mutex<
     })
 }
 fn forget_cleanup_state(tag: brokk_bifrost_core::attribution::ConnectionTag) {
-    cleanup_states().lock().unwrap().remove(&tag);
+    let state = cleanup_states().lock().unwrap().remove(&tag);
+    drop(state);
 }
 pub(in crate::analyzer::store) fn cleanup_state(conn: &Connection) -> std::sync::Arc<CleanupState> {
     use brokk_bifrost_core::cache_db::sql_profile;
@@ -728,25 +730,31 @@ pub(in crate::analyzer::store) fn prepare(conn: &Connection) -> Result<()> {
     Ok(())
 }
 fn create_staging_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&sql("CREATE TABLE IF NOT EXISTS $stage.attempts(
+    create_staging_schema_in(conn, SCHEMA)
+}
+
+fn create_staging_schema_in(conn: &Connection, schema: &str) -> Result<()> {
+    let render =
+        |template: &str| sql(template).replace(&format!("{SCHEMA}."), &format!("{schema}."));
+    conn.execute_batch(&render("CREATE TABLE IF NOT EXISTS $stage.attempts(
         unit_key BLOB PRIMARY KEY,workspace_id TEXT NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL,
         producer BLOB NOT NULL,input_witness BLOB NOT NULL,content_witness BLOB NOT NULL) WITHOUT ROWID,STRICT;"))?;
     for &(name, columns) in RELATIONS {
-        conn.execute_batch(&sql(&format!(
+        conn.execute_batch(&render(&format!(
             "CREATE TABLE IF NOT EXISTS $stage.{name}(
             unit_key BLOB NOT NULL,row_ordinal INTEGER NOT NULL,{columns},
             PRIMARY KEY(unit_key,row_ordinal)) WITHOUT ROWID,STRICT;"
         )))?;
     }
     for &(name, columns) in WRITER_SCRATCH {
-        conn.execute_batch(&sql(&format!(
+        conn.execute_batch(&render(&format!(
             "CREATE TABLE IF NOT EXISTS $stage.{name}({columns}) WITHOUT ROWID,STRICT;"
         )))?;
     }
     // SQLite qualifies the index schema but requires an unqualified table
     // name here. Both addresses use the same central schema/prefix constants.
     conn.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS {SCHEMA}.{TABLE_PREFIX}exports_endpoint
+        "CREATE INDEX IF NOT EXISTS {schema}.{TABLE_PREFIX}exports_endpoint
         ON {TABLE_PREFIX}exports(unit_key,module_path,namespace,name)"
     ))?;
     // Preserve the first-occurrence gap seeks and index the exact producer links.
@@ -761,10 +769,437 @@ fn create_staging_schema(conn: &Connection) -> Result<()> {
         ("binding_inventory_decisions", "origin", "gap_id"),
     ] {
         conn.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS {SCHEMA}.{TABLE_PREFIX}{family}_{suffix}
+            "CREATE INDEX IF NOT EXISTS {schema}.{TABLE_PREFIX}{family}_{suffix}
              ON {TABLE_PREFIX}{family}(unit_key,{columns})"
         ))?;
     }
+    Ok(())
+}
+
+/// One unit's immutable stage-shaped input. The lease prevents reclamation
+/// while the snapshot is between its writer and worker connections.
+pub(in crate::analyzer::store) struct UnitStageSnapshot {
+    path: std::path::PathBuf,
+    lease: Option<brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock>,
+    bytes: usize,
+    charge: Option<AllocationCharge>,
+    cancellation: CancellationToken,
+    #[cfg(any(test, feature = "test-support"))]
+    oracle_seals: Option<Vec<[u8; 32]>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn stage_reservations()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>> {
+    static COUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    COUNTS.get_or_init(Default::default)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn reservation_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn stage_reservations_for_test(path: &std::path::Path) -> usize {
+    stage_reservations()
+        .lock()
+        .unwrap()
+        .get(&reservation_path(path))
+        .copied()
+        .unwrap_or(0)
+}
+
+impl UnitStageSnapshot {
+    #[cfg(test)]
+    pub(in crate::analyzer::store) fn test_path(&self) -> &std::path::Path {
+        &self.path
+    }
+    /// Materialize a sealed topology spool directly into a private, indexed
+    /// stage file. The caller drops the products after this returns, releasing
+    /// the topology spool permit before returning the worker result.
+    #[cfg(test)]
+    pub(in crate::analyzer::store) fn from_owned_rows(
+        source: &Connection,
+        products: &RustSummaryStagedProducts,
+        budget: &super::super::cache_budget::StoreCacheBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        let mut snapshot = Self::reserve_empty(source, budget, cancellation)?;
+        snapshot.populate_from_owned_rows(products, budget, cancellation)?;
+        Ok(snapshot)
+    }
+
+    /// Reserve a leased empty staging file once the worker knows it must emit
+    /// staged products.
+    pub(in crate::analyzer::store) fn reserve_empty(
+        source: &Connection,
+        budget: &super::super::cache_budget::StoreCacheBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(path) = super::super::reader_source_path(source) {
+            *stage_reservations()
+                .lock()
+                .unwrap()
+                .entry(reservation_path(&path))
+                .or_default() += 1;
+        }
+        let _cancellation = storage::CancellationScope::enter(cancellation);
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Rust summary snapshot cancelled"));
+        }
+        let directory = storage::directory(source)?.canonicalize()?;
+        let path = directory.join(format!("summary-stage-{}.sqlite", uuid::Uuid::new_v4()));
+        let lease = {
+            let _ownership = storage::coordinate(&directory)?;
+            brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::try_acquire(
+                &path,
+                "Rust summary unit snapshot",
+            )
+            .map_err(StoreError::new)?
+            .ok_or_else(|| StoreError::new("Rust summary snapshot lease is busy"))?
+        };
+        let mut snapshot = Self {
+            path,
+            lease: Some(lease),
+            bytes: 0,
+            charge: None,
+            cancellation: cancellation.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            oracle_seals: None,
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        drop(options.open(&snapshot.path)?);
+        snapshot.charge = Some(AllocationCharge::acquire_required(
+            &budget.owner,
+            snapshot.resident_bytes(),
+        ));
+        Ok(snapshot)
+    }
+
+    /// Populate a reserved file through a separate connection, while its
+    /// worker keeps the already attached stage untouched.
+    pub(in crate::analyzer::store) fn populate_from_owned_rows(
+        &mut self,
+        products: &RustSummaryStagedProducts,
+        budget: &super::super::cache_budget::StoreCacheBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let _cancellation = storage::CancellationScope::enter(cancellation);
+        let witness = products
+            .witness
+            .as_ref()
+            .expect("a staged product has an attempt witness");
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Rust summary snapshot cancelled"));
+        }
+        let registration = brokk_bifrost_core::cache_db::open_owned_sqlite(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        registration
+            .close()
+            .map_err(|(_, error)| StoreError::from(error))?;
+        {
+            let _pager = owned::ResidentCharge::acquire(budget, owned::PAGER_BYTES);
+            let conn = Connection::open_in_memory()?;
+            let path = self
+                .path
+                .to_str()
+                .ok_or_else(|| StoreError::new("Rust summary snapshot path is not UTF-8"))?;
+            conn.execute("ATTACH DATABASE ?1 AS rust_summary_staging", [path])?;
+            conn.execute_batch("PRAGMA rust_summary_staging.cache_size=-1024")?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            create_staging_schema(&conn)?;
+            products.stage(
+                &conn,
+                &witness.snapshot,
+                &witness.unit,
+                &witness.input,
+                &witness.content,
+                cancellation,
+            )?;
+            conn.execute_batch("COMMIT")?;
+            conn.flush_prepared_statement_cache();
+            conn.execute_batch("DETACH DATABASE rust_summary_staging")?;
+        }
+        self.bytes = usize::try_from(std::fs::metadata(&self.path)?.len()).unwrap_or(usize::MAX);
+        Ok(())
+    }
+
+    pub(in crate::analyzer::store) fn copy_unit_from_staging(
+        conn: &Connection,
+        unit: &[u8; 32],
+    ) -> Result<Self> {
+        let cancellation = storage::cancellation();
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Rust summary snapshot cancelled"));
+        }
+        if !conn.is_autocommit() {
+            return Err(StoreError::new("Rust summary snapshot requires autocommit"));
+        }
+        let directory = storage::directory(conn)?.canonicalize()?;
+        let path = directory.join(format!("summary-stage-{}.sqlite", uuid::Uuid::new_v4()));
+        let lease = {
+            let _ownership = storage::coordinate(&directory)?;
+            brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::try_acquire(
+                &path,
+                "Rust summary unit snapshot",
+            )
+            .map_err(StoreError::new)?
+            .ok_or_else(|| StoreError::new("Rust summary snapshot lease is busy"))?
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        drop(options.open(&path)?);
+        let mut snapshot = Self {
+            path,
+            lease: Some(lease),
+            bytes: 0,
+            charge: None,
+            cancellation: cancellation.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            oracle_seals: None,
+        };
+        let registration = brokk_bifrost_core::cache_db::open_owned_sqlite(
+            &snapshot.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        registration
+            .close()
+            .map_err(|(_, error)| StoreError::from(error))?;
+        let path = snapshot
+            .path
+            .to_str()
+            .ok_or_else(|| StoreError::new("Rust summary snapshot path is not UTF-8"))?;
+        conn.execute("ATTACH DATABASE ?1 AS rust_unit_stage_snapshot", [path])?;
+        let result = (|| -> Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            create_staging_schema_in(conn, "rust_unit_stage_snapshot")?;
+            for name in std::iter::once("attempts")
+                .chain(RELATIONS.iter().map(|(name, _)| *name))
+                .chain(WRITER_SCRATCH.iter().map(|(name, _)| *name))
+            {
+                if cancellation.is_cancelled() {
+                    return Err(StoreError::cancelled("Rust summary snapshot cancelled"));
+                }
+                conn.execute(&format!("INSERT INTO rust_unit_stage_snapshot.{TABLE_PREFIX}{name} SELECT * FROM {SCHEMA}.{TABLE_PREFIX}{name} WHERE unit_key=?1"), [unit.as_slice()])?;
+            }
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        let rollback = if conn.is_autocommit() {
+            Ok(())
+        } else {
+            conn.execute_batch("ROLLBACK")
+        };
+        conn.flush_prepared_statement_cache();
+        let detach = conn.execute_batch("DETACH DATABASE rust_unit_stage_snapshot");
+        if let Err(detach_error) = detach {
+            // Keep the file lease until the writer connection closes; an
+            // attached SQLite database must never be unlinked underneath it.
+            cleanup_state(conn)
+                .deferred_snapshots
+                .lock()
+                .unwrap()
+                .push(snapshot);
+            return Err(StoreError::new(format!(
+                "snapshot result: {result:?}; rollback: {rollback:?}; detach: {detach_error}"
+            )));
+        }
+        rollback?;
+        result?;
+        snapshot.bytes =
+            usize::try_from(std::fs::metadata(&snapshot.path)?.len()).unwrap_or(usize::MAX);
+        Ok(snapshot)
+    }
+
+    /// Copy a single unit into the writer's existing pass stage in bounded
+    /// chunks. The snapshot stays independently read-only throughout the copy.
+    pub(in crate::analyzer::store) fn copy_unit_into_staging(
+        &self,
+        writer: &Connection,
+        unit: &[u8; 32],
+        budget: &super::super::cache_budget::StoreCacheBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let _cancellation = storage::CancellationScope::enter(cancellation);
+        use rusqlite::types::Value;
+        let uri = super::super::unit_summaries::readonly_sqlite_uri(&self.path)?;
+        let _pager = owned::ResidentCharge::acquire(budget, owned::PAGER_BYTES);
+        let reader = Connection::open_with_flags(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        reader.execute_batch("PRAGMA main.cache_size=-1024")?;
+        if !reader.is_readonly("main")? {
+            return Err(StoreError::new("Rust summary snapshot is not read-only"));
+        }
+        clear_unit(writer, unit)?;
+        for (index, (name, arity)) in std::iter::once(("attempts", 7))
+            .chain(
+                RELATIONS
+                    .iter()
+                    .map(|(name, columns)| (*name, columns.split(',').count() + 2)),
+            )
+            .enumerate()
+        {
+            #[cfg(not(any(test, feature = "test-support")))]
+            let _ = index;
+            let order = if name == "attempts" {
+                "unit_key"
+            } else {
+                "row_ordinal"
+            };
+            let mut statement = reader.prepare_cached(&format!(
+                "SELECT * FROM main.{TABLE_PREFIX}{name} WHERE unit_key=?1 ORDER BY {order}"
+            ))?;
+            let mut rows = statement.query([unit.as_slice()])?;
+            let prefix = sql(&format!("INSERT INTO $stage.{name} VALUES"));
+            let row_sql = format!("({})", vec!["?"; arity].join(","));
+            let mut charges = owned::FillCharges::new(budget);
+            loop {
+                if cancellation.is_cancelled() {
+                    return Err(StoreError::cancelled("Rust staged publication cancelled"));
+                }
+                let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(owned::ROW_LIMIT);
+                let mut variable = 0usize;
+                while chunk.len() < owned::ROW_LIMIT && variable < owned::BYTE_LIMIT {
+                    let Some(row) = rows.next()? else { break };
+                    let row = (0..arity)
+                        .map(|index| row.get(index))
+                        .collect::<rusqlite::Result<Vec<Value>>>()?;
+                    charges.row(&row);
+                    variable += owned::payload(&row);
+                    chunk.push(row);
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                let _bindings = owned::ResidentCharge::acquire(
+                    budget,
+                    allocation_size(chunk.len() * arity * std::mem::size_of::<&dyn ToSql>())
+                        + 2 * variable,
+                );
+                let values: Vec<&dyn ToSql> = chunk
+                    .iter()
+                    .flatten()
+                    .map(|value| value as &dyn ToSql)
+                    .collect();
+                if !super::super::row_batch::insert_rows(
+                    writer,
+                    &prefix,
+                    &row_sql,
+                    arity,
+                    &values,
+                    cancellation,
+                )? {
+                    return Err(StoreError::cancelled("Rust staged publication cancelled"));
+                }
+                drop(values);
+                drop(chunk);
+                charges.rows_released();
+            }
+        }
+        Ok(())
+    }
+
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.path.capacity())
+            .saturating_add(self.path.as_os_str().len())
+    }
+
+    pub(in crate::analyzer::store) fn bytes(&self) -> usize {
+        self.bytes.saturating_add(self.resident_bytes())
+    }
+
+    pub(in crate::analyzer::store) fn unaccounted_bytes(&self) -> usize {
+        if self.charge.is_some() {
+            self.bytes
+        } else {
+            self.bytes()
+        }
+    }
+
+    pub(in crate::analyzer::store) fn attach_readonly(&self, conn: &Connection) -> Result<()> {
+        if !conn.is_autocommit() {
+            return Err(StoreError::new(
+                "Rust summary snapshot attach requires autocommit",
+            ));
+        }
+        self.attach_readonly_inner(conn)
+    }
+
+    // Main opens as a raw path without SQLITE_OPEN_URI; URI ATTACH relies on bundled SQLITE_USE_URI, pinned by the gate test.
+    pub(in crate::analyzer::store) fn attach_empty_readonly_in_read_tx(
+        &self,
+        conn: &Connection,
+    ) -> Result<()> {
+        if conn.is_autocommit() || !conn.is_readonly("main")? || self.bytes != 0 {
+            return Err(StoreError::new(
+                "Rust empty snapshot requires a read transaction",
+            ));
+        }
+        self.attach_readonly_inner(conn)?;
+        if conn.transaction_state(Some(SCHEMA))? != rusqlite::TransactionState::None {
+            return Err(StoreError::new(
+                "Rust empty snapshot already has a transaction",
+            ));
+        }
+        Ok(())
+    }
+
+    fn attach_readonly_inner(&self, conn: &Connection) -> Result<()> {
+        let uri = super::super::unit_summaries::readonly_sqlite_uri(&self.path)?;
+        conn.execute("ATTACH DATABASE ?1 AS rust_summary_staging", [uri])?;
+        if !conn.is_readonly(SCHEMA)? {
+            return Err(StoreError::new("Rust summary snapshot is not read-only"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UnitStageSnapshot {
+    fn drop(&mut self) {
+        let Some(directory) = self.path.parent() else {
+            return;
+        };
+        let _cancellation = storage::CancellationScope::enter(&self.cancellation);
+        let result = (|| -> Result<()> {
+            let _ownership = storage::coordinate(directory)?;
+            storage::remove_files(&self.path)?;
+            drop(self.lease.take());
+            storage::remove_snapshot_lock_files(&self.path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("Rust summary snapshot cleanup failed: {error}");
+        }
+    }
+}
+
+pub(super) fn cancellation() -> crate::CancellationToken {
+    storage::cancellation()
+}
+
+pub(in crate::analyzer::store) fn detach_readonly_stage(conn: &Connection) -> Result<()> {
+    conn.flush_prepared_statement_cache();
+    conn.execute_batch("DETACH DATABASE rust_summary_staging")?;
     Ok(())
 }
 
@@ -2510,5 +2945,657 @@ mod witness_tests {
             !is_selected(&conn, &unit).unwrap(),
             "a staged attempt whose witness differs from the selected pass value is refused"
         );
+    }
+}
+
+#[cfg(test)]
+mod unit_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_mid_transaction_stage_attach_preserves_main_snapshot() {
+        use rusqlite::{OpenFlags, TransactionState};
+        let root = tempfile::tempdir().unwrap();
+        // macOS TMPDIR is under /var, a symlink to /private/var, and
+        // SQLITE_OPEN_NOFOLLOW refuses a symlink in any path component.
+        let root_path = root.path().canonicalize().unwrap();
+        let main = root_path.join("main.sqlite");
+        let stage = root_path.join("summary-stage-mid-tx.sqlite");
+        let lease = brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::try_acquire(
+            &stage,
+            "SQLite mid-transaction stage gate",
+        )
+        .unwrap()
+        .unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        drop(options.open(&stage).unwrap());
+        let writer = Connection::open(&main).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE data(v INTEGER); INSERT INTO data VALUES(1)",
+            )
+            .unwrap();
+        let worker = Connection::open_with_flags(
+            &main,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        worker.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE rust_module_walk_admitted(n INTEGER); BEGIN DEFERRED").unwrap();
+        assert_eq!(
+            worker
+                .query_row("SELECT v FROM main.data", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        worker.execute_batch("DELETE FROM temp.rust_module_walk_admitted; INSERT INTO temp.rust_module_walk_admitted VALUES(1)").unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE data SET v=2; COMMIT")
+            .unwrap();
+        let uri = super::super::super::unit_summaries::readonly_sqlite_uri(&stage).unwrap();
+        worker
+            .execute("ATTACH DATABASE ?1 AS rust_summary_staging", [uri])
+            .unwrap();
+        assert!(!worker.is_autocommit());
+        assert!(worker.is_readonly("main").unwrap());
+        assert!(worker.is_readonly(SCHEMA).unwrap());
+        assert_eq!(
+            worker.transaction_state(Some("main")).unwrap(),
+            TransactionState::Read
+        );
+        assert_eq!(
+            worker.transaction_state(Some(SCHEMA)).unwrap(),
+            TransactionState::None
+        );
+        let registration = brokk_bifrost_core::cache_db::open_owned_sqlite(
+            &stage,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        registration.close().unwrap();
+        let producer = Connection::open_in_memory().unwrap();
+        producer
+            .execute(
+                "ATTACH DATABASE ?1 AS rust_summary_staging",
+                [stage.to_str().unwrap()],
+            )
+            .unwrap();
+        producer
+            .execute_batch("PRAGMA rust_summary_staging.journal_mode=DELETE; BEGIN IMMEDIATE")
+            .unwrap();
+        create_staging_schema(&producer).unwrap();
+        producer
+            .execute(
+                &sql("INSERT INTO $stage.containers VALUES(?1,0,'crate','module','source')"),
+                [[1u8; 32].as_slice()],
+            )
+            .unwrap();
+        producer
+            .execute_batch("COMMIT; DETACH DATABASE rust_summary_staging")
+            .unwrap();
+        producer.close().unwrap();
+        assert_eq!(
+            worker
+                .query_row(
+                    &sql("SELECT count(*) FROM $stage.containers WHERE unit_key=?1"),
+                    [[1u8; 32].as_slice()],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        let plan: String = worker
+            .query_row(
+                &sql("EXPLAIN QUERY PLAN SELECT * FROM $stage.containers WHERE unit_key=?1"),
+                [[1u8; 32].as_slice()],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("PRIMARY KEY") || plan.contains("INDEX"),
+            "{plan}"
+        );
+        assert_eq!(
+            worker
+                .query_row("SELECT v FROM main.data", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        worker
+            .execute_batch("ROLLBACK; DETACH DATABASE rust_summary_staging")
+            .unwrap();
+        assert!(worker.is_autocommit());
+        drop(lease);
+    }
+
+    #[test]
+    fn main_data_version_survives_stage_attach_and_detects_writer_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("main.sqlite");
+        let stage = directory.path().join("stage.sqlite");
+        std::fs::File::create(&stage).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE data(v INTEGER); INSERT INTO data VALUES(1)",
+            )
+            .unwrap();
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader
+            .execute_batch("BEGIN DEFERRED; SELECT v FROM main.data")
+            .unwrap();
+        let first = brokk_bifrost_core::cache_db::main_data_version(&reader).unwrap();
+        reader.execute_batch("ROLLBACK").unwrap();
+        let uri = super::super::super::unit_summaries::readonly_sqlite_uri(&stage).unwrap();
+        reader
+            .execute("ATTACH DATABASE ?1 AS rust_summary_staging", [uri])
+            .unwrap();
+        reader
+            .execute_batch("BEGIN DEFERRED; SELECT v FROM main.data")
+            .unwrap();
+        let second = brokk_bifrost_core::cache_db::main_data_version(&reader).unwrap();
+        assert_eq!(first, second);
+        reader.execute_batch("ROLLBACK").unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE data SET v=2; COMMIT")
+            .unwrap();
+        reader
+            .execute_batch("BEGIN DEFERRED; SELECT v FROM main.data")
+            .unwrap();
+        assert_ne!(
+            second,
+            brokk_bifrost_core::cache_db::main_data_version(&reader).unwrap()
+        );
+        reader
+            .execute_batch("ROLLBACK; DETACH DATABASE rust_summary_staging")
+            .unwrap();
+    }
+
+    #[test]
+    fn sqlite_pre_attached_empty_stage_preserves_main_snapshot() {
+        use brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock;
+        use rusqlite::{
+            OpenFlags, TransactionState,
+            hooks::{AuthAction, AuthContext, Authorization},
+        };
+        fn empty_stage(directory: &std::path::Path, name: &str) -> UnitStageSnapshot {
+            let path = directory.join(name);
+            let lease = AnalyzerCacheBuildLock::try_acquire(&path, "SQLite stage gate")
+                .unwrap()
+                .unwrap();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            drop(options.open(&path).unwrap());
+            UnitStageSnapshot {
+                path,
+                lease: Some(lease),
+                bytes: 0,
+                charge: None,
+                cancellation: CancellationToken::default(),
+                oracle_seals: None,
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        // Canonical for SQLITE_OPEN_NOFOLLOW; macOS TMPDIR is under the /var symlink.
+        let root_path = root.path().canonicalize().unwrap();
+        let main = root_path.join("main.sqlite");
+        let main_writer = Connection::open(&main).unwrap();
+        main_writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE data(v INTEGER); INSERT INTO data VALUES(1)",
+            )
+            .unwrap();
+        let warm = empty_stage(&root_path, "summary-stage-warm.sqlite");
+        let warm_path = warm.path.clone();
+        assert_eq!(std::fs::metadata(&warm_path).unwrap().len(), 0);
+        drop(warm);
+        assert!(!warm_path.exists());
+        let stage = empty_stage(&root_path, "summary-stage-gate.sqlite");
+        let stage_path = stage.path.clone();
+        assert_eq!(std::fs::metadata(&stage_path).unwrap().len(), 0);
+        let worker = Connection::open_with_flags(
+            super::super::super::unit_summaries::readonly_sqlite_uri(&main).unwrap(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        stage.attach_readonly(&worker).unwrap();
+        assert!(worker.is_readonly("main").unwrap());
+        assert!(worker.is_readonly(SCHEMA).unwrap());
+        worker
+            .execute_batch("CREATE TEMP TABLE rust_module_walk_admitted(n INTEGER)")
+            .unwrap();
+        super::super::super::connection_authorizer::compose_guard(
+            &worker,
+            |ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+                AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name }
+                    if ctx.database_name != Some("temp")
+                        || table_name != "rust_module_walk_admitted" =>
+                {
+                    Authorization::Deny
+                }
+                AuthAction::Read { table_name, .. }
+                    if !matches!(
+                        (ctx.database_name, table_name),
+                        (Some("main"), "data")
+                            | (Some("temp"), "rust_module_walk_admitted")
+                            | (Some(SCHEMA), "rust_summary_stage_containers")
+                            | (Some(SCHEMA), "rust_summary_stage_exports")
+                    ) =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            },
+        )
+        .unwrap();
+        worker.execute_batch("BEGIN DEFERRED").unwrap();
+        assert_eq!(
+            worker
+                .query_row("SELECT v FROM main.data", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            worker.transaction_state(Some("main")).unwrap(),
+            TransactionState::Read
+        );
+        assert_eq!(
+            worker.transaction_state(Some(SCHEMA)).unwrap(),
+            TransactionState::None
+        );
+        worker.execute_batch("INSERT INTO temp.rust_module_walk_admitted VALUES(1); DELETE FROM temp.rust_module_walk_admitted").unwrap();
+        assert_eq!(
+            worker.transaction_state(Some(SCHEMA)).unwrap(),
+            TransactionState::None
+        );
+        main_writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE data SET v=2; COMMIT")
+            .unwrap();
+        let registration = brokk_bifrost_core::cache_db::open_owned_sqlite(
+            &stage_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        registration.close().unwrap();
+        let producer = Connection::open_in_memory().unwrap();
+        producer
+            .execute(
+                "ATTACH DATABASE ?1 AS rust_summary_staging",
+                [stage_path.to_str().unwrap()],
+            )
+            .unwrap();
+        producer
+            .execute_batch("PRAGMA rust_summary_staging.journal_mode=DELETE; BEGIN IMMEDIATE")
+            .unwrap();
+        create_staging_schema(&producer).unwrap();
+        producer.execute(&sql("INSERT INTO $stage.attempts VALUES(?1,'w',0,1,zeroblob(32),zeroblob(32),zeroblob(32))"), [[1u8;32].as_slice()]).unwrap();
+        producer
+            .execute(
+                &sql("INSERT INTO $stage.containers VALUES(?1,0,'crate','module','source')"),
+                [[1u8; 32].as_slice()],
+            )
+            .unwrap();
+        producer.execute_batch("COMMIT").unwrap();
+        producer.flush_prepared_statement_cache();
+        producer
+            .execute_batch("DETACH DATABASE rust_summary_staging")
+            .unwrap();
+        producer.close().unwrap();
+        super::super::super::connection_authorizer::compose_guard(
+            &worker,
+            |ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Attach { .. }
+                | AuthAction::Detach { .. }
+                | AuthAction::Insert { .. }
+                | AuthAction::Update { .. }
+                | AuthAction::Delete { .. } => Authorization::Deny,
+                AuthAction::Read { .. } if ctx.database_name == Some("temp") => Authorization::Deny,
+                _ => Authorization::Allow,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            worker
+                .query_row(&sql("SELECT count(*) FROM $stage.containers"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(worker.query_row(&sql("SELECT count(*) FROM $stage.exports INDEXED BY rust_summary_stage_exports_endpoint"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(
+            worker
+                .query_row("SELECT v FROM main.data", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        worker.execute_batch("ROLLBACK").unwrap();
+        super::super::super::connection_authorizer::clear_test_authorizer(&worker).unwrap();
+        detach_readonly_stage(&worker).unwrap();
+        drop(worker);
+        drop(stage);
+        assert!(!stage_path.exists());
+        let failed = empty_stage(&root_path, "summary-stage-error.sqlite");
+        let failed_path = failed.path.clone();
+        let producer = Connection::open_in_memory().unwrap();
+        producer
+            .execute(
+                "ATTACH DATABASE ?1 AS rust_summary_staging",
+                [failed_path.to_str().unwrap()],
+            )
+            .unwrap();
+        producer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        create_staging_schema(&producer).unwrap();
+        assert!(
+            producer
+                .execute(&sql("INSERT INTO $stage.containers VALUES(1)"), [])
+                .is_err()
+        );
+        producer.execute_batch("ROLLBACK").unwrap();
+        producer.flush_prepared_statement_cache();
+        producer
+            .execute_batch("DETACH DATABASE rust_summary_staging")
+            .unwrap();
+        drop(producer);
+        drop(failed);
+        assert!(!failed_path.exists());
+    }
+
+    #[test]
+    #[ignore = "subprocess helper for unit snapshot reclamation"]
+    fn unit_snapshot_reclaim_child() {
+        if let Some(path) = std::env::var_os("BIFROST_UNIT_SNAPSHOT_ORPHAN") {
+            let path = std::path::PathBuf::from(path);
+            let _lease = brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::try_acquire(
+                &path,
+                "simulated Rust summary snapshot crash",
+            )
+            .unwrap()
+            .unwrap();
+            Connection::open(path)
+                .unwrap()
+                .execute_batch("CREATE TABLE x(n INTEGER)")
+                .unwrap();
+            // Exit without dropping the lease, as if the owner process died.
+            std::process::exit(0);
+        }
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("BIFROST_UNIT_SNAPSHOT_RECLAIM_DIRECTORY").unwrap(),
+        );
+        let _ownership = storage::coordinate(&directory).unwrap();
+        storage::reclaim_abandoned(&directory).unwrap();
+    }
+
+    #[test]
+    fn snapshot_from_owned_rows_releases_the_topology_spool() {
+        use crate::analyzer::store::{GenerationId, WorkspaceId};
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let home = tempfile::tempdir().unwrap();
+        let source = Connection::open(home.path().join("source.sqlite")).unwrap();
+        let owner = RetentionBudget::for_test_capacity(16 * 1024 * 1024);
+        let budget = super::super::super::cache_budget::StoreCacheBudget::new(&owner)
+            .for_rust_request(&owner);
+        let cancel = CancellationToken::default();
+        let spool = owned::OwnedRows::create(&source, &budget, &cancel).unwrap();
+        spool
+            .append(
+                "containers",
+                [Ok(vec![
+                    "crate".to_string().into(),
+                    "module".to_string().into(),
+                    "source".to_string().into(),
+                ])],
+            )
+            .unwrap();
+        spool.seal().unwrap();
+        let mut products = RustSummaryStagedProducts::with_spool(spool);
+        let selected = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("w".into()),
+            lang: "rust".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        products.charge(&budget, &selected, [1; 32], [2; 32], [3; 32]);
+        let mut snapshot = UnitStageSnapshot::reserve_empty(&source, &budget, &cancel).unwrap();
+        assert_eq!(std::fs::metadata(&snapshot.path).unwrap().len(), 0);
+        let preattached = Connection::open_in_memory().unwrap();
+        snapshot.attach_readonly(&preattached).unwrap();
+        preattached.execute_batch("BEGIN DEFERRED").unwrap();
+        assert_eq!(
+            preattached.transaction_state(Some(SCHEMA)).unwrap(),
+            rusqlite::TransactionState::None
+        );
+        snapshot
+            .populate_from_owned_rows(&products, &budget, &cancel)
+            .unwrap();
+        assert_eq!(
+            preattached
+                .query_row(&sql("SELECT count(*) FROM $stage.containers"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+        preattached.execute_batch("ROLLBACK").unwrap();
+        detach_readonly_stage(&preattached).unwrap();
+        drop(products);
+        assert_eq!(budget.rust_staged_memory.spool_slots().live(), 0);
+        let writer = Connection::open(home.path().join("writer.sqlite")).unwrap();
+        prepare(&writer).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        snapshot
+            .copy_unit_into_staging(&writer, &[1; 32], &budget, &cancel)
+            .unwrap();
+        writer.execute_batch("COMMIT").unwrap();
+        assert_eq!(
+            writer
+                .query_row(&sql("SELECT count(*) FROM $stage.containers"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+        storage::detach_and_remove(&writer).unwrap();
+        let worker = Connection::open_in_memory().unwrap();
+        snapshot.attach_readonly(&worker).unwrap();
+        assert!(worker.is_readonly(SCHEMA).unwrap());
+        assert_eq!(
+            worker
+                .query_row(&sql("SELECT count(*) FROM $stage.containers"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            worker
+                .query_row(&sql("SELECT count(*) FROM $stage.exports"), [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
+        detach_readonly_stage(&worker).unwrap();
+        let path = snapshot.path.clone();
+        let directory = path.parent().unwrap();
+        {
+            let _ownership = storage::coordinate(directory).unwrap();
+            storage::reclaim_abandoned(directory).unwrap();
+        }
+        assert!(
+            path.exists(),
+            "reclamation must keep the live owned snapshot"
+        );
+        let snapshot = std::sync::Arc::new(snapshot);
+        let staged_payload = snapshot.clone();
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &staged_payload));
+        drop(staged_payload);
+        drop(snapshot);
+        assert!(!path.exists());
+
+        // The spool preserves storage classes; an invalid second family fails
+        // after the first was copied and must leave no snapshot or lease.
+        let spool = owned::OwnedRows::create(&source, &budget, &cancel).unwrap();
+        spool
+            .append(
+                "containers",
+                [Ok(vec![
+                    "crate".to_string().into(),
+                    "module".to_string().into(),
+                    "source".to_string().into(),
+                ])],
+            )
+            .unwrap();
+        spool
+            .append(
+                "container_sources",
+                [Ok(vec![
+                    rusqlite::types::Value::Blob(vec![1]),
+                    1.into(),
+                    0.into(),
+                    "p".to_string().into(),
+                    "source".to_string().into(),
+                    rusqlite::types::Value::Null,
+                    rusqlite::types::Value::Null,
+                ])],
+            )
+            .unwrap();
+        spool.seal().unwrap();
+        let mut bad = RustSummaryStagedProducts::with_spool(spool);
+        bad.charge(&budget, &selected, [1; 32], [2; 32], [3; 32]);
+        let snapshot_files = || -> Vec<_> {
+            std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with("summary-stage-"))
+                .collect()
+        };
+        assert!(snapshot_files().is_empty());
+        assert!(UnitStageSnapshot::from_owned_rows(&source, &bad, &budget, &cancel).is_err());
+        assert!(
+            snapshot_files().is_empty(),
+            "failed copy must remove snapshot and lease"
+        );
+        let interrupted = CancellationToken::default();
+        let mut reserved =
+            UnitStageSnapshot::reserve_empty(&source, &budget, &interrupted).unwrap();
+        let interrupted_path = reserved.path.clone();
+        let interrupted_worker = Connection::open_in_memory().unwrap();
+        reserved.attach_readonly(&interrupted_worker).unwrap();
+        interrupted_worker.execute_batch("BEGIN DEFERRED").unwrap();
+        interrupted.cancel();
+        assert!(
+            reserved
+                .populate_from_owned_rows(&bad, &budget, &interrupted)
+                .unwrap_err()
+                .is_cancelled()
+        );
+        interrupted_worker.execute_batch("ROLLBACK").unwrap();
+        detach_readonly_stage(&interrupted_worker).unwrap();
+        drop(reserved);
+        assert!(!interrupted_path.exists());
+        let stopped = CancellationToken::default();
+        stopped.cancel();
+        assert!(
+            UnitStageSnapshot::from_owned_rows(&source, &bad, &budget, &stopped)
+                .err()
+                .unwrap()
+                .is_cancelled()
+        );
+        assert!(snapshot_files().is_empty());
+    }
+
+    #[test]
+    fn snapshot_is_readonly_and_reclamation_respects_lease() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<UnitStageSnapshot>();
+        let home = tempfile::tempdir().unwrap();
+        let writer = Connection::open(home.path().join("cache.sqlite")).unwrap();
+        prepare(&writer).unwrap();
+        let unit = [7_u8; 32];
+        writer.execute(&sql("INSERT INTO $stage.attempts VALUES(?1,'w',1,2,zeroblob(32),zeroblob(32),zeroblob(32))"), [unit.as_slice()]).unwrap();
+        let snapshot = UnitStageSnapshot::copy_unit_from_staging(&writer, &unit).unwrap();
+        let path = snapshot.path.clone();
+        assert!(snapshot.bytes() > 0);
+        let directory = path.parent().unwrap();
+        {
+            let _ownership = storage::coordinate(directory).unwrap();
+            storage::reclaim_abandoned(directory).unwrap();
+        }
+        assert!(path.exists());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "analyzer::store::rust_unit_summaries::staged::unit_snapshot_tests::unit_snapshot_reclaim_child", "--ignored", "--nocapture"])
+            .env("BIFROST_UNIT_SNAPSHOT_RECLAIM_DIRECTORY", directory)
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "child stdout: {} stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(path.exists());
+        let orphan = directory.join(format!("summary-stage-{}.sqlite", uuid::Uuid::new_v4()));
+        let crashed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "analyzer::store::rust_unit_summaries::staged::unit_snapshot_tests::unit_snapshot_reclaim_child", "--ignored", "--nocapture"])
+            .env("BIFROST_UNIT_SNAPSHOT_ORPHAN", &orphan)
+            .output().unwrap();
+        assert!(
+            crashed.status.success(),
+            "simulated crash setup failed: {crashed:?}"
+        );
+        assert!(orphan.exists());
+        let orphan_lock =
+            std::path::PathBuf::from(format!("{}.initial-build.lock", orphan.display()));
+        assert!(orphan_lock.exists());
+        storage::reclaim_other_marked_siblings(&writer, &directory.join("different-sibling"))
+            .unwrap();
+        assert!(path.exists(), "a sibling scan must keep the live snapshot");
+        assert!(!orphan.exists());
+        assert!(!orphan_lock.exists());
+        let worker = Connection::open_with_flags(
+            "file::memory:?cache=private",
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        snapshot.attach_readonly(&worker).unwrap();
+        assert!(worker.is_readonly(SCHEMA).unwrap());
+        assert_eq!(
+            worker
+                .prepare_cached(&sql("SELECT count(*) FROM $stage.attempts"))
+                .unwrap()
+                .query_row([], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            worker
+                .execute(&sql("DELETE FROM $stage.attempts"), [])
+                .is_err()
+        );
+        detach_readonly_stage(&worker).unwrap();
+        drop(snapshot);
+        assert!(!path.exists());
+        assert!(
+            !std::path::PathBuf::from(format!("{}.initial-build.lock", path.display())).exists()
+        );
+        storage::detach_and_remove(&writer).unwrap();
     }
 }

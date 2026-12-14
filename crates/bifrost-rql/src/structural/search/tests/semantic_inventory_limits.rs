@@ -1415,6 +1415,7 @@ fn field_macro_syntax_stops_are_reported_without_usages() {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let unit = analyzer
         .get_all_declarations()

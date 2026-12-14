@@ -1,4 +1,4 @@
-//! Executable schema metadata for RQLP schema version 5.
+//! Executable schema metadata for RQLP schema version 6.
 //!
 //! This module is the single vocabulary registry for policy and endpoint
 //! authoring.  The source decoder, hover/completion support, formatter, and
@@ -13,7 +13,10 @@ use brokk_bifrost_analysis::schema_version::{
 use std::sync::OnceLock;
 
 // #11466: typed return-value paths require explicit policy syntax support.
-pub const POLICY_SCHEMA_VERSION: u32 = 5;
+pub const POLICY_SCHEMA_VERSION: u32 = 6;
+
+/// First policy syntax that can address the code row path envelope.
+pub(crate) const CODE_ROW_PATH_SCHEMA_VERSION: u32 = 6;
 
 /// First policy syntax that can represent projected return ports.
 pub(crate) const PROJECTED_RETURN_VALUE_SCHEMA_VERSION: u32 = 2;
@@ -26,7 +29,8 @@ const POLICY_SCHEMA_VERSIONS: &[SchemaVersionDescriptor] = &[
     SchemaVersionDescriptor::new(2, Some(1), true),
     SchemaVersionDescriptor::new(3, Some(2), true),
     SchemaVersionDescriptor::new(4, Some(3), true),
-    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(4), true),
+    SchemaVersionDescriptor::new(5, Some(4), true),
+    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(5), true),
 ];
 
 static POLICY_SCHEMA_VERSION_REGISTRY: OnceLock<SchemaVersionRegistry> = OnceLock::new();
@@ -47,6 +51,7 @@ const POLICY_SCHEMA_CHANGES: &[(u32, SchemaVersionChange)] = &[
     (3, SchemaVersionChange::Additive),
     (4, SchemaVersionChange::Additive),
     (5, SchemaVersionChange::Additive),
+    (6, SchemaVersionChange::Additive),
 ];
 
 fn policy_schema_registry() -> &'static SchemaVersionRegistry {
@@ -2047,7 +2052,7 @@ atom_values! {
     CompletionMarkerDepthBoundReached { domain: CompletionMarker, spellings: ["depth_bound_reached"], owner: OwnerApplicability::POLICY_MATCH, description: "The bounded call closure may grow beyond the declared depth." }
     UnknownVerdictWarnUnreliable { domain: UnknownVerdict, spellings: ["warn-unreliable"], owner: OwnerApplicability::POLICY_ALL, description: "Keep the findings and the inconclusive completion, mark them unreliable, and exit on the findings alone." }
     UnknownVerdictFailClosed { domain: UnknownVerdict, spellings: ["fail-closed"], owner: OwnerApplicability::POLICY_ALL, description: "Treat the blocked verdict as a gate failure at the policy severity, and name the unknown that caused it." }
-    UnknownVerdictTreatMayAsFinding { domain: UnknownVerdict, spellings: ["treat-may-as-finding"], owner: OwnerApplicability::POLICY_ALL, description: "Publish explicit may evidence as possible findings with its reasons; unmet coverage obligations still make the run inconclusive. Flow and taint already retain possible findings under every verdict." }
+    UnknownVerdictTreatMayAsFinding { domain: UnknownVerdict, spellings: ["treat-may-as-finding"], owner: OwnerApplicability::POLICY_ALL, description: "Publish explicit assertion may evidence as possible findings with its reasons instead of withholding it as an inconclusive capability_incomplete obligation; unmet coverage obligations still make the run inconclusive. Flow and taint already retain possible findings under every verdict." }
     TrustExternal { domain: TrustBoundary, spellings: ["external"], owner: OwnerApplicability::BOTH, description: "The value crosses an external trust boundary." }
     TrustInternal { domain: TrustBoundary, spellings: ["internal"], owner: OwnerApplicability::BOTH, description: "The value originates inside the system trust boundary." }
     TrustSameZone { domain: TrustBoundary, spellings: ["same-trust-zone"], owner: OwnerApplicability::BOTH, description: "The value remains in the same trust zone." }

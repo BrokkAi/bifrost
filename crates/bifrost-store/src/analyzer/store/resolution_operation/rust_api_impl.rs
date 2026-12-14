@@ -288,7 +288,7 @@ impl<'store: 'input, 'input> RustSelectedOperation<'input>
         extra_names: &[String],
         seeds: &[SelectedSemanticLocator],
         cancellation: &CancellationToken,
-    ) -> Result<Option<RustRowBindingCandidates>> {
+    ) -> Result<SelectedRustRowBindingCandidatesOutcome> {
         SelectedResolutionOperation::rust_row_binding_candidates(
             self,
             target,

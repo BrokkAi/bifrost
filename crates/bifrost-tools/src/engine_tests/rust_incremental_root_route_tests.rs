@@ -218,6 +218,7 @@ fn incremental_root_products_and_readers_match_fresh_without_rewriting_unrelated
         .file("sibling/src/lib.rs", "pub struct S; pub fn use_s() -> crate::S { crate::S }\n")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let store_handle = workspace.store().unwrap().clone();
     let store =
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_handle.as_ref());
@@ -246,6 +247,7 @@ fn incremental_root_products_and_readers_match_fresh_without_rewriting_unrelated
         "{initial:?}"
     );
     let initial_fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(initial_fresh.analyzer());
     assert_eq!(baseline, selected_incremental_root_rows(&initial_fresh));
     assert_eq!(
         initial,
@@ -272,10 +274,11 @@ fn incremental_root_products_and_readers_match_fresh_without_rewriting_unrelated
         )
         .unwrap();
         current = current.update(&BTreeSet::from([fixture.file("base/src/lib.rs")]));
+        crate::engine_tests::ensure_test_analyzer_resolution(current.analyzer());
         let measured = store.take_rust_root_route_measurements_for_test();
         assert!(
             measured.iter().any(|(_, path)| path == "base/src/lib.rs"),
-            "changed group must reach the counter: {measured:?}"
+            "changed group must reach the counter at step {step}: {measured:?}"
         );
         assert!(
             !measured
@@ -296,6 +299,7 @@ fn incremental_root_products_and_readers_match_fresh_without_rewriting_unrelated
             "unrelated file's products must not be rewritten"
         );
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
         let selected = selected_incremental_root_rows(&current);
         assert!(
             contains_root_endpoint(&selected, "client/src/lib.rs", "crate", "exposed"),
@@ -356,7 +360,9 @@ fn incremental_root_products_and_readers_match_fresh_without_rewriting_unrelated
         );
         std::fs::write(fixture.root().join("base/src/lib.rs"), source).unwrap();
         current = current.update(&BTreeSet::from([fixture.file("base/src/lib.rs")]));
+        crate::engine_tests::ensure_test_analyzer_resolution(current.analyzer());
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
         let selected = selected_incremental_root_rows(&current);
         assert!(
             contains_root_endpoint(&selected, "client/src/lib.rs", "crate", "exposed"),

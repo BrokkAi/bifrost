@@ -17,7 +17,7 @@ use crate::analyzer::rust::selected_projection::rust_selected_workspace_identity
 
 use brokk_bifrost_analysis::analyzer::rename::RenameEdit;
 
-use brokk_bifrost_analysis::analyzer::rename::RenameResult;
+use brokk_bifrost_analysis::analyzer::rename::{RenameFailure, RenameResult};
 
 use brokk_bifrost_resolution::resolution::model::{
     ExactCompletionAccumulator, ResolutionCompletion, ResolutionIncompleteReason,
@@ -33,7 +33,9 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResol
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingDefinition;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingDefinitionOutcome;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+    SelectedRustBindingDefinitionOutcome, SelectedRustRowBindingCandidatesOutcome,
+};
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingWorld;
 
@@ -90,18 +92,13 @@ impl brokk_bifrost_analysis::analyzer::rename::RenameProvider for RustNativeRena
                     message: "selected Rust analyzer is unavailable".into(),
                 }
             })?;
-        native_rust_rename(
+        native_rust_rename_with_limits(
             rust,
             project,
             target,
             new_name,
             &brokk_bifrost_core::cancellation::CancellationToken::default(),
-        )
-        .map_err(
-            |message| brokk_bifrost_analysis::analyzer::rename::RenameFailure {
-                kind: "incomplete_analysis",
-                message,
-            },
+            default_rename_limits(),
         )
     }
 }
@@ -253,6 +250,9 @@ fn selected_rust_binding_world_with_candidates(
         Ok(SelectedOperationOpenOutcome::Cancelled) => {
             return RustBindingWorldOutcome::Cancelled;
         }
+        Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
+            return RustBindingWorldOutcome::Cancelled;
+        }
         Err(error) => {
             return RustBindingWorldOutcome::StoreError(error.to_string());
         }
@@ -261,12 +261,18 @@ fn selected_rust_binding_world_with_candidates(
         RustBindingTargetProof::Current(target) => {
             match operation.locate_rust_binding_definition(target, cancellation) {
                 Ok(SelectedRustBindingDefinitionOutcome::Found(definition)) => definition,
-                Ok(SelectedRustBindingDefinitionOutcome::Missing) => {
+                Ok(
+                    SelectedRustBindingDefinitionOutcome::Missing
+                    | SelectedRustBindingDefinitionOutcome::Unavailable,
+                ) => {
                     return RustBindingWorldOutcome::Unavailable(format!(
                         "selected Rust binding target has no native definition: {target:?}"
                     ));
                 }
                 Ok(SelectedRustBindingDefinitionOutcome::Cancelled) => {
+                    return RustBindingWorldOutcome::Cancelled;
+                }
+                Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
                     return RustBindingWorldOutcome::Cancelled;
                 }
                 Err(error) => {
@@ -278,13 +284,21 @@ fn selected_rust_binding_world_with_candidates(
     };
     let (candidates, frontier) =
         match operation.rust_row_binding_candidates(&target, names, seeds, cancellation) {
-            Ok(Some(found)) => found,
-            Ok(None) => {
+            Ok(SelectedRustRowBindingCandidatesOutcome::Ready(found)) => found,
+            Ok(SelectedRustRowBindingCandidatesOutcome::Cancelled) => {
+                return RustBindingWorldOutcome::Cancelled;
+            }
+            Ok(SelectedRustRowBindingCandidatesOutcome::Unavailable(reason)) => {
+                return RustBindingWorldOutcome::Unavailable(format!(
+                    "selected rename candidate is unavailable: {reason:?}"
+                ));
+            }
+            Ok(SelectedRustRowBindingCandidatesOutcome::Missing) => {
                 return RustBindingWorldOutcome::Unavailable(
                     "selected rename candidate has no persisted crate route".into(),
                 );
             }
-            Err(error) => return RustBindingWorldOutcome::StoreError(error.to_string()),
+            Err(error) => return binding_world_store_error(error, cancellation),
         };
     let mut sites = Vec::new();
     let mut completion = ExactCompletionAccumulator::default();
@@ -319,6 +333,9 @@ fn selected_rust_binding_world_with_candidates(
                 return RustBindingWorldOutcome::Stale(format!(
                     "selected rename point open: {reason:?}"
                 ));
+            }
+            Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
+                return RustBindingWorldOutcome::Cancelled;
             }
             Err(error) => return RustBindingWorldOutcome::StoreError(error.to_string()),
         };
@@ -376,6 +393,9 @@ fn selected_rust_binding_world_with_candidates(
                     "selected rename point: {reason:?}"
                 ));
             }
+            Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
+                return RustBindingWorldOutcome::Cancelled;
+            }
             Err(error) => return RustBindingWorldOutcome::StoreError(error.to_string()),
         }
     }
@@ -395,7 +415,21 @@ fn selected_rust_binding_world_with_candidates(
             RustBindingWorldOutcome::Stale(format!("selected binding world stale: {reason:?}"))
         }
         Ok(SelectedResolutionOperationOutcome::Cancelled(_)) => RustBindingWorldOutcome::Cancelled,
+        Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
+            RustBindingWorldOutcome::Cancelled
+        }
         Err(error) => RustBindingWorldOutcome::StoreError(error.to_string()),
+    }
+}
+
+fn binding_world_store_error(
+    error: brokk_bifrost_analysis::analyzer::store::StoreError,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> RustBindingWorldOutcome {
+    if error.is_cancelled() || cancellation.is_cancelled() {
+        RustBindingWorldOutcome::Cancelled
+    } else {
+        RustBindingWorldOutcome::StoreError(error.to_string())
     }
 }
 
@@ -887,6 +921,33 @@ pub fn native_rust_rename(
     new_name: &str,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> Result<RenameResult, String> {
+    native_rust_rename_with_limits(
+        rust,
+        project,
+        target,
+        new_name,
+        cancellation,
+        default_rename_limits(),
+    )
+    .map_err(|failure| failure.message)
+}
+
+fn default_rename_limits() -> RenameAssemblyLimits {
+    use brokk_bifrost_analysis::analyzer::usages::finder::{DEFAULT_MAX_FILES, DEFAULT_MAX_USAGES};
+    RenameAssemblyLimits {
+        max_usages: DEFAULT_MAX_USAGES,
+        max_files: DEFAULT_MAX_FILES,
+    }
+}
+
+fn native_rust_rename_with_limits(
+    rust: &RustAnalyzer,
+    project: &dyn Project,
+    target: &CodeUnit,
+    new_name: &str,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    limits: RenameAssemblyLimits,
+) -> Result<RenameResult, RenameFailure> {
     use crate::analyzer::rust::selected_reverse::RustSelectedReverseOutcome;
 
     use crate::analyzer::rust::selected_reverse::with_rust_selected_reverse_queries;
@@ -895,14 +956,10 @@ pub fn native_rust_rename(
 
     use brokk_bifrost_analysis::analyzer::rename::MAX_RENAME_IDENTIFIER_BYTES;
 
-    use brokk_bifrost_analysis::analyzer::usages::finder::DEFAULT_MAX_FILES;
-
-    use brokk_bifrost_analysis::analyzer::usages::finder::DEFAULT_MAX_USAGES;
-
     if new_name.len() > MAX_RENAME_IDENTIFIER_BYTES
         || !is_valid_rename_identifier(Language::Rust, new_name)
     {
-        return Err("invalid Rust replacement identifier".to_owned());
+        return Err(incomplete_failure("invalid Rust replacement identifier"));
     }
     let generation = project.analysis_generation();
     let selected = with_rust_selected_reverse_queries(rust, cancellation, |queries| {
@@ -917,34 +974,43 @@ pub fn native_rust_rename(
             target,
             new_name,
             &answer,
-            RenameAssemblyLimits {
-                max_usages: DEFAULT_MAX_USAGES,
-                max_files: DEFAULT_MAX_FILES,
-            },
+            limits,
             cancellation,
             &RustRenameHooks(rust),
-        )
-        .map_err(rename_assembly_failure)?;
-        Ok(assembled.map(|assembled| assembled.result))
+        );
+        let assembled = match assembled {
+            Err(RenameAssemblyIssue::ReadSource(error)) => return Err(error.into()),
+            other => other,
+        };
+        Ok(Some(
+            assembled
+                .map(|assembled| assembled.map(|assembled| assembled.result))
+                .map_err(rename_assembly_failure),
+        ))
     });
     let result = match selected {
-        RustSelectedReverseOutcome::Ready(Some(result)) => result,
+        RustSelectedReverseOutcome::Ready(Some(result)) => match result? {
+            Some(result) => result,
+            None => return Err(incomplete_failure("native rename target unavailable")),
+        },
         failure => {
-            return Err(format!(
+            return Err(incomplete_failure(format!(
                 "native rename reference selection failed: {failure:?}"
-            ));
+            )));
         }
     };
     let safety = validate_selected_rust_rename(rust, project, &result, new_name, cancellation);
     if check_rename_authority(project, generation, cancellation).is_err() {
-        return Err("native rename cancelled or selected generation changed".to_owned());
+        return Err(incomplete_failure(
+            "native rename cancelled or selected generation changed",
+        ));
     }
     match safety {
         RustRenameSafetyOutcome::Safe => Ok(result),
-        RustRenameSafetyOutcome::Refused(message) => Err(message),
-        failure => Err(format!(
+        RustRenameSafetyOutcome::Refused(message) => Err(incomplete_failure(message)),
+        failure => Err(incomplete_failure(format!(
             "native rename cannot certify capture safety: {failure:?}"
-        )),
+        ))),
     }
 }
 
@@ -958,10 +1024,7 @@ impl ExactRenameHooks for RustRenameHooks<'_> {
     }
 }
 
-fn rename_assembly_failure(
-    issue: RenameAssemblyIssue<'_>,
-) -> brokk_bifrost_analysis::analyzer::store::StoreError {
-    use brokk_bifrost_analysis::analyzer::store::StoreError;
+fn rename_assembly_failure(issue: RenameAssemblyIssue<'_>) -> RenameFailure {
     let message = match issue {
         RenameAssemblyIssue::IncompleteInventory(result)
         | RenameAssemblyIssue::UnprovenInventory(result) => {
@@ -970,9 +1033,21 @@ fn rename_assembly_failure(
                 describe_incomplete_inventory(result)
             )
         }
-        RenameAssemblyIssue::TooManyUsages(_) => "native rename exceeds the usage limit".into(),
-        RenameAssemblyIssue::TooManyFiles => "native rename exceeds the file limit".into(),
-        RenameAssemblyIssue::ReadSource(error) => return error.into(),
+        RenameAssemblyIssue::TooManyUsages(_) => {
+            return RenameFailure {
+                kind: "too_many_callsites",
+                message: "native rename exceeds the usage limit".into(),
+            };
+        }
+        RenameAssemblyIssue::TooManyFiles => {
+            return RenameFailure {
+                kind: "too_many_files",
+                message: "native rename exceeds the file limit".into(),
+            };
+        }
+        RenameAssemblyIssue::ReadSource(_) => {
+            unreachable!("source errors return through the selected reverse driver")
+        }
         RenameAssemblyIssue::Source {
             file,
             issue: RenameSourceIssue::ContentChanged,
@@ -1000,5 +1075,73 @@ fn rename_assembly_failure(
             format!("native rename edit is not an exact identifier replacement: {edit:?}")
         }
     };
-    StoreError::new(message)
+    incomplete_failure(message)
+}
+
+fn incomplete_failure(message: impl Into<String>) -> RenameFailure {
+    RenameFailure {
+        kind: "incomplete_analysis",
+        message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#20289: Rust rename discarded structured assembly limit failures")]
+    fn native_rename_preserves_limit_kind() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='rename_limit'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub fn target() {}\npub fn caller() { target(); }\n",
+            )
+            .build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
+        let target = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .unwrap();
+        let failure = native_rust_rename_with_limits(
+            &rust,
+            fixture.project(),
+            &target,
+            "renamed",
+            &CancellationToken::new(),
+            RenameAssemblyLimits {
+                max_usages: 0,
+                max_files: 10,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, "too_many_callsites", "{failure:?}");
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn native_rename_masked_lookup_cancellation_is_not_store_error() {
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let error = brokk_bifrost_analysis::analyzer::store::StoreError::cancelled(
+            "masked definition inventory cancelled",
+        );
+        assert!(matches!(
+            binding_world_store_error(error, &cancellation),
+            RustBindingWorldOutcome::Cancelled
+        ));
+    }
 }

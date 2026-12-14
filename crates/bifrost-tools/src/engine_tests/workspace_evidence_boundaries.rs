@@ -318,6 +318,7 @@ fn full_refresh_from_empty_discovers_all_new_languages() {
     )
     .unwrap();
     let names = |workspace: &WorkspaceAnalyzer| {
+        crate::engine_tests::prepare_rust_resolution(workspace);
         workspace
             .analyzer()
             .all_declarations()
@@ -391,6 +392,7 @@ fn source_byte_refusal_preserves_admission_evidence_in_gap_proofs() {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let file = project.file("app.rs");
     let cancellation = CancellationToken::default();
     let mut setup = SemanticBudget::default();

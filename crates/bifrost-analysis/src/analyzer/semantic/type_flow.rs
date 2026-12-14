@@ -394,6 +394,16 @@ pub fn validate_prepared_syntax_source_for_procedure(
         .ok_or(UnknownReason::UncertainFlow)
 }
 
+/// Direct actuals for an uncertain normal return, including a stopped probe.
+pub enum OpenReturnSubjects {
+    Ready(Vec<ValueId>),
+    Stopped(
+        Vec<ValueId>,
+        brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+    ),
+    Cancelled,
+}
+
 /// Per-language facts the class-set engine cannot derive from the IR.
 /// Implementations are zero-sized and `'static`; every method receives the
 /// workspace it should consult. `class_hierarchy` describes the known
@@ -866,6 +876,17 @@ pub trait TypeFlowAdapter: Send + Sync {
         _member_lookup: &dyn Fn(&ClassIdentity, &str) -> MemberLookup,
     ) -> CallGuardOutcome {
         CallGuardOutcome::NoConstraint
+    }
+
+    /// Direct actuals whose normal-return refinement is not established.
+    fn normal_return_open_subjects(
+        &self,
+        _workspace: &WorkspaceAnalyzer,
+        _procedure: &ProcedureHandle,
+        _call: &SemanticCallSite,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> OpenReturnSubjects {
+        OpenReturnSubjects::Ready(Vec::new())
     }
 
     /// Return only contracts whose target, actual/formal binding, and class

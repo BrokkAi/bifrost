@@ -516,11 +516,13 @@ fn rust_macro_access_receipt_rejects_shadowing_edits() {
         reads.keys()
     };
     let base = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&base);
     let reads = capture(&base, false);
     project.file("src/lib.rs").write(
         "macro_rules! println { ($($t:tt)*) => {} }\nmacro_rules! assert_eq { ($($t:tt)*) => {} }\nmod calls;\n"
     ).unwrap();
     let edited = base.update_all();
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&edited);
     capture(&edited, true);
     assert!(
         !verify_read_set(
@@ -553,7 +555,7 @@ fn rust_target_preparation_is_shared_by_demanded_references() {
             ..AnalyzerConfig::default()
         });
         let analyzer = workspace.analyzer();
-        let _scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+        let _scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
         let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
         let mut cache =
             OccurrenceTraversalCache::with_options(OccurrenceDerivationOptions::IDENTITY_ONLY);
@@ -599,7 +601,11 @@ fn rust_macro_access_index_retries_after_syntax_deadline() {
         )
         .file("src/lib.rs", "pub fn run() { println!(\"unrelated\"); }")
         .build();
-    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig {
+        retention_budget_bytes: Some(0),
+        ..AnalyzerConfig::default()
+    });
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let _request = crate::analyzer::AnalyzerQueryScope::new(analyzer);
     let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
@@ -655,6 +661,7 @@ fn rust_macro_access_index_queries_hazards_once_per_admitted_file() {
             .file("src/lib.rs", source)
             .build();
         let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let _request = crate::analyzer::AnalyzerQueryScope::new(analyzer);
         let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");

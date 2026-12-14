@@ -808,319 +808,85 @@ impl RubyAnalyzer {
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 impl CodeUnitIndex for RubyAnalyzer {
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        /// Forwarded so the request-scoped memo on the inner analyzer answers
-        /// (#2679); the trait default would rebuild uncached per call.
-        fn class_range_index(
-        &self,
-        file: &ProjectFile,
-    ) -> std::sync::Arc<brokk_bifrost_core::analyzer::usages::inverted_edges::ClassRangeIndex>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn enclosing_code_unit(
-        &self,
-        file: &ProjectFile,
-        range: &brokk_bifrost_analysis::analyzer::Range,
-    ) -> Option<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn enclosing_code_unit_for_lines(
-            &self,
-            file: &ProjectFile,
-            start_line: usize,
-            end_line: usize,
-        ) -> Option<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn top_level_declarations(&self, file: &ProjectFile) -> Vec<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn summary_file_projection(
-        &self,
-        file: &ProjectFile,
-    ) -> Option<Arc<brokk_bifrost_analysis::analyzer::SummaryFileProjection>>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn analyzed_files(&self) -> Vec<ProjectFile>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn retain_analyzed(&self, candidates: &[ProjectFile]) -> Vec<ProjectFile>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn indexed_source(&self, file: &ProjectFile) -> Option<String>;
-        fn shared_usage_parse(
-            &self,
-            file: &ProjectFile,
-            source: std::borrow::Cow<'_, str>,
-            spec_id: &'static str,
-            spec: brokk_bifrost_core::analyzer::usages::parsed_tree::ParseSpec<'_>,
-            cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-        ) -> Result<Arc<dyn brokk_bifrost_core::analyzer::usages::parsed_tree::ParsedTreeHandle>, brokk_bifrost_core::analyzer::usages::parsed_tree::UsageParseFailure>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn owns_source_file(&self, file: &ProjectFile) -> bool;
-        fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
-        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn indexed_blob_oid(&self, file: &ProjectFile) -> Option<brokk_bifrost_analysis::analyzer::Oid>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn location_declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn location_ranges(&self, code_unit: &CodeUnit) -> Vec<brokk_bifrost_analysis::analyzer::Range>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn indexed_source_matches(&self, file: &ProjectFile, source: &str) -> bool;
-    }
-
-    fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
-        self.inner.all_declarations()
-    }
-
-    // Declaration identity uses the selected file's facts and the inner
-    // package/name authority check. No sibling declaration inventory is read.
-    fn declarations_for_files_answer(
-        &self,
-        files: &[ProjectFile],
-    ) -> brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome<Vec<CodeUnit>> {
-        self.inner.declarations_for_files_answer(files)
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn declarations_sharing_name(&self, unit: &CodeUnit) -> Vec<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
-        fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool;
-    }
-
-    fn materialization_records(
-        &self,
-        file: &ProjectFile,
-    ) -> Vec<brokk_bifrost_core::analyzer::structural::materialization::MaterializationRecord> {
-        self.inner.materialization_records(file)
-    }
-
-    fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
-        self.inner.definitions(fq_name)
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn direct_children(&self, code_unit: &CodeUnit) -> Vec<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn ranges(&self, code_unit: &CodeUnit) -> Vec<brokk_bifrost_analysis::analyzer::Range>;
-    }
-
-    fn ranges_with_limit(
-        &self,
-        code_unit: &CodeUnit,
-        max_ranges: usize,
-        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-    ) -> (Vec<brokk_bifrost_core::analyzer::model::Range>, usize, bool) {
-        self.inner
-            .ranges_with_limit(code_unit, max_ranges, cancellation)
-    }
-
-    fn signatures(&self, code_unit: &CodeUnit) -> Vec<String> {
-        self.inner.signatures(code_unit)
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn signature_metadata(&self, code_unit: &CodeUnit) -> Vec<SignatureMetadata>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn languages(&self) -> BTreeSet<Language>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn project(&self) -> &dyn Project;
-    }
-
-    fn get_skeleton(&self, code_unit: &CodeUnit) -> Option<String> {
-        self.inner.get_skeleton(code_unit)
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn get_skeleton_header(&self, code_unit: &CodeUnit) -> Option<String>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn get_source(&self, code_unit: &CodeUnit, include_comments: bool) -> Option<String>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn get_sources(&self, code_unit: &CodeUnit, include_comments: bool) -> BTreeSet<String>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn search_definitions_by_suffix_pattern(
-        &self,
-        pattern: &str,
-        terminal_identifiers: &[String],
-        language: Language,
-    ) -> BTreeSet<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn lookup_candidates_by_short_name(&self, symbol: &str) -> BTreeSet<CodeUnit>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn has_complete_symbol_lookup_index(&self) -> bool;
-    }
-
-    fn lookup_candidates_by_identifier(&self, identifier: &str) -> BTreeSet<CodeUnit> {
-        self.inner.lookup_declarations_by_identifier(identifier)
-    }
+    brokk_bifrost_analysis::forward_tree_sitter_wrapper!(CodeUnitIndex {
+        all_declarations,
+        analyzed_files,
+        class_range_index,
+        declarations,
+        declarations_for_files_answer,
+        declarations_sharing_name,
+        declares,
+        definitions,
+        direct_children,
+        enclosing_code_unit,
+        enclosing_code_unit_for_lines,
+        get_skeleton,
+        get_skeleton_header,
+        get_source,
+        get_sources,
+        has_complete_symbol_lookup_index,
+        indexed_blob_oid,
+        indexed_source,
+        indexed_source_files,
+        indexed_source_matches,
+        known_refused_sources,
+        languages,
+        location_declarations,
+        location_ranges,
+        lookup_candidates_by_identifier,
+        lookup_candidates_by_short_name,
+        materialization_records,
+        owns_source_file,
+        project,
+        ranges,
+        ranges_with_limit,
+        retain_analyzed,
+        search_definitions,
+        search_definitions_by_suffix_pattern,
+        shared_usage_parse,
+        signature_metadata,
+        signatures,
+        summary_file_projection,
+        top_level_declarations,
+    });
 }
 
 impl IAnalyzer for RubyAnalyzer {
-    fn ensure_resolution_for_tool(
-        &self,
-        build: &brokk_bifrost_analysis::CancellationToken,
-        wait: &brokk_bifrost_analysis::CancellationToken,
-    ) -> Result<
-        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
-        brokk_bifrost_analysis::analyzer::store::StoreError,
-    > {
-        self.inner.ensure_resolution_for_tool(build, wait)
-    }
+    brokk_bifrost_analysis::forward_tree_sitter_wrapper!(IAnalyzer {
+        begin_query,
+        compute_cognitive_complexities,
+        contains_tests,
+        definition_lookup_memo,
+        dependency_file_evidence,
+        dependency_file_locations,
+        end_query,
+        ensure_resolution_for_tool,
+        find_nearest_declaration,
+        generation_membership,
+        import_statements,
+        in_test_region,
+        is_access_expression,
+        parse_errors,
+        prefetch_definitions,
+        search_symbol_candidates,
+        snapshot_caches,
+        structural_fact_providers,
+        test_hooks,
+        update_with_listing,
+        working_tree_identity,
+        workspace_content_identities,
+        workspace_fact_indexes,
+        workspace_file_index_cell,
+        workspace_file_inventory_cell,
+    });
 
     brokk_bifrost_analysis::forward_query_read_ledger!();
-
-    fn dependency_file_evidence(
-        &self,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<
-        brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence,
-    > {
-        self.inner.dependency_file_evidence()
-    }
-
-    fn dependency_file_locations(
-        &self,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<
-        Vec<(
-            String,
-            brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidenceLocation,
-        )>,
-    > {
-        self.inner.dependency_file_locations()
-    }
 
     brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_procedure_fact_methods!();
 
     brokk_bifrost_analysis::analyzer::i_analyzer::forward_relational_definition_batch!();
 
-    #[cfg(any(test, feature = "test-support"))]
-    fn test_hooks(&self) -> &dyn brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks {
-        self
-    }
-
     brokk_bifrost_analysis::analyzer::i_analyzer::forward_file_identity_invalidation!();
-
-    fn working_tree_identity(
-        &self,
-    ) -> Option<std::sync::Arc<brokk_bifrost_core::gitblob::WorkingTreeIdentity>> {
-        self.inner.working_tree_identity()
-    }
-
-    fn begin_query(
-        &self,
-        context: &Arc<brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext>,
-    ) {
-        self.inner.begin_query(context);
-    }
-
-    fn end_query(
-        &self,
-        context: &Arc<brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext>,
-    ) {
-        self.inner.end_query(context);
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn prefetch_definitions(&self, fq_names: &[String]);
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn workspace_file_index_cell(&self) -> Option<brokk_bifrost_analysis::analyzer::WorkspaceFileIndexCell>;
-        fn workspace_file_inventory_cell(&self) -> Option<brokk_bifrost_analysis::analyzer::WorkspaceFileInventoryCell>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn definition_lookup_memo(
-        &self,
-    ) -> Option<std::sync::Arc<brokk_bifrost_analysis::analyzer::DefinitionLookupMemo>>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn structural_fact_providers(
-        &self,
-    ) -> Vec<&dyn brokk_bifrost_analysis::analyzer::structural::StructuralFactProvider>;
-    }
-
-    fn generation_membership(
-        &self,
-    ) -> &Arc<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership>
-    {
-        IAnalyzer::generation_membership(&self.inner)
-    }
-
-    fn snapshot_caches(
-        &self,
-    ) -> Option<&brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerSnapshotCaches> {
-        Some(self.inner.snapshot_caches())
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn workspace_content_identities(
-        &self,
-    ) -> Option<brokk_bifrost_analysis::analyzer::content_identity::WorkspaceContentIdentities>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn workspace_fact_indexes(
-        &self,
-    ) -> Vec<&dyn brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn import_statements(&self, file: &ProjectFile) -> Vec<String>;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn compute_cognitive_complexities(&self, file: &ProjectFile) -> Vec<(CodeUnit, u32)>;
-    }
-
-    fn update_with_listing(
-        &self,
-        changed_files: &BTreeSet<ProjectFile>,
-        listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
-    ) -> Self {
-        IAnalyzer::update_with_listing_report(self, changed_files, listing).0
-    }
 
     fn update_with_listing_report(
         &self,
@@ -1147,52 +913,12 @@ impl IAnalyzer for RubyAnalyzer {
         self.update_all_with_progress(None)
     }
 
-    fn parse_errors(
-        &self,
-        file: &ProjectFile,
-    ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ParseError>> {
-        self.inner.parse_errors(file)
-    }
-
     fn semantic_diagnostics(
         &self,
         file: &ProjectFile,
         source: &str,
     ) -> brokk_bifrost_core::analyzer::model::SemanticDiagnosticReport {
         diagnostics::collect_ruby_semantic_diagnostics(self, file, source)
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn find_nearest_declaration(
-            &self,
-            file: &ProjectFile,
-            start_byte: usize,
-            end_byte: usize,
-            ident: &str,
-        ) -> Option<brokk_bifrost_analysis::analyzer::DeclarationInfo>;
-    }
-
-    fn search_symbol_candidates(
-        &self,
-        patterns: &brokk_bifrost_analysis::analyzer::i_analyzer::SearchSymbolPatternBatch,
-        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> brokk_bifrost_analysis::analyzer::i_analyzer::SearchSymbolCandidates {
-        self.inner.search_symbol_candidates(patterns, cancellation)
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
-        fn contains_tests(&self, file: &ProjectFile) -> bool;
-    }
-
-    fn in_test_region(
-        &self,
-        code_unit: &brokk_bifrost_core::analyzer::model::CodeUnit,
-    ) -> Result<bool, brokk_bifrost_analysis::analyzer::QueryReadIncomplete> {
-        self.inner.in_test_region(code_unit)
     }
 
     fn find_structural_clone_smells(
@@ -1268,49 +994,19 @@ impl IAnalyzer for RubyAnalyzer {
 
 #[cfg(any(test, feature = "test-support"))]
 impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for RubyAnalyzer {
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn reset_relational_definition_batch_call_count_for_test(&self);
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn relational_definition_batch_call_count_for_test(&self) -> usize;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn reset_definition_candidates_query_count_for_test(&self);
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn definition_candidates_query_count_for_test(&self) -> usize;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn reset_definition_prefetch_batch_count_for_test(&self);
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn definition_prefetch_batch_count_for_test(&self) -> usize;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn reset_full_declaration_scan_count_for_test(&self);
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn full_declaration_scan_count_for_test(&self) -> usize;
-    }
-
-    fn reset_candidate_hydration_count_for_test(&self) {
-        self.inner.reset_full_hydration_count_for_test();
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn full_candidate_hydration_count_for_test(&self) -> usize;
-    }
-
-    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_test_hook_methods! {
-        fn bulk_candidate_hydration_count_for_test(&self) -> usize;
-    }
+    brokk_bifrost_analysis::forward_tree_sitter_wrapper!(AnalyzerTestHooks {
+        bulk_candidate_hydration_count_for_test,
+        definition_candidates_query_count_for_test,
+        definition_prefetch_batch_count_for_test,
+        full_candidate_hydration_count_for_test,
+        full_declaration_scan_count_for_test,
+        relational_definition_batch_call_count_for_test,
+        reset_candidate_hydration_count_for_test,
+        reset_definition_candidates_query_count_for_test,
+        reset_definition_prefetch_batch_count_for_test,
+        reset_full_declaration_scan_count_for_test,
+        reset_relational_definition_batch_call_count_for_test,
+    });
 }
 
 static RUBY_USAGE_STRATEGY: RubyUsageGraphStrategy = RubyUsageGraphStrategy::new();
@@ -1336,6 +1032,10 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
 }
 
 impl LanguageSupport for RubySupport {
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+    }
+
     fn positional_width(
         &self,
         argument: &brokk_bifrost_analysis::analyzer::semantic::SemanticCallArgument,

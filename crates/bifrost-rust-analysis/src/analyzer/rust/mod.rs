@@ -8,8 +8,6 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
 use brokk_bifrost_analysis::analyzer::structural::identity::wrapper_content;
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::SelectedSourceMembership;
 use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, ReadKey};
-#[cfg(any(test, feature = "test-support"))]
-use brokk_bifrost_analysis::delegate_inner_test_hook_methods;
 use brokk_bifrost_analysis::{
     delegate_inner_methods, delegate_inner_procedure_fact_methods,
     forward_file_identity_invalidation, forward_relational_definition_batch,
@@ -32,6 +30,7 @@ mod closure_captures;
 mod configuration_kinds;
 #[doc(hidden)]
 pub mod crate_identity;
+mod dead_code_vetoes;
 mod dependency_discovery;
 pub(crate) mod diagnostics;
 mod external;
@@ -44,7 +43,9 @@ mod format_macro_dispatch;
 #[doc(hidden)]
 pub mod generated_model;
 mod graph_support;
+mod header_evidence;
 mod hierarchy;
+mod impl_trait_header;
 mod imports;
 mod lock_syntax;
 pub mod macro_binding_access;
@@ -60,6 +61,8 @@ pub mod native_rename;
 #[doc(hidden)]
 pub mod native_usages;
 mod pattern_admission;
+#[doc(hidden)]
+pub mod qualified_macro_root;
 mod receiver_passing;
 #[doc(hidden)]
 pub mod route_kinds;
@@ -89,6 +92,19 @@ mod site_activation;
 mod topology;
 
 pub(crate) use crate::analyzer::rust::semantic::RustReceiverTypeFacts;
+
+/// Identify the Rust hierarchy inventory gap. The Deref reader discharges it
+/// after proving the canonical standard identity. An impl trait path instead
+/// relies on an external route: its prefixes are modules, never associated
+/// items, so this gap denotes inventory or a generic argument, neither of
+/// which changes the identity named by the trait path.
+fn rust_impl_trait_inventory_gap(
+    origin: brokk_bifrost_resolution::resolution::LoweringGapOrigin,
+) -> bool {
+    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+    use brokk_bifrost_resolution::resolution::LoweringGapOrigin;
+    origin == LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedHierarchyTraversal)
+}
 
 pub(crate) fn rust_call_reference_candidate(node: tree_sitter::Node<'_>) -> bool {
     let mut current = node;
@@ -802,11 +818,9 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for RustSuppo
         use brokk_bifrost_analysis::analyzer::store::language_support::{
             SelectedReceiverSlotRead, SelectedReceiverStep, SelectedReceiverStepRead,
         };
-        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
         use brokk_bifrost_resolution::resolution::fact_source::DeclarationAccessDecision;
         use brokk_bifrost_resolution::resolution::{
-            LoweringGapOrigin, ResolutionCompletion, ResolutionIncompleteReason,
-            ResolutionSlotValue,
+            ResolutionCompletion, ResolutionIncompleteReason, ResolutionSlotValue,
         };
         if source.poll_cancelled() {
             return Ok(SelectedReceiverStepRead::Cancelled);
@@ -930,10 +944,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for RustSuppo
                     proved &= unsupported.iter().all(|reason| {
                         origins.iter().any(|origin| {
                             origin.reason() == *reason
-                                && origin.origin()
-                                    == LoweringGapOrigin::Extracted(
-                                        ResolutionGapKind::UnsupportedHierarchyTraversal,
-                                    )
+                                && rust_impl_trait_inventory_gap(origin.origin())
                         })
                     });
                 }
@@ -1332,6 +1343,8 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for RustSuppo
 }
 
 #[cfg(test)]
+mod cognitive_complexity_tests;
+#[cfg(test)]
 mod declaration_projection_tests;
 #[cfg(test)]
 mod enum_variant_tests;
@@ -1465,14 +1478,14 @@ use brokk_bifrost_core::analyzer::rust_facts::RustUsageFacts;
 use brokk_bifrost_rust::cache::{
     weight_declaration_facts, weight_declaration_source_properties, weight_rust_usage_facts,
 };
+use brokk_bifrost_rust::declaration_rows::RustDeclarationFacts;
 use brokk_bifrost_rust::graph_support::{
     RustCargoRouteError, RustDeclarationSourceProperties, RustFactSource, RustLiveBlobs,
-    RustPlacedDeclaration, RustTraitImplRow, RustUnresolvedImpl,
+    RustPlacedDeclaration, RustProofAnswer, RustTraitImplRow, RustUnresolvedImpl,
 };
 use brokk_bifrost_rust::hierarchy::RustHierarchySourceFacts;
+use brokk_bifrost_rust::route_cache::RustWalkCaches;
 pub use brokk_bifrost_rust::structural::{RustCallResultUseIndex, rust_call_result_use};
-use brokk_bifrost_rust::usage_queries::RustDeclarationFacts;
-use brokk_bifrost_rust::usage_walks::RustWalkCaches;
 
 /// The key of the per-blob fact cache: the rows are content-addressed, and the
 /// generation component retires the whole cache when extraction semantics move.
@@ -1516,9 +1529,6 @@ struct RustRouteRequestMemo {
     /// pair stays proven; only successes are kept.
     route_topology_kept: CertifyingRegion<(String, String), bool, TopologyAuthority>,
     declaration_facts: brokk_bifrost_core::domain_memo::ReplayingStore<KeyedPoolSafeMemo<String, RustRouteMemoEntry<Arc<RustDeclarationFacts>>>>,
-    package_files: brokk_bifrost_core::domain_memo::ReplayingStore<brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo<
-        RustRouteMemoEntry<RustWholePackageIndex>>,
-    >,
     /// The per-question route answers that replace the two whole-index memos
     /// above. A file's `RustFileRoutes`, by workspace-relative path.
     ///
@@ -2000,8 +2010,7 @@ pub use crate::analyzer::rust::rustdoc_artifact::RustdocJsonPackProducer;
 pub use brokk_bifrost_rust::graph_support::RustReferenceContext;
 use brokk_bifrost_rust::graph_support::is_rust_enum_variant_declaration;
 use brokk_bifrost_rust::graph_support::{
-    ReferenceContextError, ReferenceContextResult, RustPackageFileRow, RustRoutedAnswer,
-    RustWholePackageIndex,
+    ReferenceContextError, ReferenceContextResult, RustRoutedAnswer,
 };
 pub use brokk_bifrost_rust::lexical_scope::{RustPatternName, rust_pattern_name_bounded};
 #[cfg(any(test, feature = "test-support"))]
@@ -2010,8 +2019,8 @@ pub use brokk_bifrost_rust::lexical_scope::{
     rust_tree_parse_count_for_test, rust_tree_parse_request_count_for_test,
     rust_tree_parsed_bytes_for_test,
 };
-pub use brokk_bifrost_rust::usage::RustReferenceNamespace;
-use brokk_bifrost_rust::usage::RustSymbolNamespace;
+pub use brokk_bifrost_rust::rust_paths::RustReferenceNamespace;
+use brokk_bifrost_rust::rust_paths::RustSymbolNamespace;
 
 /// Classify the crate root of a canonical declaration path against retained
 /// discovery. Both the boundary oracle and diagnostics use the shared symbol
@@ -2109,12 +2118,56 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for RustDeclarationFact
     }
 }
 
+/// Headers a golden forces for the impls it names, consulted by every
+/// [`HierarchyReadContext`](brokk_bifrost_rust::graph_support::HierarchyReadContext)
+/// the analyzer creates (a request context carries it, no thread-local), and
+/// the impls whose read consumed one.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ForcedImplHeaders {
+    entries: std::collections::BTreeMap<
+        (ProjectFile, u32),
+        brokk_bifrost_rust::graph_support::RustImplTraitHeader,
+    >,
+    consumed: std::collections::BTreeSet<(ProjectFile, u32)>,
+}
+
+/// Clears the analyzer's forced headers when dropped.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct ForcedImplHeadersGuard(Arc<std::sync::Mutex<ForcedImplHeaders>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl ForcedImplHeadersGuard {
+    /// The forced impls whose header a consumer read, in order.
+    pub fn consumed(&self) -> Vec<(ProjectFile, u32)> {
+        self.0
+            .lock()
+            .expect("forced header lock")
+            .consumed
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ForcedImplHeadersGuard {
+    fn drop(&mut self) {
+        *self.0.lock().expect("forced header lock") = ForcedImplHeaders::default();
+    }
+}
+
 #[derive(Clone)]
 pub struct RustAnalyzer {
     toolchain_observation: toolchain::ToolchainAuthority,
     #[doc(hidden)]
     pub inner: TreeSitterAnalyzer<RustAdapter>,
     _retention_budget: brokk_bifrost_core::retention_budget::RetentionBudget,
+    /// Test-only reader override (see [`ForcedImplHeaders`]); shared by clones.
+    #[cfg(any(test, feature = "test-support"))]
+    forced_impl_headers: Arc<std::sync::Mutex<ForcedImplHeaders>>,
     dependency_evidence_overlay: brokk_bifrost_analysis::analyzer::store::Result<
         Option<Arc<dyn brokk_bifrost_analysis::analyzer::store::ScopedDependencyEvidenceGuard>>,
     >,
@@ -2161,10 +2214,232 @@ pub struct RustAnalyzer {
     /// The fact catch-up state for this generation: whether the live blobs
     /// without persisted Rust facts have been found and repaired.
     fact_catch_up: Arc<fact_catch_up::RustFactCatchUp>,
+    // Write guards protect only short in-memory updates, never store or filesystem work.
+    resolution_context: Arc<std::sync::RwLock<RustResolutionContext>>,
+    verified_rust_write_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// The cross-file usage walks' bounded memos. Behind one `Arc` so the
     /// analyzer stays small: nine `Cache` handles inline would make this struct
     /// the outsized variant of `AnalyzerDelegate`.
     walk_caches: Arc<RustWalkCaches>,
+}
+
+const MAX_IDLE_STAMP_FAILURES: usize = 8;
+
+fn quiescent_publication_stamp(
+    store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+    cancellation: &brokk_bifrost_core::CancellationToken,
+    expected_rust_epoch: u64,
+    workspace_id: &brokk_bifrost_analysis::analyzer::store::WorkspaceId,
+) -> Option<(u64, i64)> {
+    let mut failures = 0;
+    loop {
+        let epoch = store.wait_for_rust_resolution_idle(workspace_id, cancellation)?;
+        if epoch != expected_rust_epoch {
+            return None;
+        }
+        if let Some(stamp) = store.witness_data_version() {
+            return (!cancellation.is_cancelled()
+                && store.rust_resolution_write_epoch_for_workspace(workspace_id) == Some(epoch))
+            .then_some(stamp);
+        }
+        if store.rust_resolution_write_epoch_for_workspace(workspace_id) == Some(epoch) {
+            failures += 1;
+            if failures >= MAX_IDLE_STAMP_FAILURES {
+                return None;
+            }
+        }
+    }
+}
+
+type RustReadinessProof = ((u64, i64), u64);
+
+fn verify_quiescent_rust_proof(
+    store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+    cancellation: &brokk_bifrost_core::CancellationToken,
+    workspace_id: &brokk_bifrost_analysis::analyzer::store::WorkspaceId,
+    mut verify_durable: impl FnMut()
+        -> Result<bool, brokk_bifrost_analysis::analyzer::store::StoreError>,
+) -> Result<Option<RustReadinessProof>, brokk_bifrost_analysis::analyzer::store::StoreError> {
+    loop {
+        let Some(epoch) = store.wait_for_rust_resolution_idle(workspace_id, cancellation) else {
+            return Ok(None);
+        };
+        let Some(d) = quiescent_publication_stamp(store, cancellation, epoch, workspace_id) else {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            if store.rust_resolution_write_epoch_for_workspace(workspace_id) == Some(epoch) {
+                return Ok(None);
+            }
+            continue;
+        };
+        // Read D, take the revision lease, evaluate in a snapshot, and read D
+        // again. If D is unchanged, retain the verdict under the first D. If it
+        // changed, evaluate once more in a fresh snapshot and retain that verdict
+        // under the D read before it. Never make a third evaluation for D in one
+        // check; E movement still restarts the proof. D is connection-local, so
+        // witness incarnation makes it comparable across connection replacement.
+        // D is read on a dedicated, asserted read-only witness; a database change
+        // committed on another connection moves its data_version. E detects an in-process
+        // Rust writer that has not committed yet.
+        let mut ready = verify_durable()?;
+        let after = store.witness_data_version();
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if store.rust_resolution_write_epoch_for_workspace(workspace_id) != Some(epoch) {
+            continue;
+        }
+        let Some(after) = after else {
+            return Ok(None);
+        };
+        let verdict_stamp = if after != d {
+            ready = verify_durable()?;
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            if store.rust_resolution_write_epoch_for_workspace(workspace_id) != Some(epoch) {
+                continue;
+            }
+            after
+        } else {
+            d
+        };
+        return Ok(ready.then_some((verdict_stamp, epoch)));
+    }
+}
+
+const RUST_NON_HEAD_RECEIPT_LIMIT: usize = 64;
+const RUST_PENDING_NON_RS_CHANGE_LIMIT: usize = 256;
+const UNVERIFIED_RUST_WRITE_EPOCH: u64 = u64::MAX;
+const INVALIDATED_RUST_WRITE_EPOCH: u64 = u64::MAX - 1;
+
+#[cfg(test)]
+thread_local! {
+    static RUST_READINESS_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static RUST_READINESS_FS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RUST_ENSURE_BEFORE_RECONCILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static RUST_ENSURE_BEFORE_READINESS_VIEW: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static RUST_ENSURE_BEFORE_PROOF_VIEW: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+static RUST_RECONCILE_BRANCHES: std::sync::Mutex<Option<(String, usize, usize)>> =
+    std::sync::Mutex::new(None);
+
+#[derive(Clone, Default)]
+struct RustResolutionContext {
+    pending_non_rs_changes: BTreeSet<String>,
+    pending_non_rs_overflow: bool,
+    cold_non_rs_probes_verified:
+        Option<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId>,
+    verified: Option<RustReadinessWitness>,
+    receipts: Vec<RustResolutionReceipt>,
+    readiness_derivation: Option<([u8; 32], u64)>,
+}
+
+#[derive(Clone)]
+struct RustReadinessWitness {
+    snapshot: brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+    epoch: String,
+    publication_stamp: (u64, i64),
+    rust_write_epoch: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RustResolutionReceipt {
+    snapshot: brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+    derivation: [u8; 32],
+    epoch: &'static str,
+    scope: RustResolutionReceiptScope,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RustResolutionReceiptScope {
+    NonHead {
+        publication_stamp: (u64, i64),
+        rust_write_epoch: u64,
+    },
+    StagedCandidate {
+        fence: String,
+    },
+}
+
+struct RustDeclarationPlacementReadiness {
+    resolution_context: Arc<std::sync::RwLock<RustResolutionContext>>,
+    verified_rust_write_epoch: Arc<std::sync::atomic::AtomicU64>,
+    epoch: &'static str,
+    derivation: [u8; 32],
+    derivation_generation: u64,
+}
+
+fn current_readiness_derivation(
+    store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+) -> Option<([u8; 32], u64)> {
+    let generation = store.rust_derivation_override_generation();
+    let identity = brokk_bifrost_resolution::backend::store_backend()
+        .identities()
+        .rust_unit_summary_derivation_identity();
+    (store.rust_derivation_override_generation() == generation).then_some((identity, generation))
+}
+
+impl brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationPlacementReadiness
+    for RustDeclarationPlacementReadiness
+{
+    fn is_ready(
+        &self,
+        store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+        snapshots: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        let Some(snapshot) = snapshots.get("rust") else {
+            return false;
+        };
+        let Some(write_epoch) =
+            store.try_rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+        else {
+            return false;
+        };
+        let Ok(state) = self.resolution_context.try_read() else {
+            return false;
+        };
+        if state.pending_non_rs_overflow
+            || !state.pending_non_rs_changes.is_empty()
+            || state.cold_non_rs_probes_verified.as_ref() != Some(snapshot)
+        {
+            return false;
+        }
+        let (derivation, generation) = state
+            .readiness_derivation
+            .unwrap_or((self.derivation, self.derivation_generation));
+        if store.rust_derivation_override_generation() != generation {
+            return false;
+        }
+        // Staged readiness is an optimistic claim that the holding flight finished,
+        // not a certificate. Within one process, foreign-workspace publication
+        // waits behind the fence; across processes correctness rests on read-time
+        // stops: placement Gap/None -> rust_placement_unpublished, the roster-checked
+        // selection fill (RustRosterState), and route point reads -> RustRouteUnavailable.
+        if brokk_bifrost_core::analyzer::carried_context::has_candidate_publication()
+            && let Some(fence) = store.try_building_candidate_fence_id(&snapshot.workspace_id)
+            && state.receipts.iter().any(|receipt| receipt.snapshot == *snapshot && receipt.epoch == self.epoch && receipt.derivation == derivation && matches!(&receipt.scope, RustResolutionReceiptScope::StagedCandidate { fence: actual } if *actual == fence))
+        {
+            return store.rust_derivation_override_generation() == generation;
+        }
+        if self.verified_rust_write_epoch.load(Ordering::Acquire) != write_epoch {
+            return false;
+        }
+        (state.verified.as_ref().is_some_and(|witness| witness.snapshot == *snapshot && witness.epoch == self.epoch && witness.rust_write_epoch == write_epoch)
+            || state.receipts.iter().any(|receipt| receipt.snapshot == *snapshot && receipt.epoch == self.epoch && receipt.derivation == derivation && matches!(receipt.scope, RustResolutionReceiptScope::NonHead { rust_write_epoch, .. } if rust_write_epoch == write_epoch)))
+            && store.rust_derivation_override_generation() == generation
+    }
+
+    fn invalidate_verified(&self) {
+        self.verified_rust_write_epoch.store(
+            INVALIDATED_RUST_WRITE_EPOCH,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 impl_forward_query_provider!(RustAnalyzer);
@@ -2314,22 +2589,29 @@ impl RustAnalyzer {
         languages: &'selection [brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage],
         masks: &'selection [brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionOverlayMask],
     ) -> SelectedResolutionOperationInput<'project, 'selection> {
-        SelectedResolutionOperationInput::new(
+        self.with_selected_rust_services(SelectedResolutionOperationInput::new(
             self.inner.project(),
             self.inner.workspace_id(),
             snapshots,
             languages,
             masks,
-        )
-        .with_rust_read_attribution(Arc::new(
-            brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(self),
         ))
-        .with_binary_operation_type_provider(Arc::new(
-            call_conversion::RustBinaryOperationTypeProvider {
-                analyzer: self,
-                cache: Default::default(),
-            },
-        ))
+    }
+
+    pub(crate) fn with_selected_rust_services<'project, 'selection>(
+        &'project self,
+        input: SelectedResolutionOperationInput<'project, 'selection>,
+    ) -> SelectedResolutionOperationInput<'project, 'selection> {
+        input
+            .with_rust_read_attribution(Arc::new(
+                brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(self),
+            ))
+            .with_binary_operation_type_provider(Arc::new(
+                call_conversion::RustBinaryOperationTypeProvider {
+                    analyzer: self,
+                    cache: Default::default(),
+                },
+            ))
     }
 
     pub(crate) fn update_all_with_progress(
@@ -2364,12 +2646,37 @@ impl RustAnalyzer {
         )
     }
 
+    /// Force the header every consumer reads for each named impl (file and
+    /// source declaration index) until the guard drops. The override applies to
+    /// the final answer of a read, so the early returns (no operation, stale
+    /// source, multi-mounted) are exercised with real fixtures instead, and it
+    /// never bypasses a consumer's own scope or spelling filter.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn force_impl_headers_for_test(
+        &self,
+        entries: impl IntoIterator<
+            Item = (
+                (ProjectFile, u32),
+                brokk_bifrost_rust::graph_support::RustImplTraitHeader,
+            ),
+        >,
+    ) -> ForcedImplHeadersGuard {
+        let mut forced = self.forced_impl_headers.lock().expect("forced header lock");
+        assert!(forced.entries.is_empty(), "headers are already forced");
+        forced.entries = entries.into_iter().collect();
+        forced.consumed.clear();
+        ForcedImplHeadersGuard(Arc::clone(&self.forced_impl_headers))
+    }
+
     fn from_inner(inner: TreeSitterAnalyzer<RustAdapter>) -> Self {
         let budget = inner.analyzer_store().retention_budget().clone();
-        Self {
+        let mut result = Self {
             toolchain_observation: toolchain::ToolchainAuthority::new(inner.shared_project()),
             dependency_evidence_overlay: Self::capture_dependency_overlay(&inner),
             _retention_budget: budget.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            forced_impl_headers: Arc::default(),
             inner,
             imported_code_units: budget.region("rust.imported_code_units", None),
             referencing_files: budget.region("rust.referencing_files", None),
@@ -2383,8 +2690,56 @@ impl RustAnalyzer {
                 .region("rust.declaration_source_properties", None),
             rust_hierarchy_source_facts: budget.region("rust.hierarchy_source_facts", None),
             fact_catch_up: Arc::new(fact_catch_up::RustFactCatchUp::new()),
+            resolution_context: Arc::new(std::sync::RwLock::new(RustResolutionContext::default())),
+            verified_rust_write_epoch: Arc::new(std::sync::atomic::AtomicU64::new(
+                UNVERIFIED_RUST_WRITE_EPOCH,
+            )),
             walk_caches: Arc::new(RustWalkCaches::new(&budget)),
-        }
+        };
+        result.install_declaration_placement_readiness();
+        result
+    }
+
+    /// Keep an intentional historical test view available to lower-level
+    /// owner-admission probes after a newer Rust publication.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn sync_historical_placement_witness_for_test(&self) {
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let snapshot = snapshots.get("rust").expect("Rust fixture snapshot");
+        let epoch = self
+            .inner
+            .analyzer_store()
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            .expect("Rust publication must be idle");
+        let mut state = self.resolution_context.write().unwrap();
+        state
+            .verified
+            .as_mut()
+            .expect("fixture has a verified placement")
+            .rust_write_epoch = epoch;
+        self.verified_rust_write_epoch
+            .store(epoch, std::sync::atomic::Ordering::Release);
+    }
+
+    fn install_declaration_placement_readiness(&mut self) {
+        let epoch = brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(&self.inner);
+        let store = self.inner.analyzer_store();
+        let (derivation, derivation_generation) = loop {
+            if let Some(value) = current_readiness_derivation(store.as_ref()) {
+                break value;
+            }
+            std::thread::yield_now();
+        };
+        self.inner.set_declaration_placement_readiness(Arc::new(
+            RustDeclarationPlacementReadiness {
+                resolution_context: Arc::clone(&self.resolution_context),
+                verified_rust_write_epoch: Arc::clone(&self.verified_rust_write_epoch),
+                epoch,
+                derivation,
+                derivation_generation,
+            },
+        ));
     }
 
     fn store_failure(
@@ -3162,7 +3517,7 @@ impl RustAnalyzer {
                                 brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(self);
                             self.selected_rust_source(file)?;
                             let mut facts = Arc::new(
-                                brokk_bifrost_rust::usage_queries::rust_declaration_facts(
+                                brokk_bifrost_rust::declaration_rows::rust_declaration_facts(
                                     self,
                                     file,
                                     &self.declarations(file),
@@ -3627,13 +3982,95 @@ impl RustAnalyzer {
             .retention_budget()
             .region("rust.hierarchy_source_facts", None);
         clone.fact_catch_up = Arc::new(fact_catch_up::RustFactCatchUp::new());
+        clone.detach_resolution_context();
+        {
+            let mut state = clone.resolution_context.write().unwrap();
+            state.cold_non_rs_probes_verified = None;
+            state.verified = None;
+        }
         clone.walk_caches = Arc::new(RustWalkCaches::new(&self._retention_budget));
         clone
+    }
+
+    // A membership-only clone keeps the same selected Rust revision; its
+    // pending changes still gate readiness until their probes are checked.
+    fn fork_resolution_context(&mut self) {
+        let state = self.resolution_context.read().unwrap().clone();
+        let epoch = self
+            .verified_rust_write_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.resolution_context = Arc::new(std::sync::RwLock::new(state));
+        self.verified_rust_write_epoch = Arc::new(std::sync::atomic::AtomicU64::new(epoch));
+        self.install_declaration_placement_readiness();
+    }
+
+    // Activation detaches snapshot cells because another language can advance
+    // its selection. It does not move the Rust selection, and installation is
+    // fenced against the source session snapshot, so both views are the same
+    // generation. The old copy isolated readiness for divergent selections;
+    // sharing preserves a proof published on the source during activation.
+    fn share_resolution_context_for_pack_activation(&mut self) {
+        self.install_declaration_placement_readiness();
+    }
+
+    fn detach_resolution_context(&mut self) {
+        let mut state = self.resolution_context.read().unwrap().clone();
+        state.receipts.clear();
+        state.verified = None;
+        self.resolution_context = Arc::new(std::sync::RwLock::new(state));
+        self.verified_rust_write_epoch = Arc::new(std::sync::atomic::AtomicU64::new(
+            UNVERIFIED_RUST_WRITE_EPOCH,
+        ));
+        self.install_declaration_placement_readiness();
+    }
+
+    fn carry_pending_non_rs_changes(&self, next: &mut Self, changed_files: &BTreeSet<ProjectFile>) {
+        let same_snapshot = self.inner.selected_workspace_snapshots().get("rust")
+            == next.inner.selected_workspace_snapshots().get("rust");
+        let mut state = self.resolution_context.read().unwrap().clone();
+        state.receipts.clear();
+        if !same_snapshot {
+            state.verified = None;
+        }
+        if !state.pending_non_rs_overflow {
+            state
+                .pending_non_rs_changes
+                .extend(changed_files.iter().filter_map(|file| {
+                    let path = file.rel_path();
+                    if brokk_bifrost_rust::cargo_routes::is_rust_listing_path(path)
+                        || path
+                            .file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.lock"))
+                        || brokk_bifrost_rust::cargo_config::is_cargo_configuration_path(path)
+                    {
+                        None
+                    } else {
+                        Some(brokk_bifrost_core::path_utils::rel_path_string(file))
+                    }
+                }));
+            if state.pending_non_rs_changes.len() > RUST_PENDING_NON_RS_CHANGE_LIMIT {
+                state.pending_non_rs_changes.clear();
+                state.pending_non_rs_overflow = true;
+                state.cold_non_rs_probes_verified = None;
+                state.verified = None;
+            }
+        }
+        let verified_epoch = if same_snapshot && !state.pending_non_rs_overflow {
+            self.verified_rust_write_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            u64::MAX
+        };
+        next.resolution_context = Arc::new(std::sync::RwLock::new(state));
+        next.verified_rust_write_epoch =
+            Arc::new(std::sync::atomic::AtomicU64::new(verified_epoch));
+        next.install_declaration_placement_readiness();
     }
 
     pub(crate) fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
         let mut clone = self.clone();
         clone.inner = clone.inner.clone_with_project(project);
+        clone.detach_resolution_context();
         clone.toolchain_observation = self
             .toolchain_observation
             .clone_for_project(clone.inner.shared_project());
@@ -3694,22 +4131,6 @@ impl RustAnalyzer {
                 })
                 .map(|value| (value, false)),
         }
-    }
-
-    fn memoized_route_index<T>(
-        &self,
-        memo: &brokk_bifrost_core::analyzer::pool_memo::PoolSafeMemo<RustRouteMemoEntry<T>>,
-        keep_going: &dyn Fn() -> bool,
-        build: impl FnOnce() -> Result<T, RustCargoRouteError>,
-    ) -> Result<Arc<T>, RustCargoRouteError> {
-        let (value, memo_hit) = self.memoized_index(memo, keep_going, build)?;
-        if memo_hit {
-            brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
-                brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::RouteMemoHits,
-                1,
-            );
-        }
-        Ok(value)
     }
 
     /// Fill or hit one keyed request memo. Outside a query scope nothing is
@@ -4917,64 +5338,6 @@ impl RustAnalyzer {
         complete
     }
 
-    /// The package and member file index, memoized for the open query scope
-    /// with the same receipt replay as the per-question route memos.
-    pub(crate) fn package_file_index_while(
-        &self,
-        _token: QueryToken<'_>,
-        keep_going: &dyn Fn() -> bool,
-    ) -> Result<Arc<RustWholePackageIndex>, RustCargoRouteError> {
-        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
-            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::RouteQuestions,
-            1,
-        );
-        match self
-            .inner
-            .active_query_request_memo::<RustRouteRequestMemo>()
-        {
-            Some(memo) => self.memoized_route_index(&memo.package_files, keep_going, || {
-                self.build_package_file_index_while(keep_going)
-            }),
-            None => self
-                .build_package_file_index_while(keep_going)
-                .map(Arc::new),
-        }
-    }
-
-    fn build_package_file_index_while(
-        &self,
-        keep_going: &dyn Fn() -> bool,
-    ) -> Result<RustWholePackageIndex, RustCargoRouteError> {
-        if !keep_going() {
-            return Err(RustCargoRouteError::Cancelled);
-        }
-        let snapshots = self.inner.selected_workspace_snapshots();
-        let rows = self
-            .analyzer_store()
-            .rust_summary_package_rows(snapshots.as_ref())
-            .map_err(|error| {
-                self.inner.record_store_error(
-                    error.context("reading live Rust summary package and member rows"),
-                );
-                RustCargoRouteError::Unavailable
-            })?;
-        if !keep_going() {
-            return Err(RustCargoRouteError::Cancelled);
-        }
-        let root = self.inner.project().root().to_path_buf();
-        let rows = rows
-            .into_iter()
-            .map(|row| RustPackageFileRow {
-                file: ProjectFile::new(root.clone(), row.rel_path),
-                package_components: row.package_components,
-                crate_name: row.crate_name,
-                target_kind: row.target_kind,
-                is_root_member: row.is_root_member,
-            })
-            .collect();
-        Ok(RustWholePackageIndex::from_summary_rows(rows))
-    }
-
     #[cfg(test)]
     /// Files the Cargo-route build recovered by parsing. The structural claim of
     /// #1793 is that this reads zero on a warm workspace: the index composes
@@ -5324,14 +5687,6 @@ impl brokk_bifrost_rust::graph_support::RustSource for RustAnalyzer {
         self.reaching_files_of(file, progress)
     }
 
-    fn package_file_index_while(
-        &self,
-        token: QueryToken<'_>,
-        keep_going: &dyn Fn() -> bool,
-    ) -> Result<Arc<RustWholePackageIndex>, RustCargoRouteError> {
-        self.package_file_index_while(token, keep_going)
-    }
-
     // The package questions are answered by the per-unit kinds. A tree-sitter
     // analyzer always has a derivation host; the view reports Unavailable if
     // it did not.
@@ -5581,6 +5936,30 @@ impl RustAnalyzer {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OPEN_PROOFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn rust_proof_answer<T>(value: T) -> RustProofAnswer<T> {
+    #[cfg(test)]
+    if TEST_OPEN_PROOFS.with(std::cell::Cell::get) {
+        use brokk_bifrost_rust::graph_support::{
+            RustGeneratedSurfaceReason, RustProofCause, RustProofCompletion,
+        };
+        return RustProofAnswer {
+            value,
+            completion: RustProofCompletion::Open {
+                first: RustProofCause::GeneratedSurface(
+                    RustGeneratedSurfaceReason::GeneratedSurface,
+                ),
+                rest: Vec::new(),
+            },
+        };
+    }
+    RustProofAnswer::complete(value)
+}
+
 /// The store-backed half of the Rust usage substrate. Everything here is
 /// something only the analyzer can answer: the store handle behind the six
 /// inverted lookups, the live blob mapping, and the caches it owns.
@@ -5710,6 +6089,13 @@ impl RustFactSource for RustAnalyzer {
         }
     }
 
+    fn hierarchy_read_context<'a>(
+        &'a self,
+        keep_going: &'a (dyn Fn() -> bool + 'a),
+    ) -> Box<dyn brokk_bifrost_rust::graph_support::HierarchyReadContext<'a> + 'a> {
+        Box::new(impl_trait_header::HierarchyContext::new(self, keep_going))
+    }
+
     fn structural_parents_in_file(
         &self,
         file: &ProjectFile,
@@ -5740,14 +6126,14 @@ impl RustFactSource for RustAnalyzer {
     fn capture_walk_completion(
         &self,
         build: &mut dyn FnMut(),
-    ) -> Option<brokk_bifrost_rust::usage_walks::WalkCompletion> {
+    ) -> Option<brokk_bifrost_rust::route_cache::WalkCompletion> {
         walk_completion::capture(self, build)
     }
 
     fn capture_leaf_completion(
         &self,
         build: &mut dyn FnMut(),
-    ) -> brokk_bifrost_rust::usage_walks::LeafCompletion {
+    ) -> brokk_bifrost_rust::route_cache::LeafCompletion {
         walk_completion::capture_leaf(self, build)
     }
 
@@ -5765,7 +6151,7 @@ impl RustFactSource for RustAnalyzer {
 
     fn walk_completion_is_current(
         &self,
-        completion: &brokk_bifrost_rust::usage_walks::WalkCompletion,
+        completion: &brokk_bifrost_rust::route_cache::WalkCompletion,
     ) -> bool {
         walk_completion::is_current(self, completion)
     }
@@ -5865,7 +6251,30 @@ impl RustFactSource for RustAnalyzer {
         match self
             .recorded_rust_inventory(LookupKind::RustModuleImportCandidateInventory, component)?
         {
-            RustInventoryRows::Imports(rows) => Ok(rows),
+            RustInventoryRows::ImportCandidates { blobs, .. } => Ok(blobs),
+            _ => unreachable!("import inventory returned another shape"),
+        }
+    }
+
+    fn rust_module_import_candidate_aliases(
+        &self,
+        component: &str,
+    ) -> Result<(Vec<git2::Oid>, Vec<String>), RustCargoRouteError> {
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        use brokk_bifrost_analysis::analyzer::store::rust_inventory::RustInventoryRows;
+        let question = brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion::Name {
+            language: Some(Language::Rust),
+            name: component.into(),
+        };
+        let (rows, complete) = self.recorded_rust_inventory_question_with_completeness(
+            LookupKind::RustModuleImportCandidateInventory,
+            question,
+        )?;
+        if !complete {
+            return Err(RustCargoRouteError::Unavailable);
+        }
+        match rows {
+            RustInventoryRows::ImportCandidates { blobs, aliases } => Ok((blobs, aliases)),
             _ => unreachable!("import inventory returned another shape"),
         }
     }
@@ -5881,10 +6290,10 @@ impl RustFactSource for RustAnalyzer {
         )
     }
 
-    fn rust_traits_implemented_by(
+    fn rust_traits_implemented_by_proof(
         &self,
         declaration: &RustPlacedDeclaration,
-    ) -> Result<Vec<RustPlacedDeclaration>, RustCargoRouteError> {
+    ) -> Result<RustProofAnswer<Vec<RustPlacedDeclaration>>, RustCargoRouteError> {
         use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, LookupQuestion};
         let rows = self.recorded_rust_inventory_question(
             LookupKind::RustTraitsImplementedByInventory,
@@ -5910,24 +6319,28 @@ impl RustFactSource for RustAnalyzer {
             .collect::<Vec<_>>();
         declarations.sort();
         declarations.dedup();
-        Ok(declarations)
+        Ok(rust_proof_answer(declarations))
     }
 
-    fn rust_types_implementing(
+    fn rust_types_implementing_proof(
         &self,
         declaration: &RustPlacedDeclaration,
-    ) -> Result<Vec<RustPlacedDeclaration>, RustCargoRouteError> {
-        let mut declarations: Vec<_> = self
-            .rust_trait_impl_rows(declaration)?
+    ) -> Result<RustProofAnswer<Vec<RustPlacedDeclaration>>, RustCargoRouteError> {
+        let rows = self.rust_trait_impl_rows_proof(declaration)?;
+        let mut declarations: Vec<_> = rows
+            .value
             .into_iter()
             .filter_map(|row| row.subject)
             .collect();
         declarations.sort();
         declarations.dedup();
-        Ok(declarations)
+        Ok(RustProofAnswer {
+            value: declarations,
+            completion: rows.completion,
+        })
     }
 
-    fn rust_trait_impl_rows(
+    fn rust_trait_impl_rows_navigation(
         &self,
         declaration: &RustPlacedDeclaration,
     ) -> Result<Vec<RustTraitImplRow>, RustCargoRouteError> {
@@ -5962,10 +6375,10 @@ impl RustFactSource for RustAnalyzer {
             .collect())
     }
 
-    fn rust_traits_of_impl(
+    fn rust_traits_of_impl_proof(
         &self,
         impl_item: &RustPlacedDeclaration,
-    ) -> Result<Vec<RustPlacedDeclaration>, RustCargoRouteError> {
+    ) -> Result<RustProofAnswer<Vec<RustPlacedDeclaration>>, RustCargoRouteError> {
         let cancellation = self.active_query_cancellation().unwrap_or_default();
         let result = self.analyzer_store().rust_traits_of_impl(
             self.inner.selected_workspace_snapshots().as_ref(),
@@ -5977,11 +6390,20 @@ impl RustFactSource for RustAnalyzer {
         if cancellation.is_cancelled() {
             return Err(RustCargoRouteError::Cancelled);
         }
-        Ok(placed_declarations(
+        Ok(rust_proof_answer(placed_declarations(
             self.store_result_or_unavailable(result, || {
                 format!("reading the Rust traits stated by impl {impl_item:?}")
             })?
             .ok_or(RustCargoRouteError::Cancelled)?,
+        )))
+    }
+
+    fn rust_trait_impl_rows_proof(
+        &self,
+        declaration: &RustPlacedDeclaration,
+    ) -> Result<RustProofAnswer<Vec<RustTraitImplRow>>, RustCargoRouteError> {
+        Ok(rust_proof_answer(
+            self.rust_trait_impl_rows_navigation(declaration)?,
         ))
     }
 
@@ -6259,84 +6681,47 @@ impl TestDetectionProvider for RustAnalyzer {}
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 impl CodeUnitIndex for RustAnalyzer {
-    delegate_inner_methods! {
-        /// Forwarded so the request-scoped memo on the inner analyzer answers
-        /// (#2679); the trait default would rebuild uncached per call.
-        fn class_range_index(
-        &self,
-        file: &ProjectFile,
-    ) -> std::sync::Arc<brokk_bifrost_core::analyzer::usages::inverted_edges::ClassRangeIndex>;
-    }
-
-    delegate_inner_methods! {
-        fn enclosing_code_unit(
-        &self,
-        file: &ProjectFile,
-        range: &crate::analyzer::Range,
-    ) -> Option<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn enclosing_code_unit_for_lines(
-            &self,
-            file: &ProjectFile,
-            start_line: usize,
-            end_line: usize,
-        ) -> Option<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn top_level_declarations(&self, file: &ProjectFile) -> Vec<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn summary_file_projection(
-        &self,
-        file: &ProjectFile,
-    ) -> Option<Arc<crate::analyzer::SummaryFileProjection>>;
-    }
-
-    delegate_inner_methods! {
-        fn analyzed_files(&self) -> Vec<ProjectFile>;
-    }
-
-    delegate_inner_methods! {
-        fn indexed_source(&self, file: &ProjectFile) -> Option<String>;
-    }
-
-    delegate_inner_methods! {
-        fn owns_source_file(&self, file: &ProjectFile) -> bool;
-        fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
-        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
-    }
-
-    delegate_inner_methods! {
-        fn indexed_blob_oid(&self, file: &ProjectFile) -> Option<brokk_bifrost_analysis::analyzer::Oid>;
-    }
-
-    delegate_inner_methods! {
-        fn location_declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn location_ranges(&self, code_unit: &CodeUnit) -> Vec<crate::analyzer::Range>;
-    }
-
-    delegate_inner_methods! {
-        fn indexed_source_matches(&self, file: &ProjectFile, source: &str) -> bool;
-    }
-
-    delegate_inner_methods! {
-        fn is_analyzed(&self, file: &ProjectFile) -> bool;
-    }
-
-    delegate_inner_methods! {
-        fn retain_analyzed(&self, candidates: &[ProjectFile]) -> Vec<ProjectFile>;
-    }
-
-    fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
-        self.inner.all_declarations()
-    }
+    brokk_bifrost_analysis::forward_tree_sitter_wrapper!(CodeUnitIndex {
+        all_declarations,
+        analyzed_files,
+        class_range_index,
+        declarations,
+        declarations_named,
+        declarations_sharing_name,
+        declares,
+        definitions,
+        direct_children,
+        enclosing_code_unit,
+        enclosing_code_unit_for_lines,
+        get_all_declarations,
+        get_skeleton,
+        get_skeleton_header,
+        get_source,
+        get_sources,
+        has_complete_symbol_lookup_index,
+        indexed_blob_oid,
+        indexed_source,
+        indexed_source_files,
+        indexed_source_matches,
+        is_analyzed,
+        known_refused_sources,
+        languages,
+        location_declarations,
+        location_ranges,
+        lookup_candidates_by_identifier,
+        lookup_candidates_by_short_name,
+        owns_source_file,
+        project,
+        ranges,
+        ranges_with_limit,
+        retain_analyzed,
+        search_definitions,
+        search_definitions_by_suffix_pattern,
+        signature_metadata,
+        signatures,
+        summary_file_projection,
+        top_level_declarations,
+    });
 
     // Declaration identity uses the selected file's facts and the inner
     // package/name authority check. No sibling declaration inventory is read.
@@ -6350,30 +6735,6 @@ impl CodeUnitIndex for RustAnalyzer {
         self.inner.declarations_for_files_answer(files)
     }
 
-    delegate_inner_methods! {
-        fn declarations_sharing_name(&self, unit: &CodeUnit) -> Vec<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit>;
-    }
-
-    fn declares(&self, file: &ProjectFile, unit: &CodeUnit) -> bool {
-        self.inner.declares(file, unit)
-    }
-
-    fn declarations_named(&self, file: &ProjectFile, identifier: &str) -> Vec<CodeUnit> {
-        self.inner.declarations_named(file, identifier)
-    }
-
-    fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
-        self.inner.definitions(fq_name)
-    }
-
-    delegate_inner_methods! {
-        fn direct_children(&self, code_unit: &CodeUnit) -> Vec<CodeUnit>;
-    }
-
     /// The same owner lookup as the [`CodeUnitIndex::parent_of`] default plus Rust's
     /// structural fallback, routed through the request-scoped owner memo so a
     /// file of N declarations asking for the same owner name costs one store
@@ -6383,100 +6744,64 @@ impl CodeUnitIndex for RustAnalyzer {
             .definition_parent_unit(code_unit)
             .or_else(|| self.inner.structural_parent_of(code_unit))
     }
-
-    delegate_inner_methods! {
-        fn ranges(&self, code_unit: &CodeUnit) -> Vec<crate::analyzer::Range>;
-    }
-
-    fn ranges_with_limit(
-        &self,
-        code_unit: &CodeUnit,
-        max_ranges: usize,
-        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
-    ) -> (Vec<brokk_bifrost_core::analyzer::model::Range>, usize, bool) {
-        self.inner
-            .ranges_with_limit(code_unit, max_ranges, cancellation)
-    }
-
-    fn signatures(&self, code_unit: &CodeUnit) -> Vec<String> {
-        self.inner.signatures(code_unit)
-    }
-
-    delegate_inner_methods! {
-        fn signature_metadata(&self, code_unit: &CodeUnit) -> Vec<SignatureMetadata>;
-    }
-
-    delegate_inner_methods! {
-        fn languages(&self) -> BTreeSet<Language>;
-    }
-
-    delegate_inner_methods! {
-        fn project(&self) -> &dyn Project;
-    }
-
-    delegate_inner_methods! {
-        fn get_all_declarations(&self) -> Vec<CodeUnit>;
-    }
-
-    fn get_skeleton(&self, code_unit: &CodeUnit) -> Option<String> {
-        self.inner.get_skeleton(code_unit)
-    }
-
-    delegate_inner_methods! {
-        fn get_skeleton_header(&self, code_unit: &CodeUnit) -> Option<String>;
-    }
-
-    delegate_inner_methods! {
-        fn get_source(&self, code_unit: &CodeUnit, include_comments: bool) -> Option<String>;
-    }
-
-    delegate_inner_methods! {
-        fn get_sources(&self, code_unit: &CodeUnit, include_comments: bool) -> BTreeSet<String>;
-    }
-
-    delegate_inner_methods! {
-        fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn search_definitions_by_suffix_pattern(
-        &self,
-        pattern: &str,
-        terminal_identifiers: &[String],
-        language: Language,
-    ) -> BTreeSet<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn lookup_candidates_by_short_name(&self, symbol: &str) -> BTreeSet<CodeUnit>;
-    }
-
-    delegate_inner_methods! {
-        fn has_complete_symbol_lookup_index(&self) -> bool;
-    }
-
-    fn lookup_candidates_by_identifier(&self, identifier: &str) -> BTreeSet<CodeUnit> {
-        self.inner.lookup_declarations_by_identifier(identifier)
-    }
 }
 
 impl IAnalyzer for RustAnalyzer {
+    fn rust_declaration_placement_ready(&self) -> bool {
+        self.inner
+            .declaration_placement_is_ready_without_recording()
+    }
+
+    fn rust_placement_retry_owner(&self) -> usize {
+        Arc::as_ptr(&self.verified_rust_write_epoch) as usize
+    }
+
+    fn ensure_resolution_for_tool(
+        &self,
+        build: &brokk_bifrost_core::CancellationToken,
+        wait: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ensure_standalone_resolution(
+            Language::Rust,
+            Arc::new(self.clone()),
+            build,
+            wait,
+        )
+    }
+
     fn with_batched_route_reads(&self, f: &mut dyn FnMut()) {
         <Self as brokk_bifrost_rust::graph_support::RustSource>::with_usage_read_frame(self, f);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    fn indexed_source_read_identity(&self, file: &ProjectFile) -> Option<git2::Oid> {
-        self.inner.indexed_source_read_identity(file)
-    }
-
-    fn record_indexed_source_read(
-        &self,
-        file: &ProjectFile,
-        expected: git2::Oid,
-    ) -> Option<git2::Oid> {
-        self.inner.record_indexed_source_read(file, expected)
-    }
+    brokk_bifrost_analysis::forward_tree_sitter_wrapper!(IAnalyzer {
+        begin_query,
+        compute_cognitive_complexities,
+        configuration_external_inputs_unchanged,
+        contains_tests,
+        definition_lookup_memo,
+        end_query,
+        find_nearest_declaration,
+        generation_membership,
+        import_statements,
+        indexed_source_read_identity,
+        is_access_expression,
+        parse_errors,
+        prefetch_definitions,
+        record_indexed_source_read,
+        search_symbol_candidates,
+        snapshot_caches,
+        structural_fact_providers,
+        test_hooks,
+        update_with_listing,
+        working_tree_identity,
+        workspace_content_identities,
+        workspace_fact_indexes,
+        workspace_file_index_cell,
+        workspace_file_inventory_cell,
+    });
 
     fn rust_fact_source(&self) -> Option<&dyn brokk_bifrost_rust::graph_support::RustFactSource> {
         Some(self)
@@ -6731,10 +7056,6 @@ impl IAnalyzer for RustAnalyzer {
         Some(self.any_file_in_reverse_dependency_cone(targets, candidates))
     }
 
-    fn configuration_external_inputs_unchanged(&self) -> bool {
-        self.inner.configuration_external_inputs_unchanged()
-    }
-
     fn external_selection_authorities(
         &self,
     ) -> Vec<&dyn brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority>
@@ -6779,18 +7100,7 @@ impl IAnalyzer for RustAnalyzer {
 
     forward_relational_definition_batch!();
 
-    #[cfg(any(test, feature = "test-support"))]
-    fn test_hooks(&self) -> &dyn brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks {
-        self
-    }
-
     forward_file_identity_invalidation!();
-
-    fn working_tree_identity(
-        &self,
-    ) -> Option<std::sync::Arc<brokk_bifrost_core::gitblob::WorkingTreeIdentity>> {
-        self.inner.working_tree_identity()
-    }
 
     fn abstract_member_implementations(&self, code_unit: &CodeUnit) -> Option<Vec<CodeUnit>> {
         match self.rust_trait_member_implementations(code_unit) {
@@ -6803,43 +7113,6 @@ impl IAnalyzer for RustAnalyzer {
     }
 
     brokk_bifrost_analysis::forward_query_read_ledger!();
-
-    fn begin_query(
-        &self,
-        context: &Arc<brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext>,
-    ) {
-        self.inner.begin_query(context);
-    }
-
-    fn end_query(
-        &self,
-        context: &Arc<brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryContext>,
-    ) {
-        self.inner.end_query(context);
-    }
-
-    delegate_inner_methods! {
-        fn prefetch_definitions(&self, fq_names: &[String]);
-    }
-
-    delegate_inner_methods! {
-        fn workspace_file_index_cell(&self) -> Option<crate::analyzer::WorkspaceFileIndexCell>;
-        fn workspace_file_inventory_cell(&self) -> Option<crate::analyzer::WorkspaceFileInventoryCell>;
-    }
-
-    delegate_inner_methods! {
-        fn definition_lookup_memo(
-        &self,
-    ) -> Option<std::sync::Arc<crate::analyzer::DefinitionLookupMemo>>;
-    }
-
-    delegate_inner_methods! {
-        fn import_statements(&self, file: &ProjectFile) -> Vec<String>;
-    }
-
-    delegate_inner_methods! {
-        fn compute_cognitive_complexities(&self, file: &ProjectFile) -> Vec<(CodeUnit, u32)>;
-    }
 
     /// The hierarchy index still takes double-digit seconds to build on a large
     /// workspace; the Rust usage side no longer builds anything, so its warm is
@@ -6865,14 +7138,6 @@ impl IAnalyzer for RustAnalyzer {
         self.rust_usage_facts_warm()
     }
 
-    fn update_with_listing(
-        &self,
-        changed_files: &BTreeSet<ProjectFile>,
-        listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
-    ) -> Self {
-        IAnalyzer::update_with_listing_report(self, changed_files, listing).0
-    }
-
     fn update_with_listing_report(
         &self,
         changed_files: &BTreeSet<ProjectFile>,
@@ -6888,10 +7153,9 @@ impl IAnalyzer for RustAnalyzer {
             if self.toolchain_observation.selectors_unchanged()
                 && !self.inner.rust_listing_changed(listing).unwrap_or(true)
                 && rust_indexed_sources_unchanged(self, changed_files)
-                && !changed_files.iter().any(|file| {
-                    self.inner.selected_configuration_contains_input(file)
-                        || self.inner.has_probed_path(file)
-                })
+                && !changed_files
+                    .iter()
+                    .any(|file| self.inner.selected_configuration_contains_input(file))
                 && self.inner.configuration_external_inputs_unchanged()
                 && self
                     .inner
@@ -6912,17 +7176,51 @@ impl IAnalyzer for RustAnalyzer {
                             .unwrap_or(false)
                     })
             {
+                let mut next = self.clone();
+                self.carry_pending_non_rs_changes(&mut next, changed_files);
                 return (
-                    self.clone(),
+                    next,
                     brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects::no_changes(
                     ),
                 );
             }
 
+            let inner_changed_files = changed_files
+                .iter()
+                .filter(|file| {
+                    file_language(file) == Language::Rust
+                        || self.inner.is_analyzed(file)
+                        || self.inner.is_configuration_input(file)
+                })
+                .cloned()
+                .collect();
             let (inner, effects) = self
                 .inner
-                .update_with_listing_report(changed_files, listing);
+                .update_with_listing_report(&inner_changed_files, listing);
             let mut updated = Self::from_inner(inner);
+            self.carry_pending_non_rs_changes(&mut updated, changed_files);
+            let previous_snapshots = self.inner.selected_workspace_snapshots();
+            let next_snapshots = updated.inner.selected_workspace_snapshots();
+            let previous_rust = previous_snapshots.get("rust");
+            let next_rust = next_snapshots.get("rust");
+            if previous_rust != next_rust {
+                let mut state = updated.resolution_context.write().unwrap();
+                state.verified = None;
+                if matches!(
+                    &effects,
+                    brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects::Paths(_)
+                ) && previous_rust.is_some()
+                    && state.cold_non_rs_probes_verified.as_ref() == previous_rust
+                {
+                    // The pending changed paths cover the delta since this proof.
+                    state.cold_non_rs_probes_verified = next_rust.cloned();
+                } else if !matches!(
+                    &effects,
+                    brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects::Paths(_)
+                ) {
+                    state.cold_non_rs_probes_verified = None;
+                }
+            }
             updated.toolchain_observation = self
                 .toolchain_observation
                 .clone_for_project(updated.inner.shared_project());
@@ -6934,41 +7232,12 @@ impl IAnalyzer for RustAnalyzer {
         self.update_all_with_progress(None)
     }
 
-    fn parse_errors(
-        &self,
-        file: &ProjectFile,
-    ) -> Option<Vec<brokk_bifrost_core::analyzer::model::ParseError>> {
-        self.inner.parse_errors(file)
-    }
-
     fn semantic_diagnostics(
         &self,
         file: &ProjectFile,
         source: &str,
     ) -> brokk_bifrost_core::analyzer::model::SemanticDiagnosticReport {
         diagnostics::collect_rust_semantic_diagnostics(self, file, source)
-    }
-
-    delegate_inner_methods! {
-        fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool;
-    }
-
-    delegate_inner_methods! {
-        fn find_nearest_declaration(
-            &self,
-            file: &ProjectFile,
-            start_byte: usize,
-            end_byte: usize,
-            ident: &str,
-        ) -> Option<crate::analyzer::DeclarationInfo>;
-    }
-
-    fn search_symbol_candidates(
-        &self,
-        patterns: &brokk_bifrost_analysis::analyzer::i_analyzer::SearchSymbolPatternBatch,
-        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-    ) -> brokk_bifrost_analysis::analyzer::i_analyzer::SearchSymbolCandidates {
-        self.inner.search_symbol_candidates(patterns, cancellation)
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
@@ -6990,43 +7259,8 @@ impl IAnalyzer for RustAnalyzer {
         Some(self)
     }
 
-    delegate_inner_methods! {
-        fn structural_fact_providers(
-        &self,
-    ) -> Vec<&dyn crate::analyzer::structural::StructuralFactProvider>;
-    }
-
-    fn generation_membership(
-        &self,
-    ) -> &Arc<brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership>
-    {
-        IAnalyzer::generation_membership(&self.inner)
-    }
-
-    fn snapshot_caches(
-        &self,
-    ) -> Option<&brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerSnapshotCaches> {
-        Some(self.inner.snapshot_caches())
-    }
-
-    delegate_inner_methods! {
-        fn workspace_content_identities(
-        &self,
-    ) -> Option<crate::analyzer::content_identity::WorkspaceContentIdentities>;
-    }
-
-    delegate_inner_methods! {
-        fn workspace_fact_indexes(
-        &self,
-    ) -> Vec<&dyn crate::analyzer::read_verification::WorkspaceFactIndex>;
-    }
-
     fn test_detection_provider(&self) -> Option<&dyn TestDetectionProvider> {
         Some(self)
-    }
-
-    delegate_inner_methods! {
-        fn contains_tests(&self, file: &ProjectFile) -> bool;
     }
 
     /// Per-declaration taint, widened by the file-level verdict: every
@@ -7048,6 +7282,15 @@ impl IAnalyzer for RustAnalyzer {
         file: &ProjectFile,
     ) -> Result<bool, brokk_bifrost_analysis::analyzer::QueryReadIncomplete> {
         use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+
+        if !self.inner.declaration_placement_ready_for_query() {
+            return Err(QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished,
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
+            });
+        }
 
         let scope = AnalyzerQueryScope::new(self);
         let routes = self.file_routes(file, None);
@@ -7121,73 +7364,23 @@ impl IAnalyzer for RustAnalyzer {
 
 #[cfg(any(test, feature = "test-support"))]
 impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for RustAnalyzer {
-    delegate_inner_test_hook_methods! {
-        fn reset_analyzed_listing_cold_derivation_count_for_test(&self);
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn analyzed_listing_cold_derivation_count_for_test(&self) -> usize;
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn reset_definition_prefetch_batch_count_for_test(&self);
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn definition_prefetch_batch_count_for_test(&self) -> usize;
-    }
-
-    fn reset_definition_candidate_row_read_count_for_test(&self) {
-        self.inner
-            .test_hooks()
-            .reset_definition_candidate_row_read_count_for_test();
-    }
-
-    fn definition_candidate_row_read_count_for_test(&self) -> usize {
-        self.inner
-            .test_hooks()
-            .definition_candidate_row_read_count_for_test()
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn reset_definition_candidates_query_count_for_test(&self);
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn definition_candidates_query_count_for_test(&self) -> usize;
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn reset_relational_definition_batch_call_count_for_test(&self);
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn relational_definition_batch_call_count_for_test(&self) -> usize;
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn reset_full_declaration_scan_count_for_test(&self);
-    }
-
-    delegate_inner_test_hook_methods! {
-        fn full_declaration_scan_count_for_test(&self) -> usize;
-    }
-
-    fn reset_search_candidate_hydration_count_for_test(&self) {
-        self.inner
-            .test_hooks()
-            .reset_search_candidate_hydration_count_for_test();
-    }
-
-    fn search_candidate_hydration_count_for_test(&self) -> usize {
-        self.inner
-            .test_hooks()
-            .search_candidate_hydration_count_for_test()
-    }
-
-    fn reset_candidate_hydration_count_for_test(&self) {
-        self.inner.reset_full_hydration_count_for_test();
-    }
+    brokk_bifrost_analysis::forward_tree_sitter_wrapper!(AnalyzerTestHooks {
+        analyzed_listing_cold_derivation_count_for_test,
+        definition_candidate_row_read_count_for_test,
+        definition_candidates_query_count_for_test,
+        definition_prefetch_batch_count_for_test,
+        full_declaration_scan_count_for_test,
+        relational_definition_batch_call_count_for_test,
+        reset_analyzed_listing_cold_derivation_count_for_test,
+        reset_candidate_hydration_count_for_test,
+        reset_definition_candidate_row_read_count_for_test,
+        reset_definition_candidates_query_count_for_test,
+        reset_definition_prefetch_batch_count_for_test,
+        reset_full_declaration_scan_count_for_test,
+        reset_relational_definition_batch_call_count_for_test,
+        reset_search_candidate_hydration_count_for_test,
+        search_candidate_hydration_count_for_test,
+    });
 
     fn full_candidate_hydration_count_for_test(&self) -> usize {
         self.inner.full_hydration_count_for_test()
@@ -7867,6 +8060,15 @@ use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol as Rus
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay as RustModelOverlay;
 
 impl LanguageSupport for RustSupport {
+    // Rust declaration identity and test classification depend on the crate's
+    // module tree (#[path], mod, include!, and Cargo targets). A per-file
+    // projection cannot establish that context (#19098).
+    //
+    // #[path] targets outside is_rust_listing_path stay unproven without links too (SelectedRustRoutePathFacts::deny_candidate).
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+    }
+
     fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
         &["arguments", "array_expression", "tuple_expression"]
     }
@@ -9545,7 +9747,7 @@ impl LanguageSupport for RustSupport {
     fn definition_associated_navigation_targets(
         &self,
         analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
-        token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
         candidate: brokk_bifrost_core::analyzer::model::CodeUnit,
         operation: brokk_bifrost_analysis::navigation::NavigationOperation,
     ) -> Result<
@@ -9565,8 +9767,24 @@ impl LanguageSupport for RustSupport {
                 return Ok(brokk_bifrost_analysis::analyzer::usages::get_definition::AssociatedNavigationTargets { targets: crate::analyzer::usages::get_definition::rust::associated_targets_or_candidate(Vec::new(), candidate), incomplete_reason: None, truncated: false, structure_unavailable: false, unproven_link_unit: false });
             };
             let mut incomplete_reason = None;
-            let family =
-                brokk_bifrost_rust::hierarchy::rust_member_implements_of(rust, token, &candidate);
+            let request_cancelled = || {
+                analyzer
+                    .active_query_cancellation()
+                    .is_some_and(|token| token.is_cancelled())
+            };
+            let keep_going = || !request_cancelled();
+            let mut headers = rust.hierarchy_read_context(&keep_going);
+            let family = brokk_bifrost_rust::hierarchy::rust_member_implements_of_while(
+                rust,
+                &mut *headers,
+                &candidate,
+            );
+            // An operational header gap makes the request's open reason
+            // operational (the stop itself was recorded once, by the reader).
+            let open_reason = headers.operational_gap().map_or(
+                brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::HierarchyTruncated,
+                header_evidence::member_family_reason,
+            );
             if analyzer
                 .active_query_cancellation()
                 .is_some_and(|token| token.is_cancelled())
@@ -9579,7 +9797,7 @@ impl LanguageSupport for RustSupport {
                 }
                 Ok(brokk_bifrost_rust::hierarchy::RustMemberImplements::NotTracked) => Vec::new(),
                 Ok(brokk_bifrost_rust::hierarchy::RustMemberImplements::NotEnumerable(edges)) => {
-                    incomplete_reason = Some(brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::HierarchyTruncated);
+                    incomplete_reason = Some(open_reason);
                     analyzer.record_query_incomplete(
                         brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
                             "Rust associated-type declaration could not enumerate the owning trait member table".into(),
@@ -9594,7 +9812,7 @@ impl LanguageSupport for RustSupport {
                     return Err(brokk_bifrost_core::analyzer::capabilities::Cancelled);
                 }
                 Err(error) => {
-                    incomplete_reason = Some(brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::HierarchyTruncated);
+                    incomplete_reason = Some(open_reason);
                     analyzer.record_query_incomplete(
                         brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
                             format!("Rust hierarchy could not read canonical facts: {error:?}")
@@ -9750,6 +9968,16 @@ impl LanguageSupport for RustSupport {
         }
     }
 
+    fn dead_code_coverage(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        candidates: &[CodeUnit],
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
+    > {
+        dead_code_vetoes::coverage(analyzer, candidates)
+    }
+
     fn dead_code_needs_precise_scan(&self, analyzer: &dyn IAnalyzer, candidate: &CodeUnit) -> bool {
         resolve_analyzer::<RustAnalyzer>(analyzer).is_some_and(|rust| {
             (candidate.is_function() || candidate.is_field() || rust.is_type_alias(candidate))
@@ -9896,7 +10124,778 @@ impl StructuralReceiverResolver for RustSupport {
     }
 }
 
+impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider
+    for RustAnalyzer
+{
+    fn indexed_files(&self) -> Vec<ProjectFile> {
+        self.inner.indexed_files_for_semantic_ir()
+    }
+    fn selected_blob_key(
+        &self,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_analysis::analyzer::semantic::SelectedBlobKey {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::selected_blob_key(&self.inner, file)
+    }
+    fn selected_snapshots(
+        &self,
+    ) -> Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots> {
+        self.inner.selected_workspace_snapshots()
+    }
+    fn store(&self) -> &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore> {
+        self.inner.analyzer_store()
+    }
+    fn can_write(&self) -> bool {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::can_write(
+            &self.inner,
+        )
+    }
+    fn resolution_epoch(&self) -> &'static str {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(&self.inner)
+    }
+    fn warm_view_identity(
+        &self,
+    ) -> Option<(
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        brokk_bifrost_analysis::analyzer::semantic::StableDigest,
+    )> {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::warm_view_identity(&self.inner)
+    }
+    fn possible_projections(&self, file: &ProjectFile) -> &'static [&'static str] {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::possible_projections(&self.inner, file)
+    }
+    fn prepare_resolution(
+        &self,
+        file: &ProjectFile,
+        key: &brokk_bifrost_analysis::analyzer::store::BlobKey,
+        max_source_bytes: usize,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        Option<brokk_bifrost_analysis::analyzer::store::PreparedResolutionRows>,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::prepare_resolution(&self.inner, file, key, max_source_bytes, cancellation)
+    }
+    fn resolution_epoch_rotated(&self) {
+        self.verified_rust_write_epoch.store(
+            UNVERIFIED_RUST_WRITE_EPOCH,
+            std::sync::atomic::Ordering::Release,
+        );
+        let mut state = self.resolution_context.write().unwrap();
+        state.cold_non_rs_probes_verified = None;
+        state.verified = None;
+        state.receipts.clear();
+    }
+    fn resolution_context_identity(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
+        use brokk_bifrost_analysis::analyzer::semantic::LengthDelimitedDigest;
+        let state = self.resolution_context.read().unwrap();
+        let mut digest = LengthDelimitedDigest::new(b"rust-resolution-context:v1");
+        digest.push(
+            &self
+                .verified_rust_write_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                .to_le_bytes(),
+        );
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let snapshot = snapshots.get("rust")?;
+        match self
+            .inner
+            .analyzer_store()
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+        {
+            Some(live) => {
+                digest.push(&[1]);
+                digest.push(&live.to_le_bytes());
+            }
+            None => digest.push(&[0]),
+        }
+        digest.push(
+            &self
+                .inner
+                .analyzer_store()
+                .rust_derivation_override_generation()
+                .to_le_bytes(),
+        );
+        digest.push(&[u8::from(
+            state.cold_non_rs_probes_verified.as_ref() == Some(snapshot),
+        )]);
+        digest.push(&[u8::from(state.pending_non_rs_overflow)]);
+        for path in &state.pending_non_rs_changes {
+            digest.push(path.as_bytes());
+        }
+        for receipt in &state.receipts {
+            digest.push(&receipt.snapshot.revision.to_le_bytes());
+            digest.push(&receipt.derivation);
+            digest.push(receipt.epoch.as_bytes());
+            match &receipt.scope {
+                RustResolutionReceiptScope::NonHead {
+                    publication_stamp,
+                    rust_write_epoch,
+                } => {
+                    digest.push(&rust_write_epoch.to_le_bytes());
+                    digest.push(b"non-head");
+                    digest.push(&publication_stamp.0.to_le_bytes());
+                    digest.push(&publication_stamp.1.to_le_bytes());
+                }
+                RustResolutionReceiptScope::StagedCandidate { fence } => {
+                    digest.push(b"candidate");
+                    digest.push(fence.as_bytes());
+                }
+            }
+        }
+        Some(digest.finish())
+    }
+    fn resolution_flight_identity(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
+        use brokk_bifrost_analysis::analyzer::semantic::LengthDelimitedDigest;
+        let state = self.resolution_context.read().unwrap();
+        let mut digest = LengthDelimitedDigest::new(b"rust-resolution-flight:v1");
+        digest.push(
+            &self
+                .inner
+                .analyzer_store()
+                .rust_derivation_override_generation()
+                .to_le_bytes(),
+        );
+        digest.push(&[u8::from(state.pending_non_rs_overflow)]);
+        for path in &state.pending_non_rs_changes {
+            digest.push(path.as_bytes());
+        }
+        Some(digest.finish())
+    }
+    fn resolution_context_warm_cacheable(&self) -> bool {
+        let verified = self
+            .verified_rust_write_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let snapshots = self.inner.selected_workspace_snapshots();
+        snapshots
+            .get("rust")
+            .and_then(|snapshot| {
+                self.inner
+                    .analyzer_store()
+                    .try_rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            })
+            .is_some_and(|live| live == verified)
+    }
+    fn resolution_context_ready(
+        &self,
+        store: &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
+        epoch: &str,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<bool, brokk_bifrost_analysis::analyzer::store::StoreError> {
+        if cancellation.is_cancelled() {
+            return Ok(false);
+        }
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let Some(snapshot) = snapshots.get("rust") else {
+            if let Some(error) = self.inner.source_publication_error() {
+                return Err(error.clone());
+            }
+            return Ok(false);
+        };
+        let candidate_fence =
+            if brokk_bifrost_core::analyzer::carried_context::has_candidate_publication() {
+                let Some(fence) = store.building_candidate_fence_id(&snapshot.workspace_id) else {
+                    return Ok(false);
+                };
+                Some(fence)
+            } else {
+                None
+            };
+        let Some((derivation, derivation_generation)) =
+            current_readiness_derivation(store.as_ref())
+        else {
+            return Ok(false);
+        };
+        let mut second_look = false;
+        let mut second_stamp = None;
+        loop {
+            let Some(rust_write_epoch) =
+                store.wait_for_rust_resolution_idle(&snapshot.workspace_id, cancellation)
+            else {
+                return Ok(false);
+            };
+            let carried = second_stamp.take();
+            if carried.is_some_and(|(_, epoch)| epoch != rust_write_epoch) {
+                second_look = false;
+            }
+            let stamp = carried
+                .filter(|(_, epoch)| *epoch == rust_write_epoch)
+                .map(|(stamp, _)| stamp)
+                .or_else(|| {
+                    quiescent_publication_stamp(
+                        store.as_ref(),
+                        cancellation,
+                        rust_write_epoch,
+                        &snapshot.workspace_id,
+                    )
+                });
+            if stamp.is_none() && candidate_fence.is_none() {
+                if !cancellation.is_cancelled()
+                    && store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+                        != Some(rust_write_epoch)
+                {
+                    second_look = false;
+                    second_stamp = None;
+                    continue;
+                }
+                return Ok(false);
+            }
+            let (cold, paths, receipt, non_head, verified) = {
+                let state = self.resolution_context.read().unwrap();
+                if state.pending_non_rs_overflow {
+                    return Ok(false);
+                }
+                let derivation_matches = state
+                    .readiness_derivation
+                    .is_none_or(|value| value == (derivation, derivation_generation));
+                let receipt = state.receipts.iter().any(|receipt| {
+                    derivation_matches
+                        && receipt.snapshot == *snapshot
+                        && receipt.epoch == epoch
+                        && receipt.derivation == derivation
+                        && match &receipt.scope {
+                            RustResolutionReceiptScope::NonHead {
+                                publication_stamp,
+                                rust_write_epoch: receipt_epoch,
+                            } => {
+                                candidate_fence.is_none()
+                                    && *receipt_epoch == rust_write_epoch
+                                    && stamp == Some(*publication_stamp)
+                                    && self
+                                        .verified_rust_write_epoch
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        == *receipt_epoch
+                            }
+                            // Staged readiness is an optimistic claim that the holding flight finished,
+                            // not a certificate. Within one process, foreign-workspace publication
+                            // waits behind the fence; across processes correctness rests on read-time
+                            // stops: placement Gap/None -> rust_placement_unpublished, the roster-checked
+                            // selection fill (RustRosterState), and route point reads -> RustRouteUnavailable.
+                            RustResolutionReceiptScope::StagedCandidate { fence } => {
+                                candidate_fence.as_ref() == Some(fence)
+                            }
+                        }
+                });
+                (
+                    state.cold_non_rs_probes_verified.as_ref() == Some(snapshot),
+                    state
+                        .pending_non_rs_changes
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    receipt,
+                    derivation_matches
+                        && candidate_fence.is_none()
+                        && state.receipts.iter().any(|receipt| {
+                            receipt.snapshot == *snapshot
+                                && receipt.epoch == epoch
+                                && receipt.derivation == derivation
+                                && matches!(
+                                    receipt.scope,
+                                    RustResolutionReceiptScope::NonHead { .. }
+                                )
+                        }),
+                    derivation_matches
+                        && state.verified.as_ref().is_some_and(|witness| {
+                            witness.snapshot == *snapshot
+                                && witness.epoch == epoch
+                                && stamp == Some(witness.publication_stamp)
+                                && witness.rust_write_epoch == rust_write_epoch
+                                && self
+                                    .verified_rust_write_epoch
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    == witness.rust_write_epoch
+                        }),
+                )
+            };
+            let head_needed = second_look || (!verified && !receipt);
+            let non_head_needed = non_head && !verified && !receipt;
+            // If the head gate is skipped, its cancellation and invalidation
+            // checks still occur before deciding whether a snapshot is needed.
+            let invalidated_after_skipped_head = if head_needed {
+                None
+            } else {
+                if cancellation.is_cancelled() {
+                    return Ok(false);
+                }
+                Some(
+                    self.verified_rust_write_epoch
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == INVALIDATED_RUST_WRITE_EPOCH,
+                )
+            };
+            let needs_other_checks = !cold
+                || invalidated_after_skipped_head.unwrap_or(false)
+                || (!verified && !receipt && !self.can_write());
+            if !head_needed
+                && !needs_other_checks
+                && !paths.is_empty()
+                && store.rust_pending_paths_force_reconcile(&paths)
+            {
+                return Ok(false);
+            }
+            // filesystem probe callback: outside the snapshot by nature (filesystem). The callback captures only the project; the `Project` trait cannot statically exclude a store (`SelectedConfigurationProject` holds one, workspace.rs:650-663), but the exact-path probe delegates to the nested project's filesystem check (workspace.rs:1600-1605). The detector's zero pool-checkout and zero writer-entry counters inside the window are the runtime check that it issues no SQL.
+            let project = self.inner.project();
+            let probe = |path: &std::path::Path| {
+                if cancellation.is_cancelled() {
+                    return brokk_bifrost_core::analyzer::project::ProjectPathAbsence::PresentOrUnproven;
+                }
+                #[cfg(test)]
+                RUST_READINESS_FS_PROBES.with(|count| count.set(count.get() + 1));
+                project.probe_exact_path_absence(path)
+            };
+            let pending_only = candidate_fence.is_none()
+                && !head_needed
+                && !needs_other_checks
+                && !paths.is_empty();
+            let needs_view = head_needed || needs_other_checks || !paths.is_empty();
+            let mut view_ready = true;
+            if pending_only {
+                view_ready =
+                    match store.rust_pending_paths_readiness(snapshot, &paths, cancellation) {
+                        Ok(needs_reconcile) => !needs_reconcile,
+                        Err(error) if error.is_cancelled() => return Ok(false),
+                        Err(error) => return Err(error),
+                    };
+            } else if needs_view {
+                let mut evaluate = |view: &mut dyn brokk_bifrost_analysis::analyzer::store::RustReadinessSnapshot| {
+                    if head_needed && !view.head_ready()? { return Ok(false); }
+                    if cancellation.is_cancelled() { return Ok(false); }
+                    if non_head_needed && view.distinct_from_head()? != Some(true) { return Ok(false); }
+                    if cancellation.is_cancelled() { return Ok(false); }
+                    let invalidated = invalidated_after_skipped_head.unwrap_or_else(||
+                        self.verified_rust_write_epoch.load(std::sync::atomic::Ordering::Acquire)
+                            == INVALIDATED_RUST_WRITE_EPOCH);
+                    if (invalidated || (!verified && !receipt && !self.can_write())) && view.roster_unpublished()? { return Ok(false); }
+                    if !cold || invalidated {
+                        if view.damaged()? { return Ok(false); }
+                        if cancellation.is_cancelled() { return Ok(false); }
+                        if view.non_rs_probes_changed(&probe, cancellation)? { return Ok(false); }
+                    }
+                    if cancellation.is_cancelled() { return Ok(false); }
+                    if !paths.is_empty() && view.pending_paths_need_reconcile(&paths)? { return Ok(false); }
+                    if cancellation.is_cancelled() { return Ok(false); }
+                    Ok(true)
+                };
+                view_ready =
+                    match store.with_rust_readiness_snapshot(snapshot, cancellation, &mut evaluate)
+                    {
+                        Ok(ready) => ready,
+                        Err(error) if error.is_cancelled() => return Ok(false),
+                        Err(error) => return Err(error),
+                    };
+            }
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            if view_ready {
+                let probe = RUST_READINESS_PROBE.with(|probe| probe.borrow_mut().take());
+                if let Some(probe) = probe {
+                    probe();
+                }
+            }
+            if view_ready
+                && receipt
+                && let Some(fence) = &candidate_fence
+            {
+                return Ok(!cancellation.is_cancelled()
+                    && store
+                        .building_candidate_fence_id(&snapshot.workspace_id)
+                        .as_ref()
+                        == Some(fence));
+            }
+            if store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+                != Some(rust_write_epoch)
+            {
+                second_look = false;
+                second_stamp = None;
+                continue;
+            }
+            let Some(first) = stamp else {
+                return Ok(false);
+            };
+            if !second_look {
+                let Some(after) = quiescent_publication_stamp(
+                    store.as_ref(),
+                    cancellation,
+                    rust_write_epoch,
+                    &snapshot.workspace_id,
+                ) else {
+                    if !cancellation.is_cancelled()
+                        && store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+                            != Some(rust_write_epoch)
+                    {
+                        second_look = false;
+                        second_stamp = None;
+                        continue;
+                    }
+                    return Ok(false);
+                };
+                if cancellation.is_cancelled() {
+                    return Ok(false);
+                }
+                if store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+                    != Some(rust_write_epoch)
+                {
+                    second_look = false;
+                    second_stamp = None;
+                    continue;
+                }
+                if after != first {
+                    second_look = true;
+                    second_stamp = Some((after, rust_write_epoch));
+                    continue;
+                }
+            }
+            if !view_ready {
+                return Ok(false);
+            }
+            let stamp = first;
+            if store.rust_derivation_override_generation() != derivation_generation {
+                return Ok(false);
+            }
+            let mut state = self.resolution_context.write().unwrap();
+            state.readiness_derivation = Some((derivation, derivation_generation));
+            state.cold_non_rs_probes_verified = Some(snapshot.clone());
+            if non_head {
+                for receipt in &mut state.receipts {
+                    if receipt.snapshot == *snapshot
+                        && receipt.epoch == epoch
+                        && receipt.derivation == derivation
+                        && let RustResolutionReceiptScope::NonHead {
+                            publication_stamp,
+                            rust_write_epoch: receipt_epoch,
+                        } = &mut receipt.scope
+                    {
+                        *publication_stamp = stamp;
+                        *receipt_epoch = rust_write_epoch;
+                    }
+                }
+                self.verified_rust_write_epoch
+                    .store(rust_write_epoch, std::sync::atomic::Ordering::Release);
+            } else if !receipt {
+                state.verified = Some(RustReadinessWitness {
+                    snapshot: snapshot.clone(),
+                    epoch: epoch.to_owned(),
+                    publication_stamp: stamp,
+                    rust_write_epoch,
+                });
+                self.verified_rust_write_epoch
+                    .store(rust_write_epoch, std::sync::atomic::Ordering::Release);
+            }
+            for path in paths {
+                state.pending_non_rs_changes.remove(&path);
+            }
+            return Ok(true);
+        }
+    }
+    fn ensure_resolution_context(
+        &self,
+        store: &Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    > {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome as Outcome;
+        if cancellation.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::take_rust_context_prepare_failure_for_test(self.inner.project().root()) {
+            return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new("injected Rust context preparation failure"));
+        }
+        let snapshots = self.inner.selected_workspace_snapshots();
+        let Some(snapshot) = snapshots.get("rust").cloned() else {
+            if let Some(error) = self.inner.source_publication_error() {
+                return Err(error.clone());
+            }
+            return Ok(Outcome::NotPrepared);
+        };
+        let candidate_fence =
+            if brokk_bifrost_core::analyzer::carried_context::has_candidate_publication() {
+                let Some(fence) = store.building_candidate_fence_id(&snapshot.workspace_id) else {
+                    return Ok(Outcome::NotPrepared);
+                };
+                Some(fence)
+            } else {
+                None
+            };
+        if !store.candidate_context_is_reversible(&snapshot)? {
+            return Ok(Outcome::NotPrepared);
+        }
+        let ready = store.rust_resolution_context_ready(&snapshot)?;
+        let invalidated = self
+            .verified_rust_write_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == INVALIDATED_RUST_WRITE_EPOCH;
+        let (cold_verified, overflow, paths) = {
+            let state = self.resolution_context.read().unwrap();
+            (
+                state.cold_non_rs_probes_verified.as_ref() == Some(&snapshot),
+                state.pending_non_rs_overflow,
+                state
+                    .pending_non_rs_changes
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let covered_paths = paths.clone();
+        let incarnation = store.capture_workspace_projection_incarnation(&snapshot)?;
+        #[cfg(any(test, feature = "test-support"))]
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::run_rust_listing_reconcile_observer_for_test(&snapshot);
+        #[cfg(test)]
+        RUST_ENSURE_BEFORE_RECONCILE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        let worker = self.clone();
+        let worker_store = Arc::clone(store);
+        let worker_snapshot = snapshot.clone();
+        let cancel = cancellation.clone();
+        let report = Arc::new(std::sync::Mutex::new(None));
+        let worker_report = Arc::clone(&report);
+        let preparation = store.prepare_candidate_context(
+            &snapshot.workspace_id,
+            Box::new(move || {
+                let probe =
+                    |path: &std::path::Path| worker.inner.project().probe_exact_path_absence(path);
+                let result =
+                    if ready && !overflow && !paths.is_empty() && cold_verified && !invalidated {
+                        #[cfg(test)]
+                        if let Some((workspace, changed, _)) =
+                            &mut *RUST_RECONCILE_BRANCHES.lock().unwrap()
+                            && workspace.as_str() == worker_snapshot.workspace_id.as_str()
+                        {
+                            *changed += 1;
+                        }
+                        worker_store.reconcile_rust_crates_after_changes_with_probe(
+                            &worker_snapshot,
+                            &worker_snapshot,
+                            incarnation,
+                            &paths,
+                            Some(&probe),
+                            &cancel,
+                        )?
+                    } else {
+                        #[cfg(test)]
+                        if let Some((workspace, _, unless_current)) =
+                            &mut *RUST_RECONCILE_BRANCHES.lock().unwrap()
+                            && workspace.as_str() == worker_snapshot.workspace_id.as_str()
+                        {
+                            *unless_current += 1;
+                        }
+                        worker_store.reconcile_rust_crates_unless_current_with_probe_and_changes(
+                            &worker_snapshot,
+                            incarnation,
+                            Some(&probe),
+                            !cold_verified || invalidated,
+                            &paths,
+                            overflow,
+                            &cancel,
+                        )?
+                    };
+                if result.cancelled || cancel.is_cancelled() {
+                    return Err(
+                        brokk_bifrost_analysis::analyzer::store::StoreError::cancelled(
+                            "Rust resolution reconciliation cancelled",
+                        ),
+                    );
+                }
+                worker_store.mark_pending_resolution_statistics();
+                let notify_worker = worker.clone();
+                let notify_report = result.clone();
+                worker_store.after_candidate_commit(
+                    &worker_snapshot.workspace_id,
+                    Box::new(move || {
+                        notify_worker
+                            .inner
+                            .snapshot_caches()
+                            .derivations()
+                            .forget_rust_units(&notify_report);
+                    }),
+                );
+                *worker_report.lock().unwrap() = Some(result);
+                Ok(())
+            }),
+        );
+        if let Err(error) = preparation {
+            return if error.is_cancelled() {
+                Ok(Outcome::Cancelled)
+            } else {
+                Err(error)
+            };
+        }
+        if let Err(error) = store.run_candidate_context_preparations(&snapshot.workspace_id) {
+            return if error.is_cancelled() {
+                Ok(Outcome::Cancelled)
+            } else {
+                Err(error)
+            };
+        }
+        let Some(report) = report.lock().unwrap().take() else {
+            return Ok(Outcome::NotPrepared);
+        };
+        if !report.rust_attempt_is_terminal() {
+            return Ok(Outcome::NotPrepared);
+        }
+        // Capture before the durable check so a concurrent Rust publisher
+        // cannot turn an older proof into a receipt for its newer epoch.
+        let Some(mut rust_write_epoch) =
+            store.wait_for_rust_resolution_idle(&snapshot.workspace_id, cancellation)
+        else {
+            return Ok(if cancellation.is_cancelled() {
+                Outcome::Cancelled
+            } else {
+                Outcome::NotPrepared
+            });
+        };
+        let cancelled_or_unprepared = || {
+            if cancellation.is_cancelled() {
+                Outcome::Cancelled
+            } else {
+                Outcome::NotPrepared
+            }
+        };
+        // A current head needs a durable attempt stamp. A historical snapshot
+        // instead needs proof that it remains distinct from the current head.
+        #[cfg(test)]
+        RUST_ENSURE_BEFORE_READINESS_VIEW.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        let mut check_head =
+            |view: &mut dyn brokk_bifrost_analysis::analyzer::store::RustReadinessSnapshot| {
+                Ok(view.head_ready()?
+                    && (!invalidated || (!view.damaged()? && !view.roster_unpublished()?)))
+            };
+        let head_ready =
+            match store.with_rust_readiness_snapshot(&snapshot, cancellation, &mut check_head) {
+                Ok(ready) => ready,
+                Err(error) if error.is_cancelled() => return Ok(Outcome::Cancelled),
+                Err(error) => return Err(error),
+            };
+        if !head_ready
+            && let Some(fence) = &candidate_fence
+            && (!report.candidate_final_publication_staged
+                || store
+                    .building_candidate_fence_id(&snapshot.workspace_id)
+                    .as_deref()
+                    != Some(fence.as_str()))
+        {
+            return Ok(Outcome::NotPrepared);
+        }
+        let checked_stamp = if head_ready || candidate_fence.is_none() {
+            let proof = match verify_quiescent_rust_proof(
+                store.as_ref(),
+                cancellation,
+                &snapshot.workspace_id,
+                || {
+                    #[cfg(test)]
+                    RUST_ENSURE_BEFORE_PROOF_VIEW.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
+                    let mut check = |view: &mut dyn brokk_bifrost_analysis::analyzer::store::RustReadinessSnapshot| {
+                        if head_ready {
+                            Ok(view.head_ready()? && (!invalidated || (!view.damaged()? && !view.roster_unpublished()?)))
+                        } else {
+                            Ok(view.distinct_from_head()? == Some(true))
+                        }
+                    };
+                    store.with_rust_readiness_snapshot(&snapshot, cancellation, &mut check)
+                },
+            ) {
+                Ok(proof) => proof,
+                Err(error) if error.is_cancelled() => return Ok(Outcome::Cancelled),
+                Err(error) => return Err(error),
+            };
+            let Some((stamp, proof_epoch)) = proof else {
+                return Ok(cancelled_or_unprepared());
+            };
+            rust_write_epoch = proof_epoch;
+            Some(stamp)
+        } else {
+            None
+        };
+        let head_stamp = head_ready.then_some(checked_stamp).flatten();
+        let receipt_scope = if head_ready {
+            None
+        } else if let Some(fence) = candidate_fence {
+            // Staged readiness is an optimistic claim that the holding flight finished,
+            // not a certificate. Within one process, foreign-workspace publication
+            // waits behind the fence; across processes correctness rests on read-time
+            // stops: placement Gap/None -> rust_placement_unpublished, the roster-checked
+            // selection fill (RustRosterState), and route point reads -> RustRouteUnavailable.
+            Some(RustResolutionReceiptScope::StagedCandidate { fence })
+        } else {
+            Some(RustResolutionReceiptScope::NonHead {
+                publication_stamp: checked_stamp.expect("non-head proof has a checked stamp"),
+                rust_write_epoch,
+            })
+        };
+        let Some((derivation, derivation_generation)) =
+            current_readiness_derivation(store.as_ref())
+        else {
+            return Ok(Outcome::NotPrepared);
+        };
+        let mut state = self.resolution_context.write().unwrap();
+        state.readiness_derivation = Some((derivation, derivation_generation));
+        for path in covered_paths {
+            state.pending_non_rs_changes.remove(&path);
+        }
+        state.cold_non_rs_probes_verified = Some(snapshot.clone());
+        if overflow {
+            state.pending_non_rs_overflow = false;
+        }
+        if let Some(publication_stamp) = head_stamp {
+            state.verified = Some(RustReadinessWitness {
+                snapshot: snapshot.clone(),
+                epoch: brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(self).to_owned(),
+                publication_stamp,
+                rust_write_epoch,
+            });
+            self.verified_rust_write_epoch
+                .store(rust_write_epoch, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(scope) = receipt_scope {
+            if let RustResolutionReceiptScope::NonHead {
+                rust_write_epoch, ..
+            } = &scope
+            {
+                self.verified_rust_write_epoch
+                    .store(*rust_write_epoch, std::sync::atomic::Ordering::Release);
+            }
+            if state.receipts.len() == RUST_NON_HEAD_RECEIPT_LIMIT {
+                state.receipts.remove(0);
+            }
+            state.receipts.push(RustResolutionReceipt {
+                snapshot,
+                derivation,
+                epoch: brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider::resolution_epoch(self),
+                scope,
+            });
+        }
+        Ok(Outcome::Ready)
+    }
+}
+
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for RustAnalyzer {
+    fn resolution_backfill_provider(
+        &self,
+    ) -> Option<
+        &dyn brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider,
+    > {
+        Some(self)
+    }
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -9961,7 +10960,7 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Rust
         Box::new(RustAnalyzer::update_all_with_progress(self, progress))
     }
 
-    brokk_bifrost_analysis::delegate_generation_membership_updates!(RustAnalyzer);
+    brokk_bifrost_analysis::delegate_generation_membership_updates!(RustAnalyzer, |next: &mut RustAnalyzer| next.fork_resolution_context(), pin: |next: &mut RustAnalyzer| next.detach_resolution_context(), detach: |next: &mut RustAnalyzer| next.share_resolution_context_for_pack_activation());
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -10215,6 +11214,21 @@ impl RustAnalyzer {
         brokk_bifrost_analysis::analyzer::store::rust_inventory::RustInventoryRows,
         RustCargoRouteError,
     > {
+        self.recorded_rust_inventory_question_with_completeness(kind, question)
+            .map(|(rows, _)| rows)
+    }
+
+    fn recorded_rust_inventory_question_with_completeness(
+        &self,
+        kind: brokk_bifrost_analysis::analyzer::read_ledger::LookupKind,
+        question: brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion,
+    ) -> Result<
+        (
+            brokk_bifrost_analysis::analyzer::store::rust_inventory::RustInventoryRows,
+            bool,
+        ),
+        RustCargoRouteError,
+    > {
         use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
         use brokk_bifrost_analysis::analyzer::store::rust_inventory::RustInventoryReadinessMemo;
         #[cfg(test)]
@@ -10262,7 +11276,7 @@ impl RustAnalyzer {
                 ),
             );
         }
-        Ok(answer.rows)
+        Ok((answer.rows, answer.incomplete.is_empty()))
     }
 }
 
@@ -10326,6 +11340,3051 @@ fn local_glob_bridge_stop_scope(
 
 #[cfg(test)]
 mod tests {
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21193: activation discarded a readiness proof published on its source")]
+    fn activation_shares_later_readiness_and_snapshot_key() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationPlacementReadiness;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+
+        let (_fixture, source) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='activation_readiness'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let mut candidate = source.clone();
+        candidate.share_resolution_context_for_pack_activation();
+        assert!(Arc::ptr_eq(
+            &source.resolution_context,
+            &candidate.resolution_context
+        ));
+        {
+            let mut state = source.resolution_context.write().unwrap();
+            state.cold_non_rs_probes_verified = None;
+            state.verified = None;
+        }
+        let store = source.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(source.ensure_resolution_context(&store, &token).unwrap(),
+            brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome::Ready));
+        let epoch = source.resolution_epoch();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let pinned_before = concrete.rust_pinned_selection_counts_for_test();
+        assert!(
+            candidate
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        assert_eq!(
+            concrete.rust_pinned_selection_counts_for_test(),
+            pinned_before
+        );
+
+        let (derivation, derivation_generation) =
+            current_readiness_derivation(store.as_ref()).unwrap();
+        let readiness = RustDeclarationPlacementReadiness {
+            resolution_context: Arc::clone(&candidate.resolution_context),
+            verified_rust_write_epoch: Arc::clone(&candidate.verified_rust_write_epoch),
+            epoch,
+            derivation,
+            derivation_generation,
+        };
+        let selected = source.inner.selected_workspace_snapshots();
+        assert!(readiness.is_ready(store.as_ref(), &selected));
+        let mut other = (*selected).clone();
+        other.get_mut("rust").unwrap().revision += 1;
+        assert!(!readiness.is_ready(store.as_ref(), &other));
+        assert!(readiness.is_ready(store.as_ref(), &selected));
+    }
+
+    #[test]
+    #[hardwon("#21193: path-only Rust updates lost the verified non-Rust probe latch")]
+    fn path_only_update_rekeys_verified_probe_latch() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+            ),
+            (
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "a/src/lib.rs",
+                "#[path=\"missing.inc\"] mod missing; pub fn a() {}\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "b/src/lib.rs",
+                "#[path=\"missing.inc\"] mod missing; pub fn b() {}\n",
+            ),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        let old = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        assert_eq!(
+            analyzer
+                .resolution_context
+                .read()
+                .unwrap()
+                .cold_non_rs_probes_verified
+                .as_ref(),
+            Some(&old)
+        );
+        let root = analyzer.inner.project().root().to_path_buf();
+        std::fs::write(
+            root.join("a/src/lib.rs"),
+            "#[path=\"missing.inc\"] mod missing; pub fn a() { let _ = 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("a/src/missing.inc"), "pub struct Generated;\n").unwrap();
+        let changed = BTreeSet::from([
+            ProjectFile::new(root.clone(), "a/src/lib.rs"),
+            ProjectFile::new(root.clone(), "a/src/missing.inc"),
+        ]);
+        let (updated, effects) = analyzer.update_with_listing_report(&changed, None);
+        assert!(matches!(effects, UpdateEffects::Paths(_)), "{effects:?}");
+        let next = updated.inner.selected_workspace_snapshots()["rust"].clone();
+        assert_ne!(old, next);
+        assert_eq!(
+            updated
+                .resolution_context
+                .read()
+                .unwrap()
+                .cold_non_rs_probes_verified
+                .as_ref(),
+            Some(&next)
+        );
+        // A concurrent reader may publish the successor's durable head while
+        // this updated view still owns its pending path and carried proof.
+        let mut preparer = updated.clone();
+        preparer.fork_resolution_context();
+        assert!(matches!(
+            preparer.ensure_resolution_for_tool(&token, &token).unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert!(store.rust_resolution_context_ready(&next).unwrap());
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let before = concrete.rust_pinned_selection_counts_for_test();
+        *RUST_RECONCILE_BRANCHES.lock().unwrap() =
+            Some((next.workspace_id.as_str().to_owned(), 0, 0));
+        let result = updated.ensure_resolution_for_tool(&token, &token).unwrap();
+        let after = concrete.rust_pinned_selection_counts_for_test();
+        assert!(matches!(
+            result,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        let (_, changed, unless_current) = RUST_RECONCILE_BRANCHES.lock().unwrap().take().unwrap();
+        assert_eq!((changed, unless_current), (1, 0));
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+        std::fs::write(
+            root.join("a/Cargo.toml"),
+            "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\ndescription='changed'\n",
+        )
+        .unwrap();
+        let config = BTreeSet::from([ProjectFile::new(root, "a/Cargo.toml")]);
+        let (non_path, effects) = updated.update_with_listing_report(&config, None);
+        assert!(!matches!(effects, UpdateEffects::Paths(_)), "{effects:?}");
+        assert!(
+            non_path
+                .resolution_context
+                .read()
+                .unwrap()
+                .cold_non_rs_probes_verified
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon("#21193: a path-only update must not rekey another snapshot's probe proof")]
+    fn path_update_does_not_rekey_a_different_snapshot_proof() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::read_verification::UpdateEffects;
+        let (_fixture, mut analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='other_key'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub fn f() {}\n"),
+        ]);
+        analyzer.fork_resolution_context();
+        let mut other = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        other.revision += 1000;
+        analyzer
+            .resolution_context
+            .write()
+            .unwrap()
+            .cold_non_rs_probes_verified = Some(other.clone());
+        let root = analyzer.inner.project().root().to_path_buf();
+        std::fs::write(root.join("src/lib.rs"), "pub fn f() { let _ = 1; }\n").unwrap();
+        let (updated, effects) = analyzer.update_with_listing_report(
+            &BTreeSet::from([ProjectFile::new(root, "src/lib.rs")]),
+            None,
+        );
+        assert!(matches!(effects, UpdateEffects::Paths(_)), "{effects:?}");
+        assert_ne!(updated.inner.selected_workspace_snapshots()["rust"], other);
+        assert_eq!(
+            updated
+                .resolution_context
+                .read()
+                .unwrap()
+                .cold_non_rs_probes_verified
+                .as_ref(),
+            Some(&other)
+        );
+    }
+
+    #[test]
+    fn retry_owner_matches_rust_delegate_and_separates_workspaces() {
+        use super::*;
+        let (first, _) = super::test_support::project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='first'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub fn first() {}"),
+        ]);
+        let (second, _) = super::test_support::project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='second'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub fn second() {}"),
+        ]);
+        let (workspace, delegate) = super::test_support::certified_analyzer(first.path());
+        let (other, other_delegate) = super::test_support::certified_analyzer(second.path());
+        assert_eq!(
+            workspace.analyzer().rust_placement_retry_owner(),
+            delegate.rust_placement_retry_owner()
+        );
+        assert_eq!(
+            other.analyzer().rust_placement_retry_owner(),
+            other_delegate.rust_placement_retry_owner()
+        );
+        assert_ne!(
+            delegate.rust_placement_retry_owner(),
+            other_delegate.rust_placement_retry_owner()
+        );
+        let mut attempts = 0;
+        brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
+            workspace.analyzer(),
+            None,
+            || {
+                attempts += 1;
+                brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
+                    &delegate, None,
+                    || {
+                        if attempts == 1 {
+                            delegate.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+                                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished,
+                                ),
+                                scope: QueryReadIncomplete::GLOBAL_STOP,
+                            });
+                        }
+                    },
+                    || -> Result<brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome, String> { panic!("delegate shares outer retry") },
+                    |_, _| panic!("delegate shares outer retry"),
+                );
+            },
+            || {
+                Ok::<_, String>(
+                    brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(
+                        Default::default(),
+                    ),
+                )
+            },
+            |_, _| panic!("ready"),
+        );
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn rust_flight_identity_ignores_publication_progress_but_tracks_inputs() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, prepared) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='flight_identity'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let analyzer = RustAnalyzer::from_inner(prepared.inner.clone());
+        let store = analyzer.inner.analyzer_store();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let flight = analyzer.resolution_flight_identity();
+        let cold = analyzer.resolution_context_identity();
+        concrete.advance_rust_resolution_write_epoch_for_test();
+        let advanced = analyzer.resolution_context_identity();
+        assert_ne!(cold, advanced);
+        assert_eq!(flight, analyzer.resolution_flight_identity());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(
+            analyzer.ensure_resolution_for_tool(&token, &token).unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        let ready = analyzer.resolution_context_identity();
+        assert_ne!(advanced, ready);
+        assert_eq!(flight, analyzer.resolution_flight_identity());
+        concrete.advance_rust_resolution_write_epoch_for_test();
+        assert_ne!(ready, analyzer.resolution_context_identity());
+        assert_eq!(flight, analyzer.resolution_flight_identity());
+        analyzer
+            .resolution_context
+            .write()
+            .unwrap()
+            .pending_non_rs_changes
+            .insert("Cargo.toml".into());
+        assert_ne!(flight, analyzer.resolution_flight_identity());
+    }
+
+    #[test]
+    fn placement_witness_is_nonblocking_and_scoped_to_snapshot() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationPlacementReadiness;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='witness'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        let readiness = RustDeclarationPlacementReadiness {
+            resolution_context: Arc::clone(&analyzer.resolution_context),
+            verified_rust_write_epoch: Arc::clone(&analyzer.verified_rust_write_epoch),
+            epoch,
+            derivation: current_readiness_derivation(store.as_ref()).unwrap().0,
+            derivation_generation: store.rust_derivation_override_generation(),
+        };
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        assert!(readiness.is_ready(store.as_ref(), &snapshots));
+        let mut other = (*snapshots).clone();
+        other.get_mut("rust").unwrap().revision += 1;
+        assert!(!readiness.is_ready(store.as_ref(), &other));
+        {
+            let _writer = analyzer.resolution_context.write().unwrap();
+            assert!(!readiness.is_ready(store.as_ref(), &snapshots));
+        }
+        readiness.invalidate_verified();
+        assert!(!readiness.is_ready(store.as_ref(), &snapshots));
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        assert!(readiness.is_ready(store.as_ref(), &snapshots));
+    }
+
+    #[test]
+    fn candidate_fence_accepts_verified_unchanged_rust_head() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, DeclarationPlacementReadiness,
+        };
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='candidate_head'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let workspace = snapshots.get("rust").unwrap().workspace_id.clone();
+        let fence = Arc::clone(&store)
+            .begin_pending_candidate_fence_boxed(&workspace, &snapshots)
+            .unwrap();
+        {
+            let _scope = fence.enter_read_scope();
+            let readiness = |analyzer: &RustAnalyzer| RustDeclarationPlacementReadiness {
+                resolution_context: Arc::clone(&analyzer.resolution_context),
+                verified_rust_write_epoch: Arc::clone(&analyzer.verified_rust_write_epoch),
+                epoch,
+                derivation: current_readiness_derivation(store.as_ref()).unwrap().0,
+                derivation_generation: store.rust_derivation_override_generation(),
+            };
+            assert!(readiness(&analyzer).is_ready(store.as_ref(), &snapshots));
+            let fresh = RustAnalyzer::from_inner(analyzer.inner.clone());
+            assert!(
+                fresh
+                    .resolution_context_ready(&store, epoch, &token)
+                    .unwrap()
+            );
+            assert!(readiness(&fresh).is_ready(store.as_ref(), &snapshots));
+            let query = AnalyzerQueryScope::capturing_read_incompleteness(&fresh);
+            assert!(
+                fresh
+                    .get_all_declarations()
+                    .iter()
+                    .any(|unit| unit.identifier() == "Marker")
+            );
+            assert!(!query.has_rust_placement_unpublished());
+            let mut other = (*snapshots).clone();
+            other.get_mut("rust").unwrap().revision += 1;
+            assert!(!readiness(&fresh).is_ready(store.as_ref(), &other));
+        }
+        fence.discard().unwrap();
+        let direct = RustAnalyzer::from_inner(analyzer.inner.clone());
+        assert!(matches!(
+            direct.ensure_resolution_context(&store, &token).unwrap(),
+            brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome::Ready
+        ));
+        assert!(direct.inner.declaration_placement_ready_for_query());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: a candidate without a matching receipt must close its durable witness"
+    )]
+    fn rust_candidate_without_receipt_rechecks_racing_commit() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='candidate_race'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        assert!(
+            store
+                .rust_resolution_context_ready(&snapshots["rust"])
+                .unwrap()
+        );
+        let workspace = snapshots["rust"].workspace_id.clone();
+        let fence = Arc::clone(&store)
+            .begin_pending_candidate_fence_boxed(&workspace, &snapshots)
+            .unwrap();
+        let fresh = RustAnalyzer::from_inner(analyzer.inner.clone());
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let writer = store.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&fired);
+        let _scope = fence.enter_read_scope();
+        RUST_READINESS_PROBE.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer.as_ref()).conn.execute_fixture(|conn| {
+                    conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','candidate-race')", []).unwrap();
+                });
+            }).join().unwrap();
+        })));
+        let (ready, _, events) = concrete.readiness_connection_counts_for_test(
+            || fresh.resolution_context_ready(&store, fresh.resolution_epoch(), &token),
+            None,
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the racing commit hook ran"
+        );
+        let begins = events
+            .iter()
+            .filter(|s| s.eq_ignore_ascii_case("proof:BEGIN DEFERRED"))
+            .count();
+        if ready.unwrap() {
+            assert_eq!(
+                begins, 2,
+                "candidate must re-evaluate after D changes: {events:?}"
+            );
+            let state = fresh.resolution_context.read().unwrap();
+            assert_eq!(
+                Some(state.verified.as_ref().unwrap().publication_stamp),
+                store.witness_data_version()
+            );
+        } else {
+            assert!(fresh.resolution_context.read().unwrap().verified.is_none());
+        }
+        drop(_scope);
+        fence.discard().unwrap();
+    }
+
+    #[test]
+    fn placement_witness_rechecks_after_derivation_override_changes() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationPlacementReadiness;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+
+        struct ResetOverride;
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                brokk_bifrost_store::analyzer::store::rust_crates::set_derivation_identity(None);
+            }
+        }
+        let _reset = ResetOverride;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='witness_rotation'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        let (derivation, derivation_generation) =
+            current_readiness_derivation(store.as_ref()).unwrap();
+        let readiness = RustDeclarationPlacementReadiness {
+            resolution_context: Arc::clone(&analyzer.resolution_context),
+            verified_rust_write_epoch: Arc::clone(&analyzer.verified_rust_write_epoch),
+            epoch,
+            derivation,
+            derivation_generation,
+        };
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        assert!(readiness.is_ready(store.as_ref(), &snapshots));
+        let old = brokk_bifrost_store::analyzer::store::rust_crates::derivation_identity_before_last_token();
+        assert_ne!(old, derivation);
+        brokk_bifrost_store::analyzer::store::rust_crates::set_derivation_identity(Some(old));
+        assert!(!readiness.is_ready(store.as_ref(), &snapshots));
+        brokk_bifrost_store::analyzer::store::rust_crates::set_derivation_identity(None);
+        assert!(!readiness.is_ready(store.as_ref(), &snapshots));
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        assert!(readiness.is_ready(store.as_ref(), &snapshots));
+    }
+
+    #[test]
+    fn cargo_edit_invalidates_the_selected_placement_witness() {
+        use super::*;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='witness_edit'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        assert!(analyzer.inner.declaration_placement_ready_for_query());
+        let root = analyzer.project().root().to_path_buf();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname='witness_edit'\nversion='0.1.0'\nedition='2021'\ndescription='changed'\n").unwrap();
+        let updated = analyzer.update(&BTreeSet::from([ProjectFile::new(root, "Cargo.toml")]));
+        {
+            let _probe = brokk_bifrost_analysis::analyzer::i_analyzer::allow_unconsumed_rust_placement_stop_for_test();
+            assert!(!updated.inner.declaration_placement_ready_for_query());
+        }
+        super::test_support::prepare_rust_for_test(&updated);
+        assert!(updated.inner.declaration_placement_ready_for_query());
+    }
+
+    /// Within one process foreign-workspace publication waits behind the staged
+    /// fence; across processes correctness rests on the F1/F2/F3 read-time stops.
+    #[test]
+    #[hardwon(
+        "#21249: staged-candidate readiness is certified by fence identity alone; absence answers must stay incomplete or consistent; in-process publication waits, cross-process reads rely on F1/F2/F3"
+    )]
+    fn staged_candidate_foreign_workspace_enumeration_is_not_complete_wrong() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::with_query_scope;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_analysis::analyzer::semantic_ir_backfill::candidate_build_waits_for_test;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
+        use brokk_bifrost_rust::graph_support::RustSource;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("a");
+        let root_b = temp.path().join("b");
+        let db = temp.path().join("store.db");
+        for r in [&root, &root_b] {
+            std::fs::create_dir_all(r.join("src")).unwrap();
+            std::fs::write(
+                r.join("Cargo.toml"),
+                "[package]\nname='probe_candidate'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .unwrap();
+            std::fs::write(
+                r.join("src/lib.rs"),
+                "pub fn target() {}\nmod caller;\nmod unrelated;\n",
+            )
+            .unwrap();
+            std::fs::write(
+                r.join("src/caller.rs"),
+                "pub fn caller() { crate::target(); }\n",
+            )
+            .unwrap();
+            std::fs::write(r.join("src/unrelated.rs"), "pub fn other() {}\n").unwrap();
+        }
+        let make = |r: &std::path::Path| {
+            let project = Arc::new(TestProject::new(r.to_path_buf(), Language::Rust));
+            let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+            let context = store_context_from_shared_store(project.as_ref(), store, false);
+            RustAnalyzer::new_with_config_store_context(project, Default::default(), context, None)
+                .unwrap()
+        };
+        let a = make(&root);
+        super::test_support::prepare_rust_for_test(&a);
+        let b = make(&root_b);
+        super::test_support::prepare_rust_for_test(&b);
+        let a_caller = ProjectFile::new(root.clone(), "src/caller.rs");
+        let b_caller = ProjectFile::new(root_b.clone(), "src/caller.rs");
+        assert_eq!(
+            format!("{:?}", a.selected_blob_key(&a_caller)),
+            format!("{:?}", b.selected_blob_key(&b_caller))
+        );
+        let target = a
+            .get_all_declarations()
+            .into_iter()
+            .find(|d| d.identifier() == "target")
+            .unwrap();
+        let store = a.inner.analyzer_store().clone();
+        let snapshots = a.inner.selected_workspace_snapshots();
+        let ws = snapshots["rust"].workspace_id.clone();
+        let check = |analyzer: &RustAnalyzer, require_complete: bool| {
+            let usage = analyzer.find_usages(std::slice::from_ref(&target));
+            match &usage {
+                FuzzyResult::Success {
+                    hits_by_overload, ..
+                } => {
+                    let hits = hits_by_overload.get(&target).unwrap();
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits.iter().next().unwrap().file, a_caller);
+                }
+                FuzzyResult::Incomplete { .. } if !require_complete => {}
+                _ => panic!("unexpected usage answer: {usage:?}"),
+            }
+            let answer = with_query_scope(analyzer, |token| {
+                analyzer.package_files_of(token, "probe_candidate.caller", None)
+            });
+            match answer {
+                Ok(answer) if answer.complete => assert_eq!(answer.value, vec![a_caller.clone()]),
+                Ok(_) | Err(_) if !require_complete => {}
+                other => panic!("unexpected package answer: {other:?}"),
+            }
+        };
+        check(&a, true);
+        let fence = Arc::clone(&store)
+            .begin_pending_candidate_fence_boxed(&ws, &snapshots)
+            .unwrap();
+        let scope = fence.enter_read_scope();
+        std::fs::write(
+            root.join("src/unrelated.rs"),
+            "pub fn other() {}\n// staged\n",
+        )
+        .unwrap();
+        let candidate = a.update(&BTreeSet::from([ProjectFile::new(
+            root.clone(),
+            "src/unrelated.rs",
+        )]));
+        super::test_support::prepare_rust_for_test(&candidate);
+        let fence_id = store.building_candidate_fence_id(&ws).unwrap();
+        assert!(candidate.resolution_context.read().unwrap().receipts.iter().any(|r| matches!(&r.scope, RustResolutionReceiptScope::StagedCandidate { fence } if *fence == fence_id)));
+        let summary_versions = || {
+            let conn = rusqlite::Connection::open_with_flags(
+                &db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id, count(*), coalesce(sum(summary_id), 0) \
+                 FROM resolution_unit_summary_versions WHERE lang='rust' \
+                 GROUP BY workspace_id ORDER BY workspace_id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        let before_versions = summary_versions();
+        let (updated_tx, updated_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let baseline = candidate_build_waits_for_test();
+        let worker = std::thread::spawn(move || {
+            std::fs::write(root_b.join("src/caller.rs"), "pub fn caller() {}\n").unwrap();
+            let updated = b.update(&BTreeSet::from([b_caller]));
+            updated_tx.send(()).unwrap();
+            let outcome = super::test_support::attempt_rust_for_test(&updated);
+            done_tx.send(format!("{outcome:?}")).unwrap();
+        });
+        // Safety bounds only: every milestone below is a signal the test
+        // observes, and a bound turns a fence-ordering or wakeup regression
+        // into a failure instead of a hung suite.
+        let milestone = std::time::Duration::from_secs(60);
+        updated_rx
+            .recv_timeout(milestone)
+            .expect("B's workspace update must return while A's fence is held");
+        let deadline = std::time::Instant::now() + milestone;
+        while candidate_build_waits_for_test() <= baseline {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "B never reached candidate wait"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            AnalyzerStore::open_persistent(&db)
+                .unwrap()
+                .writer_has_active_candidate_fence()
+        );
+        assert!(matches!(
+            done_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            summary_versions(),
+            before_versions,
+            "foreign resolution published while the fence was held"
+        );
+        check(&candidate, false);
+        drop(scope);
+        fence.discard().unwrap();
+        let outcome = done_rx
+            .recv_timeout(milestone)
+            .expect("B's resolution preparation must wake after A's fence is discarded");
+        assert!(outcome.starts_with("Ready"), "{outcome}");
+        worker.join().unwrap();
+        let fresh = make(&root);
+        super::test_support::prepare_rust_for_test(&fresh);
+        check(&fresh, true);
+    }
+
+    #[test]
+    fn staged_candidate_receipt_does_not_prepare_an_unfenced_snapshot() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+
+        let (_fixture, analyzer) = super::test_support::lazy_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='receipt_scope'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let snapshot = analyzer
+            .inner
+            .selected_workspace_snapshots()
+            .get("rust")
+            .unwrap()
+            .clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        assert!(!store.rust_resolution_context_ready(&snapshot).unwrap());
+        {
+            let mut state = analyzer.resolution_context.write().unwrap();
+            state.cold_non_rs_probes_verified = Some(snapshot.clone());
+            state.receipts.push(RustResolutionReceipt {
+                snapshot,
+                derivation: brokk_bifrost_resolution::backend::store_backend()
+                    .identities()
+                    .rust_unit_summary_derivation_identity(),
+                epoch,
+                scope: RustResolutionReceiptScope::StagedCandidate {
+                    fence: "discarded-fence".to_owned(),
+                },
+            });
+        }
+        assert!(
+            !analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        let publication_stamp = store.witness_data_version().unwrap();
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let rust_write_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&snapshots.get("rust").unwrap().workspace_id)
+            .unwrap();
+        analyzer.resolution_context.write().unwrap().receipts[0].scope =
+            RustResolutionReceiptScope::NonHead {
+                publication_stamp,
+                rust_write_epoch,
+            };
+        analyzer
+            .verified_rust_write_epoch
+            .store(rust_write_epoch, std::sync::atomic::Ordering::Release);
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: a repeatedly failing publication witness spun the quiescent Rust stamp wait"
+    )]
+    fn rust_quiescent_publication_stamp_repeated_witness_failure_stops() {
+        use brokk_bifrost_analysis::analyzer::store::WorkspaceId;
+        use brokk_bifrost_store::analyzer::store::{
+            AnalyzerStore, test_support::with_failing_data_version_witness,
+        };
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(AnalyzerStore::open_persistent(&directory.path().join("store.db")).unwrap());
+        let workspace = WorkspaceId::for_root(directory.path());
+        let rust_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&workspace)
+            .unwrap();
+        let before = store.local_write_epoch();
+        let cancellation = brokk_bifrost_core::CancellationToken::new();
+        let waiter_token = cancellation.clone();
+        let waiter_store = store.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let result = with_failing_data_version_witness(|| {
+                super::quiescent_publication_stamp(
+                    waiter_store.as_ref(),
+                    &waiter_token,
+                    rust_epoch,
+                    &workspace,
+                )
+            });
+            done_tx.send(result).unwrap();
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            cancellation.cancel();
+        }
+        waiter.join().unwrap();
+        assert_eq!(result.expect("idle witness failures must not spin"), None);
+        assert!(!cancellation.is_cancelled());
+        assert_eq!(
+            store.local_write_epoch(),
+            before + 2 * super::MAX_IDLE_STAMP_FAILURES as u64
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: a 56 ms quiescent bound turned a concurrent Go summary write into Rust NotPrepared"
+    )]
+    fn rust_quiescent_publication_stamp_waits_and_cancels() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::{
+            ResolutionBackfillProvider, ResolutionContextEnsureOutcome,
+        };
+        use std::time::Duration;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='bounded_stamp'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let ws = analyzer.inner.selected_workspace_snapshots()["rust"]
+            .workspace_id
+            .clone();
+        let epoch = store
+            .rust_resolution_write_epoch_for_workspace(&ws)
+            .unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = store.clone();
+        let writer_ws = ws.clone();
+        let handle = std::thread::spawn(move || {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer.as_ref())
+                .with_rust_resolution_guard_for_test(&writer_ws, || {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+        });
+        ready_rx.recv().unwrap();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let waiter_store = store.clone();
+        let waiter_ws = ws.clone();
+        let waiter = std::thread::spawn(move || {
+            result_tx
+                .send(
+                    verify_quiescent_rust_proof(
+                        waiter_store.as_ref(),
+                        &brokk_bifrost_core::CancellationToken::new(),
+                        &waiter_ws,
+                        || Ok(true),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+        assert!(result_rx.recv_timeout(Duration::from_millis(160)).is_err());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let cancel_token = token.clone();
+        let cancel_store = store.clone();
+        let cancel_ws = ws.clone();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        let cancelled = std::thread::spawn(move || {
+            cancel_tx
+                .send(quiescent_publication_stamp(
+                    cancel_store.as_ref(),
+                    &cancel_token,
+                    epoch,
+                    &cancel_ws,
+                ))
+                .unwrap();
+        });
+        assert!(cancel_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        token.cancel();
+        assert_eq!(
+            cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            None
+        );
+        cancelled.join().unwrap();
+        let deadline =
+            brokk_bifrost_core::CancellationToken::new().with_timeout(Duration::from_millis(30));
+        assert_eq!(
+            quiescent_publication_stamp(store.as_ref(), &deadline, epoch, &ws),
+            None
+        );
+        let soft = brokk_bifrost_core::CancellationToken::new()
+            .with_soft_deadline(std::time::Instant::now() + Duration::from_millis(30))
+            .child_stopping_at_soft_deadline();
+        assert_eq!(
+            quiescent_publication_stamp(store.as_ref(), &soft, epoch, &ws),
+            None
+        );
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(
+            result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_some()
+        );
+        waiter.join().unwrap();
+
+        // A non-Rust actor job no longer blocks the Rust proof.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other_writer = store.clone();
+        let other = std::thread::spawn(move || {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(other_writer.as_ref())
+                .conn
+                .execute(move |_| {
+                    held_tx.send(()).unwrap();
+                    done_rx.recv().unwrap();
+                });
+        });
+        held_rx.recv().unwrap();
+        let (proof_tx, proof_rx) = std::sync::mpsc::channel();
+        let proof_store = store.clone();
+        let proof_ws = ws.clone();
+        let proof = std::thread::spawn(move || {
+            proof_tx
+                .send(
+                    verify_quiescent_rust_proof(
+                        proof_store.as_ref(),
+                        &brokk_bifrost_core::CancellationToken::new(),
+                        &proof_ws,
+                        || Ok(true),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+        let while_held = proof_rx.recv_timeout(Duration::from_secs(2));
+        done_tx.send(()).unwrap();
+        other.join().unwrap();
+        proof.join().unwrap();
+        assert!(while_held.unwrap().is_some());
+
+        let reentrant = store.clone();
+        let can_wait =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .conn
+                .execute(move |_| {
+                    reentrant
+                        .wait_for_rust_resolution_idle(
+                            &ws,
+                            &brokk_bifrost_core::CancellationToken::new(),
+                        )
+                        .is_some()
+                });
+        assert!(!can_wait);
+        assert!(matches!(
+            analyzer
+                .ensure_resolution_context(&store, &brokk_bifrost_core::CancellationToken::new())
+                .unwrap(),
+            ResolutionContextEnsureOutcome::Ready
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: an active Rust writer must wait until cancellation, not return NotPrepared"
+    )]
+    fn rust_guard_wait_reports_deadline_and_rejects_reentrancy() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::{
+            ResolutionBackfillProvider, ResolutionContextEnsureOutcome,
+        };
+        use std::time::Duration;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='guard_wait'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let ws = analyzer.inner.selected_workspace_snapshots()["rust"]
+            .workspace_id
+            .clone();
+        let same_thread = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            concrete.with_rust_resolution_guard_for_test(&ws, || {
+                concrete.wait_for_rust_resolution_idle(
+                    &ws,
+                    &brokk_bifrost_core::CancellationToken::new(),
+                );
+            });
+        }));
+        assert!(same_thread.is_err());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = store.clone();
+        let writer_ws = ws.clone();
+        let handle = std::thread::spawn(move || {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer.as_ref())
+                .with_rust_resolution_guard_for_test(&writer_ws, || {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+        });
+        ready_rx.recv().unwrap();
+        let wait_deadline =
+            brokk_bifrost_core::CancellationToken::new().with_timeout(Duration::from_millis(20));
+        let waited = concrete.wait_for_rust_resolution_idle(&ws, &wait_deadline);
+        let deadline =
+            brokk_bifrost_core::CancellationToken::new().with_timeout(Duration::from_millis(20));
+        let outcome = analyzer.ensure_resolution_context(&store, &deadline);
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(
+            waited.is_none(),
+            "active Rust guard must wait until the deadline"
+        );
+        assert!(wait_deadline.is_cancelled());
+        assert!(matches!(
+            outcome.unwrap(),
+            ResolutionContextEnsureOutcome::Cancelled
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: a saturated readiness reader must return named cancellation"
+    )]
+    fn rust_readiness_and_ensure_map_saturated_reader_cancellation() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::{
+            ResolutionBackfillProvider, ResolutionContextEnsureOutcome,
+        };
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::mpsc,
+            thread::{self, JoinHandle},
+            time::{Duration, Instant},
+        };
+
+        fn watchdog(release: mpsc::Sender<()>) -> (mpsc::Sender<()>, JoinHandle<bool>) {
+            let (done, finished) = mpsc::channel();
+            let handle =
+                thread::spawn(
+                    move || match finished.recv_timeout(Duration::from_secs(10)) {
+                        Ok(()) => false,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            release
+                                .send(())
+                                .expect("release saturated readers on timeout");
+                            true
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            panic!("watchdog owner disappeared")
+                        }
+                    },
+                );
+            (done, handle)
+        }
+
+        fn finish(
+            phase: &str,
+            release: mpsc::Sender<()>,
+            holder: JoinHandle<()>,
+            done: mpsc::Sender<()>,
+            watchdog: JoinHandle<bool>,
+        ) {
+            // A timed-out watchdog has already dropped the done receiver.
+            let signalled = done.send(()).is_ok();
+            let timed_out = watchdog.join().unwrap();
+            if !timed_out {
+                release.send(()).unwrap();
+            }
+            holder.join().unwrap();
+            assert!(
+                !timed_out,
+                "{phase}: readiness blocked past cancellation deadline"
+            );
+            assert!(signalled, "{phase}: watchdog stopped unexpectedly");
+        }
+
+        for phase in [
+            "readiness",
+            "pending-only",
+            "ensure-preliminary",
+            "ensure-proof",
+        ] {
+            let (_fixture, analyzer) = super::test_support::certified_project(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='cancel_reader'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                ("src/lib.rs", "pub struct Marker;\n"),
+            ]);
+            let store = analyzer.inner.analyzer_store().clone();
+            let concrete =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+            let token =
+                brokk_bifrost_core::CancellationToken::new().with_timeout(Duration::from_secs(2));
+            if phase == "pending-only" {
+                assert!(
+                    analyzer
+                        .resolution_context_ready(
+                            &store,
+                            analyzer.resolution_epoch(),
+                            &brokk_bifrost_core::CancellationToken::new()
+                        )
+                        .unwrap()
+                );
+                analyzer
+                    .resolution_context
+                    .write()
+                    .unwrap()
+                    .pending_non_rs_changes
+                    .insert("README.md".to_owned());
+                let (release, holder) = concrete.saturate_readers_for_test();
+                let (done, guard) = watchdog(release.clone());
+                let start = Instant::now();
+                let token = brokk_bifrost_core::CancellationToken::new()
+                    .with_timeout(Duration::from_secs(2));
+                let (result, counts, _) = concrete.readiness_connection_counts_for_test(
+                    || {
+                        analyzer.resolution_context_ready(
+                            &store,
+                            analyzer.resolution_epoch(),
+                            &token,
+                        )
+                    },
+                    None,
+                );
+                let elapsed = start.elapsed();
+                finish(phase, release, holder, done, guard);
+                assert_eq!(counts.2, 0, "pending-only must use the pooled path");
+                assert!(
+                    elapsed >= Duration::from_secs(2),
+                    "pending-only must wait for the deadline"
+                );
+                assert!(token.is_cancelled(), "pending-only deadline must fire");
+                assert!(
+                    !result.unwrap(),
+                    "pending-only cancellation must return Ok(false)"
+                );
+                continue;
+            }
+            if phase == "readiness" {
+                analyzer.resolution_context.write().unwrap().verified = None;
+                let (release, holder) = concrete.saturate_readers_for_test();
+                let (done, guard) = watchdog(release.clone());
+                let (result, counts, _) = concrete.readiness_connection_counts_for_test(
+                    || {
+                        analyzer.resolution_context_ready(
+                            &store,
+                            analyzer.resolution_epoch(),
+                            &token,
+                        )
+                    },
+                    None,
+                );
+                finish(phase, release, holder, done, guard);
+                assert_eq!(counts.2, 1, "readiness attempted the dedicated proof open");
+                assert!(
+                    token.is_cancelled(),
+                    "deadline must fire while pool is saturated"
+                );
+                assert!(
+                    !result.unwrap(),
+                    "readiness must report false on cancellation"
+                );
+                continue;
+            }
+            let held = Rc::new(RefCell::new(None));
+            let observed = Rc::clone(&held);
+            let hook_store = store.clone();
+            let hook = Box::new(move || {
+                let concrete = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    hook_store.as_ref(),
+                );
+                let (release, holder) = concrete.saturate_readers_for_test();
+                let (done, guard) = watchdog(release.clone());
+                *observed.borrow_mut() = Some((release, holder, done, guard));
+            });
+            if phase == "ensure-preliminary" {
+                RUST_ENSURE_BEFORE_READINESS_VIEW.with(|slot| *slot.borrow_mut() = Some(hook));
+            } else {
+                RUST_ENSURE_BEFORE_PROOF_VIEW.with(|slot| *slot.borrow_mut() = Some(hook));
+            }
+            let result = analyzer.ensure_resolution_context(&store, &token);
+            let (release, holder, done, guard) = held
+                .borrow_mut()
+                .take()
+                .expect("the requested proof path ran");
+            finish(phase, release, holder, done, guard);
+            assert!(
+                token.is_cancelled(),
+                "{phase} deadline must fire while pool is saturated"
+            );
+            assert!(
+                matches!(result.unwrap(), ResolutionContextEnsureOutcome::Cancelled),
+                "{phase} must return Cancelled"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: cancellation during Rust reconciliation must remain a named outcome"
+    )]
+    fn rust_ensure_reports_cancellation_during_reconciliation() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::{
+            ResolutionBackfillProvider, ResolutionContextEnsureOutcome,
+        };
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='cancel_reconcile'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let cancel = token.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&fired);
+        RUST_ENSURE_BEFORE_RECONCILE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancel.cancel();
+            }));
+        });
+        let outcome = analyzer.ensure_resolution_context(&store, &token).unwrap();
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(outcome, ResolutionContextEnsureOutcome::Cancelled));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: an unrelated commit during readiness must not make the context unavailable"
+    )]
+    fn rust_readiness_survives_an_unrelated_publication_stamp_change() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='ready_probe'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        let before = store.publication_stamp();
+        let before_d = store.witness_data_version().unwrap();
+        let writer_store = store.clone();
+        RUST_READINESS_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer_store.as_ref())
+                        .conn.execute_fixture(|conn| {
+                            conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','warm-race')", []).unwrap();
+                        });
+                }).join().unwrap();
+            }));
+        });
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let (ready, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, epoch, &token),
+            None,
+        );
+        assert!(ready.unwrap());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.eq_ignore_ascii_case("proof:BEGIN DEFERRED"))
+                .count(),
+            1,
+            "a racing warm commit causes one snapshot evaluation: {events:?}"
+        );
+        assert_ne!(store.publication_stamp(), before);
+        assert_ne!(store.witness_data_version().unwrap(), before_d);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: consumer gate: a commit after the pooled pending lookup must trigger a second look"
+    )]
+    fn rust_pending_only_lookup_rechecks_racing_revocation() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+        use brokk_bifrost_core::analyzer::{model::Language, project::TestProject};
+        use brokk_bifrost_store::analyzer::store::{
+            AnalyzerStore,
+            resolution_operation::selected_sql_trace::{
+                begin_production_general_sql_trace, finish_production_general_sql_trace,
+            },
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='pending_race'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let db = temp.path().join("store.db");
+        let project = Arc::new(TestProject::new(root, Language::Rust));
+        let concrete = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), concrete.clone(), false);
+        let analyzer =
+            RustAnalyzer::new_with_config_store_context(project, Default::default(), context, None)
+                .unwrap();
+        super::test_support::prepare_rust_for_test(&analyzer);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        analyzer
+            .resolution_context
+            .write()
+            .unwrap()
+            .pending_non_rs_changes
+            .insert("README.md".to_owned());
+        let warm_trace = begin_production_general_sql_trace(&concrete);
+        let (warm, warm_counts, warm_events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, analyzer.resolution_epoch(), &token),
+            None,
+        );
+        let warm_cost = finish_production_general_sql_trace(&concrete);
+        drop(warm_trace);
+        assert!(warm.unwrap());
+        assert_eq!(
+            warm_counts.2, 0,
+            "warm pending-only path opens no dedicated connection"
+        );
+        assert_eq!(
+            warm_cost.statement_count(),
+            1,
+            "warm pending-only path executes one pooled statement: {:?}",
+            warm_cost.statements
+        );
+        assert_eq!(
+            warm_events
+                .iter()
+                .filter(|e| e.starts_with("witness:"))
+                .count(),
+            2
+        );
+        analyzer
+            .resolution_context
+            .write()
+            .unwrap()
+            .pending_non_rs_changes
+            .insert("README.md".to_owned());
+        let other = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&fired);
+        RUST_READINESS_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                other.conn.execute_fixture(|conn| {
+                    assert!(
+                        conn.execute("DELETE FROM rust_package_route_publications", [])
+                            .unwrap()
+                            > 0
+                    )
+                });
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }))
+        });
+        let trace = begin_production_general_sql_trace(&concrete);
+        let (ready, counts, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, analyzer.resolution_epoch(), &token),
+            None,
+        );
+        let cost = finish_production_general_sql_trace(&concrete);
+        drop(trace);
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            cost.statement_count(),
+            1,
+            "pooled lookup: {:?}",
+            cost.statements
+        );
+        assert_eq!(counts.2, 1, "a dedicated second look must run: {events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case("proof:BEGIN DEFERRED"))
+        );
+        assert!(
+            !ready.unwrap(),
+            "the racing revocation must refuse readiness"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: persistent unrelated writes must retry Rust readiness proofs without hiding revocation"
+    )]
+    fn persistent_rust_proof_retries_data_version_and_rejects_revocation() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='persistent_proof'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let project = Arc::new(TestProject::new(root, Language::Rust));
+        let concrete =
+            Arc::new(AnalyzerStore::open_persistent(&temp.path().join("store.db")).unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), concrete.clone(), false);
+        let analyzer =
+            RustAnalyzer::new_with_config_store_context(project, Default::default(), context, None)
+                .unwrap();
+        super::test_support::prepare_rust_for_test(&analyzer);
+        let store = analyzer.inner.analyzer_store().clone();
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let rust_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            .unwrap();
+        let before = store.publication_stamp().unwrap();
+        let mut calls = 0;
+        let stamp = verify_quiescent_rust_proof(store.as_ref(), &token, &snapshot.workspace_id, || {
+            calls += 1;
+            if calls == 1 {
+                let writer = concrete.clone();
+                std::thread::spawn(move || writer.conn.execute_fixture(|conn| {
+                    conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang, producer_epoch) VALUES('python', 'unrelated')", []).unwrap();
+                })).join().unwrap();
+            }
+            store.rust_resolution_context_ready(&snapshot)
+        }).unwrap().unwrap();
+        assert_eq!(
+            calls, 2,
+            "proof must be retried once after the writer commits"
+        );
+        assert_eq!(stamp.1, rust_epoch);
+        assert_ne!(
+            before.1, stamp.0.1,
+            "persistent writer must move reader data_version"
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id),
+            Some(rust_epoch)
+        );
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        let before_readiness = store.publication_stamp().unwrap();
+        let writer = concrete.clone();
+        RUST_READINESS_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || writer.conn.execute_fixture(|conn| {
+                    conn.execute("UPDATE resolution_producer_epochs SET producer_epoch='unrelated-again' WHERE lang='python'", []).unwrap();
+                })).join().unwrap();
+            }));
+        });
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        assert_ne!(before_readiness.1, store.publication_stamp().unwrap().1);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id),
+            Some(rust_epoch)
+        );
+        let writer = concrete.clone();
+        RUST_READINESS_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    writer.conn.execute_fixture(|conn| {
+                        conn.execute("DELETE FROM rust_package_route_publications", [])
+                            .unwrap();
+                    })
+                })
+                .join()
+                .unwrap();
+            }))
+        });
+        assert!(
+            !analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: a closing witness must check cancellation and Rust epoch after its read"
+    )]
+    fn rust_proof_rechecks_closing_witness_interleavings() {
+        use super::*;
+        use std::{cell::Cell, rc::Rc, time::Duration};
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='closing_witness'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let workspace = analyzer.inner.selected_workspace_snapshots()["rust"]
+            .workspace_id
+            .clone();
+        for guard in [false, true] {
+            let token =
+                brokk_bifrost_core::CancellationToken::new().with_timeout(Duration::from_secs(2));
+            let cancel = token.clone();
+            let calls = Rc::new(Cell::new(0));
+            let seen = Rc::clone(&calls);
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let worker_store = store.clone();
+            let worker_ws = workspace.clone();
+            let worker = guard.then(|| {
+                std::thread::spawn(move || {
+                    start_rx.recv().unwrap();
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        worker_store.as_ref(),
+                    )
+                    .with_rust_resolution_guard_for_test(&worker_ws, || {
+                        held_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    });
+                })
+            });
+            let proof = brokk_bifrost_store::analyzer::store::AnalyzerStore::with_rust_witness_read_hook_for_test(move || {
+                seen.set(seen.get() + 1);
+                if seen.get() == 2 {
+                    if guard {
+                        start_tx.send(()).unwrap();
+                        held_rx.recv().unwrap();
+                    } else {
+                        cancel.cancel();
+                    }
+                }
+            }, || verify_quiescent_rust_proof(store.as_ref(), &token, &workspace, || Ok(true)).unwrap());
+            if let Some(worker) = worker {
+                release_tx.send(()).unwrap();
+                worker.join().unwrap();
+            }
+            assert!(calls.get() >= 2, "closing witness ran");
+            assert!(proof.is_none(), "closing witness race must not certify");
+            assert!(token.is_cancelled());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: a false first snapshot must retry when the witness changed"
+    )]
+    fn rust_proof_rechecks_false_verdict_after_commit() {
+        use super::*;
+        use std::cell::Cell;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='false_then_true'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let workspace = analyzer.inner.selected_workspace_snapshots()["rust"]
+            .workspace_id
+            .clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let calls = Cell::new(0);
+        let proof = verify_quiescent_rust_proof(store.as_ref(), &token, &workspace, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                concrete.conn.execute_fixture(|conn| { conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','false-first')", []).unwrap(); });
+                Ok(false)
+            } else { Ok(true) }
+        }).unwrap().expect("second verdict is true");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(Some(proof.0), store.witness_data_version());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r1: a commit during the second evaluation must be detected on the next check without livelock"
+    )]
+    fn rust_second_look_is_bounded_and_detects_next_validation() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='second_look'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let mut evaluations = 0;
+        let (witness, _) = verify_quiescent_rust_proof(store.as_ref(), &token, &snapshot.workspace_id, || {
+            evaluations += 1;
+            let ready = store.rust_resolution_context_ready(&snapshot)?;
+            let evaluation = evaluations;
+            concrete.conn.execute_fixture(move |conn| {
+                if evaluation == 2 {
+                    assert!(conn.execute("DELETE FROM rust_package_route_publications", []).unwrap() > 0);
+                } else {
+                    conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','second-look')", []).unwrap();
+                }
+            });
+            Ok(ready)
+        }).unwrap().expect("the second snapshot preceded revocation");
+        assert_eq!(evaluations, 2);
+        assert_ne!(Some(witness), store.witness_data_version());
+        assert!(
+            !analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+    }
+
+    fn second_look_route_claim_fixture(claim: bool) {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustBindingRead;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+        use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::{
+            WorkspaceFileUsageGraphBuildOutcome, build_workspace_file_usage_graph_with_cancellation,
+        };
+        use brokk_bifrost_core::analyzer::capabilities::WorkspaceImportGapCause;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        for (path, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app','dep']\nresolver='2'\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n",
+            ),
+            (
+                "app/src/lib.rs",
+                "use dep::target;\npub fn caller() { target(); }\n",
+            ),
+            (
+                "dep/Cargo.toml",
+                "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("dep/src/lib.rs", "pub fn target() {}\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let project = crate::inline_project::certified_project_at(&root);
+        let db = temp.path().join("store.db");
+        let concrete = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), concrete.clone(), false);
+        let workspace =
+            brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_with_store_context_for_test(
+                project, Default::default(), context,
+            )
+            .unwrap();
+        super::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            RustAnalyzer,
+        >(workspace.analyzer())
+        .unwrap();
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = CancellationToken::new();
+        let graph = || {
+            let scope = AnalyzerQueryScope::new(workspace.analyzer());
+            let outcome = build_workspace_file_usage_graph_with_cancellation(
+                workspace.analyzer(),
+                scope.token(),
+                &BTreeSet::from([UsageEcosystem::Rust]),
+                &token,
+            );
+            let (complete, graph, gaps) = match outcome {
+                WorkspaceFileUsageGraphBuildOutcome::Complete(g) => (true, g, Default::default()),
+                WorkspaceFileUsageGraphBuildOutcome::Incomplete(g, gaps) => (false, g, gaps),
+                _ => panic!("cancelled"),
+            };
+            let rows: Vec<_> = graph
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        graph.nodes[e.from].primary_file.rel_path().to_owned(),
+                        graph.nodes[e.to].primary_file.rel_path().to_owned(),
+                    )
+                })
+                .collect();
+            (complete, rows, gaps)
+        };
+        let control = graph();
+        eprintln!("CONTROL graph={control:?}");
+        assert!(
+            control.0
+                && control
+                    .1
+                    .iter()
+                    .any(|(a, b)| a.ends_with("app/src/lib.rs") && b.ends_with("dep/src/lib.rs"))
+        );
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let snapshot = snapshots["rust"].clone();
+        let before_epoch = store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id);
+        let writer = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let first_fired = Arc::new(AtomicBool::new(false));
+        let first_seen = Arc::clone(&first_fired);
+        let first_writer = Arc::clone(&writer);
+        RUST_READINESS_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                first_writer.conn.execute_fixture(|conn| {
+                    conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','second-look-control')", []).unwrap();
+                });
+                first_seen.store(true, Ordering::SeqCst);
+            }));
+        });
+        let pinned = Arc::new(AtomicBool::new(false));
+        let observed_pin = Arc::clone(&pinned);
+        let claimed = Arc::new(AtomicBool::new(false));
+        let observed_claim = Arc::clone(&claimed);
+        let claim_snapshot = snapshot.clone();
+        let hook = Arc::new(move |sql: &str| {
+            if sql.contains("WITH public_heads AS")
+                && !observed_pin.swap(true, Ordering::SeqCst)
+                && claim
+            {
+                let writer = Arc::clone(&writer);
+                let snapshot = claim_snapshot.clone();
+                std::thread::spawn(move || {
+                    writer
+                        .supersede_rust_route_attempt_for_test(&snapshot)
+                        .unwrap()
+                })
+                .join()
+                .unwrap();
+                observed_claim.store(true, Ordering::SeqCst);
+            }
+        });
+        let (ready, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, analyzer.resolution_epoch(), &token),
+            Some(hook),
+        );
+        assert!(
+            first_fired.load(Ordering::SeqCst),
+            "first look committed: {events:?}"
+        );
+        assert!(
+            pinned.load(Ordering::SeqCst),
+            "second snapshot pinned: {events:?}"
+        );
+        assert_eq!(
+            claimed.load(Ordering::SeqCst),
+            claim,
+            "claim committed iff requested"
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id),
+            before_epoch
+        );
+        let ready = ready.unwrap();
+        // No readiness or ensure occurs between the racing call and this graph.
+        let after = graph();
+        eprintln!("AFTER claim={claim} ready={ready} graph={after:?} events={events:?}");
+        if claim {
+            let roster_unpublished = store
+                .rust_selected_summaries_unpublished(&snapshot)
+                .unwrap();
+            let binding = store
+                .rust_summary_certified_binding_surfaces(&snapshots, &["app/src/lib.rs".to_owned()])
+                .unwrap();
+            eprintln!(
+                "REASON roster_unpublished={roster_unpublished} app_binding={binding:?} gaps={:?}",
+                after.2
+            );
+            assert!(ready, "racing readiness must return ready");
+            assert!(roster_unpublished, "claim must leave roster Unpublished");
+            assert!(
+                matches!(binding, RustBindingRead::NotPrepared),
+                "app binding must report NotPrepared"
+            );
+            assert!(!after.0, "the immediately rebuilt graph must be incomplete");
+            assert!(
+                after
+                    .2
+                    .get(&WorkspaceImportGapCause::RustImportResolutionNotPrepared)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0,
+                "the graph must report a positive RustImportResolutionNotPrepared gap"
+            );
+        } else {
+            assert!(ready, "control readiness must return ready");
+            assert!(
+                after.0,
+                "the immediately rebuilt control graph must be complete"
+            );
+            assert!(
+                after
+                    .1
+                    .iter()
+                    .any(|(a, b)| a.ends_with("app/src/lib.rs") && b.ends_with("dep/src/lib.rs")),
+                "the control retains the app-to-dep edge"
+            );
+        }
+    }
+
+    #[test]
+    fn second_look_route_claim_control() {
+        second_look_route_claim_fixture(false);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r5/r6: a route attempt claimed during the second readiness look must make the immediately rebuilt graph incomplete"
+    )]
+    fn route_attempt_claim_during_second_look_makes_graph_incomplete() {
+        second_look_route_claim_fixture(true);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: unrelated publications must not multiply non-writable roster fills"
+    )]
+    fn rust_non_writable_roster_fill_counts() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        let (_fixture, mut analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='roster_counts'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        analyzer.inner.store_context.read_only_view = true;
+        assert!(!analyzer.can_write());
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        AnalyzerStore::take_rust_readiness_roster_fills_for_test();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        assert_eq!(
+            AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+            0,
+            "warm"
+        );
+        for value in ["unrelated-1", "unrelated-2"] {
+            concrete.conn.execute_fixture(move |conn| {
+                conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python',?1)", [value]).unwrap();
+            });
+            assert!(
+                analyzer
+                    .resolution_context_ready(&store, epoch, &token)
+                    .unwrap()
+            );
+            assert_eq!(
+                AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+                1,
+                "changed D"
+            );
+        }
+        concrete.conn.execute_fixture(|conn| {
+            conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','second-look-before')", []).unwrap();
+        });
+        let writer = store.clone();
+        RUST_READINESS_PROBE.with(|probe| *probe.borrow_mut() = Some(Box::new(move || {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer.as_ref()).conn.execute_fixture(|conn| {
+                conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','second-look-during')", []).unwrap();
+            });
+        })));
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        assert_eq!(
+            AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+            2,
+            "a commit during the first evaluation triggers two fills"
+        );
+        analyzer.verified_rust_write_epoch.store(
+            INVALIDATED_RUST_WRITE_EPOCH,
+            std::sync::atomic::Ordering::Release,
+        );
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        assert_eq!(
+            AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+            1,
+            "invalidated readiness"
+        );
+        analyzer.inner.store_context.read_only_view = false;
+        analyzer.verified_rust_write_epoch.store(
+            INVALIDATED_RUST_WRITE_EPOCH,
+            std::sync::atomic::Ordering::Release,
+        );
+        assert!(matches!(analyzer.ensure_resolution_context(&store, &token).unwrap(), brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome::Ready));
+        assert_eq!(
+            AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+            2,
+            "invalidated ensure: preliminary and proof"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: commits during a readiness snapshot must not certify stale Rust state"
+    )]
+    fn rust_readiness_rechecks_commits_at_snapshot_boundaries() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::{
+            ResolutionBackfillProvider, ResolutionContextEnsureOutcome,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='readiness_race'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        let workspace = analyzer.inner.selected_workspace_snapshots()["rust"]
+            .workspace_id
+            .clone();
+        for (index, (point, guarded)) in [
+            ("BEGIN DEFERRED", false),
+            ("WITH certificate AS", false),
+            ("WITH certificate AS", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Make D differ so the decision must open a physical snapshot.
+            concrete.conn.execute_fixture(move |conn| {
+                conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python',?1)", [format!("race-start-{index}")]).unwrap();
+            });
+            let before = store.witness_data_version().unwrap();
+            let before_epoch = store
+                .rust_resolution_write_epoch_for_workspace(&workspace)
+                .unwrap();
+            let fired = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&fired);
+            let writer = Arc::clone(&store);
+            let ws = workspace.clone();
+            let hook = Arc::new(move |sql: &str| {
+                if sql.contains(point) && !seen.swap(true, Ordering::SeqCst) {
+                    let writer = Arc::clone(&writer);
+                    let ws = ws.clone();
+                    std::thread::spawn(move || {
+                        let concrete = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer.as_ref());
+                        if guarded {
+                            concrete.with_rust_resolution_guard_for_test(&ws, || concrete.conn.execute_fixture(move |conn| {
+                                assert!(conn.execute("UPDATE rust_package_route_publications SET revision=revision", []).unwrap() > 0);
+                            }));
+                        } else {
+                            concrete.conn.execute_fixture(move |conn| {
+                                conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python',?1)", [format!("race-mid-{index}")]).unwrap();
+                            });
+                        }
+                    }).join().unwrap();
+                }
+            });
+            let (ready, _, events) = concrete.readiness_connection_counts_for_test(
+                || analyzer.resolution_context_ready(&store, epoch, &token),
+                Some(hook),
+            );
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "race hook did not run at {point}: {events:?}"
+            );
+            assert_ne!(
+                store.witness_data_version().unwrap(),
+                before,
+                "the hook must commit"
+            );
+            if guarded {
+                assert_ne!(
+                    store.rust_resolution_write_epoch_for_workspace(&workspace),
+                    Some(before_epoch),
+                    "the hook must move the Rust epoch"
+                );
+            }
+            assert!(
+                ready.unwrap(),
+                "unrelated or guarded no-op publication remains ready"
+            );
+            let begins = events
+                .iter()
+                .filter(|s| s.eq_ignore_ascii_case("proof:BEGIN DEFERRED"))
+                .count();
+            assert_eq!(
+                begins, 2,
+                "a Rust epoch movement or concurrent commit must re-prove: {events:?}"
+            );
+            if point == "BEGIN DEFERRED" {
+                let (next, _, next_events) = concrete.readiness_connection_counts_for_test(
+                    || analyzer.resolution_context_ready(&store, epoch, &token),
+                    None,
+                );
+                assert!(next.unwrap());
+                assert_eq!(
+                    next_events
+                        .iter()
+                        .filter(|s| s.eq_ignore_ascii_case("proof:BEGIN DEFERRED"))
+                        .count(),
+                    0,
+                    "the bounded second look already refreshed the witness: {next_events:?}"
+                );
+            }
+            assert!(
+                analyzer
+                    .resolution_context_ready(&store, epoch, &token)
+                    .unwrap()
+            );
+        }
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&commits);
+        let writer = Arc::clone(&store);
+        let hook = Arc::new(move |sql: &str| {
+            if sql.contains("WITH certificate AS") {
+                let index = observed.load(Ordering::SeqCst);
+                if index < 2 {
+                    let writer = Arc::clone(&writer);
+                    std::thread::spawn(move || {
+                        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer.as_ref())
+                            .conn.execute_fixture(move |conn| {
+                                conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python',?1)", [format!("ensure-race-{index}")]).unwrap();
+                            });
+                    }).join().unwrap();
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let (outcome, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.ensure_resolution_context(&store, &token),
+            Some(hook),
+        );
+        assert!(
+            commits.load(Ordering::SeqCst) >= 2,
+            "ensure must see repeated concurrent commits: {events:?}"
+        );
+        assert!(matches!(
+            outcome.unwrap(),
+            ResolutionContextEnsureOutcome::Ready
+        ));
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: a failed head must stop before roster, probes and pending paths"
+    )]
+    fn rust_readiness_failed_head_stops_later_checks() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='failed_head'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        concrete.conn.execute_fixture(|conn| {
+            assert!(
+                conn.execute("DELETE FROM rust_package_route_publications", [])
+                    .unwrap()
+                    > 0
+            );
+        });
+        {
+            let mut state = analyzer.resolution_context.write().unwrap();
+            state.cold_non_rs_probes_verified = None;
+            state
+                .pending_non_rs_changes
+                .insert("fixtures/missing.inc".to_owned());
+        }
+        AnalyzerStore::take_rust_readiness_roster_fills_for_test();
+        RUST_READINESS_FS_PROBES.with(|count| count.set(0));
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let (result, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, analyzer.resolution_epoch(), &token),
+            None,
+        );
+        assert!(!result.unwrap());
+        assert!(
+            events
+                .iter()
+                .any(|s| s.starts_with("proof:") && s.contains("rust_package_route_publications"))
+        );
+        assert_eq!(
+            AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+            0
+        );
+        assert_eq!(RUST_READINESS_FS_PROBES.with(|count| count.get()), 0);
+        assert!(
+            !events
+                .iter()
+                .any(|s| s.starts_with("proof:") && s.contains("json_each(?1) paths"))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: cancellation after the head gate must skip non-head SQL"
+    )]
+    fn rust_readiness_cancel_after_head_skips_non_head() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='cancel_after_head'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        let epoch = analyzer.resolution_epoch();
+        let stamp = store.witness_data_version().unwrap();
+        let rust_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            .unwrap();
+        {
+            let mut state = analyzer.resolution_context.write().unwrap();
+            state.verified = None;
+            state.receipts.push(RustResolutionReceipt {
+                snapshot: snapshot.clone(),
+                epoch,
+                derivation: current_readiness_derivation(store.as_ref()).unwrap().0,
+                scope: RustResolutionReceiptScope::NonHead {
+                    publication_stamp: stamp,
+                    rust_write_epoch: rust_epoch,
+                },
+            });
+        }
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        concrete.conn.execute_fixture(|conn| {
+            conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','cancel-after-head')", []).unwrap();
+        });
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let cancel = token.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&fired);
+        let hook = Arc::new(move |sql: &str| {
+            if sql.contains("SELECT r.head_parsed_seq") {
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancel.cancel();
+            }
+        });
+        let (ready, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, epoch, &token),
+            Some(hook),
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "head check ran"
+        );
+        assert!(!ready.unwrap());
+        assert!(
+            !events
+                .iter()
+                .any(|s| s.contains("SELECT generation FROM analysis_epochs")),
+            "non-head query must be skipped: {events:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: probes must fill the Rust roster only once inside the proof snapshot"
+    )]
+    fn rust_readiness_probes_only_fills_once_in_snapshot() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='probes_only'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        analyzer
+            .resolution_context
+            .write()
+            .unwrap()
+            .cold_non_rs_probes_verified = None;
+        AnalyzerStore::take_rust_readiness_roster_fills_for_test();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let (result, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, analyzer.resolution_epoch(), &token),
+            None,
+        );
+        assert!(result.unwrap());
+        assert_eq!(
+            AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+            1
+        );
+        let begin = events
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case("proof:BEGIN DEFERRED"))
+            .unwrap();
+        let fill = events
+            .iter()
+            .position(|s| s == "selection-setup:start")
+            .unwrap();
+        let rollback = events
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case("proof:ROLLBACK"))
+            .unwrap();
+        assert!(
+            begin < fill && fill < rollback,
+            "fill belongs to proof snapshot: {events:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: readiness stops at roster before damage while ensure checks damage first"
+    )]
+    fn rust_readiness_and_ensure_preserve_roster_damage_order() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='ordered_checks'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        concrete.conn.execute_fixture(|conn| {
+            assert!(conn.execute("UPDATE resolution_unit_summaries SET member_count=member_count+1 WHERE lang='rust'", []).unwrap() > 0);
+            assert!(conn.execute("DELETE FROM rust_summary_coordinate_families WHERE family='placement_impl'", []).unwrap() > 0);
+        });
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        let mut parts = (false, false, false);
+        store
+            .with_rust_readiness_snapshot(&snapshot, &token, &mut |view| {
+                parts = (
+                    view.head_ready()?,
+                    view.roster_unpublished()?,
+                    view.damaged()?,
+                );
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(
+            parts,
+            (true, true, true),
+            "fixture requires head, unpublished roster and damage"
+        );
+        analyzer.verified_rust_write_epoch.store(
+            INVALIDATED_RUST_WRITE_EPOCH,
+            std::sync::atomic::Ordering::Release,
+        );
+        let (ready, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, analyzer.resolution_epoch(), &token),
+            None,
+        );
+        assert!(!ready.unwrap());
+        assert!(
+            events.iter().any(|s| s == "selection-setup:start"),
+            "roster check ran"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|s| s.contains("FROM main.rust_resolution_unit_summary_versions AS rv")),
+            "damage must be skipped after unpublished roster: {events:?}"
+        );
+
+        let writer = store.clone();
+        RUST_ENSURE_BEFORE_READINESS_VIEW.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(writer.as_ref()).conn.execute_fixture(|conn| {
+                assert!(conn.execute("UPDATE resolution_unit_summaries SET member_count=member_count+1 WHERE lang='rust'", []).unwrap() > 0);
+            assert!(conn.execute("DELETE FROM rust_summary_coordinate_families WHERE family='placement_impl'", []).unwrap() > 0);
+            });
+        })));
+        analyzer.verified_rust_write_epoch.store(
+            INVALIDATED_RUST_WRITE_EPOCH,
+            std::sync::atomic::Ordering::Release,
+        );
+        let (outcome, _, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.ensure_resolution_context(&store, &token),
+            None,
+        );
+        assert!(matches!(
+            outcome.unwrap(),
+            brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome::NotPrepared
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|s| s.contains("FROM main.rust_resolution_unit_summary_versions AS rv")),
+            "ensure damage check ran: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|s| s == "selection-setup:start"),
+            "ensure must skip roster after damage: {events:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r3: a pending configuration path refuses without opening a proof snapshot"
+    )]
+    fn rust_readiness_pending_config_refuses_without_snapshot() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='pending_config'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        analyzer
+            .resolution_context
+            .write()
+            .unwrap()
+            .pending_non_rs_changes
+            .insert(".cargo/config.toml".to_owned());
+        let (ready, counts, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, analyzer.resolution_epoch(), &token),
+            None,
+        );
+        assert!(!ready.unwrap());
+        assert_eq!(
+            counts.2, 0,
+            "configuration path needs no proof connection: {events:?}"
+        );
+        assert!(
+            events.iter().any(|s| s.starts_with("witness:")),
+            "readiness ran"
+        );
+        assert!(
+            !events.iter().any(|s| s.starts_with("proof:")),
+            "no proof SQL: {events:?}"
+        );
+    }
+
+    /// Mixed readiness inputs use one proof snapshot; a warm pending-path-only check uses one autocommit query on a pooled reader under the revision lease between witness reads.
+    /// Head and non-head readiness is certified by the snapshot proof under (D, E). Staged-candidate readiness is not certified by this PR or by master: it is an optimistic statement that the holding flight finished its work, and correctness rests on read-time stops (#21249).
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21213: readiness SQL must stay on its proof connection")]
+    fn rust_readiness_detector_uses_one_proof_snapshot() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, mut analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['crates/app']\nresolver='2'\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname='readiness_detector'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("crates/app/src/lib.rs", "pub struct App;\n"),
+            (
+                "fixtures/probe/Cargo.toml",
+                "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "fixtures/probe/src/lib.rs",
+                "#[path = \"missing.inc\"] mod missing;\npub struct Marker;\n",
+            ),
+        ]);
+        analyzer.inner.store_context.read_only_view = true;
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        // Keep the partial module probe while making the roster certificate
+        // complete, so the detector reaches the filesystem callback.
+        concrete.conn.execute_fixture(|conn| {
+            assert!(
+                conn.execute(
+                    "UPDATE rust_unit_manifest_binding_receipts SET discovery_complete=1",
+                    []
+                )
+                .unwrap()
+                    > 0
+            );
+        });
+        let check = |expect_proof: bool| {
+            let (result, counts, events) = concrete.readiness_connection_counts_for_test(
+                || analyzer.resolution_context_ready(&store, epoch, &token),
+                None,
+            );
+            result.unwrap();
+            let witness: Vec<_> = events
+                .iter()
+                .filter(|s| s.starts_with("witness:"))
+                .collect();
+            assert!(
+                !witness.is_empty(),
+                "decision did not read witness: {events:?}"
+            );
+            assert!(
+                witness.iter().all(|s| s
+                    .trim_end_matches(';')
+                    .eq_ignore_ascii_case("witness:PRAGMA main.data_version")),
+                "unexpected witness statement: {events:?}"
+            );
+            let proof: Vec<_> = events.iter().filter(|s| s.starts_with("proof:")).collect();
+            if expect_proof {
+                assert!(!proof.is_empty(), "decision did not read proof: {events:?}");
+                assert_eq!(counts.2, 1, "dedicated opens: {events:?}");
+                assert!(
+                    events.iter().any(|s| s == "window:0:0"),
+                    "other connections in snapshot: {events:?}"
+                );
+                let witness_pos = events
+                    .iter()
+                    .position(|s| s.starts_with("witness:"))
+                    .unwrap();
+                let lease_pos = events.iter().position(|s| s == "lease").unwrap();
+                let begin_pos = events
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case("proof:BEGIN DEFERRED"))
+                    .unwrap();
+                let rollback_pos = events
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case("proof:ROLLBACK"))
+                    .unwrap();
+                let window_pos = events.iter().position(|s| s == "window:0:0").unwrap();
+                assert!(
+                    witness_pos < lease_pos
+                        && lease_pos < begin_pos
+                        && begin_pos < rollback_pos
+                        && rollback_pos < window_pos,
+                    "witness, lease, BEGIN, ROLLBACK order: {events:?}"
+                );
+            } else {
+                assert!(proof.is_empty(), "warm hit opened proof: {events:?}");
+                assert_eq!(counts, (0, 0, 0), "warm connection use: {events:?}");
+                assert_eq!(witness.len(), 2, "warm statement count: {events:?}");
+            }
+            events
+        };
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        let warm = check(false);
+        assert_eq!(warm.iter().filter(|s| s.starts_with("proof:")).count(), 0);
+        concrete.conn.execute_fixture(|conn| {
+            conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','detector')", []).unwrap();
+        });
+        check(true);
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        let publication_stamp = store.witness_data_version().unwrap();
+        let rust_write_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            .unwrap();
+        {
+            let mut state = analyzer.resolution_context.write().unwrap();
+            state.verified = None;
+            state.receipts.push(RustResolutionReceipt {
+                snapshot,
+                epoch,
+                derivation: current_readiness_derivation(store.as_ref()).unwrap().0,
+                scope: RustResolutionReceiptScope::NonHead {
+                    publication_stamp,
+                    rust_write_epoch,
+                },
+            });
+        }
+        concrete.conn.execute_fixture(|conn| {
+            conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','detector-non-head')", []).unwrap();
+        });
+        let non_head = check(true);
+        assert!(
+            non_head
+                .iter()
+                .any(|s| s.starts_with("proof:") && s.contains("workspace_heads"))
+        );
+        analyzer
+            .resolution_context
+            .write()
+            .unwrap()
+            .receipts
+            .clear();
+        analyzer.verified_rust_write_epoch.store(
+            INVALIDATED_RUST_WRITE_EPOCH,
+            std::sync::atomic::Ordering::Release,
+        );
+        check(true);
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id),
+            Some(
+                analyzer
+                    .verified_rust_write_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+            ),
+            "pending-path count starts from a matching Rust epoch"
+        );
+        assert_eq!(
+            analyzer
+                .resolution_context
+                .read()
+                .unwrap()
+                .verified
+                .as_ref()
+                .expect("pending-path check needs a verified witness")
+                .publication_stamp,
+            store.witness_data_version().expect("live witness"),
+            "pending-path count starts from a matching witness"
+        );
+        {
+            let mut state = analyzer.resolution_context.write().unwrap();
+            state.cold_non_rs_probes_verified = None;
+            state
+                .pending_non_rs_changes
+                .insert("fixtures/probe/src/missing.inc".to_owned());
+        }
+        RUST_READINESS_FS_PROBES.with(|count| count.set(0));
+        brokk_bifrost_store::analyzer::store::AnalyzerStore::take_rust_readiness_roster_fills_for_test();
+        let pending = check(true);
+        assert!(
+            pending
+                .iter()
+                .any(|s| s.starts_with("proof:") && s.contains("json_each(?1) paths")),
+            "pending-path predicate must run: {pending:?}"
+        );
+        assert_eq!(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::take_rust_readiness_roster_fills_for_test(),
+            1,
+            "pending-path check"
+        );
+        assert_eq!(
+            pending.iter().filter(|s| s.starts_with("proof:")).count(),
+            101,
+            "pending proof statement count: {pending:?}"
+        );
+        let setup_start = pending
+            .iter()
+            .position(|s| s == "selection-setup:start")
+            .unwrap();
+        let setup_end = pending
+            .iter()
+            .position(|s| s == "selection-setup:end")
+            .unwrap();
+        let setup_count = pending[setup_start..setup_end]
+            .iter()
+            .filter(|s| s.starts_with("proof:"))
+            .count();
+        assert_eq!(
+            setup_count, 67,
+            "lazy TEMP setup now occurs inside the snapshot"
+        );
+        // The old combined fill read a three-statement selection stamp. The
+        // dedicated snapshot has no retained selection memo and omits it.
+        assert_eq!(
+            101 - setup_count + 3,
+            37,
+            "the previous count includes the omitted stamp reads"
+        );
+        assert_eq!(
+            pending.iter().filter(|s| s.starts_with("witness:")).count(),
+            2,
+            "pending witness statement count"
+        );
+        assert!(
+            RUST_READINESS_FS_PROBES.with(|count| count.get()) > 0,
+            "pending path must exercise filesystem callback: {pending:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: a replacement data-version witness can repeat an old value"
+    )]
+    fn rust_readiness_rechecks_after_witness_replacement_and_failed_reopen() {
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_store::analyzer::store::{
+            AnalyzerStore, test_support::with_failing_data_version_witness,
+        };
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='witness_replace'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        with_failing_data_version_witness(|| assert!(store.witness_data_version().is_none()));
+        let first = store.witness_data_version().unwrap();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        concrete.conn.execute_fixture(|conn| {
+            assert!(
+                conn.execute("DELETE FROM rust_package_route_publications", [])
+                    .unwrap()
+                    > 0
+            );
+        });
+        let changed = store.witness_data_version().unwrap();
+        assert_ne!(first.1, changed.1);
+        // SQLite reproduction: A reads 1, an external connection commits, A reads
+        // 2, and replacement B reads 1. Values belong to connections, not files.
+        with_failing_data_version_witness(|| assert!(store.witness_data_version().is_none()));
+        AnalyzerStore::with_failing_data_version_witness_open_for_test(|| {
+            assert!(store.witness_data_version().is_none())
+        });
+        let second = store.witness_data_version().unwrap();
+        assert!(
+            second.0 > first.0,
+            "incarnation must increase across retirement and failed reopen"
+        );
+        assert_eq!(
+            first.1, second.1,
+            "replacement must exercise equal data-version values"
+        );
+        assert!(
+            !analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        with_failing_data_version_witness(|| assert!(store.witness_data_version().is_none()));
+        let third = store.witness_data_version().unwrap();
+        assert!(
+            third.0 > second.0,
+            "each replacement must advance the incarnation"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: an unguarded route deletion must invalidate an existing Rust proof"
+    )]
+    fn rust_readiness_rechecks_live_proof_after_revocation() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='ready_revoke'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        assert!(
+            store
+                .rust_resolution_context_ready(
+                    analyzer
+                        .inner
+                        .selected_workspace_snapshots()
+                        .get("rust")
+                        .unwrap()
+                )
+                .unwrap()
+        );
+        analyzer.resolution_context.write().unwrap().verified = None;
+        let writer_store = store.clone();
+        RUST_READINESS_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                        writer_store.as_ref(),
+                    )
+                    .conn
+                    .execute_fixture(|conn| {
+                        conn.execute("DELETE FROM rust_package_route_publications", [])
+                            .unwrap();
+                    })
+                })
+                .join()
+                .unwrap();
+            }))
+        });
+        assert!(
+            !analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r1: a non-head receipt was re-certified on distinct-from-head alone after its data changed"
+    )]
+    fn stale_non_head_receipt_rechecks_after_unrelated_commit() {
+        exercise_stale_non_head_receipt(false);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: review r1: a non-head receipt was re-certified on distinct-from-head alone after its data changed"
+    )]
+    fn stale_non_head_receipt_refuses_revoked_historical_summaries() {
+        exercise_stale_non_head_receipt(true);
+    }
+
+    fn exercise_stale_non_head_receipt(revoke: bool) {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='historical_receipt'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let concrete =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        let root = analyzer.project().root().to_path_buf();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub struct Marker; pub struct New;\n",
+        )
+        .unwrap();
+        let successor = analyzer.update(&BTreeSet::from([ProjectFile::new(root, "src/lib.rs")]));
+        let _successor = successor;
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        let mut distinct = None;
+        store
+            .with_rust_readiness_snapshot(&snapshot, &token, &mut |view| {
+                distinct = view.distinct_from_head()?;
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(distinct, Some(true));
+        let stamp = store.witness_data_version().unwrap();
+        let write_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            .unwrap();
+        {
+            let mut state = analyzer.resolution_context.write().unwrap();
+            state.verified = None;
+            state.cold_non_rs_probes_verified = Some(snapshot.clone());
+            state.receipts.push(RustResolutionReceipt {
+                snapshot: snapshot.clone(),
+                epoch,
+                derivation: current_readiness_derivation(store.as_ref()).unwrap().0,
+                scope: RustResolutionReceiptScope::NonHead {
+                    publication_stamp: stamp,
+                    rust_write_epoch: write_epoch,
+                },
+            });
+        }
+        analyzer
+            .verified_rust_write_epoch
+            .store(write_epoch, std::sync::atomic::Ordering::Release);
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        if revoke {
+            concrete.conn.execute_fixture(|conn| {
+                assert!(
+                    conn.execute("DELETE FROM rust_package_route_publications", [])
+                        .unwrap()
+                        > 0
+                );
+            });
+        } else {
+            concrete.conn.execute_fixture(|conn| {
+                conn.execute("INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('python','historical-unrelated')", []).unwrap();
+            });
+        }
+        brokk_bifrost_store::analyzer::store::AnalyzerStore::take_rust_readiness_roster_fills_for_test();
+        let (result, counts, events) = concrete.readiness_connection_counts_for_test(
+            || analyzer.resolution_context_ready(&store, epoch, &token),
+            None,
+        );
+        assert_eq!(result.unwrap(), !revoke);
+        assert_eq!(counts.2, 1, "one fresh snapshot: {events:?}");
+        assert_eq!(brokk_bifrost_store::analyzer::store::AnalyzerStore::take_rust_readiness_roster_fills_for_test(), 0);
+        let state = analyzer.resolution_context.read().unwrap();
+        let updated = state
+            .receipts
+            .iter()
+            .find(|r| r.snapshot == snapshot)
+            .unwrap();
+        if let RustResolutionReceiptScope::NonHead {
+            publication_stamp, ..
+        } = updated.scope
+        {
+            assert_eq!(
+                publication_stamp == stamp,
+                revoke,
+                "revocation cannot refresh the receipt"
+            );
+        } else {
+            panic!("expected non-head receipt");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21213: ephemeral stores must observe unguarded route-receipt deletion"
+    )]
+    fn ephemeral_rust_readiness_refuses_an_unguarded_route_deletion() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='ephemeral_revoke'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let project = Arc::new(TestProject::new(root, Language::Rust));
+        let concrete = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), concrete.clone(), false);
+        let analyzer =
+            RustAnalyzer::new_with_config_store_context(project, Default::default(), context, None)
+                .unwrap();
+        super::test_support::prepare_rust_for_test(&analyzer);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let epoch = analyzer.resolution_epoch();
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        let before_d = store.witness_data_version().unwrap();
+        let before_e = store
+            .rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id)
+            .expect("ephemeral store has an idle Rust epoch");
+        concrete.conn.execute_fixture(|conn| {
+            assert!(
+                conn.execute("DELETE FROM rust_package_route_publications", [])
+                    .unwrap()
+                    > 0
+            );
+        });
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&snapshot.workspace_id),
+            Some(before_e)
+        );
+        assert_ne!(store.witness_data_version().unwrap(), before_d);
+        assert!(
+            !analyzer
+                .resolution_context_ready(&store, epoch, &token)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn rust_pending_non_rs_overflow_is_bounded_and_reconciles() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
+        let (_fixture, mut analyzer) = super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='overflow'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ]);
+        let store = analyzer.inner.analyzer_store().clone();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let root = analyzer.inner.project().root().to_path_buf();
+        for n in 0..(RUST_PENDING_NON_RS_CHANGE_LIMIT + 20) {
+            let mut next = analyzer.clone();
+            let changed =
+                BTreeSet::from([ProjectFile::new(root.clone(), format!("changed{n}.txt"))]);
+            analyzer.carry_pending_non_rs_changes(&mut next, &changed);
+            analyzer = next;
+        }
+        {
+            let state = analyzer.resolution_context.read().unwrap();
+            assert!(state.pending_non_rs_overflow);
+            assert!(state.pending_non_rs_changes.is_empty());
+        }
+        assert!(
+            !analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+        let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
+        brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(
+            &snapshot.workspace_id,
+        );
+        assert!(matches!(
+            analyzer.ensure_resolution_for_tool(&token, &token).unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert!(!brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test().is_empty(), "overflow must run reconciliation");
+        {
+            let state = analyzer.resolution_context.read().unwrap();
+            assert!(!state.pending_non_rs_overflow);
+            assert!(state.pending_non_rs_changes.is_empty());
+        }
+        assert!(
+            analyzer
+                .resolution_context_ready(&store, analyzer.resolution_epoch(), &token)
+                .unwrap()
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -10422,6 +14481,7 @@ mod tests {
             .file("tests/fixtures/standalone.rs", "pub fn standalone() {}\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let rust = resolve_analyzer::<super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let dep = project.file("dep/src/lib.rs");
         let broken = project.file("dep/src/broken.rs");
@@ -10662,6 +14722,7 @@ mod tests {
             .file("src/other.rs", "pub fn v1() {}\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let rust = resolve_analyzer::<super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let host = rust.derivations().unwrap();
         let kind = DerivationKindId("derivation:rust_file_units:v1");
@@ -10690,6 +14751,7 @@ mod tests {
         let other_file = project.file("src/other.rs");
         std::fs::write(other_file.abs_path(), "pub fn v2() {}\n").unwrap();
         let updated_workspace = workspace.update(&BTreeSet::from([other_file.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated_workspace);
         let newer_snapshots = resolve_analyzer::<super::RustAnalyzer>(updated_workspace.analyzer())
             .unwrap()
             .inner
@@ -10793,6 +14855,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn target() {}\n").unwrap();
         let analyzer = super::RustAnalyzer::from_project(TestProject::new(root, Language::Rust));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let _scope = AnalyzerQueryScope::new(&analyzer);
         let expected = analyzer
             .selected_source_membership_answer("src/lib.rs")
@@ -10885,6 +14948,7 @@ mod tests {
         write(&root, "src/defs.rs", "pub fn target() {}\n");
         write(&root, "src/other.rs", "mod defs {}\n");
         let analyzer = crate::test_support::rust_analyzer(&root);
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = ProjectFile::new(root.clone(), "src/lib.rs");
         let target_file = ProjectFile::new(root.clone(), "src/defs.rs");
         let other_file = ProjectFile::new(root, "src/other.rs");
@@ -10958,6 +15022,7 @@ mod tests {
             "mod defs {}\nuse self::defs::*;\n",
         );
         let updated = analyzer.update(&BTreeSet::from([other_file]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         with_query_scope(&updated, |token| {
             let walks = RustUsageWalks::new(&updated, token).unwrap();
             let before = meter.performed().rust_importer_candidates;
@@ -11139,6 +15204,7 @@ fn sibling() { stdout(); }
         );
         write(&root, "src/lib.rs", "mod missing;\npub struct Local;\n");
         let analyzer = crate::test_support::rust_analyzer(&root);
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let kind = LookupKind::RustUnresolvedTraitImplInventory;
         let question = LookupQuestion::Name {
             language: Some(Language::Rust),
@@ -11189,6 +15255,7 @@ fn sibling() { stdout(); }
         }
         write(&root, "src/missing.rs", "pub struct Added;\n");
         let updated = analyzer.update(&BTreeSet::from([ProjectFile::new(root, "src/missing.rs")]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let after = read(&updated);
         assert!(after.incomplete.is_empty(), "{:?}", after.incomplete);
         assert_ne!(
@@ -11436,6 +15503,7 @@ fn sibling() { stdout(); }
             module_names: Default::default(),
             imports: Vec::new(),
             impl_spans: Default::default(),
+            blob_oid: None,
         });
         let retained_bytes = facts.estimated_retained_bytes();
         assert!(retained_bytes > (16 * 1024 * 1024));
@@ -11608,7 +15676,7 @@ fn sibling() { stdout(); }
         std::fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").expect("write Rust");
         let analyzer = crate::test_support::rust_analyzer(&root);
         let budget = RetentionBudget::for_test_capacity(64 * 1024);
-        let mut facts = brokk_bifrost_rust::usage_queries::RustDeclarationFacts::default();
+        let mut facts = brokk_bifrost_rust::declaration_rows::RustDeclarationFacts::default();
         facts.charge = AllocationCharge::acquire(&budget, 4_096);
         let facts = Arc::new(facts);
         let value =

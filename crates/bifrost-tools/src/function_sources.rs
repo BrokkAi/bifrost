@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListFunctionSourcesParams {
     pub paths: Option<Vec<String>>,
@@ -94,6 +94,23 @@ impl crate::searchtools::summaries::ReadCompleted for ListFunctionSourcesResult 
 /// Inventory one analyzer generation. All grouping and output live only for this query;
 /// each file's indexed source is fetched once and dropped after its records are built.
 pub fn list_function_sources(
+    analyzer: &dyn IAnalyzer,
+    params: ListFunctionSourcesParams,
+) -> ListFunctionSourcesResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || list_function_sources_once(analyzer, params.clone()),
+        |result, _| {
+            crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                result,
+                crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+            )
+        },
+    )
+}
+
+fn list_function_sources_once(
     analyzer: &dyn IAnalyzer,
     params: ListFunctionSourcesParams,
 ) -> ListFunctionSourcesResult {
@@ -352,6 +369,7 @@ mod tests {
             }
             let project = builder.build();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::prepare_rust_resolution(&workspace);
             // The MCP tool calls list_function_sources on this same analyzer.
             let analyzer = workspace.analyzer();
             let WorkspaceAnalyzer::Multi(multi) = &workspace else {
@@ -574,6 +592,7 @@ mod tests {
             .file("tests/helper.py", "def test_helper():\n    pass\n")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&workspace);
         let analyzer = workspace.analyzer();
         project
             .file("Model.java")
@@ -754,6 +773,7 @@ mod tests {
             .file("src/lib.rs", rust)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&workspace);
         let analyzer = workspace.analyzer();
         // Mutating disk after indexing must change neither the text nor its identity.
         project

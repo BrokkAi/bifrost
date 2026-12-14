@@ -259,12 +259,47 @@ pub fn java_api_facts_with_loss_report(
     java_api_facts_with_loss_budget(declarations, max_records, diagnostics, loss_report, None)
 }
 
+pub fn jdk_curated_java_api_facts_with_loss_budget(
+    declarations: Vec<JavaApiType>,
+    max_records: usize,
+    diagnostics: &mut BoundedProducerDiagnostics,
+    loss_report: Option<&mut ProductionLossReport>,
+    budget: Option<&mut SourceLossBudget>,
+) -> (Vec<TypeFact>, Vec<MemberFact>) {
+    lower_java_api_facts(
+        declarations,
+        max_records,
+        diagnostics,
+        loss_report,
+        budget,
+        |member, curated| member.callable_family_complete || curated.is_some(),
+    )
+}
+
 pub fn java_api_facts_with_loss_budget(
+    declarations: Vec<JavaApiType>,
+    max_records: usize,
+    diagnostics: &mut BoundedProducerDiagnostics,
+    loss_report: Option<&mut ProductionLossReport>,
+    budget: Option<&mut SourceLossBudget>,
+) -> (Vec<TypeFact>, Vec<MemberFact>) {
+    lower_java_api_facts(
+        declarations,
+        max_records,
+        diagnostics,
+        loss_report,
+        budget,
+        |member, _| member.callable_family_complete,
+    )
+}
+
+fn lower_java_api_facts(
     declarations: Vec<JavaApiType>,
     max_records: usize,
     diagnostics: &mut BoundedProducerDiagnostics,
     mut loss_report: Option<&mut ProductionLossReport>,
     mut budget: Option<&mut SourceLossBudget>,
+    family_complete: fn(&JavaApiMember, Option<&str>) -> bool,
 ) -> (Vec<TypeFact>, Vec<MemberFact>) {
     let mut type_ids = HashMap::default();
     for declaration in &declarations {
@@ -277,7 +312,7 @@ pub fn java_api_facts_with_loss_budget(
         );
     }
     let mut types = Vec::new();
-    let mut members = Vec::new();
+    let mut members: Vec<MemberFact> = Vec::new();
     for declaration in declarations {
         if types.len().saturating_add(members.len()) >= max_records {
             source_open_loss(&mut loss_report, &mut budget);
@@ -333,6 +368,20 @@ pub fn java_api_facts_with_loss_budget(
         });
         for mut member in declaration.members {
             if types.len().saturating_add(members.len()) >= max_records {
+                let owner = types.last_mut().expect("owner fact precedes its members");
+                owner.callable_surface_complete = false;
+                if let Some(inventory) = &mut owner.jvm_inventory {
+                    inventory.callables_complete = false;
+                    inventory.values_complete = false;
+                    inventory.types_complete = false;
+                    inventory.supertypes_complete = false;
+                    for member in &mut inventory.additional_members {
+                        member.callable_family_complete = false;
+                    }
+                }
+                for member in members.iter_mut().filter(|member| member.owner == type_id) {
+                    member.callable_family_complete = false;
+                }
                 source_open_loss(&mut loss_report, &mut budget);
                 diagnostics.warning(
                     "limit.records",
@@ -398,6 +447,7 @@ pub fn java_api_facts_with_loss_budget(
                 debug_assert_eq!(signature.parameters.len(), 1);
                 signature.parameters[0].name = Some(formal_name.to_owned());
             }
+            let family_complete = family_complete(&member, curated_member_id);
             let fact = MemberFact {
                 target_independent: None,
                 inherent_impl_self_arguments: None,
@@ -418,8 +468,7 @@ pub fn java_api_facts_with_loss_budget(
                 is_virtual: member.is_virtual,
                 implicit_operation: None,
                 explicit_operation: None,
-                callable_family_complete: (member.callable_family_complete
-                    || curated_member_id.is_some())
+                callable_family_complete: family_complete
                     && matches!(
                         member.member_kind,
                         MemberKind::Constructor | MemberKind::Method
@@ -2044,6 +2093,7 @@ pub struct BinaryHierarchyEvidence {
     pub enclosing_chain_known: bool,
     pub targets: Vec<(String, String)>,
     pub returns: Vec<(String, String, String)>,
+    pub external_names: HashSet<String>,
 }
 
 impl BinaryHierarchyEvidence {
@@ -2102,7 +2152,46 @@ pub fn binary_hierarchy_evidence_decoded(class: &ClassFile) -> Option<BinaryHier
         let display = enclosing_names.name(&raw);
         returns.push((format!("#{name}{descriptor}"), display, raw));
     }
+    // Only the referencing class's table can witness an external target. Keep
+    // incomplete and repeated entries as blockers, including local/anonymous
+    // entries which the display-name builder deliberately ignores.
+    let mut entries = HashMap::<String, usize>::default();
+    let mut inner_attributes = 0usize;
+    for attribute in class.attributes() {
+        if let Attribute::InnerClasses { classes } = attribute {
+            inner_attributes += 1;
+            for entry in classes {
+                let inner = class_name_at(class, entry.inner_class_info_index())?;
+                *entries.entry(inner).or_default() += 1;
+            }
+        }
+    }
+    let external_names = targets
+        .iter()
+        .filter_map(|(_, raw)| {
+            let mut current = raw.as_str();
+            while let Some((outer, simple)) = enclosing_names.links.get(current) {
+                if inner_attributes != 1
+                    || entries.get(current) != Some(&1)
+                    || simple.is_empty()
+                    || simple.contains(['/', '.', ';', '[', '\\', '\0'])
+                    || current != format!("{outer}${simple}")
+                {
+                    return None;
+                }
+                current = outer;
+            }
+            // A dollar in an unwitnessed root may itself be a missing link. A
+            // local/anonymous root or a duplicate entry also cannot close a chain.
+            (!current.is_empty()
+                && !current.split('/').any(str::is_empty)
+                && !binary_simple_name_contains_dollar(current)
+                && !entries.contains_key(current))
+            .then(|| raw.clone())
+        })
+        .collect();
     Some(BinaryHierarchyEvidence {
+        external_names,
         binary_name,
         enclosing_chain_known: class_exact_enclosing_decoded(class).is_some(),
         enclosing_targets,
@@ -2194,9 +2283,9 @@ pub fn certify_binary_hierarchy(
                 }
             } else if !binary.contains_key(raw.as_str())
                 && !local_names.contains(display)
-                && !raw.contains(['.', ';', '[', '$', '\\', '\0'])
+                && !raw.contains(['.', ';', '[', '\\', '\0'])
                 && !raw.split('/').any(str::is_empty)
-                && display == &raw.replace('/', ".")
+                && item.external_names.contains(raw)
             {
                 // The classfile enumerated an external name, not its binding.
                 // Ambiguous nested binary spellings remain open.
@@ -2329,6 +2418,9 @@ pub struct VersionedJarSelection {
 impl VersionedJarSelection {
     /// Record a path from the listing; returns true for a versioned class.
     pub fn observe_entry(&mut self, entry: &str) -> bool {
+        if crate::analyzer::semantic_model::classfile::is_module_descriptor_entry(entry) {
+            return false;
+        }
         let Some(suffix) = entry.strip_prefix("META-INF/versions/") else {
             return false;
         };
@@ -2337,10 +2429,7 @@ impl VersionedJarSelection {
         }
         self.has_versioned = true;
         if let Some((release, path)) = suffix.split_once('/')
-            && release
-                .parse::<u32>()
-                .ok()
-                .is_some_and(|n| n >= 9 && release == n.to_string())
+            && crate::analyzer::semantic_model::classfile::is_valid_versioned_release(release)
             && !path.contains(['\\', '\0'])
             && !path
                 .split('/')
@@ -2442,6 +2531,31 @@ pub fn finish_production(
     source_losses: &mut ProductionLossReport,
     source_loss_budget: &mut SourceLossBudget,
 ) -> ArtifactProduction {
+    match request.artifact_kind {
+        // Class jars retain their current local and cross-class certification.
+        ExternalArtifactKind::JavaClassJar => {}
+        // Not yet audited; legacy rule, #21145.
+        ExternalArtifactKind::JavaSourceJar
+        | ExternalArtifactKind::JdkSourceZip
+        | ExternalArtifactKind::JdkJmodSet
+        | ExternalArtifactKind::ScalaSourceJar
+        | ExternalArtifactKind::KotlinSourceJar => {}
+        ExternalArtifactKind::NpmPackageManifest
+        | ExternalArtifactKind::TypeScriptDeclarationFile
+        | ExternalArtifactKind::DotNetAssembly
+        | ExternalArtifactKind::RustdocJson
+        | ExternalArtifactKind::RustdocJsonSet
+        | ExternalArtifactKind::TypeScriptLibrarySet
+        | ExternalArtifactKind::GoSourceSet
+        | ExternalArtifactKind::PythonStub
+        | ExternalArtifactKind::PythonSource
+        | ExternalArtifactKind::RubyGemArchive
+        | ExternalArtifactKind::ComposerPackageSourceSet
+        | ExternalArtifactKind::PhpDeclarationStub
+        | ExternalArtifactKind::CppHeaderSourceSet => {
+            unreachable!("non-JVM artifact in Java producer")
+        }
+    }
     let mut binary_inventory_exhaustive = binary_evidence.is_some();
     let mut lowering_losses = ProductionLossReport::default();
     let enclosing_chains: HashMap<String, Vec<String>> = declarations
@@ -2966,6 +3080,12 @@ pub fn class_exact_enclosing(bytes: &[u8]) -> Option<Vec<String>> {
     class_exact_enclosing_decoded(&class)
 }
 
+fn binary_simple_name_contains_dollar(name: &str) -> bool {
+    name.rsplit('/')
+        .next()
+        .is_some_and(|simple| simple.contains('$'))
+}
+
 pub fn class_exact_enclosing_decoded(class: &ClassFile) -> Option<Vec<String>> {
     if !binary_enclosing_metadata_valid(class) {
         return None;
@@ -2997,11 +3117,7 @@ pub fn class_exact_enclosing_decoded(class: &ClassFile) -> Option<Vec<String>> {
             // `$` is legal in a top-level Java name, but without a self entry
             // it can also indicate missing nested-class metadata. Neither
             // interpretation is proved by the spelling alone.
-            if current
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name.contains('$'))
-            {
+            if binary_simple_name_contains_dollar(&current) {
                 return None;
             }
             owners.reverse();

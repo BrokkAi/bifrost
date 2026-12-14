@@ -1043,6 +1043,10 @@ pub struct CarriedContext {
     project_reads_suppressed: bool,
     #[cfg(any(test, feature = "test-support"))]
     workspace_walk_measurement: Option<u64>,
+    #[cfg(any(test, feature = "test-support"))]
+    provider_not_prepared_for_test: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    provider_stop_countdown_for_test: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(any(debug_assertions, feature = "test-support"))]
     model_reads_forbidden: Option<&'static str>,
 }
@@ -1071,6 +1075,12 @@ impl CarriedContext {
             project_reads_suppressed,
             #[cfg(any(test, feature = "test-support"))]
             workspace_walk_measurement: super::project_reads::current_workspace_walk_measurement(),
+            #[cfg(any(test, feature = "test-support"))]
+            provider_not_prepared_for_test: PROVIDER_NOT_PREPARED_FOR_TEST
+                .with(std::cell::Cell::get),
+            #[cfg(any(test, feature = "test-support"))]
+            provider_stop_countdown_for_test: PROVIDER_STOP_COUNTDOWN_FOR_TEST
+                .with(|slot| slot.borrow().clone()),
             #[cfg(any(debug_assertions, feature = "test-support"))]
             model_reads_forbidden: MODEL_READS_FORBIDDEN.with(std::cell::Cell::get),
         }
@@ -1091,6 +1101,13 @@ impl CarriedContext {
             let _meter = push_rust_producer_meter(self.rust_producer_meter.clone());
             #[cfg(any(debug_assertions, feature = "test-support"))]
             let _models = ModelReadsForbidden::install(self.model_reads_forbidden);
+            #[cfg(any(test, feature = "test-support"))]
+            let _provider =
+                ProviderNotPreparedForTest::install(self.provider_not_prepared_for_test);
+            #[cfg(any(test, feature = "test-support"))]
+            let _countdown = ProviderStopCountdownForTest::install(
+                self.provider_stop_countdown_for_test.clone(),
+            );
             super::project_reads::with_project_read_suppression(self.project_reads_suppressed, f)
         };
         #[cfg(any(test, feature = "test-support"))]
@@ -1102,6 +1119,137 @@ impl CarriedContext {
         };
         run()
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static PROVIDER_NOT_PREPARED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PROVIDER_STOP_COUNTDOWN_FOR_TEST: RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> = const { RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct ProviderStopCountdownForTest(Option<Arc<std::sync::atomic::AtomicUsize>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl ProviderStopCountdownForTest {
+    fn install(value: Option<Arc<std::sync::atomic::AtomicUsize>>) -> Self {
+        Self(PROVIDER_STOP_COUNTDOWN_FOR_TEST.with(|slot| slot.replace(value)))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ProviderStopCountdownForTest {
+    fn drop(&mut self) {
+        PROVIDER_STOP_COUNTDOWN_FOR_TEST.with(|slot| {
+            slot.replace(self.0.take());
+        });
+    }
+}
+
+/// Stop at the nth real JVM external acquisition, across carried workers.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_nth_unprepared_provider_for_test<T>(nth: usize, run: impl FnOnce() -> T) -> T {
+    assert!(nth > 0 && nth <= usize::MAX / 2);
+    let _guard = ProviderStopCountdownForTest::install(Some(Arc::new(
+        std::sync::atomic::AtomicUsize::new(nth),
+    )));
+    run()
+}
+
+/// Simulate a provider becoming unavailable after a real usage scan.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_unprepared_after_usage_scan_for_test<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let _guard = ProviderStopCountdownForTest::install(Some(Arc::clone(&count)));
+    let result = run();
+    (
+        result,
+        usize::MAX - count.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// Snapshot the shared injection count so an outer scan does not inject twice.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn usage_scan_stop_count_for_test() -> Option<usize> {
+    PROVIDER_STOP_COUNTDOWN_FOR_TEST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|count| count.load(std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn unprepared_after_usage_scan_for_test() -> bool {
+    PROVIDER_STOP_COUNTDOWN_FOR_TEST.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|count| {
+            count
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |remaining| {
+                        if remaining > usize::MAX / 2 {
+                            Some(remaining - 1)
+                        } else {
+                            None
+                        }
+                    },
+                )
+                .is_ok()
+        })
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct ProviderNotPreparedForTest(bool);
+
+#[cfg(any(test, feature = "test-support"))]
+impl ProviderNotPreparedForTest {
+    fn install(value: bool) -> Self {
+        Self(PROVIDER_NOT_PREPARED_FOR_TEST.with(|slot| slot.replace(value)))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ProviderNotPreparedForTest {
+    fn drop(&mut self) {
+        PROVIDER_NOT_PREPARED_FOR_TEST.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Transport the acquisition-stop injection along the test's carried work.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_unprepared_provider_for_test<T>(run: impl FnOnce() -> T) -> T {
+    let _guard = ProviderNotPreparedForTest::install(true);
+    run()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn unprepared_provider_for_test() -> bool {
+    PROVIDER_NOT_PREPARED_FOR_TEST.with(std::cell::Cell::get)
+        || PROVIDER_STOP_COUNTDOWN_FOR_TEST.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|count| {
+                count
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |remaining| {
+                            if remaining <= usize::MAX / 2 {
+                                remaining.checked_sub(1)
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                    .ok()
+                    == Some(1)
+            })
+        })
 }
 
 #[cfg(any(debug_assertions, feature = "test-support"))]

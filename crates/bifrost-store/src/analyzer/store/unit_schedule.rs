@@ -12,6 +12,12 @@ use crate::analyzer::semantic::cfg_algorithms::{
 
 pub(super) const SCHEMA_SQL: &str = "
 CREATE TEMP TABLE IF NOT EXISTS unit_schedule_units(unit_id INTEGER PRIMARY KEY) STRICT;
+-- The logical key a language stages for a unit. The pass orders units by it, so
+-- the order never depends on database-assigned unit ids. A unit with no row
+-- sorts first and ties fall back to the pass-local unit id.
+CREATE TEMP TABLE IF NOT EXISTS unit_schedule_keys(
+ unit_id INTEGER PRIMARY KEY, unit_key BLOB NOT NULL UNIQUE CHECK(length(unit_key) = 32)
+) STRICT;
 CREATE TEMP TABLE IF NOT EXISTS unit_schedule_edges(
  unit_id INTEGER NOT NULL, dependency_id INTEGER NOT NULL,
  orders INTEGER NOT NULL CHECK(orders IN (0,1)),
@@ -28,8 +34,9 @@ CREATE TEMP TABLE IF NOT EXISTS unit_schedule_waves(
 CREATE INDEX IF NOT EXISTS temp.unit_schedule_waves_wave ON unit_schedule_waves(wave, component_id);
 ";
 
-pub(super) const CLEAR: [&str; 4] = [
+pub(super) const CLEAR: [&str; 5] = [
     "DELETE FROM temp.unit_schedule_units",
+    "DELETE FROM temp.unit_schedule_keys",
     "DELETE FROM temp.unit_schedule_edges",
     "DELETE FROM temp.unit_schedule_components",
     "DELETE FROM temp.unit_schedule_waves",
@@ -42,14 +49,16 @@ pub(super) const EDGES_SQL: &str = "SELECT units.unit_id, edges.dependency_id
  LEFT JOIN temp.unit_schedule_edges AS edges ON edges.unit_id = units.unit_id AND edges.orders = 1
  ORDER BY units.unit_id";
 
-/// Stable unit order within dependency-first component waves. Keeping the
-/// unit-id tie break also preserves the previous acyclic Kahn order.
+/// Stable unit order within dependency-first component waves: by logical unit
+/// key, then by unit id. A unit staged without a key sorts first, so callers
+/// that stage no keys keep the previous unit-id order.
 #[doc(hidden)]
 pub const ORDER_SQL: &str = "SELECT component.unit_id
  FROM temp.unit_schedule_waves AS waves INDEXED BY unit_schedule_waves_wave
  CROSS JOIN temp.unit_schedule_components AS component INDEXED BY unit_schedule_components_component
+ LEFT JOIN temp.unit_schedule_keys AS keys ON keys.unit_id = component.unit_id
  WHERE component.component_id = waves.component_id
- ORDER BY waves.wave, component.unit_id";
+ ORDER BY waves.wave, keys.unit_key, component.unit_id";
 
 /// Read the entire graph once, compute SCCs and dependency-first parallel waves,
 /// and release all graph allocations before any subsequent read of the store.

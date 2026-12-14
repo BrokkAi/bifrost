@@ -26,6 +26,7 @@ mod rust_departing_tests_tests {
     ) -> Vec<WorkspaceImportGraphSource> {
         use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
+        super::super::ensure_test_analyzer_resolution(analyzer);
         let provider = analyzer
             .import_analysis_provider()
             .expect("Rust analyzer exposes import graph facts");

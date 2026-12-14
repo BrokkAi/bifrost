@@ -1,5 +1,7 @@
 //! Go structural spec for `query_code`.
 
+use brokk_bifrost_core::analyzer::tree_walk::{has_ancestor_of_kinds, has_recovery_ancestor};
+
 use crate::syntax::first_named_child;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     attach_positional_argument_roles, attach_role_with_derived_name, attach_terminal_callee,
@@ -49,7 +51,7 @@ pub static GO_STRUCTURAL_SPEC: GoStructuralSpec = GoStructuralSpec;
 pub fn go_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite {
     let default = if call.has_error() || has_recovery_ancestor(call) {
         CallResultUse::Open(CallResultUseOpenReason::RecoveredSyntax)
-    } else if has_deferred_ancestor(call) {
+    } else if has_ancestor_of_kinds(call, &["func_literal"]) {
         CallResultUse::Open(CallResultUseOpenReason::DeferredContext)
     } else {
         let mut expression = call;
@@ -96,26 +98,6 @@ pub fn go_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite {
         }
     };
     CallResultUseSite::new(call.start_byte(), call.end_byte(), default)
-}
-
-fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.is_error() || parent.is_missing() {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
-fn has_deferred_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "func_literal" {
-            return true;
-        }
-        node = parent;
-    }
-    false
 }
 
 fn go_assignment_result_use(
@@ -188,16 +170,10 @@ pub struct GoCallResultUseIndex {
 
 impl GoCallResultUseIndex {
     pub fn new(root: Node<'_>, source: &str) -> Self {
-        let mut sites = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "call_expression" {
-                sites.push(go_call_result_use(node, source));
-            }
-            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
-        }
         Self {
-            inner: CallResultUseIndex::new(sites),
+            inner: CallResultUseIndex::from_tree(root, |node| {
+                (node.kind() == "call_expression").then(|| go_call_result_use(node, source))
+            }),
         }
     }
 

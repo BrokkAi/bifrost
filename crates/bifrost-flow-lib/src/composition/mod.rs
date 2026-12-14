@@ -153,6 +153,7 @@ impl<'a> UnitCallModels<'a> {
             IntrinsicTransfer::FreshResult => None,
         };
         Ok(Some(CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: false,
             summary: None,
             summary_target: None,
@@ -188,6 +189,7 @@ impl CallModelSource for UnitCallModels<'_> {
         &self,
         call: &CallSiteHandle,
         _answer: &SemanticOutcome<DispatchResult>,
+        _absent_variants: &[PartialFlowPort],
     ) -> Result<CallModelDecision<()>, Self::Error> {
         Ok(CallModelDecision {
             model: self.intrinsic_model(call)?,
@@ -261,7 +263,12 @@ impl ValueFlowProvider for WorkspaceCompositionDiscovery<'_> {
         &self,
         call: &CallSiteHandle,
         request: &mut SemanticRequest<'_>,
-    ) -> Result<SemanticOutcome<Option<ValueFlowEndpoint>>, Self::Error> {
+    ) -> Result<
+        SemanticOutcome<
+            Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+        >,
+        Self::Error,
+    > {
         self.provider.payload_constructor_output(call, request)
     }
     fn selected_executable_procedure(
@@ -719,6 +726,7 @@ pub trait CallModelSource {
         &self,
         call: &CallSiteHandle,
         answer: &SemanticOutcome<DispatchResult>,
+        _absent_variants: &[PartialFlowPort],
     ) -> Result<CallModelDecision<Self::Function>, Self::Error>;
 
     fn covers_caller_candidate(
@@ -1464,11 +1472,13 @@ impl CallModelSource for UnitCompositionProvider<'_> {
         &self,
         call: &CallSiteHandle,
         answer: &SemanticOutcome<DispatchResult>,
+        absent_variants: &[PartialFlowPort],
     ) -> Result<CallModelDecision<()>, Self::Error> {
         #[cfg(any(test, feature = "test-support"))]
         if self.test_writeback_call.as_ref() == Some(&call.durable_key()) {
             return Ok(CallModelDecision {
                 model: Some(CallModel {
+                    absent_returned_variants: Box::default(),
                     endpoint_projections: false,
                     summary: None,
                     summary_target: None,
@@ -1493,7 +1503,7 @@ impl CallModelSource for UnitCompositionProvider<'_> {
                 continuation: HopQuality::CERTAIN,
             });
         }
-        self.models.dispatch_model(call, answer)
+        self.models.dispatch_model(call, answer, absent_variants)
     }
 
     fn covers_caller_candidate(
@@ -2413,11 +2423,11 @@ pub(crate) fn projected_return_seed(
         return None;
     };
     let row = handle.semantics().call_site(*call)?;
-    let result = match ordinal {
-        None => row.result?,
-        Some(ordinal) => row.normal_result(*ordinal as usize)?,
-    };
-    let ControlContinuation::Target(point) = row.normal_continuation else {
+    let (result, ControlContinuation::Target(point)) =
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::DirectAwaits::call_result_delivery_for(
+            handle, row, *ordinal,
+        )?
+    else {
         return None;
     };
     let value = handle.value_handle(result).expect("a call result is live");
@@ -2830,6 +2840,12 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
             }
         }
     }
+    // A directly awaited call delivers its result port at the await's
+    // resume, so that call's dispatch, not this procedure, answers whether
+    // the awaited output is produced (#18156). Its obligation is still
+    // accounted here.
+    let direct_awaits =
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::DirectAwaits::of(&handle);
     let value_obligations = handle
         .semantics()
         .logical_gaps()
@@ -2902,6 +2918,7 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
         for obligation in &value_obligations {
             if let brokk_bifrost_analysis::analyzer::semantic::SemanticGapSubject::Value(value) =
                 obligation.subject()
+                && !direct_awaits.delivers(value)
                 && handle.value_handle(value).is_some_and(|value| {
                     dependencies.contains(&crate::value_flow::ValueFlowCarrier::for_value(value))
                 })
@@ -3575,6 +3592,10 @@ where
     discovery.locator_procedure(&call.0, request)?;
     // Keep the exact selected caller that owns the raw dispatch's oracle arena.
     let handle = call_handle.procedure().clone();
+    let direct_await =
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(
+            &handle, call.1,
+        );
     let result = answer.available_value();
     let status = SemanticInputStatus::from_outcome(&answer);
     let mut coverage = result.map_or_else(
@@ -3588,8 +3609,20 @@ where
     discovery.require_outcome(&conversion, "argument conversion effects")?;
     let conversion_open = conversion.available_value().copied().unwrap_or(true);
     let output = discovery.payload_constructor_output(&call_handle, request)?;
-    let mut decision = models.dispatch_model(&call_handle, &answer)?;
-    if let Some(Some(endpoint)) = output.available_value()
+    let absent_variants = output
+        .available_value()
+        .and_then(Option::as_ref)
+        .and_then(|output| {
+            output
+                .absent_variants
+                .iter()
+                .map(brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::port_of_endpoint)
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    let mut decision = models.dispatch_model(&call_handle, &answer, &absent_variants)?;
+    if let Some(Some(constructor)) = output.available_value()
+        && let Some(endpoint) = &constructor.payload
         && let Some(model) = decision.model.as_mut()
     {
         let output =
@@ -3603,6 +3636,30 @@ where
             transfer.preserves_member_contents = true;
         }
     }
+    if let Some(direct) = direct_await
+        && awaited_output_is_withheld(&handle, direct.result)
+        && let Some(model) = decision.model.as_mut()
+    {
+        // A model's result transfer would land at the await's resume, but no
+        // model establishes what polling the returned future produces, with
+        // or without a result transfer.
+        model.absent_returned_variants = Box::default();
+        let awaited_result = PartialFlowPort::CallResult {
+            call: call.1,
+            ordinal: None,
+        };
+        model.transfers.retain(|transfer| {
+            let output = match &transfer.output {
+                PartialFlowPort::Heap { root, .. } => root.as_ref(),
+                output => output,
+            };
+            output != &awaited_result
+        });
+        model.completeness = Completeness::content(
+            "a model does not establish the output of a directly awaited call",
+        )
+        .preserving_operational_cause(&model.completeness);
+    }
     let continuation = if conversion_open {
         HopQuality::new(decision.continuation.proven, false)
     } else {
@@ -3610,6 +3667,7 @@ where
     };
     let mut retained_model = None;
     if let Some(mut model) = decision.model {
+        assert!(!model.retains_dispatch || model.absent_returned_variants.is_empty());
         if conversion_open {
             model.completeness = Completeness::content("an argument conversion or receiver deref without a selected complete Identity summary may run user code")
                 .preserving_operational_cause(&model.completeness);
@@ -3908,10 +3966,12 @@ where
         });
         if candidate.target().semantics().properties().invocation
             == brokk_bifrost_analysis::analyzer::semantic::ProcedureInvocationKind::DeferredBody
+            && direct_await.is_none()
         {
             // Construction names the body but cannot enter its formal, heap,
-            // or return ports without an activation certificate. Keep the
-            // native binding refusal visible even when it has no retained rows.
+            // or return ports without an activation certificate: a direct
+            // await. Keep the native binding refusal visible even when it has
+            // no retained rows.
             completeness = completeness_from_outcome(
                 &outcome,
                 "async body caller effects remain deferred until activation",
@@ -3954,7 +4014,37 @@ where
                 )
             });
         match composed {
-            Ok(composed) => {
+            Ok(mut composed) => {
+                if let Some(direct) = direct_await {
+                    let awaited_result = PartialFlowPort::CallResult {
+                        call: call.1,
+                        ordinal: None,
+                    };
+                    let mut ports = composed.incomplete_ports.into_vec();
+                    let mut returns = composed.returns.into_vec();
+                    if candidate.target().semantics().properties().invocation
+                        == brokk_bifrost_analysis::analyzer::semantic::ProcedureInvocationKind::DeferredBody
+                    {
+                        // The awaited body returns at the resume, where this
+                        // procedure's partial flow delivers its result port.
+                        ports.retain(|(port, reason)| {
+                            !(port == &awaited_result
+                                && *reason == brokk_bifrost_analysis::analyzer::semantic::CallBindingPortIncomplete::AwaitResumeDelivery)
+                        });
+                        returns.push((PartialFlowPort::NormalReturn, awaited_result));
+                    } else if awaited_output_is_withheld(&handle, direct.result) {
+                        // The callee returns an object whose poll the
+                        // composition does not model, so its return is not
+                        // the awaited output.
+                        returns.retain(|(_, caller)| caller != &awaited_result);
+                        ports.push((
+                            awaited_result,
+                            brokk_bifrost_analysis::analyzer::semantic::CallBindingPortIncomplete::OpenBinding,
+                        ));
+                    }
+                    composed.incomplete_ports = ports.into_boxed_slice();
+                    composed.returns = returns.into_boxed_slice();
+                }
                 admitted_empty_open_group |= brokk_bifrost_core::profiling::counters_enabled() && outcome.available_value().is_some_and(|bindings| {
                     bindings.bindings().iter().any(|binding| matches!(binding,
                         CallBinding::ArgumentGroup(group)
@@ -4731,6 +4821,18 @@ fn actual_port(
         .ok_or_else(|| "a bound actual is not a receiver or argument of the call".to_owned())
 }
 
+/// Whether the lowering withholds the value an await resumes with until a
+/// certified activation produces it. Only a lazy body entered through a
+/// direct await is that activation.
+fn awaited_output_is_withheld(handle: &ProcedureHandle, result: ValueId) -> bool {
+    handle.semantics().logical_gaps().any(|gap| {
+        gap.base.discharge
+            == brokk_bifrost_analysis::analyzer::semantic::SemanticGapDischarge::DataDependency
+            && gap.subject()
+                == brokk_bifrost_analysis::analyzer::semantic::SemanticGapSubject::Value(result)
+    })
+}
+
 pub fn result_port(
     row: &SemanticCallSite,
     call: brokk_bifrost_analysis::analyzer::semantic::CallSiteId,
@@ -5407,6 +5509,116 @@ mod memo_receipt_tests {
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerConfig, Language, ReadKey, capture_query_reads,
     };
+
+    #[test]
+    fn direct_await_withheld_output_clears_absent_variant_witness() {
+        use crate::value_flow::ValueFlowCache;
+        use brokk_bifrost_analysis::analyzer::semantic::AccessPathTail;
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::HeapSelector;
+        use brokk_bifrost_analysis::analyzer::semantic::{CancellationToken, SemanticBudget};
+
+        struct WitnessModel;
+        impl CallModelSource for WitnessModel {
+            type Error = SemanticProviderError;
+            type Function = ();
+            fn dispatch_model(
+                &self,
+                call: &CallSiteHandle,
+                _answer: &SemanticOutcome<DispatchResult>,
+                _absent_variants: &[PartialFlowPort],
+            ) -> Result<CallModelDecision<()>, Self::Error> {
+                Ok(CallModelDecision {
+                    model: Some(CallModel {
+                        absent_returned_variants: vec![PartialFlowPort::Heap {
+                            root: Box::new(PartialFlowPort::CallResult {
+                                call: call.id(),
+                                ordinal: None,
+                            }),
+                            selectors: vec![HeapSelector::Property("absent".into())]
+                                .into_boxed_slice(),
+                            tail: AccessPathTail::Exact,
+                        }]
+                        .into_boxed_slice(),
+                        transfers: Vec::new(),
+                        endpoint_projections: true,
+                        summary: None,
+                        summary_target: None,
+                        retains_dispatch: false,
+                        writeback: Box::default(),
+                        receiver_reads: Box::default(),
+                        proven: true,
+                        completeness: Completeness::Complete,
+                        authored: None,
+                    }),
+                    continuation: HopQuality::CERTAIN,
+                })
+            }
+            fn covers_caller_candidate(
+                &self,
+                _call: &CallSiteHandle,
+                _answer: &SemanticOutcome<DispatchResult>,
+            ) -> Result<bool, Self::Error> {
+                Ok(false)
+            }
+        }
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"await-test\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "async fn source() -> u64 { 1 } async fn caller() { let _ = source().await; }",
+            )
+            .build();
+        let filesystem =
+            brokk_bifrost_analysis::analyzer::FilesystemProject::new(project.root()).unwrap();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(Arc::new(filesystem), AnalyzerConfig::default())
+                .unwrap();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let live = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &live);
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let caller = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("caller")
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .unwrap();
+        let row = caller.semantics().call_sites().iter().find(|row| {
+            brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(&caller, row.id).is_some()
+        }).unwrap();
+        let direct = brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(&caller, row.id).unwrap();
+        assert!(awaited_output_is_withheld(&caller, direct.result));
+        let call = caller.call_site_handle(row.id).unwrap();
+        let discovery = WorkspaceCompositionDiscovery::new(
+            &workspace,
+            WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+        );
+        let raw =
+            call_structure::resolve_call_structure(&discovery, &call.durable_key(), &mut request)
+                .unwrap();
+        let projected =
+            dispatch_from_structure(&discovery, &WitnessModel, raw, &mut request).unwrap();
+        assert!(projected.model.unwrap().absent_returned_variants.is_empty());
+    }
 
     #[test]
     fn frontier_reservation_shares_and_refunds_the_memo_budget() {
@@ -6573,6 +6785,10 @@ mod memo_receipt_tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        // Under lazy per-file resolution the build publishes canonical source
+        // facts only. Prepare the base generation here; the revision overlay
+        // deliberately publishes nothing for the edited source.
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         // The analyzed source is a saved revision that this workspace has not
         // published flows for; only the pre-edit disk content has publications.
         let edited_source = "pub unsafe fn subject(ptr: *mut u8, input: u8) -> u8 { unsafe { *ptr = input; } input }\n";

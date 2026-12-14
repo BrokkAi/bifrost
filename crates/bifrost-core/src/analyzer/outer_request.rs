@@ -47,6 +47,10 @@ pub enum RequestEntryKey {
     WorkspaceSelection {
         owner: usize,
     },
+    /// Request-local JVM acquisition observations for one analyzer.
+    JvmAcquisition {
+        owner: u64,
+    },
     JvmCatalogReader(JvmCatalogReaderKey),
     JvmReaderDerivation {
         activation: String,
@@ -70,6 +74,12 @@ pub enum RequestEntryKey {
     ExternalSelection {
         question_digest: [u8; 32],
         view_stamp: ProjectViewStamp,
+    },
+    /// This request's JS/TS workspace config extends targets, per analyzer view (#20900).
+    JsTsDirectoryLinkConfigTargets {
+        owner: u64,
+        project_generation: u64,
+        input_epoch: u64,
     },
 }
 
@@ -377,6 +387,22 @@ impl OuterRequest {
     pub fn workspace_selection<T: Any + Send + Sync>(&self, owner: usize) -> Option<Arc<T>> {
         let slot = {
             let entries = self.entries.lock().expect("outer request map poisoned");
+            Arc::clone(entries.get(&RequestEntryKey::WorkspaceSelection { owner })?)
+        };
+        let slot = Arc::downcast::<OnceLock<Arc<T>>>(slot)
+            .expect("workspace selection owner has one answer type");
+        slot.get().cloned()
+    }
+
+    /// Inspect an already captured selection without waiting for request locks.
+    /// Contention or a closed request returns `None`.
+    #[doc(hidden)]
+    pub fn try_workspace_selection<T: Any + Send + Sync>(&self, owner: usize) -> Option<Arc<T>> {
+        if self.resources.try_lock().ok()?.closed {
+            return None;
+        }
+        let slot = {
+            let entries = self.entries.try_lock().ok()?;
             Arc::clone(entries.get(&RequestEntryKey::WorkspaceSelection { owner })?)
         };
         let slot = Arc::downcast::<OnceLock<Arc<T>>>(slot)

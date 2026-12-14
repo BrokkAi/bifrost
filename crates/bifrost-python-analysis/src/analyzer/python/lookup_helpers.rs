@@ -1,6 +1,7 @@
 //! Python workspace and member lookup helpers shared by native and legacy requests.
 
 use crate::analyzer::PythonAnalyzer;
+use crate::analyzer::python::hierarchy::WalkRead;
 use brokk_bifrost_analysis::analyzer::common::language_for_file;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::{self as definition, *};
 use brokk_bifrost_analysis::analyzer::{CodeUnit, IAnalyzer, Language, resolve_analyzer};
@@ -33,6 +34,16 @@ pub(crate) fn python_member_outcome(
     let mut attribution = PythonMemberAttribution::default();
     attribution.record_direct(&receiver_type, &candidates);
     if candidates.is_empty()
+        && !cross_language_owner
+        && analyzer.type_hierarchy_provider().is_none()
+    {
+        return diagnostic_outcome(
+            DefinitionLookupStatus::Incomplete,
+            "python_hierarchy_unavailable",
+            "Python hierarchy provider unavailable",
+        );
+    }
+    if candidates.is_empty()
         && let Some(provider) = analyzer.type_hierarchy_provider()
     {
         // The routes are the walk `get_ancestors` performs, retaining the hop
@@ -42,7 +53,40 @@ pub(crate) fn python_member_outcome(
         } else {
             PythonAncestorRoutes::default()
         };
-        for ancestor in provider.get_ancestors(&receiver_type).definite().to_vec() {
+        let ancestors = if cross_language_owner {
+            provider.get_ancestors(&receiver_type).definite().to_vec()
+        } else if let Some(python) = resolve_analyzer::<PythonAnalyzer>(analyzer) {
+            match python.validated_ancestors(&receiver_type) {
+                WalkRead::Ready { answer, .. } => answer.edges,
+                WalkRead::Partial(_) => {
+                    return diagnostic_outcome(
+                        DefinitionLookupStatus::Incomplete,
+                        "python_hierarchy_partial",
+                        "Python hierarchy was only partially resolved",
+                    );
+                }
+                WalkRead::Truncated(stop) => {
+                    if matches!(
+                        stop,
+                        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled
+                    ) {
+                        return cancelled("Python hierarchy read cancelled");
+                    }
+                    return diagnostic_outcome(
+                        DefinitionLookupStatus::Incomplete,
+                        "python_hierarchy_truncated",
+                        "Python hierarchy read stopped before member selection",
+                    );
+                }
+            }
+        } else {
+            return diagnostic_outcome(
+                DefinitionLookupStatus::Incomplete,
+                "python_hierarchy_unavailable",
+                "Python hierarchy provider unavailable",
+            );
+        };
+        for ancestor in ancestors {
             let found = support.members_for_owner(&ancestor, member);
             attribution.record_inherited(&receiver_type, &ancestor, &found, &routes);
             candidates.extend(found);
@@ -54,29 +98,42 @@ pub(crate) fn python_member_outcome(
         && !cross_language_owner
         && let Some(python) = resolve_analyzer::<PythonAnalyzer>(analyzer)
         && let Some(overlay) = analyzer.semantic_model_overlay_read().published()
-        && let Some(symbol) =
-            crate::analyzer::python::python_external_value_member_on_workspace_class(
-                python,
-                &receiver_type,
-                member,
-                &overlay,
-            )
     {
-        let mut reference = site.clone();
-        reference.text = symbol.qualified_name.clone();
-        let outcome = DefinitionLookupOutcome {
-            selected_sites: Vec::new(),
-            inventory_evidence: None,
-            incomplete_evidence: None,
-            modeled_definitions: vec![symbol],
-            status: DefinitionLookupStatus::Resolved,
-            reference: Some(reference),
-            definitions: Vec::new(),
-            lexical_definition: None,
-            diagnostics: Vec::new(),
+        let symbol = match crate::analyzer::python::python_external_value_member_on_workspace_class(
+            python,
+            &receiver_type,
+            member,
+            &overlay,
+        ) {
+            Ok(symbol) => symbol,
+            Err(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled) => {
+                return cancelled("Python hierarchy read cancelled");
+            }
+            Err(_) => {
+                return diagnostic_outcome(
+                    DefinitionLookupStatus::Incomplete,
+                    "python_hierarchy_truncated",
+                    "Python hierarchy read stopped before external member selection",
+                );
+            }
         };
-        trace::record_selected_modeled(&outcome);
-        return outcome;
+        if let Some(symbol) = symbol {
+            let mut reference = site.clone();
+            reference.text = symbol.qualified_name.clone();
+            let outcome = DefinitionLookupOutcome {
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                modeled_definitions: vec![symbol],
+                status: DefinitionLookupStatus::Resolved,
+                reference: Some(reference),
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            };
+            trace::record_selected_modeled(&outcome);
+            return outcome;
+        }
     }
     if candidates.is_empty() {
         let owner = receiver_type.fq_name();

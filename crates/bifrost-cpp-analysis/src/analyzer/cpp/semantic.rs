@@ -3853,13 +3853,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 _ => return Ok(None),
             }
         } else if subject_is_integer && constant_is_integer {
-            let relation = match operator {
-                "<" => Some(IntegerComparison::LessThan),
-                "<=" => Some(IntegerComparison::LessThanOrEqual),
-                ">" => Some(IntegerComparison::GreaterThan),
-                ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-                _ => None,
-            };
+            let relation = IntegerComparison::from_operator(operator);
             match (relation, operator) {
                 (Some(relation), _) => GuardPredicate::OrderedIntegerComparison {
                     relation: if reversed {
@@ -6237,7 +6231,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.session.add_target_edge(builder, decision, when_true)?;
                 self.session
                     .add_target_edge(builder, decision, when_false)?;
-                self.record_guard(
+                self.session.add_guard_for_targets(
                     builder,
                     decision,
                     GuardPredicate::Opaque {
@@ -6315,7 +6309,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             subject,
                         )
                     };
-                self.record_guard(
+                self.session.add_guard_for_targets(
                     builder,
                     decision,
                     predicate,
@@ -6332,25 +6326,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 Ok(())
             }
         }
-    }
-
-    /// Publish one guard fact for a decision this lowerer just made.
-    ///
-    /// Arms must already have been added as edges; the IR validator enforces
-    /// that.
-    #[allow(clippy::too_many_arguments)]
-    fn record_guard(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        predicate: GuardPredicate,
-        subject: Option<ValueId>,
-        when_true: Option<EdgeTarget>,
-        when_false: Option<EdgeTarget>,
-    ) -> Result<(), CppLoweringError> {
-        self.session
-            .add_guard_for_targets(builder, point, predicate, subject, when_true, when_false)?;
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

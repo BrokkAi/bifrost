@@ -16,6 +16,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+use brokk_bifrost_core::POLICY_HOST_STACK_BYTES;
 
 /// Environment variable that overrides the concurrent-policy worker count.
 ///
@@ -103,23 +104,30 @@ where
             let next = &next;
             let work = &work;
             let context = &context;
-            handles.push(scope.spawn(move || {
-                context.run(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= items.len() {
-                            break;
-                        }
-                        let _exhaust_queue_on_panic = ExhaustQueueOnPanic {
-                            next,
-                            len: items.len(),
-                        };
-                        local.push((index, work(items[index])));
-                    }
-                    local
-                })
-            }));
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(POLICY_HOST_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        context.run(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let index = next.fetch_add(1, Ordering::Relaxed);
+                                if index >= items.len() {
+                                    break;
+                                }
+                                let _exhaust_queue_on_panic = ExhaustQueueOnPanic {
+                                    next,
+                                    len: items.len(),
+                                };
+                                local.push((index, work(items[index])));
+                            }
+                            local
+                        })
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("failed to spawn policy evaluation worker: {error}")
+                    }),
+            );
         }
         handles
             .into_iter()
@@ -132,6 +140,33 @@ where
     });
     collected.sort_by_key(|(index, _)| *index);
     collected.into_iter().map(|(_, result)| result).collect()
+}
+
+#[cfg(test)]
+mod host_stack_tests {
+    use super::map_bounded;
+
+    #[inline(never)]
+    fn consume_stack(depth: usize) -> usize {
+        let frame = [0_u8; 64 * 1024];
+        let result = if depth == 0 {
+            0
+        } else {
+            consume_stack(depth - 1)
+        };
+        std::hint::black_box(&frame);
+        result + usize::from(frame[depth % frame.len()])
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20580: policy coordinator and RQL scheduler workers ran evaluation on default 2 MiB stacks below the #4573 host stack contract"
+    )]
+    #[test]
+    fn policy_workers_have_the_host_evaluation_stack() {
+        let policies = [0, 1];
+        let values = map_bounded(2, &policies, |_| consume_stack(40));
+        assert_eq!(values, [0; 2]);
+    }
 }
 
 /// Dropped while `work` unwinds, this guard moves the claim counter to the end

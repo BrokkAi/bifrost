@@ -5,10 +5,10 @@ use brokk_bifrost_analysis::analyzer::languages::LanguageSupport;
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::HeapSelector;
 use brokk_bifrost_analysis::analyzer::semantic::{
     AccessPath, AccessPathRoot, AccessPathTail, AccessSelector, CallContinuationKind,
-    PatternProjectionStep, ProcedureHandle, ProcedurePortHandle, SelectedPayloadEvent,
-    SelectedPayloadProjection, SelectedPayloadRelation, SemanticEffect, SemanticOutcome,
-    SemanticProviderError, SemanticRequest, SemanticWork, StableDigest, ValueFlowEndpoint,
-    ValueFlowKind, ValueFlowRelationKind,
+    ExclusiveVariantOutput, PatternProjectionStep, ProcedureHandle, ProcedurePortHandle,
+    SelectedPayloadEvent, SelectedPayloadProjection, SelectedPayloadRelation, SemanticEffect,
+    SemanticOutcome, SemanticProviderError, SemanticRequest, SemanticWork, StableDigest,
+    ValueFlowEndpoint, ValueFlowKind, ValueFlowRelationKind,
 };
 use brokk_bifrost_analysis::analyzer::semantic_model::{
     ActiveSemanticModelSnapshot, SemanticModelSymbol, SemanticModelSymbolKind, TypeKind,
@@ -61,6 +61,12 @@ fn selected_layout(snapshot: &ActiveSemanticModelSnapshot, name: &str) -> Option
         if member.kind != SemanticModelSymbolKind::Constant
             || member.owner_id.as_deref() != Some(owner.id.as_str())
             || member.provenance.pack_digest != owner.provenance.pack_digest
+        {
+            return None;
+        }
+        if variants
+            .iter()
+            .any(|existing: &Arc<SemanticModelSymbol>| existing.id == member.id)
         {
             return None;
         }
@@ -567,6 +573,8 @@ pub(crate) fn select(
             let event = u32::try_from(event).expect("event count fits u32");
             let mut replacements = Vec::new();
             let mut constructor_path = None;
+            let mut exclusive_variant_output = None;
+            let mut absent_variant_outputs = Vec::new();
             match row.effect {
                 SemanticEffect::CallContinuation {
                     call_site,
@@ -616,6 +624,57 @@ pub(crate) fn select(
                     let (Some(result), [argument]) = (call.result, call.arguments.as_ref()) else {
                         continue;
                     };
+                    let mut siblings = layout
+                        .variants
+                        .iter()
+                        .filter(|sibling| sibling.id != variant.id)
+                        .map(|sibling| {
+                            (
+                                sibling.id.as_str(),
+                                sibling
+                                    .owner_id
+                                    .as_deref()
+                                    .expect("validated variant owner"),
+                                sibling.provenance.pack_digest.as_str(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    siblings.sort_unstable_by_key(|(id, _, _)| *id);
+                    exclusive_variant_output = Some(ExclusiveVariantOutput::new(
+                        (
+                            variant.id.as_str(),
+                            variant
+                                .owner_id
+                                .as_deref()
+                                .expect("validated variant owner"),
+                            variant.provenance.pack_digest.as_str(),
+                        ),
+                        &siblings,
+                    ));
+                    let mut sibling_variants = layout
+                        .variants
+                        .iter()
+                        .filter(|sibling| sibling.id != variant.id)
+                        .collect::<Vec<_>>();
+                    sibling_variants.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+                    // These endpoints use this result root and the canonical ordered
+                    // Variant(id), Tuple(0) selectors, even for the unit None sibling.
+                    digest.value(b"absent-variant-output-v1");
+                    digest.value(&result.get().to_le_bytes());
+                    digest.sequence(
+                        "absent-output-variants",
+                        &sibling_variants,
+                        |digest, sibling| {
+                            digest.value(sibling.id.as_bytes());
+                        },
+                    );
+                    for sibling in sibling_variants {
+                        absent_variant_outputs.push(payload_location(
+                            procedure,
+                            value_root(procedure, result),
+                            sibling,
+                        )?);
+                    }
                     constructor_path = Some(
                         vec![
                             PatternProjectionStep::Variant {
@@ -802,6 +861,8 @@ pub(crate) fn select(
                 event,
                 relations: replacements.into_boxed_slice(),
                 constructor_path,
+                exclusive_variant_output,
+                absent_variant_outputs: absent_variant_outputs.into_boxed_slice(),
             });
         }
     }
@@ -834,6 +895,17 @@ pub(crate) fn select(
         for row in &selected.replacements {
             digest.value(&row.point.get().to_le_bytes());
             digest.value(&row.event.to_le_bytes());
+            if let Some(receipt) = &row.exclusive_variant_output {
+                digest.value(b"some");
+                digest.value(receipt.constructed().as_bytes());
+                digest.sequence(
+                    "absent-siblings",
+                    receipt.absent_siblings(),
+                    |digest, id| digest.value(id.as_bytes()),
+                );
+            } else {
+                digest.value(b"none");
+            }
         }
         for reason in &selected.limitations {
             digest.value(reason.as_bytes());
@@ -865,8 +937,7 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brokk_bifrost_analysis::test_support::AnalyzerFixture;
-    use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
+    use brokk_bifrost_core::analyzer::model::ProjectFile;
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -874,7 +945,8 @@ mod tests {
     )]
     fn unit_variant_call_does_not_supply_a_payload_family() {
         let text = "fn probe() { let _ = None(); let _ = Some(); let _ = Some(1); let _ = Ok(/* comment */ 1); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", text)]);
+        let fixture =
+            crate::analyzer::rust::test_support::ready_analyzer_fixture(&[("lib.rs", text)]);
         let analyzer = fixture.analyzer().analyzer();
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let proof = RustTypeProof::new(analyzer).expect("Rust proof");
@@ -891,5 +963,30 @@ mod tests {
             answers.push(operand_family(&proof, &source, node));
         }
         assert_eq!(answers, [None, None, Some("Option"), Some("Result")]);
+    }
+
+    #[test]
+    fn indirect_and_user_variants_are_not_standard_constructor_calls() {
+        let text = "enum Local { B(u64) } fn probe(count: u64) { let _ = Some(count).map(Err::<u64, u64>); let _ = Local::B(count); }";
+        let fixture =
+            crate::analyzer::rust::test_support::ready_analyzer_fixture(&[("lib.rs", text)]);
+        let analyzer = fixture.analyzer().analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+        let source = proof.source(&file).expect("prepared source");
+        for written in ["Some(count).map(Err::<u64, u64>)", "Local::B(count)"] {
+            let start = text.find(written).expect("written call");
+            let node = source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + written.len())
+                .expect("call node");
+            assert_eq!(node.kind(), "call_expression");
+            let function = call_function_target(node.child_by_field_name("function").unwrap());
+            assert!(
+                proof.standard_constructor_fact(&source, function).is_none(),
+                "{written}"
+            );
+        }
     }
 }

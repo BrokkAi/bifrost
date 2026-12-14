@@ -553,7 +553,9 @@ pub fn receiver_type_matches_target(
                 return *cached;
             }
             let resolved = receiver_type_matches_target_uncached(receiver_type, token, ctx);
-            cache.borrow_mut().insert(receiver_fq_name, resolved);
+            if !ctx.java.provider_not_prepared() {
+                cache.borrow_mut().insert(receiver_fq_name, resolved);
+            }
             resolved
         })
 }
@@ -1700,7 +1702,9 @@ fn method_return_type_for_call(
                                 Ok(None) => Vec::new(),
                                 Err(JavaHierarchyFactError::MetadataUnavailable) => {
                                     let outcome = ReceiverAnalysisOutcome::Unknown;
-                                    cache.borrow_mut().insert(cache_key, outcome);
+                                    if !ctx.java.provider_not_prepared() {
+                                        cache.borrow_mut().insert(cache_key, outcome);
+                                    }
                                     return None;
                                 }
                             };
@@ -1715,7 +1719,9 @@ fn method_return_type_for_call(
                 arity,
                 ctx,
             );
-            cache.borrow_mut().insert(cache_key, outcome.clone());
+            if !ctx.java.provider_not_prepared() {
+                cache.borrow_mut().insert(cache_key, outcome.clone());
+            }
             single_return_class(ctx, outcome)
         })
 }

@@ -461,6 +461,7 @@ fn conditional_owned_reads_exclude_foreign_guard_declarations() {
         .unwrap();
     let warm = workspace.update(&std::collections::BTreeSet::from([b]));
     let cold = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::test_support::ensure_test_semantic_ir(&warm);
     assert!(
         verify(&warm, &owned_reads).is_unchanged(),
         "P1 foreign edit: {:?}\nreads={owned_reads:#?}",

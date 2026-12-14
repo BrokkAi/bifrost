@@ -283,27 +283,16 @@ impl SourceFactRows {
 
     pub fn estimated_bytes(&self) -> usize {
         use crate::allocation_size::allocation_size;
-        allocation_size(
-            self.occurrences
-                .capacity()
-                .saturating_mul(std::mem::size_of::<SourceOccurrence>()),
-        )
-        .saturating_add(allocation_size(
-            self.declarations
-                .capacity()
-                .saturating_mul(std::mem::size_of::<SourceDeclaration>()),
-        ))
-        .saturating_add(allocation_size(
-            self.lexical_declarations
-                .capacity()
-                .saturating_mul(std::mem::size_of::<SourceLexicalDeclarationFact>()),
-        ))
-        .saturating_add(
-            self.lexical_declarations
-                .iter()
-                .map(|fact| allocation_size(fact.identifier.capacity()))
-                .fold(0usize, usize::saturating_add),
-        )
+        use crate::hash::allocated_vec_slot_bytes;
+        allocated_vec_slot_bytes(&self.occurrences)
+            .saturating_add(allocated_vec_slot_bytes(&self.declarations))
+            .saturating_add(allocated_vec_slot_bytes(&self.lexical_declarations))
+            .saturating_add(
+                self.lexical_declarations
+                    .iter()
+                    .map(|fact| allocation_size(fact.identifier.capacity()))
+                    .fold(0usize, usize::saturating_add),
+            )
     }
 }
 
@@ -313,6 +302,7 @@ pub fn source_projection_retained_bytes(
     declaration_units: &HashMap<SourceDeclarationId, Vec<CodeUnit>>,
 ) -> usize {
     use crate::allocation_size::allocation_size;
+    use crate::hash::allocated_vec_slot_bytes;
     let map_table = if declaration_units.capacity() == 0 {
         0
     } else {
@@ -330,12 +320,7 @@ pub fn source_projection_retained_bytes(
             declaration_units
                 .values()
                 .map(|units| {
-                    allocation_size(
-                        units
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<CodeUnit>()),
-                    )
-                    .saturating_add(
+                    allocated_vec_slot_bytes(units).saturating_add(
                         units
                             .iter()
                             .map(|unit| {

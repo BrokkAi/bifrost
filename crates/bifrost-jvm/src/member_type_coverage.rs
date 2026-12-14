@@ -325,3 +325,139 @@ pub(crate) fn assert_census_covers_grammar(node_types: &str, census: &MemberType
         );
     }
 }
+
+/// How one language's closed-world producer dispositions a grammar node kind.
+///
+/// Every concrete named kind of the pinned grammar appears in exactly one
+/// list. Each language's census test enumerates its grammar's `NODE_TYPES`
+/// to prove it, so a grammar upgrade that adds a kind fails until the kind
+/// is classified. At runtime a kind classified `unsupported` (or absent,
+/// which the test makes impossible for the pinned grammar) receives a
+/// reference enumeration gap while the walk still descends, so spelled
+/// references inside it are recorded.
+pub(crate) struct NodeKindCensus {
+    /// Kinds the producer handles with kind-specific facts or logic.
+    pub(crate) lowered: &'static [&'static str],
+    /// Kinds with no kind-specific handling: the walk descends and records
+    /// the references below generically.
+    pub(crate) descended: &'static [&'static str],
+    /// Kinds that cannot contain a reference: tokens, literals without
+    /// interpolation, comments and punctuation.
+    pub(crate) leaf: &'static [&'static str],
+    /// Kinds whose semantics the producer does not model. A node of such a
+    /// kind opens its file with a reference enumeration gap.
+    pub(crate) unsupported: &'static [&'static str],
+}
+
+/// How a node kind is dispositioned by a [`NodeKindCensus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeKindClass {
+    Lowered,
+    Descended,
+    Leaf,
+    Unsupported,
+    /// The kind is in no list. The census test rejects this for the pinned
+    /// grammar; the runtime check fails closed if it is ever reached.
+    Absent,
+}
+
+impl NodeKindCensus {
+    /// Category lists are sorted (the census test asserts it), so the
+    /// per-node walk check is a binary search per list.
+    pub(crate) fn classify(&self, kind: &str) -> NodeKindClass {
+        if self.unsupported.contains(&kind) {
+            NodeKindClass::Unsupported
+        } else if self.lowered.binary_search(&kind).is_ok() {
+            NodeKindClass::Lowered
+        } else if self.descended.binary_search(&kind).is_ok() {
+            NodeKindClass::Descended
+        } else if self.leaf.binary_search(&kind).is_ok() {
+            NodeKindClass::Leaf
+        } else {
+            NodeKindClass::Absent
+        }
+    }
+
+    fn categories(&self) -> [(&'static str, &'static [&'static str]); 4] {
+        [
+            ("lowered", self.lowered),
+            ("descended", self.descended),
+            ("leaf", self.leaf),
+            ("unsupported", self.unsupported),
+        ]
+    }
+}
+
+/// Digest of one language's classified grammar kinds and their categories.
+pub fn node_kind_census_digest(language: Language) -> [u8; 32] {
+    let census = match language {
+        Language::Kotlin => &crate::kotlin::resolution::KOTLIN_NODE_CENSUS,
+        Language::Java => &crate::java::resolution::JAVA_NODE_CENSUS,
+        Language::Scala => &crate::scala::resolution::SCALA_NODE_CENSUS,
+        _ => panic!("node-kind census requires a JVM language: {language:?}"),
+    };
+    let mut lines = Vec::new();
+    for (category, kinds) in census.categories() {
+        lines.extend(kinds.iter().map(|kind| format!("{category}:{kind}")));
+    }
+    lines.sort_unstable();
+    sha256_bytes(lines.join("\n").as_bytes())
+}
+
+/// Assert that `census` classifies every concrete named kind of the grammar
+/// exactly once, and names no kind the grammar does not have.
+#[cfg(test)]
+pub(crate) fn assert_node_census_covers_grammar(node_types: &str, census: &NodeKindCensus) {
+    let nodes: Vec<serde_json::Value> = serde_json::from_str(node_types).unwrap();
+    let named = |kind: &str| {
+        nodes
+            .iter()
+            .find(|node| node["type"] == kind && node["named"] == true)
+    };
+    // Concrete kinds: a supertype entry expands to its subtypes.
+    let mut grammar: HashSet<&str> = HashSet::default();
+    for node in nodes.iter().filter(|node| node["named"] == true) {
+        let kind = node["type"].as_str().expect("grammar kind name");
+        let mut pending = vec![kind];
+        while let Some(kind) = pending.pop() {
+            // A supertype can list unnamed token subtypes (Java's
+            // statement -> ';'); they are not named grammar kinds and
+            // can never be census entries, so skip them.
+            let Some(entry) = named(kind) else {
+                continue;
+            };
+            match entry["subtypes"].as_array() {
+                Some(subtypes) => pending.extend(
+                    subtypes
+                        .iter()
+                        .map(|subtype| subtype["type"].as_str().expect("subtype name")),
+                ),
+                None => {
+                    grammar.insert(kind);
+                }
+            }
+        }
+    }
+    let mut classified: HashSet<&str> = HashSet::default();
+    for (category, kinds) in census.categories() {
+        assert!(
+            kinds.windows(2).all(|pair| pair[0] < pair[1]),
+            "{category} census kinds are sorted for binary-search classify"
+        );
+        for kind in kinds {
+            assert!(
+                grammar.contains(*kind),
+                "{category} census kind {kind} is a named grammar node"
+            );
+            assert!(
+                classified.insert(kind),
+                "grammar kind {kind} is classified more than once"
+            );
+        }
+    }
+    let unclassified: Vec<&str> = grammar.difference(&classified).copied().collect();
+    assert!(
+        unclassified.is_empty(),
+        "grammar kinds the census does not classify: {unclassified:?}"
+    );
+}

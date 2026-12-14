@@ -1535,6 +1535,81 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20698: an explicit root sbt project plus top-level settings emitted the scalaVersion row twice, so publication hit UNIQUE constraint failed: dependency_file_evidence.set_id, dependency_file_evidence.id"
+    )]
+    fn sbt_explicit_root_project_emits_scala_version_row_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let selected = [
+            (
+                ProjectFile::new(&root, "build.sbt"),
+                ProjectSourceSnapshot::disk_bytes(
+                    b"ThisBuild / scalaVersion := \"2.13.16\"\n\nlazy val root = (project in file(\".\"))\n  .settings(name := \"demo\")\n".to_vec(),
+                )
+                .unwrap(),
+            ),
+            (
+                ProjectFile::new(&root, "project/build.properties"),
+                ProjectSourceSnapshot::disk_bytes(b"sbt.version=1.10.7\n".to_vec()).unwrap(),
+            ),
+        ];
+        let evidence =
+            collect_jvm_dependency_evidence(&selected, &DependencyFileEvidenceLimits::default());
+        let scala_rows: Vec<_> = evidence
+            .rows
+            .iter()
+            .filter(|row| row.package == "org.scala-lang:scala-library")
+            .collect();
+        assert_eq!(scala_rows.len(), 1, "rows: {:?}", evidence.rows);
+        assert_eq!(
+            scala_rows[0].version_requirement.as_deref(),
+            Some("2.13.16")
+        );
+        let ids: BTreeSet<_> = evidence.rows.iter().map(|row| row.id()).collect();
+        assert_eq!(
+            ids.len(),
+            evidence.rows.len(),
+            "duplicate dependency evidence ids: {:?}",
+            evidence.rows
+        );
+
+        // Top-level settings belong to the root project too, so both the
+        // explicit project and the top-level pseudo-project keep emitting
+        // their own dependencies; only the scalaVersion row dedupes.
+        let with_dependencies = [(
+            ProjectFile::new(&root, "build.sbt"),
+            ProjectSourceSnapshot::disk_bytes(
+                b"ThisBuild / scalaVersion := \"2.13.16\"\nlibraryDependencies += \"org.example\" % \"top-level\" % \"1.0\"\nlazy val root = (project in file(\".\")).settings(name := \"demo\", libraryDependencies += \"org.example\" % \"explicit\" % \"2.0\")\n".to_vec(),
+            )
+            .unwrap(),
+        )];
+        let evidence = collect_jvm_dependency_evidence(
+            &with_dependencies,
+            &DependencyFileEvidenceLimits::default(),
+        );
+        for package in [
+            "org.scala-lang:scala-library",
+            "org.example:top-level",
+            "org.example:explicit",
+        ] {
+            let count = evidence
+                .rows
+                .iter()
+                .filter(|row| row.package == package)
+                .count();
+            assert_eq!(count, 1, "{package} rows: {:?}", evidence.rows);
+        }
+        let ids: BTreeSet<_> = evidence.rows.iter().map(|row| row.id()).collect();
+        assert_eq!(
+            ids.len(),
+            evidence.rows.len(),
+            "duplicate dependency evidence ids: {:?}",
+            evidence.rows
+        );
+    }
+
+    #[test]
     fn maven_ranges_accept_interval_unions_and_comparators() {
         let cases = [
             ("[1.0,2.0)", "1.5", true),

@@ -2740,10 +2740,13 @@ mod tests {
         use brokk_bifrost_core::analyzer::test_paths::is_test_like_path;
 
         // Two read keys per file over long paths: enough recorded input to
-        // push the fill's receipt past the 1 MiB replay cap.
-        let files = 500_usize;
+        // push the fill's receipt past the 1 MiB replay cap. Six 145-byte
+        // segments are 875 relative bytes, so even a canonical macOS
+        // `/private/var` temp root stays under PATH_MAX; 620 files keep the
+        // receipt over the cap with a small margin.
+        let files = 620_usize;
         let levels = 6_usize;
-        let deep = "d".repeat(180);
+        let deep = "d".repeat(145);
         let prefix = vec![deep.as_str(); levels].join("/");
         let up = "../".repeat(levels);
         let mut fixture = InlineTestProject::with_language(Language::TypeScript);

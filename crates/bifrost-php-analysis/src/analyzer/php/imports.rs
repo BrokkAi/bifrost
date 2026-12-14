@@ -43,7 +43,11 @@ impl ImportAnalysisProvider for PhpAnalyzer {
         import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
         selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-        visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
+        visit: &mut dyn FnMut(
+            &ProjectFile,
+            Vec<ImportedFileEdgeFacts>,
+            brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness,
+        ) -> bool,
     ) -> ImportEdgeFactsVisit {
         let Ok(project_files) = self.inner.project().all_files_shared() else {
             return ImportEdgeFactsVisit::Unsupported;
@@ -117,7 +121,11 @@ impl ImportAnalysisProvider for PhpAnalyzer {
                     edges,
                 });
             }
-            if !visit(file, facts) {
+            if !visit(
+                file,
+                facts,
+                brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Complete,
+            ) {
                 break;
             }
         }

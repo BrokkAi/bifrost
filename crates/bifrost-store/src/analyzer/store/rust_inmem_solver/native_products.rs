@@ -25,15 +25,27 @@ pub(in crate::analyzer::store) fn collect(
     let _total = crate::profiling::scope("rust_inmem.collect_products");
     let cancellation = solver.foreign.cancellation();
     let stage = crate::profiling::scope("rust_inmem.collect_graphs");
-    let core = solver.derive_core_witnesses(owner)?;
-    let routes = solver.derive_routes(owner)?;
-    let surface = solver.derive_public_surface(&routes, owner)?;
+    let core = {
+        let _scope = crate::profiling::scope("rust_inmem.collect_graphs.core_witnesses");
+        solver.derive_core_witnesses(owner)?
+    };
+    let routes = {
+        let _scope = crate::profiling::scope("rust_inmem.collect_graphs.routes");
+        solver.derive_routes(owner)?
+    };
+    let surface = {
+        let _scope = crate::profiling::scope("rust_inmem.collect_graphs.public_surface");
+        solver.derive_public_surface(&routes, owner)?
+    };
     if !surface.graph().unavailable_units.is_empty() {
         return Err(StoreError::corrupt(
             "DemandsChanged: Rust public surface needs a frontier retry",
         ));
     }
-    let impls = solver.derive_impl_products(&routes, owner)?;
+    let impls = {
+        let _scope = crate::profiling::scope("rust_inmem.collect_graphs.impl_products");
+        solver.derive_impl_products(&routes, owner)?
+    };
     if impls.chase().unavailable().next().is_some() {
         return Err(StoreError::corrupt(
             "DemandsChanged: Rust implementation chase needs a frontier retry",

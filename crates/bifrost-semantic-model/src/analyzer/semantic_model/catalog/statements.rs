@@ -259,7 +259,7 @@ WHERE p.language=:realm AND p.owner_fqn=:owner AND p.member=:member
   AND p.has_receiver=0 LIMIT 1;"#;
 
 pub const SUMMARY_TARGETS_BY_SHARD: &str = "SELECT p.source_db,p.shard_key,p.record_id,json_extract(p.record_json,'$.target') AS target_json FROM active_catalog_procedure_summaries p WHERE p.source_db=:source_db AND p.shard_key=:shard_key ORDER BY p.record_key";
-pub const SUMMARY_CONTRACT_TARGETS_BY_SHARD: &str = "SELECT p.source_db,p.shard_key,p.record_id,json_extract(p.record_json,'$.target') AS target_json FROM active_catalog_procedure_summaries p WHERE p.source_db=:source_db AND p.shard_key=:shard_key AND json_array_length(p.record_json,'$.result_contracts')>0 ORDER BY p.record_key";
+pub const SUMMARY_CONTRACT_TARGETS_BY_SHARD: &str = "SELECT p.source_db,p.shard_key,p.record_id,json_extract(p.record_json,'$.target') AS target_json FROM active_catalog_procedure_summaries p WHERE p.source_db=:source_db AND p.shard_key=:shard_key AND (json_array_length(p.record_json,'$.result_contracts')>0 OR (json_extract(p.record_json,'$.completeness') IS NOT 'complete' AND p.normal_continuation_absent=0)) ORDER BY p.record_key";
 
 pub const SUMMARY_BY_ID: &str = r#"SELECT p.* FROM active_catalog_procedure_summaries AS p
 WHERE p.source_db=:source_db AND p.shard_key=:shard_key

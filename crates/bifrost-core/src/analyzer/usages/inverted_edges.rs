@@ -178,13 +178,9 @@ impl ClassRangeIndex {
 
     pub fn estimated_retained_bytes(&self) -> usize {
         use crate::allocation_size::allocation_size;
+        use crate::hash::allocated_vec_slot_bytes;
         std::mem::size_of::<Self>()
-            + allocation_size(self.ranges.capacity().saturating_mul(std::mem::size_of::<(
-                usize,
-                usize,
-                CodeUnit,
-                String,
-            )>()))
+            + allocated_vec_slot_bytes(&self.ranges)
             + self
                 .ranges
                 .iter()

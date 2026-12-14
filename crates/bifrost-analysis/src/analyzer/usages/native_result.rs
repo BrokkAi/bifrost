@@ -5,8 +5,9 @@
 use crate::analyzer::structural::reference_edges::ReferenceEdgeRow;
 use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
 use brokk_bifrost_core::analyzer::model::{CodeUnit, ProjectFile};
+use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind;
 use brokk_bifrost_core::analyzer::usages::model::{
-    FuzzyResult, UsageAnalysisDiagnostic, UsageHit, UsageHitSurface, UsageProof,
+    FuzzyResult, ReferenceSpelling, UsageAnalysisDiagnostic, UsageHit, UsageHitSurface, UsageProof,
 };
 use brokk_bifrost_core::analyzer::usages::outcome::{CandidateUsageHits, GraphUsageOutcome};
 use brokk_bifrost_core::analyzer::usages::scan_scope::UsageScanScope;
@@ -135,6 +136,19 @@ impl<'a> NativeUsagePending<'a> {
             hit.proof = edge.proof;
             hit.kind = edge.usage_kind;
             hit.reference_kind = edge.reference_kind;
+            // The single site-kind derivation: a convention site can never
+            // produce a spelled hit.
+            let spelling = edge
+                .site
+                .site_kind
+                .map(ReferenceSpelling::from_site_kind)
+                .unwrap_or_default();
+            assert!(
+                edge.site.site_kind != Some(ResolutionSiteKind::ConventionReference)
+                    || spelling.is_implied(),
+                "convention reference site produced a spelled hit"
+            );
+            hit.spelling = spelling;
             self.push(
                 file,
                 NativeUsageSite {

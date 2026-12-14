@@ -33,7 +33,7 @@ use brokk_bifrost_rust::imports::{
     RustImportOwner, resolve_rust_module_segments_with_crate, rust_import_projection,
     rust_module_extents,
 };
-use brokk_bifrost_rust::usage::RustReferenceNamespace;
+use brokk_bifrost_rust::rust_paths::RustReferenceNamespace;
 
 #[doc(hidden)]
 pub fn is_generated_function(symbol: &SemanticModelSymbol) -> bool {

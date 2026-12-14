@@ -787,6 +787,37 @@ fn select_member_access(
     let cancelled = |read: ResolutionCompletion| {
         Read::<MemberAccessReduction>::Cancelled(read.combine(&raw_completion))
     };
+    // A filtered access candidate matters only if the complete selection has
+    // no survivor; it is not a member-presence precedence obligation.
+    // #20378: a survivor may fail later call applicability.
+    let access_denials = context
+        .provenance
+        .context_access_denials(&completion, context.lookup);
+    if !access_denials.is_empty() {
+        let Some(without_denials) = completion
+            .without_reasons_with_poll(&access_denials, &mut || {
+                !closer_step(session, cancellation, CloserWork::CandidateClassification)
+            })
+        else {
+            return Ok(cancelled(completion));
+        };
+        completion = without_denials;
+    }
+    let observed_denials = context
+        .provenance
+        .context_access_denials(observed, context.lookup);
+    let observed_without_denials = if observed_denials.is_empty() {
+        observed.clone()
+    } else {
+        let Some(without_denials) = observed
+            .without_reasons_with_poll(&observed_denials, &mut || {
+                !closer_step(session, cancellation, CloserWork::CandidateClassification)
+            })
+        else {
+            return Ok(cancelled(completion));
+        };
+        without_denials
+    };
     // Exact owner/lookup attribution survives intermediate completion boxes.
     // Defer only those registered presence operands; all other evidence stays.
     let Some((unconditional, member_presence)) = context
@@ -798,11 +829,12 @@ fn select_member_access(
         return Ok(cancelled(completion));
     };
     completion = unconditional;
-    let Some((observed_unconditional, _)) = context
-        .provenance
-        .partition_member_presence_completion(observed, context.lookup, &mut || {
-            !closer_step(session, cancellation, CloserWork::CandidateClassification)
-        })
+    let Some((observed_unconditional, _)) =
+        context.provenance.partition_member_presence_completion(
+            &observed_without_denials,
+            context.lookup,
+            &mut || !closer_step(session, cancellation, CloserWork::CandidateClassification),
+        )
     else {
         return Ok(cancelled(completion));
     };
@@ -1026,7 +1058,7 @@ fn select_member_access(
                             && *candidate_order == order
                             && *candidate_root == root
                         {
-                            earlier |= compare_keys(
+                            let comparison = compare_keys(
                                 context.provenance,
                                 std::slice::from_ref(key),
                                 &[AccessKey::Owner {
@@ -1041,7 +1073,8 @@ fn select_member_access(
                                         CloserWork::CandidateClassification,
                                     )
                                 },
-                            )? == Some(Ordering::Less);
+                            )?;
+                            earlier |= comparison == Some(Ordering::Less);
                         }
                     }
                     if !earlier {
@@ -1096,6 +1129,9 @@ fn select_member_access(
         if let Some(target) = &row.target {
             target_keys.insert((target.target.fragment, target.target.definition));
         }
+    }
+    if target_keys.is_empty() && !access_denials.is_empty() {
+        completion = completion.combine(&ResolutionCompletion::incomplete(access_denials));
     }
     let outcome = if open || completion != ResolutionCompletion::Complete {
         AccessOutcome::Open

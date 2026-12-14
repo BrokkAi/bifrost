@@ -10,7 +10,7 @@
 //! limit), not by source file shape — the fact arena itself is walked with
 //! loops and parent links.
 
-use super::facts::{FileFacts, RoleTarget, Span};
+use super::facts::{FileFacts, NormalizedNode, RoleTarget, Span};
 use super::kinds::{NormalizedKind, Role};
 use crate::analyzer::semantic::ContentIdentity;
 use crate::analyzer::{ProjectFile, Range};
@@ -1554,6 +1554,12 @@ fn eval_with_rollback<'a>(
     true
 }
 
+/// Query-kind contract scope, not a completeness proof: outside it a role
+/// constraint keeps its pre-flip semantics.
+fn role_constrainable(fact: &NormalizedNode, role: Role) -> bool {
+    fact.kinds().any(|kind| role.valid_for(kind))
+}
+
 fn eval_pattern_inner_with_name(
     pattern: &Pattern,
     facts: &FileFacts,
@@ -2167,7 +2173,7 @@ fn eval_pattern_inner_with_name(
             if role == Role::Arg {
                 flag_unrecorded_argument_modes(&sub_patterns[failed], facts, fact.span(), context);
             }
-            if role.list_match_checks_coverage() {
+            if role.has_coverage() && role_constrainable(fact, role) {
                 let coverage = facts.role_coverage(node, role);
                 if !matches!(coverage, Some(RoleCoverage::Complete)) {
                     context

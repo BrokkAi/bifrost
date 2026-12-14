@@ -15,7 +15,7 @@ use crate::analyzer::resolution::{
 use crate::hash::{HashMap, HashSet};
 use brokk_bifrost_core::analyzer::resolution_facts::{
     BindingProjectionKind, ResolutionMemberKind, ResolutionNamespace, ResolutionScopeId,
-    ResolutionSiteId, ResolutionTypeTransferKind,
+    ResolutionSiteId, ResolutionSiteKind, ResolutionTypeTransferKind,
 };
 use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOriginKind;
 use rusqlite::{Connection, OptionalExtension};
@@ -63,11 +63,17 @@ impl AuthorityValidations {
     }
 }
 
-type SemanticSiteRows = Vec<(SemanticId, BindingNodeId, ResolutionNamespace)>;
+type SemanticSiteRows = Vec<(
+    SemanticId,
+    BindingNodeId,
+    ResolutionNamespace,
+    Option<ResolutionSiteKind>,
+)>;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SemanticSiteQueryKind {
     SourceSite,
     ReferenceRange,
+    ConventionRange,
     DeclarationRange,
 }
 type SemanticSiteReadMemo = super::selected_read_memo::ExactReadMemo<
@@ -448,7 +454,7 @@ impl<'project> SelectedResolutionAuthority<'project> {
         mount: &SelectedResolutionMountRecord,
         locator: &SelectedSemanticLocator,
         cancellation: &CancellationToken,
-    ) -> StoreResult<Option<Vec<(SemanticId, BindingNodeId, ResolutionNamespace)>>> {
+    ) -> StoreResult<Option<SemanticSiteRows>> {
         use super::resolution_prepare::resolution_rows::{namespace_from_code, semantic_role_code};
         let result = self.read_authority(mount, cancellation, |conn| {
             let (kind, sql, first, second) = if let Some(site) = locator.source_site() {
@@ -460,8 +466,16 @@ impl<'project> SelectedResolutionAuthority<'project> {
                 )
             } else if let Some((start, end)) = locator.reference_range() {
                 (
-                    SemanticSiteQueryKind::ReferenceRange,
-                    authority_rows::SEMANTIC_SITES_2_SQL,
+                    if locator.is_convention_reference() {
+                        SemanticSiteQueryKind::ConventionRange
+                    } else {
+                        SemanticSiteQueryKind::ReferenceRange
+                    },
+                    if locator.is_convention_reference() {
+                        authority_rows::CONVENTION_SITES_SQL
+                    } else {
+                        authority_rows::SEMANTIC_SITES_2_SQL
+                    },
                     start as i64,
                     end as i64,
                 )
@@ -489,29 +503,36 @@ impl<'project> SelectedResolutionAuthority<'project> {
             if let Some(rows) = self.request_memo.borrow().semantic_sites.get(&key) {
                 return Ok((key, rows.clone(), true));
             }
+            let mut params = vec![
+                rusqlite::types::Value::Integer(mount.blob_id()),
+                rusqlite::types::Value::Integer(first),
+                rusqlite::types::Value::Integer(second),
+                rusqlite::types::Value::Integer(semantic_role_code(locator.role())),
+            ];
+            if matches!(
+                kind,
+                SemanticSiteQueryKind::ReferenceRange | SemanticSiteQueryKind::ConventionRange
+            ) {
+                params.push(rusqlite::types::Value::Integer(
+                    crate::analyzer::resolution::vocabulary_codes::site_kind_code(
+                        ResolutionSiteKind::ConventionReference,
+                    ),
+                ));
+            }
             let rows = conn
                 .prepare_cached(sql)?
-                .query_map(
-                    rusqlite::params![
-                        mount.blob_id(),
-                        first,
-                        second,
-                        semantic_role_code(locator.role())
-                    ],
-                    |row| {
-                        let key: u32 = row.get(0)?;
-                        Ok((
-                            SemanticId::local(mount.ordinal().get(), key),
-                            BindingNodeId::local(mount.ordinal().get(), key),
-                            row.get::<_, i64>(1)?,
-                        ))
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let rows = rows
-                .into_iter()
-                .map(|(semantic, node, namespace)| {
-                    namespace_from_code(namespace).map(|namespace| (semantic, node, namespace))
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    let key: u32 = row.get(0)?;
+                    Ok((key, row.get::<_, i64>(1)?))
+                })?
+                .map(|row| {
+                    let (key, namespace) = row?;
+                    Ok((
+                        SemanticId::local(mount.ordinal().get(), key),
+                        BindingNodeId::local(mount.ordinal().get(), key),
+                        namespace_from_code(namespace)?,
+                        None,
+                    ))
                 })
                 .collect::<StoreResult<Vec<_>>>()?;
             Ok((key, rows, false))

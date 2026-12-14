@@ -920,6 +920,7 @@ mod tests {
         ReferenceEdgeRow {
             dispatch_extensibility: None,
             site: EdgeSite {
+                site_kind: None,
                 file: site_unit.source().clone(),
                 range,
                 ast_id: None,
@@ -1050,6 +1051,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let rust = RustAnalyzer::new(project.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         let mut targets = rust
             .all_declarations()
             .filter(|unit| unit.is_function() && unit.terminal_name().starts_with("target_"))

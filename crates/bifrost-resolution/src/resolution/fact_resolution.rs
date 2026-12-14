@@ -326,11 +326,229 @@ use super::typed_fact_lowering::{LoweredQualifiedSeededRoute, LoweredTypedFragme
 #[doc(hidden)]
 pub type SharedAnswer = Arc<ResolutionAnswer>;
 
+/// One answer and the evidence belonging to its selected lookup.
+///
+/// Writes are classified as move/reuse, same-search refinement, new producer,
+/// access decision, or alternative route. If unsure, use the temporary
+/// constructor until the producer supplies evidence.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerEntry {
+    answer: SharedAnswer,
+    evidence: Option<Arc<[RouteEvidence]>>,
+}
+
+// These route forms are populated by PR2's lookup producers.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ContributingRoute {
+    Qualified(SemanticId),
+    Implicit(SemanticId),
+    Extension(SemanticId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RouteKey {
+    lookup: SemanticId,
+    namespace: ResolutionNamespace,
+    // None means access is disabled, distinct from enabled but unproven.
+    access: Option<DeclarationAccessContext>,
+    route: ContributingRoute,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DeniedMemberCandidate {
+    declaration: SemanticId,
+    declaring_owner: SemanticId,
+    // None is declared here; Some is the immediate inheritance edge.
+    direct_parent_edge: Option<(SemanticId, SemanticId)>,
+    access_context: Option<DeclarationAccessContext>,
+    reason: SemanticId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RouteEvidence {
+    key: RouteKey,
+    denied: Box<[DeniedMemberCandidate]>,
+    undecided: Box<[DeniedMemberCandidate]>,
+}
+
+impl AnswerEntry {
+    pub(super) fn structural_bytes(&self, seen_evidence: &mut HashSet<*const ()>) -> usize {
+        std::mem::size_of::<Self>()
+            + self.answer.structural_bytes()
+            + self.evidence.as_ref().map_or(0, |evidence| {
+                if !seen_evidence.insert(Arc::as_ptr(evidence).cast::<()>()) {
+                    return 0;
+                }
+                let routes = evidence.as_ref();
+                std::mem::size_of_val(routes)
+                    + routes
+                        .iter()
+                        .map(|route| {
+                            std::mem::size_of_val(&*route.denied)
+                                + std::mem::size_of_val(&*route.undecided)
+                        })
+                        .sum::<usize>()
+            })
+    }
+
+    #[cfg(test)]
+    fn targets(&self) -> &[SemanticId] {
+        self.answer.targets()
+    }
+
+    fn no_member_lookup(answer: SharedAnswer) -> Self {
+        Self {
+            answer,
+            evidence: None,
+        }
+    }
+
+    // Temporary: PR2 replaces each lookup producer with its real evidence.
+    fn pending_member_evidence(answer: SharedAnswer) -> Self {
+        Self {
+            answer,
+            evidence: None,
+        }
+    }
+
+    fn refine_same_lookup(self, answer: SharedAnswer) -> Self {
+        Self {
+            answer,
+            evidence: self.evidence,
+        }
+    }
+
+    fn into_owned_answer(self) -> (ResolutionAnswer, Option<Arc<[RouteEvidence]>>) {
+        (owned_answer(self.answer), self.evidence)
+    }
+
+    fn from_same_lookup_parts(
+        answer: SharedAnswer,
+        evidence: Option<Arc<[RouteEvidence]>>,
+    ) -> Self {
+        Self { answer, evidence }
+    }
+
+    fn merge_alternatives(
+        self,
+        other_evidence: Option<Arc<[RouteEvidence]>>,
+        answer: SharedAnswer,
+    ) -> Self {
+        let evidence = match (self.evidence, other_evidence) {
+            (None, evidence) | (evidence, None) => evidence,
+            (Some(left), Some(right)) => {
+                let mut routes = left.to_vec();
+                for route in right.iter() {
+                    match routes.binary_search_by(|item| item.key.cmp(&route.key)) {
+                        Ok(index) => {
+                            let existing_route = &mut routes[index];
+                            for (existing, extra) in [
+                                (&mut existing_route.denied, &route.denied),
+                                (&mut existing_route.undecided, &route.undecided),
+                            ] {
+                                let mut values = existing
+                                    .iter()
+                                    .chain(extra.iter())
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                values.sort_unstable();
+                                values.dedup();
+                                *existing = values.into_boxed_slice();
+                            }
+                        }
+                        Err(index) => routes.insert(index, route.clone()),
+                    }
+                }
+                Some(Arc::from(routes))
+            }
+        };
+        Self { answer, evidence }
+    }
+
+    #[cfg(test)]
+    fn replace_complete_route(
+        mut self,
+        key: RouteKey,
+        mut denied: Vec<DeniedMemberCandidate>,
+        mut undecided: Vec<DeniedMemberCandidate>,
+    ) -> Self {
+        assert!(
+            denied
+                .iter()
+                .chain(&undecided)
+                .all(|candidate| candidate.access_context == key.access)
+        );
+        denied.sort_unstable();
+        denied.dedup();
+        undecided.sort_unstable();
+        undecided.dedup();
+        let mut routes = self.evidence.as_deref().unwrap_or_default().to_vec();
+        let position = routes.binary_search_by(|route| route.key.cmp(&key));
+        if let Ok(index) = position {
+            routes.remove(index);
+        }
+        if !denied.is_empty() || !undecided.is_empty() {
+            let index = routes
+                .binary_search_by(|route| route.key.cmp(&key))
+                .unwrap_err();
+            routes.insert(
+                index,
+                RouteEvidence {
+                    key,
+                    denied: denied.into_boxed_slice(),
+                    undecided: undecided.into_boxed_slice(),
+                },
+            );
+        }
+        self.evidence = (!routes.is_empty()).then(|| Arc::from(routes));
+        self
+    }
+}
+
 pub struct FinalizedLexicalAnswer {
     pub answer: SharedAnswer,
     pub withheld: Option<super::batch::WithheldLexicalTargets>,
     pub consumed_walk: bool,
     pub labelled_incomplete: bool,
+}
+
+pub(super) struct MemoizedLexicalAnswer {
+    answer: SharedAnswer,
+    evidence: Option<Arc<[RouteEvidence]>>,
+    withheld: Option<super::batch::WithheldLexicalTargets>,
+    consumed_walk: bool,
+    labelled_incomplete: bool,
+}
+
+impl MemoizedLexicalAnswer {
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        AnswerEntry,
+        Option<super::batch::WithheldLexicalTargets>,
+        bool,
+        bool,
+    ) {
+        (
+            AnswerEntry::from_same_lookup_parts(self.answer, self.evidence),
+            self.withheld,
+            self.consumed_walk,
+            self.labelled_incomplete,
+        )
+    }
+
+    #[cfg(test)]
+    fn fixture(entry: AnswerEntry) -> Self {
+        Self {
+            answer: entry.answer,
+            evidence: entry.evidence,
+            withheld: None,
+            consumed_walk: false,
+            labelled_incomplete: false,
+        }
+    }
 }
 
 pub trait LexicalAnswerFinalizer {
@@ -379,7 +597,7 @@ use super::query_obligations::{ClosedQueryValue, QueryNode};
 pub type SharedState = Arc<TypedFrontierState>;
 
 macro_rules! recorded_map {
-    ($name:ident, $value:ty, $keys:ident, $whole:ident) => {
+    ($name:ident, $value:ty, $view:ty, $view_fn:path, $keys:ident, $whole:ident) => {
         #[doc(hidden)]
         pub struct $name {
             map: HashMap<SemanticId, $value>,
@@ -445,7 +663,11 @@ macro_rules! recorded_map {
                 self.recording.borrow_mut().take().unwrap_or_default()
             }
 
-            pub fn get(&self, key: &SemanticId) -> Option<&$value> {
+            pub fn get(&self, key: &SemanticId) -> Option<&$view> {
+                self.get_entry(key).map($view_fn)
+            }
+
+            fn get_entry(&self, key: &SemanticId) -> Option<&$value> {
                 self.record_key(*key);
                 self.map.get(key)
             }
@@ -461,9 +683,9 @@ macro_rules! recorded_map {
                 self.map.contains_key(key)
             }
 
-            pub fn iter(&self) -> impl Iterator<Item = (&SemanticId, &$value)> {
+            pub fn iter(&self) -> impl Iterator<Item = (&SemanticId, &$view)> {
                 self.record_all();
-                self.map.iter()
+                self.map.iter().map(|(key, value)| (key, $view_fn(value)))
             }
 
             #[cfg(debug_assertions)]
@@ -471,9 +693,9 @@ macro_rules! recorded_map {
                 self.map.iter()
             }
 
-            pub fn values(&self) -> impl Iterator<Item = &$value> {
+            pub fn values(&self) -> impl Iterator<Item = &$view> {
                 self.record_all();
-                self.map.values()
+                self.map.values().map($view_fn)
             }
 
             pub fn keys(&self) -> impl Iterator<Item = &SemanticId> {
@@ -534,7 +756,7 @@ macro_rules! recorded_map {
         }
 
         impl std::ops::Index<&SemanticId> for $name {
-            type Output = $value;
+            type Output = $view;
             fn index(&self, key: &SemanticId) -> &Self::Output {
                 self.get(key).expect("indexed typed map key exists")
             }
@@ -574,20 +796,44 @@ macro_rules! recorded_map {
         }
 
         impl<'a> IntoIterator for &'a $name {
-            type Item = (&'a SemanticId, &'a $value);
-            type IntoIter = std::collections::hash_map::Iter<'a, SemanticId, $value>;
+            type Item = (&'a SemanticId, &'a $view);
+            type IntoIter = std::iter::Map<
+                std::collections::hash_map::Iter<'a, SemanticId, $value>,
+                fn((&'a SemanticId, &'a $value)) -> (&'a SemanticId, &'a $view),
+            >;
             fn into_iter(self) -> Self::IntoIter {
                 self.record_all();
-                self.map.iter()
+                self.map.iter().map(|(key, value)| (key, $view_fn(value)))
             }
         }
     };
 }
 
+fn answer_view(entry: &AnswerEntry) -> &SharedAnswer {
+    &entry.answer
+}
+fn state_view(state: &SharedState) -> &SharedState {
+    state
+}
+
 // Answers by reference. See SharedAnswer for why the values are shared.
-recorded_map!(AnswerMap, SharedAnswer, answers, all_answers);
+recorded_map!(
+    AnswerMap,
+    AnswerEntry,
+    SharedAnswer,
+    answer_view,
+    answers,
+    all_answers
+);
 // States by slot. See SharedState for why the values are shared.
-recorded_map!(StateMap, SharedState, states, all_states);
+recorded_map!(
+    StateMap,
+    SharedState,
+    SharedState,
+    state_view,
+    states,
+    all_states
+);
 
 /// Inputs observed by one typed-round item. The maps and this record live only
 /// for the duration of its evaluation; the worklist owns the resulting keys.
@@ -1601,6 +1847,8 @@ type FactRowsEqual<'a, R> = dyn Fn(&R, &R, &mut dyn FnMut() -> bool) -> Option<b
 type StagedFactRows<Q, K, R> = (
     BTreeMap<K, (R, BTreeSet<Q>, Vec<ObservedFactRelation>)>,
     BTreeMap<Q, CachedFactInventory>,
+    BTreeMap<Q, ResolutionCompletion>,
+    bool,
 );
 
 #[derive(Debug, Clone)]
@@ -2504,6 +2752,7 @@ pub struct FactReadSession<'a> {
     /// prelude identities without treating a same-spelled workspace item as
     /// one.
     context_identities: Option<SelectedContextIdentities>,
+    go_base_imports: Option<Arc<super::selected_context::GoImportPublication>>,
     java_inheritance_declarations:
         HashMap<SemanticId, Option<super::fact_source::JavaInheritanceDeclaration>>,
     go_member_declarations: HashMap<SemanticId, Option<super::fact_source::GoMemberDeclaration>>,
@@ -3179,6 +3428,7 @@ impl<'a> FactReadSession<'a> {
             rust_external_type_import_paths: HashMap::default(),
             rust_supertrait_owners: HashMap::default(),
             context_identities: None,
+            go_base_imports: None,
             java_inheritance_declarations: HashMap::default(),
             go_member_declarations: HashMap::default(),
             go_model_owners: HashMap::default(),
@@ -3870,6 +4120,24 @@ impl<'a> FactReadSession<'a> {
                 self.charge_scope_steps(reasons.clone_work_len())
             }
         }
+    }
+
+    fn transient_read_event(
+        &self,
+        completion: &ResolutionCompletion,
+        work: &mut usize,
+    ) -> Option<bool> {
+        if let ResolutionCompletion::Incomplete(reasons) = completion {
+            for reason in reasons.iter() {
+                if poll_cancelled(self.cancellation, work) || !self.charge_scope_steps(1) {
+                    return None;
+                }
+                if reason.is_execution_stop() {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
     }
 
     fn resolution_stopped(&self) -> bool {
@@ -4576,7 +4844,19 @@ impl<'a> FactReadSession<'a> {
     {
         let mut staged = BTreeMap::<K, (R, BTreeSet<Q>, Vec<ObservedFactRelation>)>::new();
         let mut staged_inventory = BTreeMap::<Q, CachedFactInventory>::new();
-        for chunk in missing.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
+        let mut staged_evidence = BTreeMap::new();
+        let mut discarded = false;
+        let mut chunks: std::collections::VecDeque<&[Q]> =
+            missing.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH).collect();
+        while let Some(chunk) = chunks.pop_front() {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                FACT_READ_CACHE_TEST_CHUNKS_READ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if chunk.len() > 1 {
+                    FACT_READ_CACHE_TEST_MULTI_CHUNKS
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             if poll_cancelled(self.cancellation, work) {
                 return Ok(None);
             }
@@ -4645,6 +4925,7 @@ impl<'a> FactReadSession<'a> {
                 };
                 visit(TypedFactRequest::new(chunk), &mut visitor)?
             };
+            evidence.include(outcome.evidence(), self.cancellation, work);
             #[cfg(any(test, feature = "test-support"))]
             if let Some(relation) = chunk.first().and_then(|key| {
                 R::receiver_inventory_test_label(_requested_relation_identity(*key))
@@ -4683,44 +4964,129 @@ impl<'a> FactReadSession<'a> {
                 });
                 outcome = outcome.with_inventory_evidence(inventory);
             }
+            if !self.charge_completion_evidence(outcome.evidence()) {
+                return Ok(None);
+            }
+            // Execution stops describe this read attempt and must never enter the cache.
+            let Some(transient) = self.transient_read_event(outcome.evidence(), work) else {
+                return Ok(None);
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            if transient {
+                FACT_READ_CACHE_TEST_TRANSIENT_READS
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if transient || outcome.terminal() != TypedFactReadTerminal::Exhausted {
+                if transient
+                    || outcome.terminal() == TypedFactReadTerminal::Cancelled
+                    || evidence.cancellation_observed()
+                    || self.cancellation.is_cancelled()
+                    || self.resolution_stopped()
+                {
+                    return Ok(None);
+                }
+                return Err(StoreError::new(
+                    "typed source stopped an operation-owned always-live visitor",
+                ));
+            }
+            // Complete chunk evidence applies to each request; inventory precision is
+            // retained separately by CachedFactInventory::for_read.
+            let attributable =
+                chunk.len() == 1 || outcome.evidence() == &ResolutionCompletion::Complete;
+            if !attributable {
+                discarded = true;
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    FACT_READ_CACHE_TEST_FALLBACKS
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    FACT_READ_CACHE_TEST_SINGLETON_REREADS
+                        .fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+                }
+                for request in chunk.iter().rev() {
+                    chunks.push_front(std::slice::from_ref(request));
+                }
+                continue;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if chunk.len() > 1
+                && FACT_READ_CACHE_TEST_SHADOW.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let mut shadow_inventory: Option<super::TypedFactInventoryEvidence> = None;
+                for &request in chunk {
+                    FACT_READ_CACHE_TEST_SHADOW_REREADS
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let expected = chunk_rows
+                        .iter()
+                        .filter(|(_, _, requests, _)| requests.contains(&request))
+                        .map(|(key, row, _, _)| (*key, row))
+                        .collect::<BTreeMap<_, _>>();
+                    let mut seen = BTreeSet::new();
+                    let mut equal = true;
+                    let mut callback = |page: &[R]| {
+                        for row in page {
+                            let key = natural_identity(row);
+                            equal &= seen.insert(key)
+                                && expected.get(&key).is_some_and(|original| {
+                                    rows_equal(original, row, &mut || false).unwrap_or(false)
+                                });
+                        }
+                        Ok(true)
+                    };
+                    let mut visitor = TypedFactPageVisitor::with_maximum_rows(
+                        &mut callback,
+                        MAX_TYPED_FACT_ROWS_PER_PAGE,
+                    );
+                    let shadow = visit(
+                        TypedFactRequest::new(std::slice::from_ref(&request)),
+                        &mut visitor,
+                    )?;
+                    equal &= seen.len() == expected.len()
+                        && shadow.terminal() == TypedFactReadTerminal::Exhausted
+                        && shadow.evidence() == outcome.evidence();
+                    let member_inventory = shadow.inventory_evidence();
+                    shadow_inventory = Some(shadow_inventory.take().map_or_else(
+                        || member_inventory.clone(),
+                        |current| current.combine(member_inventory),
+                    ));
+                    if !equal {
+                        FACT_READ_CACHE_TEST_SHADOW_MISMATCHES
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    assert!(equal, "request-local fact-read shadow mismatch");
+                }
+                let inventory_matches =
+                    shadow_inventory.as_ref() == Some(outcome.inventory_evidence());
+                if !inventory_matches {
+                    FACT_READ_CACHE_TEST_SHADOW_MISMATCHES
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                assert!(
+                    inventory_matches,
+                    "fact-read shadow inventory is not conjunctive"
+                );
+            }
+            for &request in chunk {
+                let Some(completion) = self.clone_cached_completion(outcome.evidence(), work)
+                else {
+                    return Ok(None);
+                };
+                staged_evidence.insert(request, completion);
+            }
             let inventory = outcome.inventory_evidence();
             if let super::TypedFactInventoryEvidence::Established(completion) = inventory
                 && !self.charge_completion_evidence(completion)
             {
                 return Ok(None);
             }
-            *inventory_evidence = Some(
-                inventory_evidence
-                    .take()
-                    .map_or_else(|| inventory.clone(), |current| current.combine(inventory)),
-            );
             for &request in chunk {
-                staged_inventory.insert(
-                    request,
-                    CachedFactInventory::for_read(inventory, chunk.len()),
+                let cached = CachedFactInventory::for_read(inventory, chunk.len());
+                let accepted = cached.evidence();
+                *inventory_evidence = Some(
+                    inventory_evidence
+                        .take()
+                        .map_or_else(|| accepted.clone(), |current| current.combine(&accepted)),
                 );
-            }
-            let completion_live = self.charge_completion_evidence(outcome.evidence());
-            evidence.include(outcome.evidence(), self.cancellation, work);
-            if !completion_live {
-                return Ok(None);
-            }
-            match outcome.terminal() {
-                TypedFactReadTerminal::Exhausted => {}
-                TypedFactReadTerminal::Cancelled => {
-                    return Ok(None);
-                }
-                TypedFactReadTerminal::Stopped => {
-                    if evidence.cancellation_observed()
-                        || self.cancellation.is_cancelled()
-                        || self.resolution_stopped()
-                    {
-                        return Ok(None);
-                    }
-                    return Err(StoreError::new(
-                        "typed source stopped an operation-owned always-live visitor",
-                    ));
-                }
+                staged_inventory.insert(request, cached);
             }
             if evidence.cancellation_observed() || self.cancellation.is_cancelled() {
                 return Ok(None);
@@ -4752,7 +5118,7 @@ impl<'a> FactReadSession<'a> {
             }
         }
 
-        Ok(Some((staged, staged_inventory)))
+        Ok(Some((staged, staged_inventory, staged_evidence, discarded)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4804,7 +5170,7 @@ impl<'a> FactReadSession<'a> {
         // sorted and distinct, the rows go straight into the output (sized
         // once per relation), the evidence dedup set is built only for a
         // second distinct evidence, and only a read with a missing request
-        // copies the aggregate evidence for the relations it installs.
+        // installs only source evidence attributable to the missing relations.
         let mut work = 0_usize;
         for _ in requested {
             if !self.charge_scope_steps(1) {
@@ -4915,28 +5281,29 @@ impl<'a> FactReadSession<'a> {
             return Ok(self.cancelled_rows(evidence, &mut work));
         }
 
-        let (mut staged, mut staged_inventory) = if missing.is_empty() {
-            (BTreeMap::new(), BTreeMap::new())
-        } else {
-            let Some(staged) = self.stage_missing_fact_rows(
-                &missing,
-                &mut visit,
-                &relation_identities,
-                &natural_identity,
-                &requested_relation_identity,
-                &row_relation_identities,
-                &observe_evidence,
-                &clone_row,
-                &rows_equal,
-                &mut evidence,
-                &mut inventory_evidence,
-                &mut work,
-            )?
-            else {
-                return Ok(self.cancelled_rows(evidence, &mut work));
+        let (mut staged, mut staged_inventory, mut staged_evidence, discarded) =
+            if missing.is_empty() {
+                (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), false)
+            } else {
+                let Some(staged) = self.stage_missing_fact_rows(
+                    &missing,
+                    &mut visit,
+                    &relation_identities,
+                    &natural_identity,
+                    &requested_relation_identity,
+                    &row_relation_identities,
+                    &observe_evidence,
+                    &clone_row,
+                    &rows_equal,
+                    &mut evidence,
+                    &mut inventory_evidence,
+                    &mut work,
+                )?
+                else {
+                    return Ok(self.cancelled_rows(evidence, &mut work));
+                };
+                staged
             };
-            staged
-        };
 
         // Validate every cross-direction interner hit before taking the sole
         // mutable cache guard. Cancellation or conflict leaves the complete
@@ -4984,20 +5351,8 @@ impl<'a> FactReadSession<'a> {
                 self.cancelled_after_evidence(&aggregate_evidence, &mut work),
             ));
         }
-        // Only a read that installs a relation interns its evidence.
-        let mut cached_evidence = if missing.is_empty() {
-            None
-        } else {
-            let Some(cached_evidence) =
-                self.clone_cached_completion(&aggregate_evidence, &mut work)
-            else {
-                return Ok(SessionFactRead::Cancelled(
-                    self.cancelled_after_evidence(&aggregate_evidence, &mut work),
-                ));
-            };
-            Some(cached_evidence)
-        };
         let mut shared_evidence = None;
+        let mut evidence_by_fingerprint = None::<HashMap<(usize, u64, u64), Vec<usize>>>;
         let mut keys_by_request = BTreeMap::new();
         let mut staged_observed_keys_by_relation =
             HashMap::<ObservedFactRelation, BTreeSet<K>>::default();
@@ -5170,45 +5525,82 @@ impl<'a> FactReadSession<'a> {
                         keys.len(),
                         "an exhausted fact relation names every request-local staged row"
                     );
-                    if let Some(CachedFactInventory::Attributable(
-                        super::TypedFactInventoryEvidence::Established(completion),
-                    )) = staged_inventory.get(&request)
-                    {
-                        relations.estimated_bytes += completion_heap(completion);
-                    }
-                    relations.estimated_bytes += relation_entry_bytes::<Q, K>(keys.len());
-                    let evidence = *shared_evidence.get_or_insert_with(|| {
+                    let completion = staged_evidence
+                        .remove(&request)
+                        .expect("every exhausted request carries source evidence");
+                    let install = |relations: &mut ExhaustedFactRelations<Q, K>, completion| {
                         relations.estimated_bytes +=
                             estimated_entry::<usize, ResolutionCompletion>();
-                        let evidence = cached_evidence
-                            .take()
-                            .expect("one multi-request fact read interns its evidence once");
-                        relations.estimated_bytes += completion_heap(&evidence);
+                        relations.estimated_bytes += completion_heap(&completion);
                         let index = relations.evidence.len();
-                        relations.evidence.push(evidence);
+                        relations.evidence.push(completion);
                         index
-                    });
-                    assert!(
-                        relations
-                            .by_request
-                            .insert(
-                                request,
-                                CachedFactRelation {
-                                    row_keys: keys,
-                                    evidence,
-                                    inventory: staged_inventory
-                                        .remove(&request)
-                                        .expect("every exhausted request carries source authority"),
-                                },
-                            )
-                            .is_none(),
-                        "an unexhausted fact relation is installed exactly once"
-                    );
-                    assert!(
-                        rows.exhausted_relations
-                            .insert(requested_relation_identity(request)),
-                        "one fact relation is marked exhausted exactly once"
-                    );
+                    };
+                    let evidence = (|| {
+                        if completion == ResolutionCompletion::Complete {
+                            return Some(
+                                *shared_evidence
+                                    .get_or_insert_with(|| install(relations, completion)),
+                            );
+                        }
+                        let ResolutionCompletion::Incomplete(reasons) = &completion else {
+                            unreachable!()
+                        };
+                        let fingerprint = reasons.fingerprint_with_poll(&mut || {
+                            poll_cancelled(self.cancellation, &mut work)
+                        })?;
+                        let evidence_by_fingerprint =
+                            evidence_by_fingerprint.get_or_insert_with(HashMap::default);
+                        if let Some(candidates) = evidence_by_fingerprint.get(&fingerprint) {
+                            for &index in candidates {
+                                if completions_equal_with_poll(
+                                    &completion,
+                                    &relations.evidence[index],
+                                    &mut || poll_cancelled(self.cancellation, &mut work),
+                                )? {
+                                    return Some(index);
+                                }
+                            }
+                        }
+                        let index = install(relations, completion);
+                        evidence_by_fingerprint
+                            .entry(fingerprint)
+                            .or_default()
+                            .push(index);
+                        Some(index)
+                    })();
+                    if let Some(evidence) = evidence {
+                        if let Some(CachedFactInventory::Attributable(
+                            super::TypedFactInventoryEvidence::Established(completion),
+                        )) = staged_inventory.get(&request)
+                        {
+                            relations.estimated_bytes += completion_heap(completion);
+                        }
+                        relations.estimated_bytes += relation_entry_bytes::<Q, K>(keys.len());
+                        assert!(
+                            relations
+                                .by_request
+                                .insert(
+                                    request,
+                                    CachedFactRelation {
+                                        row_keys: keys,
+                                        evidence,
+                                        inventory: staged_inventory.remove(&request).expect(
+                                            "every exhausted request carries source authority"
+                                        ),
+                                    },
+                                )
+                                .is_none(),
+                            "an unexhausted fact relation is installed exactly once"
+                        );
+                        assert!(
+                            rows.exhausted_relations
+                                .insert(requested_relation_identity(request)),
+                            "one fact relation is marked exhausted exactly once"
+                        );
+                    } else {
+                        request_cancelled = true;
+                    }
                 }
                 request_cancelled
             };
@@ -5248,6 +5640,54 @@ impl<'a> FactReadSession<'a> {
                 self.cancelled_after_evidence(&aggregate_evidence, &mut work),
             ));
         }
+        let aggregate_evidence = if discarded {
+            let mut replay = CancellationEvidenceLedger::default();
+            for row in &result {
+                if !self.charge_scope_steps(1)
+                    || observe_evidence(
+                        self.interned_row(*row),
+                        &mut replay,
+                        self.cancellation,
+                        &mut work,
+                    )
+                {
+                    return Ok(SessionFactRead::Cancelled(
+                        self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                    ));
+                }
+            }
+            let (_, relations) = cache_parts(&self.cache);
+            let mut seen = HashSet::default();
+            for request in canonical_requests.iter() {
+                if poll_cancelled(self.cancellation, &mut work) {
+                    return Ok(SessionFactRead::Cancelled(
+                        self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                    ));
+                }
+                let relation = relations
+                    .by_request
+                    .get(request)
+                    .expect("exhausted request is cached");
+                if seen.insert(relation.evidence) {
+                    let operand = &relations.evidence[relation.evidence];
+                    let live = self.charge_completion_evidence(operand);
+                    if replay.include(operand, self.cancellation, &mut work) || !live {
+                        return Ok(SessionFactRead::Cancelled(
+                            self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                        ));
+                    }
+                }
+            }
+            let (completion, cancelled) = replay.finish(false, self.cancellation, &mut work);
+            if cancelled || self.cancellation.is_cancelled() {
+                return Ok(SessionFactRead::Cancelled(
+                    self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                ));
+            }
+            completion
+        } else {
+            aggregate_evidence
+        };
         Ok(SessionFactRead::Exhausted {
             rows: result,
             evidence: aggregate_evidence,
@@ -7625,7 +8065,11 @@ pub fn wrapper_head_coverage_for_sources_for_test(
     let mut answers = AnswerMap::default();
     answers.insert(
         boundary,
-        Arc::new(ResolutionAnswer::new(Vec::new(), Vec::new(), completion)),
+        AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
+            Vec::new(),
+            Vec::new(),
+            completion,
+        ))),
     );
     let Some(selection) = evaluation.wrapper_head_for_reference(boundary, &answers)? else {
         return Ok(None);
@@ -11981,6 +12425,8 @@ fn prefix_read_scope_from_parts(
     Some(scope)
 }
 
+type AccessDenialDetails = HashMap<SemanticId, (SemanticId, u8, [u8; 32])>;
+
 type ServiceReasonDetails = (
     String,
     Vec<SemanticId>,
@@ -12027,6 +12473,8 @@ struct HierarchyOperationArena {
     // Diagnostics live with the operation's identity authority, never in a
     // cached context whose next operation can reuse the same numeric aliases.
     service_reasons: Arc<std::sync::Mutex<HashMap<SemanticId, ServiceReasonDetails>>>,
+    context_access_denials: HashMap<SemanticId, HashSet<SemanticId>>,
+    access_denial_details: std::sync::Mutex<AccessDenialDetails>,
     /// One number per distinct operation-local identity this operation mints
     /// from a structure, keyed by the structure's digest.
     ///
@@ -12041,16 +12489,16 @@ struct HierarchyOperationArena {
     operation_identities: Arc<std::sync::Mutex<super::CanonicalIdentityNumbers>>,
     local_nodes: HashMap<HierarchyNodeKey, HierarchyLocalNode>,
     edge_nodes: HashMap<HierarchyOwnerKey, HierarchyEdgeNode>,
-    reference_answers: HashMap<SemanticId, ClosedQueryValue<SharedAnswer>>,
+    reference_answers: HashMap<SemanticId, ClosedQueryValue<AnswerEntry>>,
     /// Exact type frontiers required by selected Go interface elements.
     reference_type_frontiers: HashMap<SemanticId, SemanticId>,
     /// Effective type identities are published separately from lexical bindings.
     /// Nominal declarations reuse the binding; aliases need a full type task.
-    projected_reference_answers: HashMap<SemanticId, ClosedQueryValue<SharedAnswer>>,
+    projected_reference_answers: HashMap<SemanticId, ClosedQueryValue<AnswerEntry>>,
     /// A base spelled through a class-object alias (`Alias = Base`) answers
     /// with the class the alias copies. The binding's own answer stays in
     /// `reference_answers`; this one is consulted first.
-    alias_reference_answers: HashMap<SemanticId, ClosedQueryValue<SharedAnswer>>,
+    alias_reference_answers: HashMap<SemanticId, ClosedQueryValue<AnswerEntry>>,
     /// Copied source references supporting each settled alias answer.
     /// Retained for language checks before a hierarchy projection is published.
     alias_source_references: HashMap<SemanticId, Vec<SemanticId>>,
@@ -12099,6 +12547,7 @@ struct HierarchyOperationArena {
     // the identity-deduplicated reason union here is therefore exact even when
     // a sole source box was noncanonical.
     cancellation_atom_ids: HashSet<SemanticId>,
+    // One exact box per support read across fact-cache generations.
     cancellation_support_completions: HashMap<SemanticId, ResolutionCompletion>,
     cancellation_reasons: CancellationReasonCollection,
     evidence: HierarchyEvidenceArena,
@@ -12158,10 +12607,13 @@ impl HierarchyOperationArena {
     ) {
         // Re-inserting an equal binding retains its closed scope for later roots.
         let retained = self.reference_answers.entry(reference).or_insert_with(|| {
-            ClosedQueryValue::new(answer.clone(), super::QueryObligations::empty())
+            ClosedQueryValue::new(
+                AnswerEntry::no_member_lookup(answer.clone()),
+                super::QueryObligations::empty(),
+            )
         });
         assert_eq!(
-            retained.read(consumer),
+            &retained.read(consumer).answer,
             &answer,
             "one external edge has one target"
         );
@@ -12181,7 +12633,7 @@ impl HierarchyOperationArena {
         &self,
         reference: SemanticId,
         consumer: &mut super::QueryObligations,
-    ) -> &SharedAnswer {
+    ) -> &AnswerEntry {
         if let Some(alias) = self.alias_reference_answers.get(&reference) {
             alias.read(consumer)
         } else if self.reference_type_frontiers.contains_key(&reference) {
@@ -12532,8 +12984,75 @@ pub type FinalizedBatchTestAnswer = (
 const FACT_READ_CACHE_BATCH_CAP_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_SHADOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_fact_read_cache_test_shadow(enabled: bool) {
+    FACT_READ_CACHE_TEST_SHADOW.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_CHUNKS_READ: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fact_read_cache_test_chunks_read() -> usize {
+    FACT_READ_CACHE_TEST_CHUNKS_READ.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_MULTI_CHUNKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fact_read_cache_test_multi_chunks() -> usize {
+    FACT_READ_CACHE_TEST_MULTI_CHUNKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_FALLBACKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fact_read_cache_test_fallbacks() -> usize {
+    FACT_READ_CACHE_TEST_FALLBACKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_SINGLETON_REREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fact_read_cache_test_singleton_rereads() -> usize {
+    FACT_READ_CACHE_TEST_SINGLETON_REREADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_TRANSIENT_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fact_read_cache_test_transient_reads() -> usize {
+    FACT_READ_CACHE_TEST_TRANSIENT_READS.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_SHADOW_REREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fact_read_cache_test_shadow_rereads() -> usize {
+    FACT_READ_CACHE_TEST_SHADOW_REREADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_SHADOW_MISMATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fact_read_cache_test_shadow_mismatches() -> usize {
+    FACT_READ_CACHE_TEST_SHADOW_MISMATCHES.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
 static FACT_READ_CACHE_TEST_CAP: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(any(test, feature = "test-support"))]
+static FACT_READ_CACHE_TEST_CAP_PRESENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 #[cfg(any(test, feature = "test-support"))]
 static FACT_READ_CACHE_TEST_RESETS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -12551,6 +13070,7 @@ pub fn set_fact_read_cache_test_cap(cap: Option<usize>) {
         cap.unwrap_or(usize::MAX),
         std::sync::atomic::Ordering::SeqCst,
     );
+    FACT_READ_CACHE_TEST_CAP_PRESENT.store(cap.is_some(), std::sync::atomic::Ordering::SeqCst);
     FACT_READ_CACHE_TEST_RESETS.store(0, std::sync::atomic::Ordering::SeqCst);
     FACT_READ_CACHE_TEST_POST_RESET_BATCHES.store(0, std::sync::atomic::Ordering::SeqCst);
 }
@@ -12592,6 +13112,12 @@ fn fact_read_batch_size(maximum_batch_size: usize) -> usize {
 }
 
 impl<'a> FactResolutionOperation<'a> {
+    /// The Go import evidence owned by this operation's selected publication.
+    #[doc(hidden)]
+    pub fn go_import_evidence(&self) -> Option<&super::selected_context::GoImportPublication> {
+        self.session.go_base_imports.as_deref()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn record_post_reset_batch(&mut self) {
         if self.session.cache_resets > 0 {
@@ -12605,7 +13131,7 @@ impl<'a> FactResolutionOperation<'a> {
         #[cfg(any(test, feature = "test-support"))]
         let cap = self.session.cache_cap_override.unwrap_or_else(|| {
             let override_cap = FACT_READ_CACHE_TEST_CAP.load(std::sync::atomic::Ordering::SeqCst);
-            if override_cap == usize::MAX {
+            if !FACT_READ_CACHE_TEST_CAP_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
                 FACT_READ_CACHE_BATCH_CAP_BYTES
             } else {
                 override_cap
@@ -12941,6 +13467,10 @@ impl<'a> FactResolutionOperation<'a> {
         }
     }
 
+    /// Opt in to completed-root reuse. The caller vouches that the typed
+    /// source, lexical finalizer, demand-root provider and closure environment
+    /// are fixed for the lifetime of `state` under the root memo key inputs.
+    /// Callers unable to vouch must leave reuse disabled.
     pub fn enable_completed_root_reuse(
         &mut self,
         state: &Arc<SelectedDemandState>,
@@ -15986,6 +16516,10 @@ impl SelectedFactOperationBlueprint {
         self.publication.token
     }
 
+    pub fn go_import_publication(&self) -> &Arc<super::selected_context::GoImportPublication> {
+        &self.publication.go_unindexed_imports
+    }
+
     pub fn boundary_nodes(&self) -> &[BindingNodeId] {
         &self.publication.callable_static_import_boundaries
     }
@@ -16053,6 +16587,8 @@ impl SelectedFactOperationBlueprint {
         mut operation: FactResolutionOperation<'operation>,
     ) -> FactResolutionOperation<'operation> {
         operation.set_context_identities(self.publication.identities.clone());
+        operation.session.go_base_imports =
+            Some(Arc::clone(&self.publication.go_unindexed_imports));
         operation.root_context = Some(self.publication.context_digest);
         if let Some(state) = &self.demand_state {
             assert!(
@@ -25073,7 +25609,7 @@ struct EvaluationSnapshot {
     // cycle equality.
     references: Box<[SemanticId]>,
     slots: Box<[SemanticId]>,
-    answers: Box<[(SemanticId, SharedAnswer)]>,
+    answers: Box<[(SemanticId, AnswerEntry)]>,
     states: Box<[(SemanticId, SharedState)]>,
     query_nodes: Box<[(QueryNode, bool, super::query_obligations::QueryObligations)]>,
     selection_records: Box<[(SemanticId, super::selected_context::JavaTypeNameOwnerState)]>,
@@ -26636,8 +27172,9 @@ impl<'source> DemandFactEvaluationTask<'source> {
         }
         answers.extend(
             self.typed_reference_answers
+                .whole_map()
                 .iter()
-                .map(|(&reference, answer)| (reference, Arc::clone(answer))),
+                .map(|(&reference, entry)| (reference, entry.clone())),
         );
         // Slot readers see this round's refined reference answers. Wake them
         // before selecting slots, as the synchronous round does.
@@ -27379,8 +27916,10 @@ impl DemandReferenceEvaluationFrame {
         if let Some(answer) = answer {
             evaluation.observe_resolution_answer_cancellation_evidence(&answer);
             if !evaluation.cancellation_observed {
-                self.answers
-                    .insert(self.references[self.cursor], Arc::new(answer));
+                self.answers.insert(
+                    self.references[self.cursor],
+                    AnswerEntry::pending_member_evidence(Arc::new(answer)),
+                );
             }
         }
         if evaluation.cancellation_observed || evaluation.cancellation.is_cancelled() {
@@ -27429,7 +27968,7 @@ impl DemandReferenceEvaluationFrame {
             // Reusing an earlier lexical answer would freeze that frontier.
             let literal_expression = self.literal_keys.expression_seeds.contains_key(&reference);
             let answer = if let Some(forced) = evaluation.forced_reference_gaps.get(&reference) {
-                Some(Arc::new(
+                Some(AnswerEntry::no_member_lookup(Arc::new(
                     ResolutionAnswer::new(Vec::new(), Vec::new(), forced.clone())
                         .with_lexical_choice_coverage(LexicalChoiceCoverage::Unknown(
                             evaluation
@@ -27440,16 +27979,16 @@ impl DemandReferenceEvaluationFrame {
                                 .collect::<Vec<_>>()
                                 .into_boxed_slice(),
                         )),
-                ))
+                )))
             } else if !literal_expression
-                && let Some(cached) = evaluation.lexical_answers.get(&reference)
+                && let Some(cached) = evaluation.lexical_answers.get_entry(&reference)
             {
-                Some(Arc::clone(cached))
+                Some(cached.clone())
             } else {
                 None
             };
             if let Some(answer) = answer {
-                evaluation.observe_resolution_answer_cancellation_evidence(&answer);
+                evaluation.observe_resolution_answer_cancellation_evidence(&answer.answer);
                 if evaluation.cancellation_observed {
                     return Ok(DemandFactEvaluationPoll::ready(
                         evaluation.cancelled_answer(None),
@@ -27490,7 +28029,10 @@ impl DemandReferenceEvaluationFrame {
                                 memoized.labelled_incomplete,
                             ),
                         );
-                        self.retain_lexical_answer(evaluation, memoized.answer)?;
+                        self.retain_lexical_answer(
+                            evaluation,
+                            AnswerEntry::from_same_lookup_parts(memoized.answer, memoized.evidence),
+                        )?;
                         if evaluation.cancellation_observed {
                             return Ok(DemandFactEvaluationPoll::ready(
                                 evaluation.cancelled_answer(None),
@@ -27573,7 +28115,10 @@ impl DemandReferenceEvaluationFrame {
                                     reference,
                                 )]),
                             ));
-                    self.retain_lexical_answer(evaluation, Arc::new(answer))?;
+                    self.retain_lexical_answer(
+                        evaluation,
+                        AnswerEntry::no_member_lookup(Arc::new(answer)),
+                    )?;
                     return Ok(Continue);
                 };
                 if seed.query() != query {
@@ -27598,19 +28143,7 @@ impl DemandReferenceEvaluationFrame {
                     .reference_type_frontiers
                     .contains_key(&reference)
                     && !evaluation.hierarchy.reference_ready(reference)
-                    && let Some(answer) = evaluation
-                        .hierarchy
-                        .reference_answers
-                        .get(&reference)
-                        .map(|entry| {
-                            entry
-                                .read(
-                                    &mut evaluation
-                                        .query_obligations
-                                        .node(QueryNode::Hierarchy(reference)),
-                                )
-                                .clone()
-                        })
+                    && let Some(answer) = evaluation.read_hierarchy_lexical_entry(reference)
                     && let Some(completion) = evaluation
                         .hierarchy
                         .reference_read_completions
@@ -27740,7 +28273,7 @@ impl DemandReferenceEvaluationFrame {
             let completion = answer.completion().clone();
             return self.finish_lexical_answers(
                 evaluation,
-                vec![(reference, Arc::new(answer))],
+                vec![(reference, AnswerEntry::no_member_lookup(Arc::new(answer)))],
                 &completion,
             );
         }
@@ -27761,13 +28294,13 @@ impl DemandReferenceEvaluationFrame {
                 Some(seed) => seeds.push(seed),
                 None => absent.push((
                     later,
-                    Arc::new(ResolutionAnswer::new(
+                    AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                         Vec::new(),
                         Vec::new(),
                         ResolutionCompletion::incomplete([
                             ResolutionIncompleteReason::UnsupportedSemantic(later),
                         ]),
-                    )),
+                    ))),
                 )),
             }
         }
@@ -27809,7 +28342,10 @@ impl DemandReferenceEvaluationFrame {
             .into_iter()
             .map(|answer| {
                 let (reference, answer) = answer.into_parts();
-                (reference, Arc::new(answer))
+                (
+                    reference,
+                    AnswerEntry::pending_member_evidence(Arc::new(answer)),
+                )
             })
             .collect::<Vec<_>>();
         assert!(
@@ -27829,7 +28365,7 @@ impl DemandReferenceEvaluationFrame {
                 .typed_source
                 .selection_has_jvm_semantics()
             || !answers.iter().any(|(_, answer)| {
-                matches!(answer.completion(), ResolutionCompletion::Incomplete(reasons)
+                matches!(answer.answer.completion(), ResolutionCompletion::Incomplete(reasons)
                     if reasons.iter().any(|reason| matches!(reason, ResolutionIncompleteReason::UnsupportedSemantic(_) | ResolutionIncompleteReason::ReceiverSubclassObligation(_))))
             })
         {
@@ -27848,7 +28384,7 @@ impl DemandReferenceEvaluationFrame {
     fn finish_lexical_answers(
         &mut self,
         evaluation: &mut FactEvaluation<'_, '_>,
-        answers: Vec<(SemanticId, SharedAnswer)>,
+        answers: Vec<(SemanticId, AnswerEntry)>,
         read_completion: &ResolutionCompletion,
     ) -> StoreResult<DemandFactEvaluationPoll> {
         let current = self.references[self.cursor];
@@ -27858,7 +28394,7 @@ impl DemandReferenceEvaluationFrame {
             };
             assert_eq!(*reference, current);
             evaluation.observe_cancellation_completion(read_completion);
-            evaluation.observe_resolution_answer_cancellation_evidence(answer);
+            evaluation.observe_resolution_answer_cancellation_evidence(&answer.answer);
         }
         if evaluation.cancellation_observed {
             return Ok(DemandFactEvaluationPoll::ready(
@@ -27875,19 +28411,20 @@ impl DemandReferenceEvaluationFrame {
                 .is_some_and(|(expression, _)| *expression == reference)
             {
                 let (_, discharged) = self.expression_reference.take().unwrap();
-                let Some(answer) = evaluation.refine_direct_qualified_binding(&answer, &discharged)
+                let Some(refined) =
+                    evaluation.refine_direct_qualified_binding(&answer.answer, &discharged)
                 else {
                     return Ok(DemandFactEvaluationPoll::ready(
                         evaluation.cancelled_answer(None),
                     ));
                 };
-                Arc::new(answer)
+                answer.refine_same_lookup(Arc::new(refined))
             } else {
                 answer
             };
             let finalized = evaluation.session.lexical_answer_finalizer.finalize(
                 reference,
-                answer,
+                Arc::clone(&answer.answer),
                 evaluation.cancellation,
             )?;
             evaluation
@@ -27907,11 +28444,11 @@ impl DemandReferenceEvaluationFrame {
                     finalized.labelled_incomplete,
                 ),
             );
-            let answer = finalized.answer;
+            let answer = answer.refine_same_lookup(finalized.answer);
             if reference == current {
                 self.retain_lexical_answer(evaluation, answer)?;
             } else {
-                evaluation.observe_resolution_answer_cancellation_evidence(&answer);
+                evaluation.observe_resolution_answer_cancellation_evidence(&answer.answer);
                 if !evaluation.cancellation_observed {
                     evaluation.lexical_answers.insert(reference, answer);
                 }
@@ -27937,16 +28474,14 @@ impl DemandReferenceEvaluationFrame {
     fn retain_lexical_answer(
         &mut self,
         evaluation: &mut FactEvaluation<'_, '_>,
-        answer: SharedAnswer,
+        answer: AnswerEntry,
     ) -> StoreResult<()> {
-        evaluation.observe_resolution_answer_cancellation_evidence(&answer);
+        evaluation.observe_resolution_answer_cancellation_evidence(&answer.answer);
         if evaluation.cancellation_observed {
             return Ok(());
         }
         let reference = self.references[self.cursor];
-        evaluation
-            .lexical_answers
-            .insert(reference, Arc::clone(&answer));
+        evaluation.lexical_answers.insert(reference, answer.clone());
         self.advance_lexical_answer(evaluation, answer)
     }
 
@@ -27955,15 +28490,15 @@ impl DemandReferenceEvaluationFrame {
     fn advance_lexical_answer(
         &mut self,
         evaluation: &FactEvaluation<'_, '_>,
-        answer: SharedAnswer,
+        answer: AnswerEntry,
     ) -> StoreResult<()> {
         let reference = self.references[self.cursor];
-        self.answers.insert(reference, Arc::clone(&answer));
+        self.answers.insert(reference, answer.clone());
         if !evaluation.forced_reference_gaps.contains_key(&reference)
             && evaluation
                 .uses_implicit_receiver_lookup(reference, self.calls.get(&reference).copied())?
         {
-            self.implicit_answer = Some(answer);
+            self.implicit_answer = Some(answer.answer);
         } else {
             self.cursor += 1;
         }
@@ -28143,9 +28678,10 @@ impl QualifiedReceiverFrame {
             return Ok(DemandQualifiedPoll::Ready(None));
         }
         let answer = Arc::new(answer);
-        evaluation
-            .lexical_answers
-            .insert(reference, Arc::clone(&answer));
+        evaluation.lexical_answers.insert(
+            reference,
+            AnswerEntry::pending_member_evidence(Arc::clone(&answer)),
+        );
         self.direct = Some(answer);
         Ok(DemandQualifiedPoll::Continue)
     }
@@ -28904,12 +29440,13 @@ fn root_prefix_read_from_seed(seed: &ReferenceSeed) -> RootPrefixRead {
 fn inherited_acquisition_reason_owned_by_consumer(
     consumer: &ClosedQueryScope,
     inherited: &super::query_obligations::PendingQueryObligation,
+    consumer_reference: SemanticId,
 ) -> bool {
     inherited.obligation.kind == "jvm-package-provider-unacquired"
-        && consumer
-            .pending_query_obligations
-            .iter()
-            .any(|own| own.obligation == inherited.obligation)
+        && consumer.pending_query_obligations.iter().any(|own| {
+            own.target_reference.is_none_or(|r| r == consumer_reference)
+                && own.obligation == inherited.obligation
+        })
 }
 
 impl<'resources, 'source> FactEvaluation<'resources, 'source> {
@@ -28975,7 +29512,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         assert!(
             evaluation
                 .lexical_answers
-                .insert(root, Arc::new(answer))
+                .insert(root, AnswerEntry::pending_member_evidence(Arc::new(answer)))
                 .is_none(),
             "an injected lexical root answer is installed exactly once"
         );
@@ -29005,11 +29542,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             // ordinary slot demands still resolve every initializer/type input.
             lexical_answers.insert(
                 root,
-                Arc::new(ResolutionAnswer::new(
+                AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                     Vec::new(),
                     Vec::new(),
                     ResolutionCompletion::Complete,
-                )),
+                ))),
             );
         }
         if let Some(overlay) = &selected_receiver_slot_override
@@ -29023,7 +29560,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     lexical_answers
                         .insert(
                             reference,
-                            Arc::new(go_receiver_binding_answer(reference, target))
+                            AnswerEntry::no_member_lookup(Arc::new(go_receiver_binding_answer(
+                                reference, target
+                            )))
                         )
                         .is_none(),
                     "the Go receiver chain supplies each reference once"
@@ -29579,13 +30118,13 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         .clone()
                 })
         {
-            self.observe_resolution_answer_cancellation_evidence(&binding);
+            self.observe_resolution_answer_cancellation_evidence(&binding.answer);
             if self.poll_cancelled() {
                 return Ok(false);
             }
             let read = self
                 .session
-                .declaration_types_for_definitions(binding.targets())?;
+                .declaration_types_for_definitions(binding.answer.targets())?;
             let Some(rows) = self.accept_session_read(read) else {
                 return Ok(false);
             };
@@ -29648,11 +30187,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
 
         // Batch and reverse validation inject a provisional lexical root.
         // Replay it once before the eager loop can reuse its cached binding.
-        if let Some(answer) = self.lexical_answers.remove(&self.root) {
-            let Some(answer) = self.replay_eager_java_lexical(self.root, answer)? else {
+        if let Some(entry) = self.lexical_answers.remove(&self.root) {
+            let Some(entry) = self.replay_eager_java_lexical(self.root, entry)? else {
                 return Ok(self.cancelled_answer(None));
             };
-            self.lexical_answers.insert(self.root, answer);
+            self.lexical_answers.insert(self.root, entry);
         }
 
         let mut states = selected_receiver_override_states(
@@ -30182,10 +30721,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.poll_cancelled() {
                 return false;
             }
-            let changed = match (previous_answers.get(&reference), answers.get(&reference)) {
+            let changed = match (
+                previous_answers.get_entry(&reference),
+                answers.get_entry(&reference),
+            ) {
                 (Some(previous), Some(answer)) => {
                     let mut cancelled = || self.poll_cancelled();
-                    let Some(equal) = answers_equal_with_poll(previous, answer, &mut cancelled)
+                    let Some(equal) =
+                        answer_entries_equal_with_poll(previous, answer, &mut cancelled)
                     else {
                         return false;
                     };
@@ -30593,7 +31136,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
     fn clone_memoized_demanded_reference_with_poll(
         &mut self,
         reference: SemanticId,
-    ) -> Option<FinalizedLexicalAnswer> {
+    ) -> Option<MemoizedLexicalAnswer> {
         // The readiness guard applies to both fills and hits.
         self.prefix_read_scope(reference)?;
         let key = self.demanded_reference_key(reference)?;
@@ -30619,7 +31162,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .or_default()
                 .merge(closed.clone());
         }
-        let value = Arc::clone(&memoized.answer);
+        let entry = memoized.answer.clone();
+        let value = Arc::clone(&entry.answer);
         let withheld = memoized.withheld.clone();
         let consumed_walk = memoized.consumed_walk;
         let labelled_incomplete = memoized.labelled_incomplete;
@@ -30632,11 +31176,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             QueryReplayPath::Lexical,
             &self.query_obligations.published(),
         );
-        result.map(|answer| FinalizedLexicalAnswer {
-            answer,
-            withheld,
-            consumed_walk,
-            labelled_incomplete,
+        result.map(|answer| {
+            let AnswerEntry { answer, evidence } = entry.refine_same_lookup(answer);
+            MemoizedLexicalAnswer {
+                answer,
+                evidence,
+                withheld,
+                consumed_walk,
+                labelled_incomplete,
+            }
         })
     }
 
@@ -30688,9 +31236,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 &mut self.query_obligations.node(QueryNode::Lexical(reference)),
             );
         }
-        let Some(answer) = self.lexical_answers.get(&reference) else {
+        let Some(entry) = self.lexical_answers.get_entry(&reference) else {
             return;
         };
+        let answer = &entry.answer;
         let metadata = self.finalized_lexical_metadata.get(&reference);
         if *read_completion != ResolutionCompletion::Complete
             || (*answer.completion() != ResolutionCompletion::Complete
@@ -30702,14 +31251,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         {
             return;
         }
-        let retained = Arc::clone(answer);
+        let retained = entry.clone();
         let Some(artifacts) = self.forward_candidate_artifacts.as_deref_mut() else {
             return;
         };
         artifacts.retain_demanded_reference_answer(
             key,
-            FinalizedLexicalAnswer {
-                answer: retained,
+            MemoizedLexicalAnswer {
+                answer: retained.answer,
+                evidence: retained.evidence,
                 withheld: metadata.and_then(|(withheld, _, _)| withheld.clone()),
                 consumed_walk: metadata.is_some_and(|(_, consumed_walk, _)| *consumed_walk),
                 labelled_incomplete: metadata.is_some_and(|(_, _, labelled)| *labelled),
@@ -31949,11 +32499,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         for reference in pending_literal_keys {
             answers.insert(
                 reference,
-                Arc::new(ResolutionAnswer::new(
+                AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                     Vec::new(),
                     Vec::new(),
                     ResolutionCompletion::Complete,
-                )),
+                ))),
             );
         }
         for reference in incomplete_literal_keys {
@@ -31986,7 +32536,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.cancellation_observed {
                 return Ok(None);
             }
-            answers.insert(reference, Arc::new(answer));
+            answers.insert(reference, AnswerEntry::no_member_lookup(Arc::new(answer)));
         }
         Ok(Some(PreparedCompositeLiteralKeys {
             answers,
@@ -32088,7 +32638,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 if self.cancellation_observed {
                     break;
                 }
-                Some(Arc::new(answer))
+                Some(AnswerEntry::pending_member_evidence(Arc::new(answer)))
             } else if let Some(expression) = literal_expression_seeds.remove(&reference) {
                 let answer = self.resolve_seeded_lexical(expression.seed)?;
                 let Some(answer) =
@@ -32100,7 +32650,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 if self.cancellation_observed {
                     break;
                 }
-                Some(Arc::new(answer))
+                Some(AnswerEntry::pending_member_evidence(Arc::new(answer)))
             } else if self
                 .selected_receiver_slot_override
                 .as_ref()
@@ -32112,16 +32662,16 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     ReceiverOverrideLanguage::Java(_) => false,
                 })
             {
-                let answer = Arc::clone(
-                    self.lexical_answers
-                        .get(&reference)
-                        .expect("keyed receiver evidence was installed as a lexical answer"),
-                );
-                self.observe_resolution_answer_cancellation_evidence(&answer);
+                let entry = self
+                    .lexical_answers
+                    .get_entry(&reference)
+                    .expect("keyed receiver evidence was installed as a lexical answer")
+                    .clone();
+                self.observe_resolution_answer_cancellation_evidence(&entry.answer);
                 if self.cancellation_observed {
                     break;
                 }
-                Some(answer)
+                Some(entry)
             } else if let Some(routes) = routes_by_reference.get(&reference) {
                 let argument_independent_reason = calls_by_reference
                     .get(&reference)
@@ -32161,18 +32711,18 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         break;
                     }
                 }
-                answer.map(Arc::new)
+                answer.map(|answer| AnswerEntry::pending_member_evidence(Arc::new(answer)))
             } else if self.lexical_answers.contains_key(&reference) {
-                let answer = Arc::clone(
-                    self.lexical_answers
-                        .get(&reference)
-                        .expect("the cached lexical answer was just observed"),
-                );
-                self.observe_resolution_answer_cancellation_evidence(&answer);
+                let entry = self
+                    .lexical_answers
+                    .get_entry(&reference)
+                    .expect("the cached lexical answer was just observed")
+                    .clone();
+                self.observe_resolution_answer_cancellation_evidence(&entry.answer);
                 if self.cancellation_observed {
                     break;
                 }
-                Some(answer)
+                Some(entry)
             } else if reference != self.root
                 && let Some(answer) = self.clone_memoized_demanded_reference_with_poll(reference)
             {
@@ -32194,9 +32744,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         answer.labelled_incomplete,
                     ),
                 );
-                self.lexical_answers
-                    .insert(reference, Arc::clone(&answer.answer));
-                Some(answer.answer)
+                let entry = AnswerEntry::from_same_lookup_parts(answer.answer, answer.evidence);
+                self.lexical_answers.insert(reference, entry.clone());
+                Some(entry)
             } else {
                 self.query_obligations
                     .recompute(QueryNode::Lexical(reference));
@@ -32278,10 +32828,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 if self.cancellation_observed {
                     break;
                 }
-                let Some(answer) = self.replay_eager_java_lexical(reference, Arc::new(answer))?
+                let Some(entry) = self.replay_eager_java_lexical(
+                    reference,
+                    AnswerEntry::pending_member_evidence(Arc::new(answer)),
+                )?
                 else {
                     break;
                 };
+                let AnswerEntry { answer, evidence } = entry;
                 let read_completion = answer.completion().clone();
                 let raw_answer = Arc::clone(&answer);
                 let finalized = self.session.lexical_answer_finalizer.finalize(
@@ -32311,10 +32865,13 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         finalized.labelled_incomplete,
                     ),
                 );
-                self.lexical_answers
-                    .insert(reference, Arc::clone(&finalized.answer));
+                let entry = AnswerEntry {
+                    answer: finalized.answer,
+                    evidence,
+                };
+                self.lexical_answers.insert(reference, entry.clone());
                 self.retain_memoized_demanded_reference(reference, &read_completion);
-                Some(finalized.answer)
+                Some(entry)
             };
             if let Some(answer) = answer {
                 answers.insert(reference, answer);
@@ -32351,7 +32908,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         previous_states,
                     )?
                 {
-                    answers.insert(reference, Arc::new(answer));
+                    answers.insert(
+                        reference,
+                        AnswerEntry::pending_member_evidence(Arc::new(answer)),
+                    );
                 }
                 Ok(())
             })();
@@ -32643,10 +33203,29 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 })
             })
             .collect::<BTreeSet<_>>();
-        let reasons = closed
+        let own_acquisition_reasons = closed
             .pending_query_obligations
             .iter()
+            .filter(|pending| pending.target_reference == Some(reference))
+            .map(|pending| pending.reason)
+            .collect::<BTreeSet<_>>();
+        let sibling_acquisition_reasons = closed
+            .pending_query_obligations
+            .iter()
+            .filter(|pending| pending.target_reference.is_some_and(|r| r != reference))
+            .map(|pending| pending.reason)
+            .filter(|reason| !own_acquisition_reasons.contains(reason))
+            .collect::<BTreeSet<_>>();
+        let mut reasons = closed
+            .pending_query_obligations
+            .iter()
+            .filter(|pending| pending.target_reference.is_none_or(|r| r == reference))
             .filter(|pending| {
+                // An occurrence-tagged acquisition gap is an open Java tier,
+                // not a provider placeholder that a lower target can retire.
+                if pending.target_reference.is_some() {
+                    return false;
+                }
                 if positioned_ids.contains(&pending.reason) {
                     if has_targets {
                         has_referent
@@ -32659,10 +33238,17 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             })
             .map(|pending| pending.reason)
             .collect::<BTreeSet<_>>();
+        reasons.extend(sibling_acquisition_reasons.iter().copied());
         let positioned = closed
             .positioned_open
             .iter()
             .filter_map(|(owner, reason)| {
+                if matches!(reason, ResolutionIncompleteReason::OpenBoundary { semantic, .. }
+                    | ResolutionIncompleteReason::UnsupportedSemantic(semantic)
+                    | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic)
+                    if sibling_acquisition_reasons.contains(semantic)) {
+                    return None;
+                }
                 let unacquired = matches!(reason,
                 ResolutionIncompleteReason::OpenBoundary { semantic, .. }
                 | ResolutionIncompleteReason::UnsupportedSemantic(semantic) | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic)
@@ -32678,7 +33264,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.poll_cancelled() {
                 return None;
             }
-            if !positioned_ids.contains(&pending.reason) && !has_targets {
+            if pending.target_reference.is_some_and(|r| r != reference)
+                || (pending.target_reference.is_none()
+                    && !positioned_ids.contains(&pending.reason)
+                    && !has_targets)
+            {
                 continue;
             }
             self.query_obligations
@@ -32701,9 +33291,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 if self.poll_cancelled() {
                     return None;
                 }
-                if !protected.contains(&reason_without_boundary_provenance(reason))
-                    && matches!(reason, ResolutionIncompleteReason::OpenBoundary { semantic, .. }
-                    | ResolutionIncompleteReason::UnsupportedSemantic(semantic) | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic) if reasons.contains(&semantic))
+                if matches!(reason, ResolutionIncompleteReason::OpenBoundary { semantic, .. }
+                    | ResolutionIncompleteReason::UnsupportedSemantic(semantic) | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic) if reasons.contains(&semantic) && (sibling_acquisition_reasons.contains(&semantic) || !protected.contains(&reason_without_boundary_provenance(reason))))
                 {
                     removed.push(reason);
                 }
@@ -32898,7 +33487,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         }
         let mut refined = complete_selected_route_answer(answer, vec![owner]);
         refined.completion = completion;
-        answers.insert(reference, Arc::new(refined));
+        let entry = answers
+            .get_entry(&reference)
+            .expect("selected import has an answer")
+            .clone();
+        answers.insert(reference, entry.refine_same_lookup(Arc::new(refined)));
         Ok(Some(true))
     }
 
@@ -32969,7 +33562,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     return Ok(false);
                 }
             }
-            let original = Arc::clone(&answers[&reference]);
+            let entry = answers
+                .get_entry(&reference)
+                .expect("selected reference has an answer")
+                .clone();
+            let original = Arc::clone(&entry.answer);
             let original = if self
                 .closed_query_scopes
                 .get(&reference)
@@ -32993,7 +33590,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 };
                 original
             };
-            answers.insert(reference, Arc::clone(&original));
+            answers.insert(
+                reference,
+                entry.clone().refine_same_lookup(Arc::clone(&original)),
+            );
             let answer = original.as_ref();
             let closure_discharges = self.closure_discharges.get(&reference);
             let operation_local_placeholders = closure_discharges
@@ -33121,7 +33721,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         }
                         answers.insert(
                             reference,
-                            Arc::new(complete_selected_route_answer(answer, targets)),
+                            entry.clone().refine_same_lookup(Arc::new(
+                                complete_selected_route_answer(answer, targets),
+                            )),
                         );
                     }
                 }
@@ -33442,7 +34044,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             );
             let refined = ResolutionAnswer::new(targets, witnesses, completion)
                 .with_lexical_choice_coverage(coverage);
-            answers.insert(reference, Arc::new(refined));
+            answers.insert(reference, entry.refine_same_lookup(Arc::new(refined)));
         }
         Ok(true)
     }
@@ -34017,7 +34619,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             ) else {
                 return Ok(false);
             };
-            answers.insert(reference, Arc::new(refined));
+            let entry = answers
+                .get_entry(&reference)
+                .expect("refined reference has an answer")
+                .clone();
+            answers.insert(reference, entry.refine_same_lookup(Arc::new(refined)));
         }
         Ok(true)
     }
@@ -34031,9 +34637,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         answers: &mut AnswerMap,
     ) -> StoreResult<bool> {
         for &reference in selected_references {
-            let Some(answer) = answers.get_mut(&reference) else {
+            let Some(entry) = answers.get_mut(&reference) else {
                 continue;
             };
+            let answer = &entry.answer;
             if self.poll_cancelled() {
                 return Ok(false);
             }
@@ -34210,10 +34817,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if !changed {
                 continue;
             }
-            *answer = Arc::new(
+            let refined = Arc::new(
                 ResolutionAnswer::new(answer.targets().to_vec(), witnesses, completion)
                     .with_lexical_choice_coverage(answer.lexical_choice_coverage.clone()),
             );
+            *entry = entry.clone().refine_same_lookup(refined);
         }
         Ok(true)
     }
@@ -34242,10 +34850,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         let Some(state) = previous_states.get(&slot) else {
             return true;
         };
-        let Some(binding) = self.bind_transferred_identity(reference, &binding, state) else {
+        let Some(binding) = self.bind_transferred_identity(reference, &binding.answer, state)
+        else {
             return false;
         };
-        answers.insert(reference, Arc::new(binding));
+        answers.insert(
+            reference,
+            AnswerEntry::pending_member_evidence(Arc::new(binding)),
+        );
         true
     }
 
@@ -34269,11 +34881,12 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
     ) -> StoreResult<bool> {
         // Removing the callee is a write; record the binding it consumed.
         let _ = answers.get(&reference);
-        let Some(answer) = answers.remove(&reference) else {
+        let Some(entry) = answers.remove(&reference) else {
             return Ok(true);
         };
+        let (answer, evidence) = entry.into_owned_answer();
         let Some(answer) = self.refine_lexical_callable_value_aliases(
-            owned_answer(answer),
+            answer,
             obligation,
             bound_term_count,
             previous_states,
@@ -34297,7 +34910,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         if self.cancellation_observed {
             return Ok(false);
         }
-        answers.insert(reference, Arc::new(answer));
+        answers.insert(
+            reference,
+            AnswerEntry::from_same_lookup_parts(Arc::new(answer), evidence),
+        );
         Ok(true)
     }
 
@@ -34483,10 +35099,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             );
         }
         for (reference, language) in non_invoking {
-            let Some(answer) = answers.remove(&reference) else {
+            let Some(entry) = answers.remove(&reference) else {
                 continue;
             };
-            let mut answer = owned_answer(answer);
+            let (mut answer, evidence) = entry.into_owned_answer();
             if language == Language::None {
                 let reason = canonical_service_reason(
                     self.session,
@@ -34529,7 +35145,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     }
                 }
             }
-            answers.insert(reference, Arc::new(answer));
+            answers.insert(
+                reference,
+                AnswerEntry::from_same_lookup_parts(Arc::new(answer), evidence),
+            );
         }
         for &reference in references {
             let Some(obligation) = calls_by_reference.get(&reference) else {
@@ -34651,7 +35270,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 signatures.insert(row.get(self.session).row().definition(), row);
             }
             let mut extensions = AnswerMap::default();
-            extensions.insert(reference, Arc::new(extension));
+            extensions.insert(
+                reference,
+                AnswerEntry::pending_member_evidence(Arc::new(extension)),
+            );
             if self
                 .apply_contextual_declaration_access(
                     &[reference],
@@ -34663,11 +35285,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             {
                 return Ok(answers);
             }
-            let extension = owned_answer(
-                extensions
-                    .remove(&reference)
-                    .expect("extension phase answer"),
-            );
+            let extension_entry = extensions
+                .remove(&reference)
+                .expect("extension phase answer");
+            let (extension, extension_evidence) = extension_entry.into_owned_answer();
             // The root member assessment already reset this pass's trace.
             // Extension assessment is a second phase of that same pass; keep
             // the rejected members even when the extension family is empty.
@@ -34697,13 +35318,20 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .expect("extension fallback follows member assessment")
                 .completion();
             let (targets, witnesses, completion) = extension.into_parts();
+            let entry = answers
+                .get_entry(&reference)
+                .expect("member phase answer")
+                .clone();
             answers.insert(
                 reference,
-                Arc::new(ResolutionAnswer::new(
-                    targets,
-                    witnesses,
-                    completion.combine(member_completion),
-                )),
+                entry.merge_alternatives(
+                    extension_evidence,
+                    Arc::new(ResolutionAnswer::new(
+                        targets,
+                        witnesses,
+                        completion.combine(member_completion),
+                    )),
+                ),
             );
         }
         for (reference, reads) in extension_reads {
@@ -34795,7 +35423,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     return Ok(false);
                 };
                 let mut extensions = AnswerMap::default();
-                extensions.insert(reference, Arc::new(extension));
+                extensions.insert(
+                    reference,
+                    AnswerEntry::pending_member_evidence(Arc::new(extension)),
+                );
                 if self
                     .apply_contextual_declaration_access(
                         &[reference],
@@ -34807,23 +35438,29 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 {
                     return Ok(false);
                 }
-                let extension = owned_answer(
-                    extensions
-                        .remove(&reference)
-                        .expect("bare extension answer"),
-                );
+                let extension_entry = extensions
+                    .remove(&reference)
+                    .expect("bare extension answer");
+                let (extension, extension_evidence) = extension_entry.into_owned_answer();
                 let member_completion = answers
                     .get(&reference)
                     .expect("bare extension follows member lookup")
                     .completion();
                 let (targets, witnesses, completion) = extension.into_parts();
+                let entry = answers
+                    .get_entry(&reference)
+                    .expect("member phase answer")
+                    .clone();
                 answers.insert(
                     reference,
-                    Arc::new(ResolutionAnswer::new(
-                        targets,
-                        witnesses,
-                        completion.combine(member_completion),
-                    )),
+                    entry.merge_alternatives(
+                        extension_evidence,
+                        Arc::new(ResolutionAnswer::new(
+                            targets,
+                            witnesses,
+                            completion.combine(member_completion),
+                        )),
+                    ),
                 );
                 Ok(true)
             })();
@@ -34840,18 +35477,19 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }
         }
         for reference in extractor_references {
-            let Some(answer) = answers.remove(&reference) else {
+            let Some(entry) = answers.remove(&reference) else {
                 continue;
             };
-            let Some(answer) = self.filter_scala_overridden_methods(
-                owned_answer(answer),
-                &signatures,
-                previous_states,
-            )?
+            let (answer, evidence) = entry.into_owned_answer();
+            let Some(answer) =
+                self.filter_scala_overridden_methods(answer, &signatures, previous_states)?
             else {
                 break;
             };
-            answers.insert(reference, Arc::new(answer));
+            answers.insert(
+                reference,
+                AnswerEntry::from_same_lookup_parts(Arc::new(answer), evidence),
+            );
         }
         if !self.open_bound_member_surfaces(references, &mut answers, previous_states)? {
             return Ok(answers);
@@ -35032,11 +35670,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 }
             }
             if &completion != answer.completion() {
-                let answer = owned_answer(
-                    answers
-                        .remove(&reference)
-                        .expect("selected receiver answer"),
-                );
+                let entry = answers
+                    .remove(&reference)
+                    .expect("selected receiver answer");
+                let (answer, evidence) = entry.into_owned_answer();
                 let Some(answer) =
                     answer_with_guarded_witness_completion(answer, completion, &mut || {
                         self.poll_cancelled()
@@ -35044,7 +35681,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 else {
                     return Ok(answers);
                 };
-                answers.insert(reference, Arc::new(answer));
+                answers.insert(
+                    reference,
+                    AnswerEntry::from_same_lookup_parts(Arc::new(answer), evidence),
+                );
             }
         }
         // Revisit the same terminal predicate after provisional lookup gaps
@@ -35054,9 +35694,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         // the lift below is limited to references with positioned openings.
         let round_approximation = answers.clone();
         for &reference in references {
-            let Some(answer) = answers.get(&reference) else {
+            let Some(entry) = answers.get_entry(&reference).cloned() else {
                 continue;
             };
+            let answer = &entry.answer;
             answers.begin_recording();
             let protected_answer =
                 self.add_prefix_protection(reference, Arc::clone(answer), &round_approximation);
@@ -35101,15 +35742,19 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 else {
                     return Ok(answers);
                 };
-                answers.insert(reference, lifted);
+                answers.insert(reference, entry.refine_same_lookup(lifted));
             } else {
-                answers.insert(reference, answer);
+                answers.insert(reference, entry.refine_same_lookup(answer));
             };
         }
         if self.session.typed_source.selection_has_jvm_semantics() {
             for &reference in references {
                 if !self.reference_site_metadata(reference).is_some_and(|site| {
-                    site.site_kind() == ResolutionSiteKind::CallableReference && !site.unqualified()
+                    matches!(
+                        site.site_kind(),
+                        ResolutionSiteKind::CallableReference
+                            | ResolutionSiteKind::ConventionReference
+                    ) && !site.unqualified()
                 }) {
                     continue;
                 }
@@ -35462,9 +36107,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.poll_cancelled() {
                 return Ok(None);
             }
-            let answer = answers
+            let entry = answers
                 .remove(&reference)
                 .expect("selected call family has an answer");
+            let AnswerEntry { answer, evidence } = entry;
             let mut retained_targets = Vec::with_capacity(answer.targets().len());
             for &target in answer.targets() {
                 if self.poll_cancelled() {
@@ -35504,7 +36150,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 answer
             };
             if count == 0 || count == answer.targets().len() {
-                answers.insert(reference, answer);
+                answers.insert(reference, AnswerEntry { answer, evidence });
                 continue;
             }
             let (_, witnesses, completion) = owned_answer(answer).into_parts();
@@ -35519,11 +36165,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }
             answers.insert(
                 reference,
-                Arc::new(ResolutionAnswer::new(
-                    retained_targets,
-                    retained_witnesses,
-                    completion,
-                )),
+                AnswerEntry::from_same_lookup_parts(
+                    Arc::new(ResolutionAnswer::new(
+                        retained_targets,
+                        retained_witnesses,
+                        completion,
+                    )),
+                    evidence,
+                ),
             );
         }
         Ok(Some(counts))
@@ -35916,11 +36565,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             let (_, witnesses, completion) = (**answer).clone().into_parts();
             answers.insert(
                 reference,
-                Arc::new(ResolutionAnswer::new(
+                AnswerEntry::pending_member_evidence(Arc::new(ResolutionAnswer::new(
                     vec![identity],
                     witnesses.into_vec(),
                     completion,
-                )),
+                ))),
             );
             if matches!(meaning, TypeInCallPosition::ApplyMembers) {
                 apply_type_calls.push(reference);
@@ -35988,7 +36637,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 self.cancellation_observed = true;
                 return Ok(None);
             };
-            answers.insert(reference, Arc::new(answer));
+            let entry = answers
+                .get_entry(&reference)
+                .expect("applied answer exists")
+                .clone();
+            answers.insert(reference, entry.refine_same_lookup(Arc::new(answer)));
         }
         self.expand_extractor_heads(references, calls_by_reference, answers)
     }
@@ -36809,11 +37462,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         }
         let mut access_answers = AnswerMap::from_iter([(
             call.callee_reference(),
-            Arc::new(ResolutionAnswer::new(
+            AnswerEntry::pending_member_evidence(Arc::new(ResolutionAnswer::new(
                 definitions,
                 Vec::new(),
                 ResolutionCompletion::Complete,
-            )),
+            ))),
         )]);
         if self
             .apply_contextual_declaration_access(
@@ -36976,15 +37629,17 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 }
             }
             if !discharged.is_empty() {
-                let answer = owned_answer(
-                    answers
-                        .remove(&reference)
-                        .expect("a Java receiver answer remains in the batch"),
-                );
+                let entry = answers
+                    .remove(&reference)
+                    .expect("a Java receiver answer remains in the batch");
+                let (answer, evidence) = entry.into_owned_answer();
                 let answer = discharged.into_iter().fold(answer, |answer, reason| {
                     answer_without_unsupported_semantic(answer, reason)
                 });
-                answers.insert(reference, Arc::new(answer));
+                answers.insert(
+                    reference,
+                    AnswerEntry::from_same_lookup_parts(Arc::new(answer), evidence),
+                );
             }
         }
         Ok(true)
@@ -37256,18 +37911,20 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.poll_cancelled() {
                 return Ok(false);
             }
-            let (targets, witnesses, completion) = owned_answer(
-                answers
-                    .remove(&reference)
-                    .expect("an unanswered reference has an answer"),
-            )
-            .into_parts();
+            let entry = answers
+                .remove(&reference)
+                .expect("an unanswered reference has an answer");
+            let (answer, evidence) = entry.into_owned_answer();
+            let (targets, witnesses, completion) = answer.into_parts();
             let completion = completion.combine(&ResolutionCompletion::incomplete([
                 open_bound_member_surface_reason(self.session, &*self.hierarchy, reference)?,
             ]));
             answers.insert(
                 reference,
-                Arc::new(ResolutionAnswer::new(targets, witnesses, completion)),
+                AnswerEntry::from_same_lookup_parts(
+                    Arc::new(ResolutionAnswer::new(targets, witnesses, completion)),
+                    evidence,
+                ),
             );
         }
         Ok(true)
@@ -37518,20 +38175,22 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if additional == ResolutionCompletion::Complete {
                 continue;
             }
-            let (targets, witnesses, completion) = owned_answer(
-                answers
-                    .remove(&reference)
-                    .expect("an unanswered reference has an answer"),
-            )
-            .into_parts();
+            let entry = answers
+                .remove(&reference)
+                .expect("an unanswered reference has an answer");
+            let (answer, evidence) = entry.into_owned_answer();
+            let (targets, witnesses, completion) = answer.into_parts();
             let completion = completion.combine(&additional);
             answers.insert(
                 reference,
-                Arc::new(ResolutionAnswer::new(
-                    targets.into_vec(),
-                    witnesses.into_vec(),
-                    completion,
-                )),
+                AnswerEntry::from_same_lookup_parts(
+                    Arc::new(ResolutionAnswer::new(
+                        targets.into_vec(),
+                        witnesses.into_vec(),
+                        completion,
+                    )),
+                    evidence,
+                ),
             );
         }
         Ok(true)
@@ -41865,8 +42524,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         completion: &ResolutionCompletion,
     ) {
         // A cancelled replay is operational evidence, not a second semantic
-        // outcome for the immutable support-read identity. Preserve the full
-        // returned box in both cancellation ledgers without installing or
+        // outcome for the support read, whose exact box is fixed across
+        // fact-cache generations. Preserve the full returned box without installing or
         // comparing it against an earlier exhausted support completion.
         self.observe_hierarchy_raw_cancellation_completion(completion);
         self.cancellation_observed = true;
@@ -42354,7 +43013,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 &mut self.query_obligations.node(QueryNode::Hierarchy(reference)),
             );
             self.session
-                .jvm_nominal_type_identity_for_answer(reference, answer)
+                .jvm_nominal_type_identity_for_answer(reference, &answer.answer)
         });
         if let Some(identities) = self.session.context_identities.clone()
             && let Some(target) = nominal_target
@@ -42384,7 +43043,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             let mut closed = transferred_reasons.clone();
             closed.extend(identities.jvm_external_provider_type_boundaries(target));
             let mut retained = Vec::new();
-            if let ResolutionCompletion::Incomplete(reasons) = answer.completion() {
+            if let ResolutionCompletion::Incomplete(reasons) = answer.answer.completion() {
                 for reason in reasons.iter() {
                     if self.cancellation.is_cancelled() {
                         self.cancellation_observed = true;
@@ -42435,11 +43094,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 reference,
                 &mut self.query_obligations.node(QueryNode::Hierarchy(reference)),
             );
-            let reason_count = match answer.completion() {
+            let reason_count = match answer.answer.completion() {
                 ResolutionCompletion::Complete => None,
                 ResolutionCompletion::Incomplete(reasons) => Some(reasons.len()),
             };
-            (answer.targets().len(), reason_count)
+            (answer.answer.targets().len(), reason_count)
         };
         let mut targets = Vec::with_capacity(target_count);
         for index in 0..target_count {
@@ -42452,6 +43111,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         reference,
                         &mut self.query_obligations.node(QueryNode::Hierarchy(reference)),
                     )
+                    .answer
                     .targets()[index],
             );
         }
@@ -42467,6 +43127,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 reference,
                 &mut self.query_obligations.node(QueryNode::Hierarchy(reference)),
             )
+            .answer
             .completion()
         else {
             unreachable!("a cached hierarchy answer completion is immutable");
@@ -43809,8 +44470,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }
             None => HashMap::default(),
         };
-        // Denied declarations contribute input dependencies, but no member
-        // metadata evidence, candidate completion or structural cutoff.
+        // Denied declarations contribute input dependencies and conditional
+        // presence evidence, but no member metadata or structural cutoff.
         let possible_definitions = ordered_definitions
             .into_iter()
             .filter(|definition| {
@@ -43839,6 +44500,25 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }
             let access = definition.and_then(|definition| access.get(&definition));
             if access.is_some_and(|row| row.decision == DeclarationAccessDecision::Denied) {
+                let context = shape
+                    .access_context
+                    .expect("a denied candidate has an access context");
+                let reason = context_access_denied_reason(
+                    self.session,
+                    self.hierarchy,
+                    context,
+                    definition.expect("denied candidate has definition"),
+                )?;
+                self.hierarchy
+                    .context_access_denials
+                    .entry(reason)
+                    .or_default()
+                    .insert(shape.lookup);
+                let Some(evidence) = self.hierarchy_derived_one(reason, incomplete(reason)) else {
+                    return Ok(false);
+                };
+                staged[staged_ordinal].evidence =
+                    self.hierarchy_union(staged[staged_ordinal].evidence.clone(), evidence);
                 continue;
             }
             let access_unknown =
@@ -44110,6 +44790,17 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         self.publish_hierarchy_references(prepared)
     }
 
+    fn read_hierarchy_lexical_entry(&mut self, reference: SemanticId) -> Option<AnswerEntry> {
+        self.hierarchy
+            .reference_answers
+            .get(&reference)
+            .map(|entry| {
+                entry
+                    .read(&mut self.query_obligations.node(QueryNode::Hierarchy(reference)))
+                    .clone()
+            })
+    }
+
     fn prepare_hierarchy_references(
         &mut self,
         references: &[SemanticId],
@@ -44215,7 +44906,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 lexical_answers
                     .insert(
                         reference,
-                        Arc::new(ResolutionAnswer::new(Vec::new(), Vec::new(), completion)),
+                        AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
+                            Vec::new(),
+                            Vec::new(),
+                            completion
+                        ))),
                     )
                     .is_none(),
                 "one route-free hierarchy reference has one seed outcome"
@@ -44264,7 +44959,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .entry(reference)
                 .or_insert(read_completion);
             assert!(
-                lexical_answers.insert(reference, answer).is_none(),
+                lexical_answers
+                    .insert(reference, AnswerEntry::pending_member_evidence(answer))
+                    .is_none(),
                 "one route-free hierarchy reference is resolved once"
             );
         }
@@ -44292,7 +44989,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             let answer = self.hierarchy.reference_answers[&reference]
                 .read(&mut self.query_obligations.node(QueryNode::Hierarchy(reference)))
                 .clone();
-            definitions.extend(answer.targets().iter().copied());
+            definitions.extend(answer.answer.targets().iter().copied());
             bindings.push((reference, answer));
         }
         if bindings.is_empty() {
@@ -44342,7 +45039,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.poll_cancelled() {
                 return Ok(false);
             }
-            if !answer.targets().is_empty() && answer.targets().iter().all(|target| {
+            if !answer.answer.targets().is_empty() && answer.answer.targets().iter().all(|target| {
                 !redirected.contains(target)
                     && matches!(self.session.go_member_declarations.get(target),
                         Some(Some(declaration))
@@ -44417,9 +45114,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         &mut self.query_obligations.node(QueryNode::Hierarchy(reference)),
                     )
                     .clone();
-                walk.completion = walk.completion.combine(answer.completion());
-                let source = match answer.targets.as_ref() {
-                    [alias] if matches!(answer.completion(), ResolutionCompletion::Complete) => {
+                walk.completion = walk.completion.combine(answer.answer.completion());
+                let source = match answer.answer.targets.as_ref() {
+                    [alias]
+                        if matches!(answer.answer.completion(), ResolutionCompletion::Complete) =>
+                    {
                         self.session
                             .typed_source
                             .class_alias_source(*alias, self.cancellation)?
@@ -44466,6 +45165,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     walk.current,
                     &mut self.query_obligations.node(QueryNode::Hierarchy(reference)),
                 )
+                .answer
                 .as_ref()
                 .clone();
             settled.completion = walk.completion;
@@ -44474,7 +45174,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .scope(QueryNode::Hierarchy(reference));
             self.hierarchy.alias_reference_answers.insert(
                 reference,
-                ClosedQueryValue::new(Arc::new(settled), obligations),
+                ClosedQueryValue::new(
+                    AnswerEntry::pending_member_evidence(Arc::new(settled)),
+                    obligations,
+                ),
             );
             let mut sources = walk
                 .visited
@@ -44604,7 +45307,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         }
         // Hierarchy edges consume identities and evidence, not navigation
         // witnesses. Their complete raw evidence was retained above.
-        let binding = Arc::new(ResolutionAnswer::new(targets, Vec::new(), completion));
+        let binding = AnswerEntry::pending_member_evidence(Arc::new(ResolutionAnswer::new(
+            targets,
+            Vec::new(),
+            completion,
+        )));
         if self
             .hierarchy
             .reference_type_frontiers
@@ -45057,11 +45764,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 self.hierarchy.reference_answers.insert(
                     reference,
                     ClosedQueryValue::new(
-                        Arc::new(ResolutionAnswer::new(
+                        AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                             vec![target],
                             Vec::new(),
                             ResolutionCompletion::Complete,
-                        )),
+                        ))),
                         super::QueryObligations::empty(),
                     ),
                 );
@@ -45482,6 +46189,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 if matches!(hierarchy_evidence, HierarchyEvidence::Complete)
                     && (intrinsic_parent.is_none() || !has_answer)
                 {
+                    // python_unresolved_base_dispatch_stays_open guards this unresolved edge evidence.
                     let reason =
                         unresolved_supertype_edge_reason(self.session, &*self.hierarchy, &row)?;
                     let completion = incomplete(reason);
@@ -47900,7 +48608,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     .values()
                     .flat_map(|scope| &scope.pending_query_obligations)
                     .filter(|input| published_obligations.contains(&input.obligation))
-                    .filter(|input| inherited_acquisition_reason_owned_by_consumer(own, input))
+                    .filter(|input| {
+                        inherited_acquisition_reason_owned_by_consumer(own, input, reference)
+                    })
                     .map(|input| input.reason)
                     .collect::<BTreeSet<_>>()
             })
@@ -51436,6 +52146,29 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             routes,
             route_gap_reasons,
         } = prepared;
+        // JLS 6.5.2: a qualifier name that is a variable or field is an
+        // expression name, which outranks the type reading the direct route
+        // gives the same spelling (`Outer.Node.f` with a static field `Node`
+        // beside a nested class `Node`). A runtime qualifier value proves
+        // the variable reading exists, so the member lookup on its type
+        // alone answers; a type qualifier keeps the direct route's answer.
+        let direct = if routes.iter().any(|route| {
+            crate::resolution::language_hooks::language_hooks(route.language())
+                .is_some_and(|support| support.variable_obscures_type_name())
+                && previous_states
+                    .get(&route.row().qualifier_slot())
+                    .is_some_and(|state| {
+                        state.possible_values().iter().any(|value| {
+                            QualifierCategory::of(*value) == QualifierCategory::Runtime
+                        })
+                    })
+        }) {
+            let coverage = direct.lexical_choice_coverage.clone();
+            ResolutionAnswer::new(Vec::new(), Vec::new(), direct.completion().clone())
+                .with_lexical_choice_coverage(coverage)
+        } else {
+            direct
+        };
         // A callable used as a value is a later namespace alternative. Impl
         // precedence applies within a namespace, not before an earlier value
         // route has searched the receiver's ordinary member scope.
@@ -52726,11 +53459,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             {
                 let mut owner_answers = AnswerMap::from_iter([(
                     reference,
-                    Arc::new(ResolutionAnswer::new(
+                    AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                         vec![owner],
                         Vec::new(),
                         property_completion,
-                    )),
+                    ))),
                 )]);
                 if self
                     .apply_contextual_declaration_access(
@@ -52745,7 +53478,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 }
                 let answer = owner_answers
                     .remove(&reference)
-                    .expect("owner access answer");
+                    .expect("owner access answer")
+                    .answer;
                 if answer.targets().is_empty() {
                     self.include_semantic_completion(&mut origin_omissions, answer.completion());
                     continue;
@@ -53179,7 +53913,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 return Ok(None);
             }
             let direct = Arc::new(direct);
-            self.lexical_answers.insert(reference, Arc::clone(&direct));
+            self.lexical_answers.insert(
+                reference,
+                AnswerEntry::pending_member_evidence(Arc::clone(&direct)),
+            );
             direct
         };
         Ok(self.refine_direct_qualified_binding(&direct, discharged_reasons))
@@ -54053,8 +54790,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             {
                 let rebuilt = answers
                     .debug_unrecorded_iter()
-                    .flat_map(|(&reference, answer)| {
-                        self.contextual_visibility_members(reference, answer)
+                    .flat_map(|(&reference, entry)| {
+                        self.contextual_visibility_members(reference, &entry.answer)
                     })
                     .collect::<HashSet<_>>();
                 debug_assert_eq!(self.typed_worklist.visibility, rebuilt);
@@ -54120,6 +54857,36 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }
         }
         Ok((!self.poll_cancelled()).then_some(visibility_definitions))
+    }
+
+    fn access_denied_for_targets(
+        &self,
+        reference: SemanticId,
+        targets: &[SemanticId],
+    ) -> StoreResult<ResolutionCompletion> {
+        let context = if let Some(source) = self.session.declaration_access_source {
+            source.prepare_candidate_context(
+                self.session.typed_source,
+                reference,
+                self.cancellation,
+            )?
+        } else {
+            None
+        }
+        .unwrap_or(PreparedDeclarationAccessContext {
+            context: DeclarationAccessContext::Unproven,
+            reference,
+        });
+        let mut completion = ResolutionCompletion::Complete;
+        for &target in targets {
+            completion = completion.combine(&incomplete(context_access_denied_reason(
+                self.session,
+                self.hierarchy,
+                context,
+                target,
+            )?));
+        }
+        Ok(completion)
     }
 
     /// Apply the prepared access decisions to one reference's answer.
@@ -54196,6 +54963,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         let mut retained_targets = Vec::with_capacity(shared.targets().len());
         let mut discharged = owned_discharges.clone();
         let mut denied = HashSet::default();
+        let mut access_denied = Vec::new();
         let mut activation_unknown = false;
         let mut visibility_unknown = false;
         for &target in shared.targets() {
@@ -54203,6 +54971,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 return Ok(false);
             }
             if inaccessible_targets.contains(&target) {
+                access_denied.push(target);
                 denied.insert(target);
                 continue;
             }
@@ -54245,6 +55014,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             } else {
                 decision
             };
+            if decision == DeclarationAccessDecision::Denied {
+                access_denied.push(target);
+            }
             activation_unknown |= decision == DeclarationAccessDecision::UnknownActivation;
             visibility_unknown |= decision == DeclarationAccessDecision::Unknown
                 && access.as_ref().is_some_and(|row| row.visibility_applies);
@@ -54278,12 +55050,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             return Ok(true);
         }
         drop(shared);
-        let (_, witnesses, completion) = owned_answer(
-            answers
-                .remove(&reference)
-                .expect("reference came from answers"),
-        )
-        .into_parts();
+        let entry = answers
+            .remove(&reference)
+            .expect("reference came from answers");
+        let (_, witnesses, completion) = owned_answer(entry.answer).into_parts();
         let Some(completion) = completion_without_unsupported_semantics_with_poll(
             &completion,
             &discharged,
@@ -54293,6 +55063,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         };
         let completion = if activation_unknown || visibility_unknown {
             completion.combine(&incomplete(reference))
+        } else {
+            completion
+        };
+        let completion = if !access_denied.is_empty() && retained_targets.is_empty() {
+            dedupe_access_denials(
+                self.hierarchy,
+                &completion.combine(&self.access_denied_for_targets(reference, &access_denied)?),
+            )
         } else {
             completion
         };
@@ -54396,11 +55174,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         }
         answers.insert(
             reference,
-            Arc::new(ResolutionAnswer::new(
+            AnswerEntry::pending_member_evidence(Arc::new(ResolutionAnswer::new(
                 retained_targets,
                 retained_witnesses,
                 completion,
-            )),
+            ))),
         );
         Ok(true)
     }
@@ -54569,11 +55347,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 }
                 continue;
             }
-            let answer = answers
+            let entry = answers
                 .remove(&reference)
                 .expect("the ordered reference came from this answer map");
-            let (answer_targets, answer_witnesses, answer_completion) =
-                owned_answer(answer).into_parts();
+            let (answer, evidence) = entry.into_owned_answer();
+            let (answer_targets, answer_witnesses, answer_completion) = answer.into_parts();
             let mut answer_reasons = ExactCompletionAccumulator::default();
             self.include_semantic_completion(&mut answer_reasons, &answer_completion);
             for &target in answer_targets.iter() {
@@ -54614,7 +55392,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             };
             answers.insert(
                 reference,
-                Arc::new(ResolutionAnswer::new(answer_targets, witnesses, completion)),
+                AnswerEntry::from_same_lookup_parts(
+                    Arc::new(ResolutionAnswer::new(answer_targets, witnesses, completion)),
+                    evidence,
+                ),
             );
         }
         !self.poll_cancelled()
@@ -55030,6 +55811,57 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         Ok(Some(prep))
     }
 
+    fn has_go_import_work(
+        &self,
+        package_definitions: &HashSet<SemanticId>,
+        previous: &StateMap,
+    ) -> StoreResult<bool> {
+        if previous
+            .values()
+            .any(|state| !state.unindexed_external().is_empty())
+        {
+            return Ok(true);
+        }
+        // Visit in canonical order: the first target that needs work ends the
+        // scan, so hash iteration order would otherwise decide how many
+        // publication lookups this gate performs.
+        let mut targets = package_definitions.iter().copied().collect::<Vec<_>>();
+        targets.sort_unstable();
+        for target in targets {
+            if let Some(entries) = self
+                .session
+                .go_base_imports
+                .as_ref()
+                .and_then(|imports| imports.get(&target))
+            {
+                if entries.len() != 1 || !entries.contains(&None) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            // Charge the lookup like other per-target reads: behind this
+            // call the selected operation can reach live store state. On
+            // budget failure report work rather than none, so the frontier
+            // fold runs and its own charging aborts the round.
+            if !self.session.charge_scope_steps(1) {
+                return Ok(true);
+            }
+            let Some(publication) = self.session.lexical_source.go_import_publication(target)?
+            else {
+                return Ok(true);
+            };
+            if publication.completion != ResolutionCompletion::Complete
+                || !publication
+                    .imports
+                    .get(&target)
+                    .is_some_and(|entries| entries.len() == 1 && entries.contains(&None))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Evaluate the unknown external domain alongside the nominal domain,
     /// using this round's same demanded projections and incoming transfers.
     /// No provider inventory or result type is inferred from these names.
@@ -55043,13 +55875,21 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         previous: &StateMap,
         states: &mut StateMap,
         result_type_slots: &HashMap<SemanticId, HashMap<SemanticId, Option<SemanticId>>>,
+        package_definitions: Option<&HashSet<SemanticId>>,
     ) -> StoreResult<bool> {
         let mut external =
             BTreeMap::<SemanticId, BTreeSet<super::UnindexedExternalFrontier>>::new();
         // All provenance is derived anew for this evaluation round. Keys and
         // state payloads stay unchanged; only the boundary fold reads this map.
         let mut origins = FrontierOrigins::default();
-        for (&slot, projection) in projections {
+        let mut import_gaps = HashMap::<SemanticId, ResolutionCompletion>::default();
+        // Evaluate in canonical slot order: per-projection reads are charged
+        // as they run, so hash iteration order must not decide the sequence.
+        let mut ordered_projections = projections
+            .iter()
+            .collect::<Vec<(&SemanticId, &LoweredBindingProjection)>>();
+        ordered_projections.sort_by_key(|&(slot, _)| slot);
+        for (&slot, projection) in ordered_projections {
             if self.poll_cancelled() {
                 return Ok(false);
             }
@@ -55064,15 +55904,68 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             let Some(answer) = answers.get(&projection.reference()) else {
                 continue;
             };
+            let fallback_namespaces = if package_definitions.is_none() {
+                self.session
+                    .typed_source
+                    .namespace_definitions(answer.targets(), self.cancellation)?
+            } else {
+                Vec::new()
+            };
+            if self.poll_cancelled() {
+                return Ok(false);
+            }
             let output = external.entry(slot).or_default();
             for &target in answer.targets() {
-                if let Some(provider) = self
-                    .session
-                    .context_identities
-                    .as_ref()
-                    .and_then(|identities| identities.unindexed_go_import(target))
-                {
-                    output.insert(provider);
+                if package_definitions.map_or_else(
+                    || fallback_namespaces.contains(&target),
+                    |definitions| definitions.contains(&target),
+                ) {
+                    let base = self
+                        .session
+                        .go_base_imports
+                        .as_ref()
+                        .filter(|imports| imports.contains_key(&target));
+                    let remote = if base.is_none() {
+                        // Charge the lookup like other per-target reads:
+                        // behind this call the selected operation can reach
+                        // live store state.
+                        if !self.session.charge_scope_steps(1) {
+                            self.cancellation_observed = true;
+                            return Ok(false);
+                        }
+                        self.session.lexical_source.go_import_publication(target)?
+                    } else {
+                        None
+                    };
+                    let evidence = base
+                        .map(|imports| (imports.as_ref(), ResolutionCompletion::Complete))
+                        .or_else(|| {
+                            remote.as_ref().map(|publication| {
+                                (publication.imports.as_ref(), publication.completion.clone())
+                            })
+                        });
+                    let mut gap = ResolutionCompletion::Complete;
+                    if let Some((imports, completion)) = evidence {
+                        gap = gap.combine(&completion);
+                        match imports.get(&target) {
+                            Some(entries) if entries.len() == 1 => {
+                                if let Some(Some(provider)) = entries.first() {
+                                    output.insert(provider.clone());
+                                }
+                            }
+                            _ => {
+                                gap = gap.combine(&ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary { semantic: slot, status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed, provenance: None }]));
+                            }
+                        }
+                    } else {
+                        gap = ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary { semantic: slot, status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed, provenance: None }]);
+                    }
+                    if gap != ResolutionCompletion::Complete {
+                        import_gaps
+                            .entry(slot)
+                            .and_modify(|previous| *previous = previous.combine(&gap))
+                            .or_insert(gap);
+                    }
                 }
                 let roles = match projection.kind() {
                     BindingProjectionKind::TargetDeclaredValueType => {
@@ -55175,6 +56068,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }
             if let Some(state) = states.remove(&slot) {
                 let mut state = Arc::unwrap_or_clone(state);
+                if let Some(gap) = import_gaps.get(&slot) {
+                    let completion = state.completion().combine(gap);
+                    state = state.with_completion(completion);
+                }
                 // Package identity can be complete while its source-less member
                 // result remains unknown. Preserve existing incomplete reasons.
                 if state.completion() == &ResolutionCompletion::Complete
@@ -55275,6 +56172,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             let Some(qualifier) = previous.get(&qualifier_slot) else {
                 continue;
             };
+            // A qualifier frontier seeded by an incomplete Go import
+            // publication names a provider that publication did not
+            // establish as authoritative: the slot's completion carries
+            // that gap (base-import evidence is always Complete). The
+            // frontier may still be reported as a boundary, but it must
+            // not supply exact modeled evidence while the gap is open.
+            if qualifier.completion() != &ResolutionCompletion::Complete {
+                continue;
+            }
             for provider in qualifier.unindexed_external() {
                 // An unknown prior result is not a package function declaration.
                 if provider.member.is_some() {
@@ -55441,7 +56347,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .map(|entry| {
                     let answer = entry
                         .read(&mut self.query_obligations.node(QueryNode::Hierarchy(reference)));
-                    (answer.completion().clone(), answer.targets().to_vec())
+                    (
+                        answer.answer.completion().clone(),
+                        answer.answer.targets().to_vec(),
+                    )
                 })
         else {
             return Ok(Some(false));
@@ -55956,6 +56865,46 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         Ok(Some(state.with_completion(completion)))
     }
 
+    fn selected_target_definitions(
+        &mut self,
+        answers: &AnswerMap,
+    ) -> StoreResult<Option<(Vec<SemanticId>, SelectedGoDefinitions)>> {
+        let mut target_definitions = BTreeSet::new();
+        for answer in answers.values() {
+            for &target in answer.targets() {
+                if self.poll_cancelled() {
+                    return Ok(None);
+                }
+                target_definitions.insert(target);
+            }
+        }
+        let target_definitions = target_definitions.into_iter().collect::<Vec<_>>();
+        let go_definitions = if self.session.lexical_source.supports_go_universe() {
+            let lexical_source = self.session.lexical_source;
+            let mut reads = FactOperationReadProvider {
+                session: self.session,
+                cancellation: self.cancellation,
+                cancellation_reasons: &mut self.cancellation_reasons,
+                cancellation_observed: &mut self.cancellation_observed,
+                work: &mut self.work,
+            };
+            let Some(definitions) = selected_go_definitions(
+                lexical_source,
+                &target_definitions,
+                self.cancellation,
+                Some(&mut reads),
+            )?
+            else {
+                self.cancellation_observed = true;
+                return Ok(None);
+            };
+            definitions
+        } else {
+            SelectedGoDefinitions::default()
+        };
+        Ok(Some((target_definitions, go_definitions)))
+    }
+
     fn evaluate_states_with_constructed(
         &mut self,
         previous_states: &StateMap,
@@ -55985,13 +56934,52 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .dirty
                 .extend(self.demanded_slots.iter().copied().map(TypedWorkItem::Slot));
         }
-        let dynamic_external_frontiers =
+        let go_root = if self.selected_route_language != Language::None {
+            self.selected_route_language == Language::Go
+        } else {
             self.session
+                .lexical_source
+                .semantic_language_of(self.root, self.cancellation)?
+                == Some(Language::Go)
+        };
+        // The Go endpoint read already classifies these same targets later in
+        // this round. Reuse its package bit for the frontier gate.
+        let early_go_definitions = if go_root && self.session.lexical_source.supports_go_universe()
+        {
+            let Some(definitions) = self.selected_target_definitions(answers)? else {
+                return Ok(None);
+            };
+            Some(definitions)
+        } else {
+            None
+        };
+        let package_definitions = if let Some((_, definitions)) = &early_go_definitions {
+            definitions.package_definitions.clone()
+        } else if go_root {
+            // Canonicalize before classifying: answers iterate in hash
+            // order, and the classifier reads the batch in the given order.
+            let mut targets = answers
+                .values()
+                .flat_map(|answer| answer.targets().iter().copied())
+                .collect::<Vec<_>>();
+            targets.sort_unstable();
+            targets.dedup();
+            self.session
+                .typed_source
+                .namespace_definitions(&targets, self.cancellation)?
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        let go_import_work =
+            go_root && self.has_go_import_work(&package_definitions, previous_states)?;
+        let dynamic_external_frontiers = go_import_work
+            || self
+                .session
                 .context_identities
                 .as_ref()
-                .is_some_and(|identities| {
-                    identities.has_unindexed_go_imports() || identities.has_model_members()
-                });
+                .is_some_and(|identities| identities.has_model_members());
         if dynamic_external_frontiers {
             // These provider overlays can select an output after examining
             // other projections and routes. Their result is a whole-map
@@ -56224,39 +57212,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         };
         let mut lexical_value_sources = StateMap::default();
 
-        let mut target_definitions = BTreeSet::new();
-        for answer in answers.values() {
-            for &target in answer.targets() {
-                if self.poll_cancelled() {
+        let (target_definitions, mut go_definitions) =
+            if let Some(definitions) = early_go_definitions {
+                definitions
+            } else {
+                let Some(definitions) = self.selected_target_definitions(answers)? else {
                     return Ok(None);
-                }
-                target_definitions.insert(target);
-            }
-        }
-        let target_definitions = target_definitions.into_iter().collect::<Vec<_>>();
-        let mut go_definitions = if self.session.lexical_source.supports_go_universe() {
-            let lexical_source = self.session.lexical_source;
-            let mut reads = FactOperationReadProvider {
-                session: self.session,
-                cancellation: self.cancellation,
-                cancellation_reasons: &mut self.cancellation_reasons,
-                cancellation_observed: &mut self.cancellation_observed,
-                work: &mut self.work,
+                };
+                definitions
             };
-            let Some(definitions) = selected_go_definitions(
-                lexical_source,
-                &target_definitions,
-                self.cancellation,
-                Some(&mut reads),
-            )?
-            else {
-                self.cancellation_observed = true;
-                return Ok(None);
-            };
-            definitions
-        } else {
-            SelectedGoDefinitions::default()
-        };
         let mut metadata = self.target_metadata.take().unwrap_or_default();
         let new_owner_definitions = target_definitions
             .iter()
@@ -56299,6 +57263,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             answers,
             previous_states,
             &go_definitions.declarations,
+            go_import_work,
         )?
         else {
             return Ok(None);
@@ -57399,13 +58364,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         // Such a slot cannot be a final in-round call-result source. Unindexed
         // Go imports and model members may write dynamically selected slots,
         // so they disable call-result forwarding for this evaluation entirely.
-        let has_dynamic_post_phase_writes =
-            self.session
-                .context_identities
-                .as_ref()
-                .is_some_and(|identities| {
-                    identities.has_unindexed_go_imports() || identities.has_model_members()
-                });
+        let has_dynamic_post_phase_writes = dynamic_external_frontiers;
         let mut post_phase_write_slots = HashSet::default();
         for row in incoming_rows {
             let transfer = row.get(self.session).row();
@@ -58362,6 +59321,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 previous_states,
                 &mut states,
                 &call_result_projections.result_type_slots_by_output,
+                go_root.then_some(&package_definitions),
             )?
         {
             return Ok(None);
@@ -61145,13 +62105,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.poll_cancelled() {
                 return Ok(None);
             }
-            let Some(answer) = projected
-                .get(reference)
-                .or_else(|| answers.get(reference))
+            let Some(entry) = projected
+                .get_entry(reference)
+                .or_else(|| answers.get_entry(reference))
                 .cloned()
             else {
                 continue;
             };
+            let answer = &entry.answer;
             if answer.completion() == &ResolutionCompletion::Complete {
                 continue;
             }
@@ -61173,7 +62134,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             ) else {
                 return Ok(None);
             };
-            projected.insert(*reference, Arc::new(answer));
+            projected.insert(*reference, entry.refine_same_lookup(Arc::new(answer)));
         }
         Ok(Some(projected))
     }
@@ -61258,7 +62219,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             ) else {
                 return Ok(None);
             };
-            projected.insert(reference, Arc::new(answer));
+            let entry = answers
+                .get_entry(&reference)
+                .expect("projected reference has an answer")
+                .clone();
+            projected.insert(reference, entry.refine_same_lookup(Arc::new(answer)));
         }
         Ok(Some(projected))
     }
@@ -62162,6 +63127,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         answers: &AnswerMap,
         previous_states: &StateMap,
         declaration_definitions: &HashSet<SemanticId>,
+        go_import_work: bool,
     ) -> StoreResult<Option<CallResultProjectionFacts>> {
         let mut callable_result_projections = projections
             .values()
@@ -62279,6 +63245,12 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .copied()
                 .map(|projection| (projection.output_slot(), projection)),
         );
+        let dynamic_external_frontiers = go_import_work
+            || self
+                .session
+                .context_identities
+                .as_ref()
+                .is_some_and(|identities| identities.has_model_members());
         let mut callees = HashMap::<SemanticId, SemanticId>::default();
         let mut modeled_callables = HashMap::default();
         for projection in callable_result_projections.values() {
@@ -62291,13 +63263,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             {
                 callees.insert(projection.reference(), *target);
             }
-            if self
-                .session
-                .context_identities
-                .as_ref()
-                .is_some_and(|identities| {
-                    identities.has_unindexed_go_imports() || identities.has_model_members()
-                })
+            if dynamic_external_frontiers
                 && answers
                     .get(&projection.reference())
                     .is_none_or(|answer| answer.targets().len() <= 1)
@@ -66449,19 +67415,63 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         // The root's answer and its projected frontiers leave the scheduler
         // here as the published result, so they are taken out of their
         // shared cells (copied once if the lexical cache still holds them).
-        let mut binding = match answers.remove(&self.root).map(owned_answer) {
-            Some(answer) => answer,
-            None => ResolutionAnswer::new(
-                Vec::new(),
-                Vec::new(),
-                incomplete(canonical_service_reason(
-                    self.session,
-                    &*self.hierarchy,
-                    brokk_bifrost_store_api::resolution::FrozenLabel::MissingRootAnswer,
-                    &[CanonicalIdentityPart::identity(self.root)],
-                )?),
+        let (mut binding, root_evidence) = match answers.remove(&self.root) {
+            Some(entry) => entry.into_owned_answer(),
+            None => (
+                ResolutionAnswer::new(
+                    Vec::new(),
+                    Vec::new(),
+                    incomplete(canonical_service_reason(
+                        self.session,
+                        &*self.hierarchy,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::MissingRootAnswer,
+                        &[CanonicalIdentityPart::identity(self.root)],
+                    )?),
+                ),
+                None,
             ),
         };
+        // Some hierarchy-admission evidence reaches publication without a
+        // member-selection reduction. A surviving target discharges denial
+        // for this lookup only; receiver evidence of another name remains.
+        if !binding.targets().is_empty() && !self.hierarchy.context_access_denials.is_empty() {
+            let read = self.session.routes_for_references(&[self.root])?;
+            let Some(routes) = self.accept_session_read(read) else {
+                return Ok(None);
+            };
+            let lookups = routes
+                .iter()
+                .flat_map(|route| {
+                    let row = route.get(self.session).row();
+                    [row.lookup(), row.source_lookup()]
+                })
+                .collect::<HashSet<_>>();
+            let denied = match binding.completion() {
+                ResolutionCompletion::Incomplete(reasons) => reasons
+                    .iter()
+                    .filter_map(|reason| match reason {
+                        ResolutionIncompleteReason::UnsupportedSemantic(id)
+                            if self
+                                .hierarchy
+                                .context_access_denials
+                                .get(id)
+                                .is_some_and(|names| !names.is_disjoint(&lookups)) =>
+                        {
+                            Some(*id)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                ResolutionCompletion::Complete => Vec::new(),
+            };
+            for reason in denied {
+                binding = answer_without_unsupported_semantic(binding, reason);
+            }
+        }
+        let completion = dedupe_access_denials(self.hierarchy, binding.completion());
+        if &completion != binding.completion() {
+            binding = answer_with_completion(binding, completion);
+        }
         if self.session.typed_source.selection_has_java_semantics() {
             let Some(receiver_gap) = self.find_implicit_receiver_gap_reason(&binding, self.root)?
             else {
@@ -66500,6 +67510,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         let Some(absent_member_owners) = self.absent_member_owners(&binding, &states)? else {
             return Ok(None);
         };
+        drop(root_evidence);
         let read = self
             .session
             .type_identity_observations_for_references(&[self.root])?;
@@ -67455,7 +68466,10 @@ fn replace_types_with_callables(
             witnesses,
             completion,
         );
-        answers.insert(reference, Arc::new(expanded));
+        answers.insert(
+            reference,
+            AnswerEntry::pending_member_evidence(Arc::new(expanded)),
+        );
     }
     true
 }
@@ -68787,16 +69801,23 @@ fn answer_maps_equal_with_poll(
     cancellation: &CancellationToken,
     work: &mut usize,
 ) -> Option<bool> {
-    semantic_maps_equal_with_poll(
-        left.whole_map(),
-        right.whole_map(),
-        cancellation,
-        work,
-        |left, right, cancellation, work| {
-            let mut cancelled = || poll_cancelled(cancellation, work);
-            answers_equal_with_poll(left, right, &mut cancelled)
-        },
-    )
+    let (left, right) = (left.whole_map(), right.whole_map());
+    if left.len() != right.len() {
+        return Some(false);
+    }
+    for (key, left) in left {
+        if poll_cancelled(cancellation, work) {
+            return None;
+        }
+        let Some(right) = right.get(key) else {
+            return Some(false);
+        };
+        if !answer_entries_equal_with_poll(left, right, &mut || poll_cancelled(cancellation, work))?
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 fn state_maps_equal_with_poll(
@@ -68972,9 +69993,9 @@ fn ordered_answers_with_poll(
     answers: &AnswerMap,
     cancellation: &CancellationToken,
     work: &mut usize,
-) -> Option<Box<[(SemanticId, SharedAnswer)]>> {
+) -> Option<Box<[(SemanticId, AnswerEntry)]>> {
     ordered_map_entries_with_poll(answers.whole_map(), cancellation, work, |answer| {
-        Some(Arc::clone(answer))
+        Some(answer.clone())
     })
 }
 
@@ -69110,7 +70131,7 @@ fn snapshots_equal_with_poll(
         if left_semantic != right_semantic {
             return Some(false);
         }
-        let equal = answers_equal_with_poll(left_answer, right_answer, &mut cancelled)?;
+        let equal = answer_entries_equal_with_poll(left_answer, right_answer, &mut cancelled)?;
         if !equal {
             return Some(false);
         }
@@ -69150,6 +70171,50 @@ fn snapshots_equal_with_poll(
         }
     }
     Some(true)
+}
+
+fn answer_entries_equal_with_poll(
+    left: &AnswerEntry,
+    right: &AnswerEntry,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Option<bool> {
+    if !answers_equal_with_poll(&left.answer, &right.answer, cancelled)? {
+        return Some(false);
+    }
+    match (&left.evidence, &right.evidence) {
+        (None, None) => Some(true),
+        (Some(left), Some(right)) => {
+            if left.len() != right.len() {
+                return Some(false);
+            }
+            for (left, right) in left.iter().zip(right.iter()) {
+                if cancelled() {
+                    return None;
+                }
+                if left.key != right.key {
+                    return Some(false);
+                }
+                for (left, right) in [
+                    (&left.denied, &right.denied),
+                    (&left.undecided, &right.undecided),
+                ] {
+                    if left.len() != right.len() {
+                        return Some(false);
+                    }
+                    for (left, right) in left.iter().zip(right.iter()) {
+                        if cancelled() {
+                            return None;
+                        }
+                        if left != right {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+            Some(true)
+        }
+        _ => Some(false),
+    }
 }
 
 fn answers_equal_with_poll(
@@ -69476,6 +70541,90 @@ fn incomplete(reason: SemanticId) -> ResolutionCompletion {
     ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(reason)])
 }
 
+fn context_access_denied_reason(
+    session: &FactReadSession<'_>,
+    arena: &HierarchyOperationArena,
+    context: PreparedDeclarationAccessContext,
+    declaration: SemanticId,
+) -> StoreResult<SemanticId> {
+    let mut fields = vec![CanonicalIdentityPart::identity(declaration)];
+    match context.context {
+        DeclarationAccessContext::EnclosingType(enclosing) => {
+            fields.push(CanonicalIdentityPart::Content(b"enclosing-type"));
+            fields.push(CanonicalIdentityPart::identity(enclosing));
+        }
+        DeclarationAccessContext::OutsideType => {
+            fields.push(CanonicalIdentityPart::Content(b"outside-type"))
+        }
+        DeclarationAccessContext::Unproven => {
+            fields.push(CanonicalIdentityPart::Content(b"unproven"))
+        }
+    }
+    let reason = canonical_service_reason(
+        session,
+        arena,
+        brokk_bifrost_store_api::resolution::FrozenLabel::CandidateAccessDenied,
+        &fields,
+    )?;
+    let (strength, digest) = match context.context {
+        DeclarationAccessContext::EnclosingType(enclosing) => {
+            (2, session.semantic_digest(arena, enclosing)?)
+        }
+        DeclarationAccessContext::OutsideType => (1, [0; 32]),
+        DeclarationAccessContext::Unproven => (0, [0; 32]),
+    };
+    arena
+        .access_denial_details
+        .lock()
+        .expect("access denial details are not poisoned")
+        .insert(reason, (declaration, strength, digest));
+    Ok(reason)
+}
+
+fn dedupe_access_denials(
+    arena: &HierarchyOperationArena,
+    completion: &ResolutionCompletion,
+) -> ResolutionCompletion {
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return completion.clone();
+    };
+    let details = arena
+        .access_denial_details
+        .lock()
+        .expect("access denial details are not poisoned");
+    let mut preferred = HashMap::default();
+    for reason in reasons.iter() {
+        if let ResolutionIncompleteReason::UnsupportedSemantic(id) = reason
+            && let Some(&(declaration, strength, digest)) = details.get(id)
+        {
+            preferred
+                .entry(declaration)
+                .and_modify(|entry: &mut (u8, [u8; 32], SemanticId)| {
+                    if (strength, std::cmp::Reverse(digest)) > (entry.0, std::cmp::Reverse(entry.1))
+                    {
+                        *entry = (strength, digest, *id);
+                    }
+                })
+                .or_insert((strength, digest, *id));
+        }
+    }
+    let retained = reasons
+        .iter()
+        .copied()
+        .filter(|reason| match reason {
+            ResolutionIncompleteReason::UnsupportedSemantic(id) => {
+                details.get(id).is_none_or(|(declaration, _, _)| {
+                    preferred
+                        .get(declaration)
+                        .is_none_or(|(_, _, winner)| winner == id)
+                })
+            }
+            _ => true,
+        })
+        .collect::<Vec<_>>();
+    ResolutionCompletion::incomplete(retained)
+}
+
 /// Resolve every identity part at the shared reason construction boundary.
 fn missing_callable_signature_reason(
     session: &FactReadSession<'_>,
@@ -69605,6 +70754,7 @@ fn unresolved_supertype_edge_reason(
 #[derive(Default)]
 struct SelectedGoDefinitions {
     declarations: HashSet<SemanticId>,
+    package_definitions: HashSet<SemanticId>,
 }
 
 fn selected_go_definitions(
@@ -69651,7 +70801,10 @@ fn selected_go_definitions(
         }
     }
 
-    let nodes = node_definitions.keys().copied().collect::<Vec<_>>();
+    // Classify in canonical node order so chunk composition and the
+    // resulting definition sets do not follow hash iteration order.
+    let mut nodes = node_definitions.keys().copied().collect::<Vec<_>>();
+    nodes.sort_unstable();
     let mut go_definitions = SelectedGoDefinitions::default();
     for chunk in nodes.chunks(MAX_SOURCE_ROWS_PER_BATCH) {
         if cancellation.is_cancelled() {
@@ -69688,8 +70841,11 @@ fn selected_go_definitions(
                     "Go package endpoint classification changed its definition identity",
                 ));
             }
-            if classification.go_definition_namespaces().is_some() {
+            if let Some(namespaces) = classification.go_definition_namespaces() {
                 go_definitions.declarations.insert(definition);
+                if namespaces.includes_package() {
+                    go_definitions.package_definitions.insert(definition);
+                }
             }
         }
         if observed != requested {
@@ -69756,6 +70912,7 @@ enum ReferenceSeedFault {
 #[cfg(any(test, feature = "test-support"))]
 struct ObservedBatchSource<'a> {
     inner: &'a dyn BatchResolutionFragmentSource,
+    go_publication: Option<super::selected_context::GoRemoteImportPublication>,
     language_override: Option<Language>,
     /// Which selection this fake claims to answer under. A test that wants
     /// the demanded-reference memo to miss moves this.
@@ -69803,6 +70960,7 @@ impl<'a> ObservedBatchSource<'a> {
     fn new(inner: &'a dyn BatchResolutionFragmentSource) -> Self {
         Self {
             inner,
+            go_publication: None,
             language_override: None,
             selection_authority: Some(PRELOADED_FIXTURE_AUTHORITY),
             reference_seed_lookups: Cell::new(0),
@@ -70056,6 +71214,17 @@ impl<'a> ObservedBatchSource<'a> {
 
 #[cfg(any(test, feature = "test-support"))]
 impl BatchResolutionFragmentSource for ObservedBatchSource<'_> {
+    fn go_import_publication(
+        &self,
+        definition: SemanticId,
+    ) -> StoreResult<Option<super::selected_context::GoRemoteImportPublication>> {
+        if let Some(publication) = &self.go_publication {
+            assert!(publication.imports.contains_key(&definition));
+            Ok(Some(publication.clone()))
+        } else {
+            self.inner.go_import_publication(definition)
+        }
+    }
     fn jvm_selected_root_presence(
         &self,
         root_fqn: &str,
@@ -71400,6 +72569,250 @@ pub mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    fn completed_root_access_policy_change_misses_and_matches_cold() {
+        use crate::resolution::fact_source::FactPageVisitor;
+        struct Policy {
+            identity: SemanticId,
+            decision: DeclarationAccessDecision,
+        }
+        impl SelectedDeclarationAccessSource for Policy {
+            fn identity(&self) -> SemanticId {
+                self.identity
+            }
+            fn prepare_candidate_context(
+                &self,
+                _: &dyn SelectedTypedFactSource,
+                reference: SemanticId,
+                _: &CancellationToken,
+            ) -> StoreResult<Option<PreparedDeclarationAccessContext>> {
+                Ok(Some(PreparedDeclarationAccessContext {
+                    context: DeclarationAccessContext::Unproven,
+                    reference,
+                }))
+            }
+            fn prepare_candidate_access(
+                &self,
+                _: &dyn SelectedTypedFactSource,
+                reference: SemanticId,
+                definitions: &[SemanticId],
+                _: &CancellationToken,
+            ) -> StoreResult<Vec<DeclarationAccessRequest>> {
+                Ok(definitions
+                    .iter()
+                    .map(|&definition| DeclarationAccessRequest {
+                        reference,
+                        definition,
+                    })
+                    .collect())
+            }
+            fn visit_access_pages(
+                &self,
+                _: &dyn SelectedTypedFactSource,
+                requests: TypedFactRequest<DeclarationAccessRequest>,
+                cancellation: &CancellationToken,
+                visitor: &mut FactPageVisitor<DeclarationAccessRow>,
+            ) -> StoreResult<TypedFactReadOutcome> {
+                if cancellation.is_cancelled() {
+                    return Ok(TypedFactReadOutcome::cancelled(incomplete_cancelled()));
+                }
+                let rows = requests
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .map(|request| DeclarationAccessRow {
+                        request,
+                        decision: self.decision,
+                        activation_reason: None,
+                        visibility_applies: true,
+                        subclass_access: None,
+                    })
+                    .collect::<Vec<_>>();
+                if !rows.is_empty() && !visitor.visit_page(&rows)? {
+                    return Ok(TypedFactReadOutcome::stopped(
+                        ResolutionCompletion::Complete,
+                    ));
+                }
+                Ok(TypedFactReadOutcome::exhausted(
+                    ResolutionCompletion::Complete,
+                ))
+            }
+        }
+        struct Provider;
+        impl DemandRootProvider for Provider {
+            fn discover(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<DemandRootDiscovery> {
+                Ok(DemandRootDiscovery::AlreadyReady {
+                    completion: ResolutionCompletion::Complete,
+                })
+            }
+            fn close(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<demand_scheduler::RootClosure> {
+                panic!("fixture does not close a relation")
+            }
+        }
+        let _neutral =
+            crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+                Language::Java,
+            ]);
+        let fixture = java_fixture();
+        let root = fixture.references[&8];
+        let cancellation = CancellationToken::new();
+        let mut observed = ObservedBatchSource::new(&fixture.service.source);
+        observed.selection_authority = Some(PRELOADED_FIXTURE_AUTHORITY);
+        let allowed = Policy {
+            identity: SemanticId::for_test(b"policy-allowed"),
+            decision: DeclarationAccessDecision::Allowed,
+        };
+        let denied = Policy {
+            identity: SemanticId::for_test(b"policy-denied"),
+            decision: DeclarationAccessDecision::Denied,
+        };
+        let shared = Arc::new(SelectedDemandState::default());
+        let resolve = |state: &Arc<SelectedDemandState>, policy: &Policy| {
+            let mut operation =
+                FactResolutionOperation::new(&observed, &fixture.service, &cancellation)
+                    .with_declaration_access_source(Some(policy));
+            operation.hierarchy.operation_identities = Arc::clone(&state.identities);
+            operation.hierarchy.service_reasons = Arc::clone(&state.service_reasons);
+            operation.root_context = Some([0x76; 32]);
+            operation.enable_completed_root_reuse(state, 0);
+            let DemandAcyclicOutcome::Ready(answer) = operation
+                .resolve_reference_acyclic_with_provider(root, &mut Provider)
+                .unwrap()
+            else {
+                panic!("fixture must finish");
+            };
+            answer
+        };
+        let allowed_cold = resolve(&shared, &allowed);
+        let before = shared.hits_for_test();
+        let allowed_warm = resolve(&shared, &allowed);
+        assert!(
+            shared.hits_for_test() > before,
+            "same policy must reuse the root"
+        );
+        assert_eq!(
+            operation_minted_invariant(&allowed_cold),
+            operation_minted_invariant(&allowed_warm)
+        );
+        let before = shared.hits_for_test();
+        let denied_after_allowed = resolve(&shared, &denied);
+        assert_eq!(
+            shared.hits_for_test(),
+            before,
+            "changed access source must miss"
+        );
+        let denied_cold = resolve(&Arc::new(SelectedDemandState::default()), &denied);
+        assert_eq!(
+            operation_minted_invariant(&denied_after_allowed),
+            operation_minted_invariant(&denied_cold)
+        );
+        assert_ne!(
+            allowed_cold.binding().targets(),
+            denied_cold.binding().targets(),
+            "policies must exercise distinct answers"
+        );
+    }
+
+    #[test]
+    fn completed_root_disabled_bypasses_lookup_and_fill() {
+        struct Provider;
+        impl DemandRootProvider for Provider {
+            fn discover(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<DemandRootDiscovery> {
+                Ok(DemandRootDiscovery::AlreadyReady {
+                    completion: ResolutionCompletion::Complete,
+                })
+            }
+            fn close(
+                &mut self,
+                _: &DemandRelationKey,
+                _: &[(DemandReferenceKey, &FactResolutionAnswer)],
+                _: &mut dyn crate::resolution::DemandFactReads,
+            ) -> StoreResult<demand_scheduler::RootClosure> {
+                panic!("fixture does not close a relation")
+            }
+        }
+        let _hooks =
+            crate::resolution::language_hooks::neutral_fixture::exact_type_links_java_rules_fixture(
+            );
+        let original = java_fixture();
+        let mut changed = java_fixture();
+        let typed = &mut changed.service.typed;
+        typed.qualified_routes.clear();
+        typed.qualified_route_inventory.clear();
+        typed.qualified_route_ids_by_reference.clear();
+        typed.qualified_route_ids_by_slot_lookup.clear();
+        typed.qualified_route_ids_by_qualifier_slot.clear();
+        typed.qualified_route_ids_by_completion_lookup.clear();
+        typed.qualified_route_ids_by_gap_owner.clear();
+        let root = original.references[&9];
+        let cancellation = CancellationToken::new();
+        let mut lexical = ObservedBatchSource::new(&original.service.source);
+        lexical.selection_authority = Some(PRELOADED_FIXTURE_AUTHORITY);
+        let resolve = |state: &Arc<SelectedDemandState>,
+                       typed: &PreloadedFactResolutionService,
+                       enable: bool| {
+            let mut operation = FactResolutionOperation::new(&lexical, typed, &cancellation);
+            operation.hierarchy.operation_identities = Arc::clone(&state.identities);
+            operation.hierarchy.service_reasons = Arc::clone(&state.service_reasons);
+            operation.root_context = Some([0x76; 32]);
+            if enable {
+                operation.enable_completed_root_reuse(state, 0);
+            }
+            let DemandAcyclicOutcome::Ready(answer) = operation
+                .resolve_reference_acyclic_with_provider(root, &mut Provider)
+                .unwrap()
+            else {
+                panic!("fixture must finish");
+            };
+            answer
+        };
+        let shared = Arc::new(SelectedDemandState::default());
+        let original_answer = resolve(&shared, &original.service, true);
+        let before = shared.hits_for_test();
+        let count = shared.completed_answer_count_for_test();
+        assert!(count > 0, "the enabled positive control must fill the memo");
+        let changed_warm = resolve(&shared, &changed.service, false);
+        let empty = Arc::new(SelectedDemandState::default());
+        let changed_cold = resolve(&empty, &changed.service, false);
+        assert!(
+            empty.completed_answers_empty(),
+            "disabled reuse must not fill"
+        );
+        assert_eq!(
+            shared.completed_answer_count_for_test(),
+            count,
+            "disabled reuse must not fill the shared state"
+        );
+        assert_ne!(
+            operation_minted_invariant(&original_answer),
+            operation_minted_invariant(&changed_cold),
+            "the changed typed source must affect the result"
+        );
+        assert_eq!(
+            operation_minted_invariant(&changed_warm),
+            operation_minted_invariant(&changed_cold),
+            "a changed typed source must agree with its cold result"
+        );
+        assert_eq!(
+            shared.hits_for_test(),
+            before,
+            "changed typed source must miss"
+        );
+    }
+
+    #[test]
     #[hardwon(
         "#5658: pending class-alias reads restarted whole chains without per-hop budget or cancellation checks"
     )]
@@ -71411,11 +72824,11 @@ pub mod tests {
             evaluation.hierarchy.reference_answers.insert(
                 reference(index),
                 ClosedQueryValue::new(
-                    Arc::new(ResolutionAnswer::new(
+                    AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                         vec![declaration(index)],
                         Vec::new(),
                         ResolutionCompletion::Complete,
-                    )),
+                    ))),
                     QueryObligations::empty(),
                 ),
             );
@@ -71703,6 +73116,7 @@ pub mod tests {
     fn inherited_acquisition_reasons_require_the_consumers_own_subject() {
         use super::super::query_obligations::{PendingQueryObligation, QueryObligation};
         let input = PendingQueryObligation {
+            target_reference: None,
             reason: SemanticId::for_test("qualifier-io"),
             obligation: QueryObligation::new(
                 "jvm-package-provider-unacquired",
@@ -71711,6 +73125,7 @@ pub mod tests {
             ),
         };
         let other = PendingQueryObligation {
+            target_reference: None,
             reason: SemanticId::for_test("qualifier-servlet"),
             obligation: QueryObligation::new(
                 "jvm-package-provider-unacquired",
@@ -71721,14 +73136,19 @@ pub mod tests {
         let mut consumer = ClosedQueryScope::default();
         // A selected start has no own read of either subject: retain both.
         assert!(!inherited_acquisition_reason_owned_by_consumer(
-            &consumer, &input
+            &consumer,
+            &input,
+            SemanticId::for_test("consumer")
         ));
         assert!(!inherited_acquisition_reason_owned_by_consumer(
-            &consumer, &other
+            &consumer,
+            &other,
+            SemanticId::for_test("consumer")
         ));
         consumer
             .pending_query_obligations
             .push(PendingQueryObligation {
+                target_reference: None,
                 reason: SemanticId::for_test("own-io"),
                 obligation: input.obligation.clone(),
             });
@@ -71736,10 +73156,603 @@ pub mod tests {
         // a distinct provider condition must still survive that same filter.
         let retained = [&input, &other]
             .into_iter()
-            .filter(|reason| !inherited_acquisition_reason_owned_by_consumer(&consumer, reason))
+            .filter(|reason| {
+                !inherited_acquisition_reason_owned_by_consumer(
+                    &consumer,
+                    reason,
+                    SemanticId::for_test("consumer"),
+                )
+            })
             .map(|reason| reason.reason)
             .collect::<Vec<_>>();
         assert_eq!(retained, vec![other.reason]);
+        let sibling = SemanticId::for_test("sibling");
+        let current = SemanticId::for_test("current");
+        consumer.pending_query_obligations[0].target_reference = Some(sibling);
+        assert!(!inherited_acquisition_reason_owned_by_consumer(
+            &consumer, &input, current
+        ));
+        assert!(inherited_acquisition_reason_owned_by_consumer(
+            &consumer, &input, sibling
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20744: shared Java demand tokens attached sibling declaration obligations"
+    )]
+    fn java_acquisition_obligations_follow_the_reference_occurrence() {
+        use super::super::query_obligations::{
+            JvmAcquisitionObligation, JvmAcquisitionTier, PendingQueryObligation, QueryObligation,
+        };
+        let first = SemanticId::for_test("first-String");
+        let second = SemanticId::for_test("second-String");
+        let reason = SemanticId::for_test("shared-gap");
+        let make = |reference, start| {
+            PendingQueryObligation {
+            reason,
+            target_reference: Some(reference),
+            obligation: QueryObligation::new("jvm-acquisition-gap", "com.foo:dep:1", "unresolved")
+                .with_jvm_acquisition(JvmAcquisitionObligation {
+                    gap: brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap::unresolved("com.foo:dep:1".into(), Vec::new()),
+                    spelling: "String".into(), tier: JvmAcquisitionTier::SamePackage,
+                    start_byte: start, end_byte: start + 6,
+                }),
+        }
+        };
+        let first_pending = make(first, 218);
+        let second_pending = make(second, 396);
+        assert_ne!(first_pending, second_pending);
+        for (reference, expected, sibling) in [
+            (first, &first_pending, &second_pending),
+            (second, &second_pending, &first_pending),
+        ] {
+            let fixture = java_fixture();
+            let cancellation = CancellationToken::new();
+            let mut session = preloaded_session(&fixture.service, &cancellation);
+            let mut hierarchy = HierarchyOperationArena::default();
+            let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, reference);
+            let scope = evaluation.closed_query_scopes.entry(reference).or_default();
+            scope
+                .pending_query_obligations
+                .extend([first_pending.clone(), second_pending.clone()]);
+            let target = SemanticId::for_test("target");
+            let answer = Arc::new(ResolutionAnswer::new(
+                [target],
+                [],
+                ResolutionCompletion::Complete,
+            ));
+            evaluation
+                .lift_selected_query_obligations(reference, answer, &HashSet::default())
+                .unwrap();
+            let obligations = evaluation.query_obligations.published();
+            assert!(
+                obligations.contains(&expected.obligation),
+                "{obligations:?}"
+            );
+            assert!(
+                !obligations.contains(&sibling.obligation),
+                "{obligations:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20473: forward operation wrappers dropped committed Go import evidence"
+    )]
+    fn forward_operation_preserves_committed_go_import_evidence() {
+        struct EmptyPaths;
+        impl super::super::SelectedContextPathSource for EmptyPaths {
+            fn visit_context_forward_additions(
+                &self,
+                _: super::super::SelectedContextPathToken,
+                _: &[BatchCandidateRequest],
+                completion: BatchCandidateCompletionOutcome,
+                _: usize,
+                _: &CancellationToken,
+                _: Option<&ResolutionSession>,
+                _: &mut dyn FnMut(&[BatchCandidateMatch]) -> StoreResult<bool>,
+            ) -> StoreResult<BatchCandidateCompletionOutcome> {
+                Ok(completion)
+            }
+            fn visit_context_reverse_additions(
+                &self,
+                _: super::super::SelectedContextPathToken,
+                _: &[BatchCandidateRequest],
+                completion: BatchCandidateCompletionOutcome,
+                _: usize,
+                _: &CancellationToken,
+                _: Option<&ResolutionSession>,
+                _: &mut dyn FnMut(&[BatchCandidateMatch]) -> StoreResult<bool>,
+            ) -> StoreResult<BatchCandidateCompletionOutcome> {
+                Ok(completion)
+            }
+            fn context_paths(
+                &self,
+                _: super::super::SelectedContextPathToken,
+                _: &CancellationToken,
+            ) -> StoreResult<Option<Vec<(CandidatePathIdentity, PartialPath)>>> {
+                Ok(Some(Vec::new()))
+            }
+            fn hydrate_context_paths(
+                &self,
+                _: super::super::SelectedContextPathToken,
+                _: &[CandidatePathIdentity],
+                _: &CancellationToken,
+            ) -> StoreResult<Option<Vec<(CandidatePathIdentity, PartialPath)>>> {
+                Ok(Some(Vec::new()))
+            }
+        }
+        let fixture = parsed_go_service_fixture("package p\n", b"go-forward-publication");
+        let cancellation = CancellationToken::new();
+        let binder = SemanticId::local(7, 17);
+        let reference = SemanticId::context_local(100);
+        let slot = SemanticId::context_local(101);
+        let frontier = super::super::UnindexedExternalFrontier {
+            provider_path: "example.test/replaced".into(),
+            provider_package_id: Some(42),
+            member: None,
+        };
+        let mut source = ObservedBatchSource::new(&fixture.service).with_language(Language::Go);
+        source.go_publication = Some(super::super::selected_context::GoRemoteImportPublication {
+            imports: Arc::new(
+                [(binder, [Some(frontier.clone())].into_iter().collect())]
+                    .into_iter()
+                    .collect(),
+            ),
+            completion: ResolutionCompletion::Complete,
+        });
+        let blueprint = SelectedFactOperationBlueprint::from_publication(
+            super::super::SelectedContextPathPublication {
+                token: super::super::SelectedContextPathToken::new(1),
+                context_digest: [0; 32],
+                callable_static_import_boundaries: Box::new([]),
+                contextual_reverse_inventory_completion: ResolutionCompletion::Complete,
+                go_unindexed_imports: Default::default(),
+                go_package_inventory_complete: None,
+                go_package_inventory_fragments: HashMap::default(),
+                declaration_access_source: None,
+                context_owned_gap_identities: BTreeSet::new(),
+                identities: super::super::SelectedContextIdentities::new(),
+                shared_semantic_identities: Box::new([]),
+                fragment_local_semantic_identities: Box::new([]),
+            },
+        );
+        let check = |operation: &mut FactResolutionOperation<'_>| -> StoreResult<()> {
+            let mut evaluation =
+                FactEvaluation::new(&mut operation.session, &mut operation.hierarchy, reference);
+            let answers = [(
+                reference,
+                Arc::new(ResolutionAnswer::new(
+                    [binder],
+                    [],
+                    ResolutionCompletion::Complete,
+                )),
+            )]
+            .into_iter()
+            .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
+            .collect();
+            let projections = [(
+                slot,
+                LoweredBindingProjection::new(
+                    reference,
+                    slot,
+                    BindingProjectionKind::TargetTypeOrDeclaredValueType,
+                ),
+            )]
+            .into_iter()
+            .collect();
+            let mut states = [(
+                slot,
+                Arc::new(TypedFrontierState::new(
+                    slot,
+                    [],
+                    ResolutionCompletion::Complete,
+                )),
+            )]
+            .into_iter()
+            .collect();
+            assert!(evaluation.evaluate_unindexed_external_frontiers(
+                &projections,
+                &HashMap::default(),
+                &[],
+                &answers,
+                &StateMap::default(),
+                &mut states,
+                &HashMap::default(),
+                Some(&[binder].into_iter().collect()),
+            )?);
+            let state = &states[&slot];
+            assert_eq!(state.unindexed_external(), std::slice::from_ref(&frontier));
+            assert_eq!(state.completion(), &ResolutionCompletion::Complete);
+            Ok(())
+        };
+        let session = ResolutionSession::unbounded();
+        blueprint
+            .with_forward_operation_in_session(
+                &source,
+                &EmptyPaths,
+                &fixture.service,
+                &NOOP_LEXICAL_ANSWER_FINALIZER,
+                &cancellation,
+                &session,
+                check,
+            )
+            .unwrap();
+        let mut artifacts = ForwardCandidateArtifactCache::default();
+        blueprint
+            .with_forward_operation_in_session_using_artifacts(
+                &source,
+                &EmptyPaths,
+                &fixture.service,
+                &NOOP_LEXICAL_ANSWER_FINALIZER,
+                ForwardOperationArtifactContext {
+                    cancellation: &cancellation,
+                    session: &session,
+                    artifacts: &mut artifacts,
+                },
+                check,
+            )
+            .unwrap();
+        let overlay = empty_selected_blueprint(&cancellation);
+        let result = overlay
+            .with_forward_operation(
+                &source,
+                &fixture.service,
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+                |operation, _| check(operation),
+            )
+            .unwrap();
+        assert!(matches!(result, BoundedResolution::Complete { .. }));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20473: mounted Go import evidence must retain its selected binder and completion"
+    )]
+    fn mounted_go_import_publication_remounts_binder_and_completion() {
+        let fixture = parsed_go_service_fixture("package p\n", b"mounted-go-import-publication");
+        let interior = SemanticId::local(super::super::model::UNMOUNTED_ORDINAL, 17);
+        let reason = SemanticId::local(super::super::model::UNMOUNTED_ORDINAL, 19);
+        let mounted_binder = SemanticId::local(7, 17);
+        let frontier = super::super::UnindexedExternalFrontier {
+            provider_path: "example.test/replaced".into(),
+            provider_package_id: Some(42),
+            member: None,
+        };
+        let evidence = [Some(frontier.clone())].into_iter().collect();
+        let mut source = ObservedBatchSource::new(&fixture.service).with_language(Language::Go);
+        source.go_publication = Some(super::super::selected_context::GoRemoteImportPublication {
+            imports: Arc::new([(interior, evidence)].into_iter().collect()),
+            completion: ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::UnsupportedSemantic(reason),
+            ]),
+        });
+        let mounted = super::super::Mounted::at(
+            &source,
+            super::super::local_identity::SelectedResolutionMountOrdinal::new(7),
+        );
+        let read = mounted
+            .go_import_publication(mounted_binder)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read.imports.keys().copied().collect::<Vec<_>>(),
+            [mounted_binder]
+        );
+
+        let cancellation = CancellationToken::new();
+        let reference = SemanticId::context_local(100);
+        let slot = SemanticId::context_local(101);
+        let projection = LoweredBindingProjection::new(
+            reference,
+            slot,
+            BindingProjectionKind::TargetTypeOrDeclaredValueType,
+        );
+        let project = |lexical: &dyn BatchResolutionFragmentSource, binder| {
+            let mut session =
+                FactReadSession::from_split_sources(lexical, &fixture.service, &cancellation);
+            let mut arena = HierarchyOperationArena::default();
+            let mut evaluation = FactEvaluation::new(&mut session, &mut arena, reference);
+            let answers = [(
+                reference,
+                Arc::new(ResolutionAnswer::new(
+                    [binder],
+                    [],
+                    ResolutionCompletion::Complete,
+                )),
+            )]
+            .into_iter()
+            .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
+            .collect();
+            let projections = [(slot, projection)].into_iter().collect();
+            let mut states = [(
+                slot,
+                Arc::new(TypedFrontierState::new(
+                    slot,
+                    [],
+                    ResolutionCompletion::Complete,
+                )),
+            )]
+            .into_iter()
+            .collect();
+            assert!(
+                evaluation
+                    .evaluate_unindexed_external_frontiers(
+                        &projections,
+                        &HashMap::default(),
+                        &[],
+                        &answers,
+                        &StateMap::default(),
+                        &mut states,
+                        &HashMap::default(),
+                        Some(&[binder].into_iter().collect())
+                    )
+                    .unwrap()
+            );
+            Arc::unwrap_or_clone(states.remove(&slot).unwrap())
+        };
+        let gate_session = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            1_000_000,
+            Some(&cancellation),
+        );
+        let gate = |lexical: &dyn BatchResolutionFragmentSource, binder| {
+            let mut session = FactReadSession::from_split_sources_bounded(
+                lexical,
+                &fixture.service,
+                &[],
+                &cancellation,
+                &gate_session,
+            );
+            let mut arena = HierarchyOperationArena::default();
+            let evaluation = FactEvaluation::new(&mut session, &mut arena, reference);
+            let before = gate_session.scope_step_calls();
+            let work = evaluation
+                .has_go_import_work(&[binder].into_iter().collect(), &StateMap::default())
+                .unwrap();
+            // The remote publication lookup is charged to the bounded
+            // session: neither base-import hits nor the lookup itself are free.
+            assert_eq!(gate_session.scope_step_calls() - before, 1);
+            work
+        };
+        let mut indexed = ObservedBatchSource::new(&fixture.service).with_language(Language::Go);
+        indexed.go_publication = Some(super::super::selected_context::GoRemoteImportPublication {
+            imports: Arc::new(
+                [(interior, [None].into_iter().collect())]
+                    .into_iter()
+                    .collect(),
+            ),
+            completion: ResolutionCompletion::Complete,
+        });
+        assert!(!gate(&indexed, interior));
+        assert!(gate(&source, interior));
+        // A different base binder being indexed cannot suppress remote evidence.
+        let other_binder = SemanticId::local(8, 17);
+        let mut mixed_session =
+            FactReadSession::from_split_sources(&source, &fixture.service, &cancellation);
+        mixed_session.resolution_session = Some(&gate_session);
+        mixed_session.go_base_imports = Some(Arc::new(
+            [(other_binder, [None].into_iter().collect())]
+                .into_iter()
+                .collect(),
+        ));
+        let mut mixed_arena = HierarchyOperationArena::default();
+        let mixed = FactEvaluation::new(&mut mixed_session, &mut mixed_arena, reference);
+        let mixed_before = gate_session.scope_step_calls();
+        assert!(
+            mixed
+                .has_go_import_work(
+                    &[other_binder, interior].into_iter().collect(),
+                    &StateMap::default()
+                )
+                .unwrap()
+        );
+        // Only the remote binder's lookup is charged; the base hit is not.
+        assert_eq!(gate_session.scope_step_calls() - mixed_before, 1);
+        // With the session budget exhausted, the gate cannot prove the
+        // lookup free, so it reports work and lets the fold abort the round.
+        let exhausted = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            0,
+            Some(&cancellation),
+        );
+        let mut exhausted_session =
+            FactReadSession::from_split_sources(&source, &fixture.service, &cancellation);
+        exhausted_session.resolution_session = Some(&exhausted);
+        let mut exhausted_arena = HierarchyOperationArena::default();
+        let mut exhausted_evaluation =
+            FactEvaluation::new(&mut exhausted_session, &mut exhausted_arena, reference);
+        assert!(
+            exhausted_evaluation
+                .has_go_import_work(&[interior].into_iter().collect(), &StateMap::default())
+                .unwrap()
+        );
+        let exhausted_answers = [(
+            reference,
+            Arc::new(ResolutionAnswer::new(
+                [interior],
+                [],
+                ResolutionCompletion::Complete,
+            )),
+        )]
+        .into_iter()
+        .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
+        .collect();
+        let exhausted_projections = [(
+            slot,
+            LoweredBindingProjection::new(
+                reference,
+                slot,
+                BindingProjectionKind::TargetTypeOrDeclaredValueType,
+            ),
+        )]
+        .into_iter()
+        .collect();
+        let mut exhausted_states = [(
+            slot,
+            Arc::new(TypedFrontierState::new(
+                slot,
+                [],
+                ResolutionCompletion::Complete,
+            )),
+        )]
+        .into_iter()
+        .collect();
+        assert!(
+            !exhausted_evaluation
+                .evaluate_unindexed_external_frontiers(
+                    &exhausted_projections,
+                    &HashMap::default(),
+                    &[],
+                    &exhausted_answers,
+                    &StateMap::default(),
+                    &mut exhausted_states,
+                    &HashMap::default(),
+                    Some(&[interior].into_iter().collect()),
+                )
+                .unwrap()
+        );
+        let direct_fact = project(&source, interior);
+        let mounted_fact = project(&mounted, mounted_binder);
+        assert_eq!(
+            direct_fact.unindexed_external(),
+            std::slice::from_ref(&frontier)
+        );
+        assert_eq!(
+            mounted_fact.unindexed_external(),
+            direct_fact.unindexed_external()
+        );
+        assert_eq!(
+            mounted_fact.completion(),
+            &super::super::mounted::out_of_interior(
+                direct_fact.completion(),
+                super::super::local_identity::SelectedResolutionMountOrdinal::new(7)
+            )
+        );
+
+        // Different admitted providers, or indexed versus unindexed evidence,
+        // cannot be resolved by insertion order. Missing publication is open too.
+        let mut second = frontier.clone();
+        second.provider_package_id = Some(43);
+        for entries in [
+            [Some(frontier.clone()), Some(second)].into_iter().collect(),
+            [None, Some(frontier.clone())].into_iter().collect(),
+        ] {
+            let mut conflict =
+                ObservedBatchSource::new(&fixture.service).with_language(Language::Go);
+            conflict.go_publication =
+                Some(super::super::selected_context::GoRemoteImportPublication {
+                    imports: Arc::new([(interior, entries)].into_iter().collect()),
+                    completion: ResolutionCompletion::Complete,
+                });
+            assert!(gate(&conflict, interior));
+            let state = project(&conflict, interior);
+            assert!(state.unindexed_external().is_empty());
+            assert_ne!(state.completion(), &ResolutionCompletion::Complete);
+        }
+        let missing = ObservedBatchSource::new(&fixture.service).with_language(Language::Go);
+        let state = project(&missing, interior);
+        assert!(state.unindexed_external().is_empty());
+        assert_ne!(state.completion(), &ResolutionCompletion::Complete);
+
+        let mut malformed = ObservedBatchSource::new(&fixture.service);
+        let mut invalid = source
+            .go_publication
+            .as_ref()
+            .unwrap()
+            .imports
+            .as_ref()
+            .clone();
+        invalid.insert(SemanticId::local(8, 2), [None].into_iter().collect());
+        malformed.go_publication =
+            Some(super::super::selected_context::GoRemoteImportPublication {
+                imports: Arc::new(invalid),
+                completion: source.go_publication.as_ref().unwrap().completion.clone(),
+            });
+        let mount = super::super::local_identity::SelectedResolutionMountOrdinal::new(7);
+        let mounted = super::super::Mounted::at(&malformed, mount);
+        let retained = mounted
+            .go_import_publication(mounted_binder)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retained.imports, read.imports,
+            "another binder cannot affect the requested evidence"
+        );
+        assert_eq!(retained.completion, read.completion);
+
+        let mut foreign_frontier = frontier.clone();
+        foreign_frontier.member = Some((BindingFragmentId::at_ordinal(8), SemanticId::local(8, 1)));
+        malformed.go_publication =
+            Some(super::super::selected_context::GoRemoteImportPublication {
+                imports: Arc::new(
+                    [(interior, [Some(foreign_frontier)].into_iter().collect())]
+                        .into_iter()
+                        .collect(),
+                ),
+                completion: ResolutionCompletion::Complete,
+            });
+        let mounted = super::super::Mounted::at(&malformed, mount);
+        let refused = mounted
+            .go_import_publication(mounted_binder)
+            .unwrap()
+            .unwrap();
+        assert_ne!(refused.completion, ResolutionCompletion::Complete);
+        assert!(
+            refused.imports.is_empty(),
+            "an unmappable requested frontier cannot supply a provider"
+        );
+
+        malformed.go_publication =
+            Some(super::super::selected_context::GoRemoteImportPublication {
+                imports: Arc::new(
+                    [(interior, [Some(frontier.clone())].into_iter().collect())]
+                        .into_iter()
+                        .collect(),
+                ),
+                completion: ResolutionCompletion::incomplete([
+                    ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::local(8, 3)),
+                ]),
+            });
+        let mounted = super::super::Mounted::at(&malformed, mount);
+        let refused = mounted
+            .go_import_publication(mounted_binder)
+            .unwrap()
+            .unwrap();
+        assert_ne!(refused.completion, ResolutionCompletion::Complete);
+        assert!(
+            refused.imports.is_empty(),
+            "an unmappable requested completion cannot supply a provider"
+        );
+        malformed.go_publication = Some(super::super::selected_context::GoRemoteImportPublication {
+            imports: Arc::new([(interior, [Some(frontier.clone())].into_iter().collect())].into_iter().collect()),
+            completion: ResolutionCompletion::incomplete([ResolutionIncompleteReason::StoredGap {
+                semantic: interior,
+                origin: brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin::QualifiedReference,
+            }]),
+        });
+        let mounted = super::super::Mounted::at(&malformed, mount);
+        let refused = mounted
+            .go_import_publication(mounted_binder)
+            .unwrap()
+            .unwrap();
+        assert_ne!(refused.completion, ResolutionCompletion::Complete);
+        assert!(
+            refused.imports.is_empty(),
+            "unremountable stored-gap completion must fail closed"
+        );
+        let refused = mounted
+            .go_import_publication(SemanticId::local(8, 17))
+            .unwrap()
+            .unwrap();
+        assert_ne!(refused.completion, ResolutionCompletion::Complete);
+        assert!(
+            refused.imports.is_empty(),
+            "an unmappable requested binder cannot supply a provider"
+        );
     }
 
     #[test]
@@ -71972,6 +73985,7 @@ pub mod tests {
             ),
         ]
         .into_iter()
+        .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
         .collect::<AnswerMap>();
         let projections = [
             *exact,
@@ -72032,7 +74046,8 @@ pub mod tests {
                     &answers,
                     &previous,
                     &mut states,
-                    &result_slots
+                    &result_slots,
+                    None
                 )
                 .unwrap()
         );
@@ -72074,6 +74089,215 @@ pub mod tests {
                 .completion()
                 .contains_reason(boundary),
             "type proof must not close the callee answer"
+        );
+    }
+
+    #[test]
+    fn go_frontier_fold_withholds_model_from_incomplete_import_qualifier() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::{
+            ModelMembersState, ModelProvider, ModelProviderSelection, ModelSymbolRef,
+            SemanticModelLocation, SemanticModelRange, SemanticModelSymbol,
+            SemanticModelSymbolKind, SemanticModelVirtualLocation,
+        };
+        // Same production route/modeled-declaration seam as
+        // go_frontier_fold_preserves_exact_origins_and_opens_populated_mixed_origins,
+        // but the qualifier's provider frontier arrives from a remote Go
+        // import publication whose inventory is incomplete: the fold attaches
+        // that gap to the qualifier slot's completion. The frontier is still
+        // reported on the result slot, but it must not supply exact modeled
+        // evidence while the gap is open.
+        let fixture = parsed_go_service_fixture(
+            "package p\nimport remote \"example.test/model\"\nfunc f() { _ = remote.Make() }\n",
+            b"go-frontier-incomplete-import",
+        );
+        let calls = fixture
+            .typed
+            .projections()
+            .iter()
+            .copied()
+            .filter(|projection| projection.kind().is_callable_result())
+            .collect::<Vec<_>>();
+        let [exact] = calls.as_slice() else {
+            panic!("one call: {calls:?}")
+        };
+        let route = *fixture
+            .typed
+            .qualified_routes()
+            .iter()
+            .find(|route| {
+                route.reference() == exact.reference()
+                    && route.namespace() == ResolutionNamespace::Callable
+            })
+            .unwrap();
+        let package = super::super::UnindexedExternalFrontier {
+            provider_path: "example.test/model".into(),
+            provider_package_id: None,
+            member: None,
+        };
+        let member = super::super::UnindexedExternalFrontier {
+            member: Some((fixture.typed.fragment(), route.lookup())),
+            ..package.clone()
+        };
+        let definition = SemanticId::for_test(b"selected-callable-incomplete-import");
+        let declared_type_slot = SemanticId::for_test(b"declared-result-type-incomplete-import");
+        let provider = ModelProvider {
+            pack_id: "test.frontier".into(),
+            pack_version: "1.0.0".into(),
+            pack_digest: "test-frontier-digest".into(),
+        };
+        let declaration = SemanticModelSymbol {
+            callable_group: Default::default(),
+            python_runtime_bases: None, promoted_from: None, members_state: ModelMembersState::Exact,
+            pre_composition_qualified_name: None, semantic_contributors: Vec::new(),
+            jvm_owner_family_enumerated: false, rust_generated_scope: None,
+            id: "make".into(), owner_id: Some("package".into()), name: "Make".into(),
+            qualified_name: "example.test/model.Make".into(), language: "go".into(),
+            kind: SemanticModelSymbolKind::Function, visibility: brokk_bifrost_semantic_model::analyzer::semantic_model::Visibility::Public,
+            is_static: true, non_overridable: None, declaration_is_abstract: false,
+            declaration_is_sealed: false,
+            declaration_is_final: None, callable_surface_complete: true,
+            source_completeness: brokk_bifrost_semantic_model::analyzer::semantic_model::Completeness::Complete,
+            values_complete: false,
+            supertypes_complete: false, signature: None,
+            structured_signature: Some(serde_json::from_value(serde_json::json!({"parameters":[], "returns":{"kind":"declared","id":"result","arguments":[],"nullable":false}})).unwrap()),
+            has_explicit_type_terms: true, callable_shape: None, callable_shape_evidence_complete: true, callable_family_target_independent: false,
+            callable_family_complete: true, exact_return_classes: Vec::new(), aliases: Vec::new(),
+            type_parameter_constraints: Vec::new(), underlying_type: None, value_semantics: None,
+            declaration_type_parameter_bounds: None,
+            embedded_types: Vec::new(), receiver: None, implicit_operation: None, explicit_operation: None,
+            ambient_use: None, value_type: None, proxied_type: None, extension_receiver: None,
+            extension_receiver_constraints: Vec::new(), locator_path: Some("model.go".into()), locator_symbol: Some("Make".into()),
+            location: SemanticModelLocation::Model(SemanticModelVirtualLocation {
+                uri: "test:frontier/Make".into(), range: SemanticModelRange { start_byte:0, end_byte:0, start_line:0, end_line:0 },
+            }),
+            provenance: serde_json::from_value(serde_json::json!({
+                "active_model_set_hash":"test", "pack_digest":provider.pack_digest, "pack_id":provider.pack_id,
+                "pack_version":provider.pack_version, "producer":"test-only", "producer_version":"1",
+                "record_id":"make", "origin":"declarative_model", "proof":"pack_fact", "completeness":"complete", "ambiguous":false,
+                "activation":{"status":"active","reason":"test fixture","source_kind":"test","source_id":"test:frontier",
+                    "matched_evidence":{"language":"go","ecosystem":"go-module"}}
+            })).unwrap(),
+        };
+        let descriptor = super::super::fact_source::ModelCallableResultDeclaration {
+            lowering_work: 0,
+            member: ModelSymbolRef {
+                symbol_id: "make".into(),
+                provider: provider.clone(),
+            },
+            selection: ModelProviderSelection::new([provider]),
+            declaration,
+            signature: Some(
+                LoweredCallableSignatureProperty::new(
+                    definition,
+                    0,
+                    Vec::new(),
+                    ResolutionCompletion::Complete,
+                )
+                .with_result_types(vec![
+                    super::super::typed_fact_lowering::LoweredCallableResultTypeProperty::new(
+                        0,
+                        declared_type_slot,
+                    ),
+                ]),
+            ),
+        };
+        let cancellation = CancellationToken::new();
+        let mut session = FactReadSession::for_preloaded_service(
+            &fixture.service,
+            &fixture.service,
+            &cancellation,
+        );
+        session
+            .cache
+            .unindexed_model_results
+            .insert(member.clone(), Some(descriptor));
+        let value = ResolutionSlotValue::runtime(
+            ResolutionTypeRef::new(SemanticId::for_test(b"result-owner-incomplete-import"), 1),
+            true,
+        );
+        let qualifier_gap = ResolutionIncompleteReason::OpenBoundary {
+            semantic: route.qualifier_slot(),
+            status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed,
+         provenance: None,};
+        let previous = [(
+            route.qualifier_slot(),
+            Arc::new(
+                TypedFrontierState::new(
+                    route.qualifier_slot(),
+                    Vec::new(),
+                    ResolutionCompletion::incomplete([qualifier_gap]),
+                )
+                .with_unindexed_external([package]),
+            ),
+        )]
+        .into_iter()
+        .collect::<StateMap>();
+        let mut states = [(
+            exact.output_slot(),
+            Arc::new(TypedFrontierState::new(
+                exact.output_slot(),
+                [value],
+                ResolutionCompletion::Complete,
+            )),
+        )]
+        .into_iter()
+        .collect::<StateMap>();
+        let boundary = ResolutionIncompleteReason::OpenBoundary {
+            semantic: exact.reference(),
+            status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed,
+         provenance: None,};
+        let answers = [(
+            exact.reference(),
+            Arc::new(ResolutionAnswer::new(
+                [],
+                [],
+                ResolutionCompletion::incomplete([boundary]),
+            )),
+        )]
+        .into_iter()
+        .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
+        .collect::<AnswerMap>();
+        let projections = [(exact.output_slot(), *exact)]
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let result_slots = [(
+            exact.output_slot(),
+            [(definition, Some(declared_type_slot))]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect();
+        let mut arena = HierarchyOperationArena::default();
+        let mut evaluation = FactEvaluation::new(&mut session, &mut arena, exact.reference());
+        assert!(
+            evaluation
+                .evaluate_unindexed_external_frontiers(
+                    &projections,
+                    &HashMap::default(),
+                    &[],
+                    &answers,
+                    &previous,
+                    &mut states,
+                    &result_slots,
+                    None
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            states[&exact.output_slot()].unindexed_external(),
+            std::slice::from_ref(&member),
+            "the frontier is still reported on the result slot"
+        );
+        assert!(
+            states[&exact.output_slot()]
+                .completion()
+                .contains_reason(ResolutionIncompleteReason::OpenBoundary {
+                    semantic: exact.output_slot(),
+                    status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed,
+                 provenance: None,}),
+            "an incomplete-import qualifier must not prove the modeled origin exact: {:?}",
+            states[&exact.output_slot()]
         );
     }
 
@@ -72591,6 +74815,49 @@ pub mod tests {
         static CANCELLATION: std::sync::LazyLock<brokk_bifrost_core::CancellationToken> =
             std::sync::LazyLock::new(brokk_bifrost_core::CancellationToken::new);
         SOURCE.with(|source| super::FactReadSession::new(*source, &CANCELLATION))
+    }
+
+    #[test]
+    #[hardwon("#9853: reused hierarchy denial identity must not capture its first reference")]
+    fn cached_access_denial_is_context_scoped_and_reference_free() {
+        use super::*;
+        let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        let cancellation = CancellationToken::new();
+        let identities = SelectedContextIdentities::new();
+        let owner = identities.semantic([1; 32]);
+        let enclosing = identities.semantic([3; 32]);
+        let first = identities.semantic([4; 32]);
+        let second = identities.semantic([5; 32]);
+        let mut session = FactReadSession::new(&source, &cancellation);
+        session.context_identities = Some(identities);
+        let arena = HierarchyOperationArena::default();
+        let context = |reference| PreparedDeclarationAccessContext {
+            context: DeclarationAccessContext::EnclosingType(enclosing),
+            reference,
+        };
+        let first_reason =
+            context_access_denied_reason(&session, &arena, context(first), owner).unwrap();
+        let second_reason =
+            context_access_denied_reason(&session, &arena, context(second), owner).unwrap();
+        assert_eq!(first_reason, second_reason);
+        let unproven = context_access_denied_reason(
+            &session,
+            &arena,
+            PreparedDeclarationAccessContext {
+                context: DeclarationAccessContext::Unproven,
+                reference: second,
+            },
+            owner,
+        )
+        .unwrap();
+        let mixed = incomplete(unproven).combine(&incomplete(first_reason));
+        assert_eq!(
+            dedupe_access_denials(&arena, &mixed),
+            incomplete(first_reason)
+        );
+        let reasons = arena.service_reasons.lock().unwrap();
+        assert_eq!(reasons[&first_reason].1, [owner, enclosing]);
+        drop(reasons);
     }
 
     #[cfg(test)]
@@ -74400,6 +76667,764 @@ pub mod tests {
         );
     }
 
+    #[test]
+    #[hardwon("#20928: co-read row and source evidence contaminated cached requests")]
+    fn keyed_fact_evidence_is_request_local_across_groupings() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let keys = [
+            SemanticId::for_test(b"a"),
+            SemanticId::for_test(b"b"),
+            SemanticId::for_test(b"c"),
+        ];
+        let source_reason = SemanticId::for_test(b"non-row-source-reason");
+        let rows = keys.map(|key| {
+            SelectedTypedRow::new(
+                fragment(),
+                LoweredDefinitionPropertyGap::new(
+                    key,
+                    ResolutionSiteId::new(0),
+                    ResolutionGapKind::UnsupportedHierarchyTraversal,
+                    SemanticId::for_test(b"frontier"),
+                    key,
+                ),
+            )
+        });
+        let run = |session: &mut FactReadSession<'_>, requested: &[SemanticId]| {
+            session
+                .read_keyed_rows(
+                    requested,
+                    |cache| (&cache.property_gap_rows, &cache.property_gaps_by_definition),
+                    |cache| {
+                        (
+                            &mut cache.property_gap_rows,
+                            &mut cache.property_gaps_by_definition,
+                        )
+                    },
+                    |request, visitor| {
+                        for row in &rows {
+                            if request.as_slice().contains(&row.row().definition()) {
+                                assert!(visitor.visit_page(std::slice::from_ref(row))?);
+                            }
+                        }
+                        let evidence = if request.as_slice().contains(&keys[1]) {
+                            ResolutionCompletion::incomplete([
+                                ResolutionIncompleteReason::UnsupportedSemantic(source_reason),
+                            ])
+                        } else {
+                            ResolutionCompletion::Complete
+                        };
+                        Ok(
+                            TypedFactReadOutcome::exhausted(evidence).with_inventory_evidence(
+                                super::super::TypedFactInventoryEvidence::Established(
+                                    ResolutionCompletion::Complete,
+                                ),
+                            ),
+                        )
+                    },
+                    |row, _, _| Some(vec![row.row().definition()]),
+                    SelectedTypedRow::<LoweredDefinitionPropertyGap>::natural_identity,
+                    ObservedFactRelation::Primary,
+                    |row, _, _| Some(vec![ObservedFactRelation::Primary(row.row().definition())]),
+                    observe_property_gap_evidence,
+                    clone_selected_copy_session_row,
+                    copy_session_rows_equal,
+                )
+                .unwrap()
+        };
+        let mut cold = preloaded_session(&fixture.service, &cancellation);
+        let SessionFactRead::Exhausted {
+            rows: all,
+            evidence: aggregate,
+            ..
+        } = run(&mut cold, &keys)
+        else {
+            panic!("live read");
+        };
+        assert_eq!(all.len(), 3);
+        let mut single = preloaded_session(&fixture.service, &cancellation);
+        for key in keys {
+            let SessionFactRead::Exhausted {
+                rows: a,
+                evidence: ae,
+                inventory_evidence: ai,
+            } = run(&mut cold, &[key])
+            else {
+                panic!("warm read");
+            };
+            let SessionFactRead::Exhausted {
+                rows: b,
+                evidence: be,
+                inventory_evidence: bi,
+            } = run(&mut single, &[key])
+            else {
+                panic!("singleton read");
+            };
+            assert_eq!(a.len(), b.len());
+            assert_eq!(a.len(), 1);
+            assert_eq!(a[0].get(&cold), b[0].get(&single));
+            assert_eq!(a[0].get(&cold).row().definition(), key);
+            assert_eq!(ae, be);
+            assert_eq!(ai, bi);
+            assert_eq!(
+                ai,
+                super::super::TypedFactInventoryEvidence::Established(
+                    ResolutionCompletion::Complete
+                )
+            );
+        }
+        let SessionFactRead::Exhausted { evidence: warm, .. } = run(&mut single, &keys) else {
+            panic!("warm set");
+        };
+        assert_eq!(aggregate, warm);
+        let mut mixed = preloaded_session(&fixture.service, &cancellation);
+        assert!(matches!(
+            run(&mut mixed, &[keys[2]]),
+            SessionFactRead::Exhausted { .. }
+        ));
+        let SessionFactRead::Exhausted {
+            evidence: permuted, ..
+        } = run(&mut mixed, &[keys[1], keys[0], keys[2]])
+        else {
+            panic!("mixed read");
+        };
+        assert_eq!(aggregate, permuted);
+    }
+
+    #[test]
+    #[hardwon("#20928: cancelled singleton rereads retain discarded chunk evidence")]
+    fn cancelled_singleton_reread_retains_discarded_chunk_evidence() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let keys = [
+            SemanticId::for_test(b"fallback-a"),
+            SemanticId::for_test(b"fallback-b"),
+        ];
+        let source_reason = ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+            b"discarded-source",
+        ));
+        let row_reason =
+            ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(b"discarded-row"));
+        let ResolutionIncompleteReason::UnsupportedSemantic(row_semantic) = row_reason else {
+            unreachable!()
+        };
+        let row = SelectedTypedRow::new(
+            fragment(),
+            LoweredDefinitionPropertyGap::new(
+                keys[0],
+                ResolutionSiteId::new(0),
+                ResolutionGapKind::UnsupportedHierarchyTraversal,
+                SemanticId::for_test(b"fallback-frontier"),
+                row_semantic,
+            ),
+        );
+        let mut reads = 0;
+        let result = session
+            .read_keyed_rows(
+                &keys,
+                |cache| (&cache.property_gap_rows, &cache.property_gaps_by_definition),
+                |cache| {
+                    (
+                        &mut cache.property_gap_rows,
+                        &mut cache.property_gaps_by_definition,
+                    )
+                },
+                |request, visitor| {
+                    reads += 1;
+                    if request.len() > 1 {
+                        assert!(visitor.visit_page(std::slice::from_ref(&row))?);
+                        Ok(TypedFactReadOutcome::exhausted(
+                            ResolutionCompletion::incomplete([source_reason]),
+                        ))
+                    } else {
+                        cancellation.cancel();
+                        Ok(TypedFactReadOutcome::cancelled(
+                            ResolutionCompletion::Complete,
+                        ))
+                    }
+                },
+                |row, _, _| Some(vec![row.row().definition()]),
+                SelectedTypedRow::<LoweredDefinitionPropertyGap>::natural_identity,
+                ObservedFactRelation::Primary,
+                |row, _, _| Some(vec![ObservedFactRelation::Primary(row.row().definition())]),
+                observe_property_gap_evidence,
+                clone_selected_copy_session_row,
+                copy_session_rows_equal,
+            )
+            .unwrap();
+        let SessionFactRead::Cancelled(evidence) = result else {
+            panic!("singleton reread must cancel");
+        };
+        assert_eq!(reads, 2);
+        assert!(evidence.contains_reason(source_reason));
+        assert!(evidence.contains_reason(row_reason));
+        assert!(evidence.contains_reason(ResolutionIncompleteReason::Cancelled));
+        assert!(
+            session
+                .cache
+                .property_gaps_by_definition
+                .by_request
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[hardwon("#20928: cancellation after singleton staging retains discarded chunk evidence")]
+    fn cancelled_after_singleton_staging_retains_discarded_chunk_evidence() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let keys = [
+            SemanticId::for_test(b"staged-a"),
+            SemanticId::for_test(b"staged-b"),
+        ];
+        let reason =
+            ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(b"batch-only"));
+        let row = SelectedTypedRow::new(
+            fragment(),
+            LoweredDefinitionPropertyGap::new(
+                keys[0],
+                ResolutionSiteId::new(0),
+                ResolutionGapKind::UnsupportedHierarchyTraversal,
+                SemanticId::for_test(b"staged-frontier"),
+                SemanticId::for_test(b"staged-row"),
+            ),
+        );
+        session
+            .cache
+            .property_gap_rows
+            .intern(row.natural_identity(), row.clone());
+        let mut reads = 0;
+        let result = session
+            .read_keyed_rows(
+                &keys,
+                |cache| (&cache.property_gap_rows, &cache.property_gaps_by_definition),
+                |cache| {
+                    (
+                        &mut cache.property_gap_rows,
+                        &mut cache.property_gaps_by_definition,
+                    )
+                },
+                |request, visitor| {
+                    reads += 1;
+                    if request.as_slice().contains(&keys[0]) {
+                        assert!(visitor.visit_page(std::slice::from_ref(&row))?);
+                    }
+                    Ok(TypedFactReadOutcome::exhausted(if request.len() > 1 {
+                        ResolutionCompletion::incomplete([reason])
+                    } else {
+                        ResolutionCompletion::Complete
+                    }))
+                },
+                |row, _, _| Some(vec![row.row().definition()]),
+                SelectedTypedRow::<LoweredDefinitionPropertyGap>::natural_identity,
+                ObservedFactRelation::Primary,
+                |row, _, _| Some(vec![ObservedFactRelation::Primary(row.row().definition())]),
+                observe_property_gap_evidence,
+                clone_selected_copy_session_row,
+                |_, _, _| {
+                    cancellation.cancel();
+                    None
+                },
+            )
+            .unwrap();
+        let SessionFactRead::Cancelled(evidence) = result else {
+            panic!("cross-direction validation must cancel");
+        };
+        assert_eq!(
+            reads, 3,
+            "both singleton rereads must exhaust before cancellation"
+        );
+        assert!(evidence.contains_reason(reason));
+        assert!(evidence.contains_reason(ResolutionIncompleteReason::Cancelled));
+        assert!(
+            session
+                .cache
+                .property_gaps_by_definition
+                .by_request
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[hardwon("#20928: replay excludes batch-only evidence unless cancelled")]
+    fn accepted_replay_uses_batch_evidence_only_for_cancellation() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let keys = [
+            SemanticId::for_test(b"replay-a"),
+            SemanticId::for_test(b"replay-b"),
+        ];
+        let reason = ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+            b"batch-only-replay",
+        ));
+        let row = SelectedTypedRow::new(
+            fragment(),
+            LoweredDefinitionPropertyGap::new(
+                keys[0],
+                ResolutionSiteId::new(0),
+                ResolutionGapKind::UnsupportedHierarchyTraversal,
+                SemanticId::for_test(b"replay-frontier"),
+                SemanticId::for_test(b"replay-row"),
+            ),
+        );
+        for stop_in_replay in [false, true] {
+            let cancellation = CancellationToken::new();
+            let mut session = preloaded_session(&fixture.service, &cancellation);
+            let observations = Cell::new(0);
+            let read = session
+                .read_keyed_rows(
+                    &keys,
+                    |cache| (&cache.property_gap_rows, &cache.property_gaps_by_definition),
+                    |cache| {
+                        (
+                            &mut cache.property_gap_rows,
+                            &mut cache.property_gaps_by_definition,
+                        )
+                    },
+                    |request, visitor| {
+                        if request.as_slice().contains(&keys[0]) {
+                            assert!(visitor.visit_page(std::slice::from_ref(&row))?);
+                        }
+                        Ok(TypedFactReadOutcome::exhausted(if request.len() > 1 {
+                            ResolutionCompletion::incomplete([reason])
+                        } else {
+                            ResolutionCompletion::Complete
+                        }))
+                    },
+                    |row, _, _| Some(vec![row.row().definition()]),
+                    SelectedTypedRow::<LoweredDefinitionPropertyGap>::natural_identity,
+                    ObservedFactRelation::Primary,
+                    |row, _, _| Some(vec![ObservedFactRelation::Primary(row.row().definition())]),
+                    |row, ledger, token, work| {
+                        observations.set(observations.get() + 1);
+                        if stop_in_replay && observations.get() == 3 {
+                            token.cancel();
+                        }
+                        observe_property_gap_evidence(row, ledger, token, work)
+                    },
+                    clone_selected_copy_session_row,
+                    copy_session_rows_equal,
+                )
+                .unwrap();
+            assert_eq!(observations.get(), 3, "multi-read, singleton, then replay");
+            match read {
+                SessionFactRead::Cancelled(evidence) if stop_in_replay => {
+                    assert!(evidence.contains_reason(reason))
+                }
+                SessionFactRead::Exhausted { evidence, .. } if !stop_in_replay => {
+                    assert!(!evidence.contains_reason(reason));
+                    for relation in session
+                        .cache
+                        .property_gaps_by_definition
+                        .by_request
+                        .values()
+                    {
+                        assert!(
+                            !session.cache.property_gaps_by_definition.evidence[relation.evidence]
+                                .contains_reason(reason)
+                        );
+                    }
+                }
+                _ => panic!("unexpected replay outcome"),
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#20928: fallback replay deduplicates rows shared by hits and misses")]
+    fn mixed_hits_and_fallback_share_one_row() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let keys = [
+            SemanticId::for_test(b"shared-a"),
+            SemanticId::for_test(b"shared-b"),
+            SemanticId::for_test(b"shared-c"),
+        ];
+        let row = selected_intrinsic(
+            fragment(),
+            SemanticId::for_test(b"shared-slot"),
+            &keys,
+            IntrinsicTypeKind::Primitive,
+        );
+        let reason = ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+            b"shared-batch-only",
+        ));
+        let run = |session: &mut FactReadSession<'_>, requests: &[SemanticId]| {
+            read_session_intrinsics_for_identities_with(session, requests, |request, visitor| {
+                assert!(visitor.visit_page(std::slice::from_ref(&row))?);
+                Ok(TypedFactReadOutcome::exhausted(if request.len() > 1 {
+                    ResolutionCompletion::incomplete([reason])
+                } else {
+                    ResolutionCompletion::Complete
+                }))
+            })
+            .unwrap()
+        };
+        assert!(matches!(
+            run(&mut session, &[keys[0]]),
+            SessionFactRead::Exhausted { .. }
+        ));
+        let SessionFactRead::Exhausted { rows, evidence, .. } = run(&mut session, &keys) else {
+            panic!("mixed read");
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(!evidence.contains_reason(reason));
+        let SessionFactRead::Exhausted {
+            rows: warm_rows,
+            evidence: warm,
+            ..
+        } = run(&mut session, &keys)
+        else {
+            panic!("warm read");
+        };
+        assert_eq!(rows, warm_rows);
+        assert_eq!(evidence, warm);
+        for key in keys {
+            let SessionFactRead::Exhausted {
+                rows,
+                evidence: per_request,
+                ..
+            } = run(&mut session, &[key])
+            else {
+                panic!("per-request read");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(per_request, ResolutionCompletion::Complete);
+        }
+    }
+
+    #[test]
+    #[hardwon("#20928: mixed-source inventory caches only attributable precision")]
+    fn non_exact_inventory_retains_only_attributable_precision() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let keys = [
+            SemanticId::for_test(b"inventory-local"),
+            SemanticId::for_test(b"inventory-external"),
+        ];
+        let calls = Cell::new(0);
+        let read = |session: &mut FactReadSession<'_>, requested: &[SemanticId]| {
+            session
+                .read_keyed_rows(
+                    requested,
+                    |cache| {
+                        (
+                            &cache.declaration_type_rows,
+                            &cache.declaration_types_by_definition,
+                        )
+                    },
+                    |cache| {
+                        (
+                            &mut cache.declaration_type_rows,
+                            &mut cache.declaration_types_by_definition,
+                        )
+                    },
+                    |request, _| {
+                        calls.set(calls.get() + 1);
+                        let inventory = if request.as_slice() == [keys[0]] {
+                            super::super::TypedFactInventoryEvidence::Established(
+                                ResolutionCompletion::Complete,
+                            )
+                        } else {
+                            super::super::TypedFactInventoryEvidence::Unestablished
+                        };
+                        Ok(
+                            TypedFactReadOutcome::exhausted(ResolutionCompletion::Complete)
+                                .with_inventory_evidence(inventory),
+                        )
+                    },
+                    |row, _, _| Some(vec![row.row().definition()]),
+                    |row| (row.identity_key(), row.row().definition(), row.row().role()),
+                    ObservedFactRelation::Primary,
+                    |row, _, _| {
+                        Some(vec![
+                            ObservedFactRelation::Primary(row.row().definition()),
+                            ObservedFactRelation::Secondary(row.row().slot()),
+                        ])
+                    },
+                    observe_no_session_row_evidence,
+                    clone_selected_copy_session_row,
+                    copy_session_rows_equal,
+                )
+                .unwrap()
+        };
+        let mut grouped = preloaded_session(&fixture.service, &cancellation);
+        let SessionFactRead::Exhausted {
+            inventory_evidence, ..
+        } = read(&mut grouped, &keys)
+        else {
+            panic!("grouped read");
+        };
+        assert_eq!(
+            inventory_evidence,
+            super::super::TypedFactInventoryEvidence::Unestablished
+        );
+        let mut singleton = preloaded_session(&fixture.service, &cancellation);
+        for key in keys {
+            let SessionFactRead::Exhausted {
+                rows: left,
+                evidence: le,
+                inventory_evidence: li,
+            } = read(&mut grouped, &[key])
+            else {
+                panic!("cached read");
+            };
+            let SessionFactRead::Exhausted {
+                rows: right,
+                evidence: re,
+                inventory_evidence: ri,
+            } = read(&mut singleton, &[key])
+            else {
+                panic!("singleton read");
+            };
+            assert!(left.is_empty() && right.is_empty());
+            assert_eq!(le, re);
+            // Unestablished multi-request inventory has no attributable precision;
+            // singleton local inventory can be more precise; production consumers
+            // of declaration-type inventories use exact reads that refresh it.
+            assert_eq!(li, super::super::TypedFactInventoryEvidence::Unestablished);
+            if key == keys[0] {
+                assert_eq!(
+                    ri,
+                    super::super::TypedFactInventoryEvidence::Established(
+                        ResolutionCompletion::Complete
+                    )
+                );
+            }
+        }
+        assert_eq!(
+            calls.get(),
+            3,
+            "one grouped read plus two singleton source reads"
+        );
+        let exact = |session: &mut FactReadSession<'_>, requested: &[SemanticId]| {
+            session
+                .read_exact_relation(
+                    requested,
+                    |cache| {
+                        (
+                            &cache.declaration_type_rows,
+                            &cache.declaration_types_by_definition,
+                        )
+                    },
+                    |cache| {
+                        (
+                            &mut cache.declaration_type_rows,
+                            &mut cache.declaration_types_by_definition,
+                        )
+                    },
+                    ObservedFactRelation::Primary,
+                    |session, keys| Ok(read(session, keys)),
+                )
+                .unwrap()
+        };
+        let SessionFactRead::Exhausted {
+            rows,
+            evidence,
+            inventory_evidence: local,
+        } = exact(&mut grouped, &[keys[0]])
+        else {
+            panic!("exact local read");
+        };
+        assert!(rows.is_empty());
+        assert_eq!(evidence, ResolutionCompletion::Complete);
+        let SessionFactRead::Exhausted {
+            inventory_evidence: local_singleton,
+            ..
+        } = read(&mut singleton, &[keys[0]])
+        else {
+            panic!("fresh local read");
+        };
+        assert_eq!(local, local_singleton);
+        assert_eq!(
+            local,
+            super::super::TypedFactInventoryEvidence::Established(ResolutionCompletion::Complete)
+        );
+        let SessionFactRead::Exhausted {
+            rows,
+            evidence,
+            inventory_evidence: combined,
+        } = exact(&mut grouped, &keys)
+        else {
+            panic!("exact grouped read");
+        };
+        assert!(rows.is_empty());
+        assert_eq!(evidence, ResolutionCompletion::Complete);
+        let SessionFactRead::Exhausted {
+            inventory_evidence: remote_singleton,
+            ..
+        } = read(&mut singleton, &[keys[1]])
+        else {
+            panic!("fresh remote read");
+        };
+        assert_eq!(combined, local_singleton.combine(&remote_singleton));
+        assert_eq!(
+            combined,
+            super::super::TypedFactInventoryEvidence::Unestablished
+        );
+    }
+
+    #[test]
+    #[hardwon("#20928: transient scan observes additions and honors excluded base reasons")]
+    fn transient_scan_handles_shared_reason_views() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let session = preloaded_session(&fixture.service, &cancellation);
+        let reasons = (0_u64..256)
+            .map(|i| {
+                ResolutionIncompleteReason::UnsupportedSemantic(SemanticId::for_test(
+                    i.to_le_bytes(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let ResolutionCompletion::Incomplete(base) =
+            ResolutionCompletion::incomplete(reasons.iter().copied())
+        else {
+            unreachable!()
+        };
+        let mut ordered = reasons.clone();
+        ordered.sort_unstable();
+        let view = base
+            .without_reasons(ordered[..100].iter().copied())
+            .unwrap();
+        assert!(view.shares_base_with(&base));
+        let stop = ResolutionIncompleteReason::ProviderPublicationChanged(SemanticId::for_test(
+            b"added-stop",
+        ));
+        let ResolutionCompletion::Incomplete(added) = ResolutionCompletion::incomplete([stop])
+        else {
+            unreachable!()
+        };
+        let added = view.union(&added);
+        assert!(added.shares_base_with(&base));
+        assert_eq!(
+            session.transient_read_event(&ResolutionCompletion::Incomplete(added), &mut 0),
+            Some(true)
+        );
+        let ResolutionCompletion::Incomplete(with_stop) =
+            ResolutionCompletion::incomplete(reasons.iter().copied().chain([stop]))
+        else {
+            unreachable!()
+        };
+        let without = with_stop.without_reasons([stop]).unwrap();
+        assert_eq!(
+            session.transient_read_event(&ResolutionCompletion::Incomplete(without), &mut 0),
+            Some(false)
+        );
+    }
+
+    #[test]
+    #[hardwon("#20928: transient fact-read evidence must not be cached")]
+    fn transient_fact_read_does_not_publish_relations() {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let key = SemanticId::for_test(b"transient-fact-read");
+        let reason = ResolutionIncompleteReason::ProviderPublicationChanged(key);
+        let result = read_session_projections_with(&mut session, &[key], |_, _| {
+            Ok(TypedFactReadOutcome::exhausted(
+                ResolutionCompletion::incomplete([reason]),
+            ))
+        })
+        .unwrap();
+        let SessionFactRead::Cancelled(evidence) = result else {
+            panic!("transient read must stop");
+        };
+        assert!(evidence.contains_reason(reason));
+        assert!(!cancellation.is_cancelled());
+        assert!(
+            !session
+                .cache
+                .projections_by_reference
+                .by_request
+                .contains_key(&key)
+        );
+        let retry = read_session_projections_with(&mut session, &[key], |_, _| {
+            Ok(TypedFactReadOutcome::exhausted(
+                ResolutionCompletion::Complete,
+            ))
+        })
+        .unwrap();
+        assert!(matches!(retry, SessionFactRead::Exhausted { .. }));
+    }
+
+    #[test]
+    #[hardwon("#20928: shadow reads detect a non-request-local source")]
+    fn fact_read_shadow_detects_nonlocal_source() {
+        const CHILD: &str = "BIFROST_20928_SHADOW_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, module)| module);
+            let test = format!("{module}::fact_read_shadow_detects_nonlocal_source");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            brokk_bifrost_core::analyzer::Language::Java,
+        ]);
+        let fixture = java_fixture();
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let keys = [
+            SemanticId::for_test(b"shadow-a"),
+            SemanticId::for_test(b"shadow-b"),
+        ];
+        set_fact_read_cache_test_shadow(true);
+        let before = fact_read_cache_test_shadow_mismatches();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_session_projections_with(&mut session, &keys, |request, _| {
+                let evidence = if request.len() > 1 {
+                    ResolutionCompletion::Complete
+                } else {
+                    ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(keys[0]),
+                    ])
+                };
+                Ok(TypedFactReadOutcome::exhausted(evidence))
+            })
+            .unwrap();
+        }));
+        assert!(result.is_err());
+        assert_eq!(fact_read_cache_test_shadow_mismatches(), before + 1);
+    }
+
     #[cfg(test)]
     #[test]
     #[hardwon("#4480: interned completion evidence was charged once per request despite one copy")]
@@ -74425,11 +77450,14 @@ pub mod tests {
             ResolutionCompletion::incomplete(reasons[32..].iter().copied()),
         ];
         let expected = ResolutionCompletion::incomplete(reasons.iter().copied());
-        let exact_work = requests.len() + operands.len();
-        // Cut off before either shared handle is charged and between operands. Repeated requests share one evidence identity,
-        // while the full currently observed box remains cancellation evidence
-        // when its copy charge cannot finish.
-        for limit in [32, 33, exact_work] {
+        let requests_per_operand = requests.len() / operands.len();
+        // Every request costs one step before evidence is visited.
+        let request_work = requests.len();
+        // Equal singleton evidence shares one handle per operand, as in #4480.
+        let operand_boundary = request_work + 1;
+        let exact_work = request_work + operands.len();
+        // A failed charge still retains the entire observed evidence box.
+        for limit in [request_work, operand_boundary, exact_work] {
             let cancellation = CancellationToken::new();
             let bounded = ResolutionSession::bounded_with_total_work(
                 ReceiverAnalysisBudget::default(),
@@ -74437,7 +77465,7 @@ pub mod tests {
                 Some(&cancellation),
             );
             let mut session = preloaded_session(&fixture.service, &cancellation);
-            for (chunk, operand) in requests.chunks(16).zip(&operands) {
+            for (chunk, operand) in requests.chunks(requests_per_operand).zip(&operands) {
                 let cold = read_session_projections_with(&mut session, chunk, |_, _| {
                     Ok(TypedFactReadOutcome::exhausted(operand.clone()))
                 })
@@ -74462,12 +77490,12 @@ pub mod tests {
                 assert!(rows.is_empty());
                 assert_eq!(evidence, expected);
                 assert_eq!(bounded.finish(()).work().scope_nodes, exact_work);
-                assert_eq!(session.cached_evidence_recombinations, 2);
+                assert_eq!(session.cached_evidence_recombinations, operands.len());
             } else {
                 let SessionFactRead::Cancelled(evidence) = warm else {
                     panic!("a short logical budget must stop even for reused evidence")
                 };
-                let observed = if limit < requests.len() + 1 {
+                let observed = if limit < operand_boundary {
                     &reasons[..64]
                 } else {
                     &reasons[..]
@@ -74489,7 +77517,11 @@ pub mod tests {
                 assert_eq!(bounded.finish(()).work().scope_nodes, limit);
                 assert_eq!(
                     session.cached_evidence_recombinations,
-                    if limit < requests.len() + 1 { 1 } else { 2 }
+                    if limit < operand_boundary {
+                        1
+                    } else {
+                        operands.len()
+                    }
                 );
             }
         }
@@ -75328,6 +78360,7 @@ pub mod tests {
             let closed = evaluation.closed_query_scopes.entry(reference).or_default();
             closed.pending_query_obligations.push(
                 super::super::query_obligations::PendingQueryObligation {
+                    target_reference: None,
                     reason: SemanticId::for_test("pending-provider-restart"),
                     obligation: scope.iter().next().unwrap().clone(),
                 },
@@ -77167,6 +80200,7 @@ pub mod tests {
             .or_default()
             .pending_query_obligations
             .push(PendingQueryObligation {
+                target_reference: None,
                 reason: id,
                 obligation: obligation.clone(),
             });
@@ -77190,7 +80224,11 @@ pub mod tests {
             .root_prefixes
             .insert(prefix, RootPrefixRead::Absent);
         let mut round_approximation = AnswerMap::default();
-        round_approximation.insert(prefix, Arc::new(answer.binding().clone()));
+        // Cross-reference fixture copy; PR2 decides its route evidence.
+        round_approximation.insert(
+            prefix,
+            AnswerEntry::pending_member_evidence(Arc::new(answer.binding().clone())),
+        );
         let (protected_binding, protected) = evaluation
             .add_prefix_protection(root, Arc::new(binding), &round_approximation)
             .unwrap();
@@ -77278,6 +80316,7 @@ pub mod tests {
             scope
                 .pending_query_obligations
                 .push(PendingQueryObligation {
+                    target_reference: None,
                     reason: match reason {
                         ResolutionIncompleteReason::UnsupportedSemantic(id) => id,
                         _ => unreachable!(),
@@ -77287,6 +80326,7 @@ pub mod tests {
             scope
                 .pending_query_obligations
                 .push(PendingQueryObligation {
+                    target_reference: None,
                     reason: non_positioned,
                     obligation: caller_obligation.clone(),
                 });
@@ -77371,11 +80411,11 @@ pub mod tests {
         let mut answers = AnswerMap::default();
         answers.insert(
             reference,
-            Arc::new(ResolutionAnswer::new(
+            AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                 [],
                 [],
                 ResolutionCompletion::Complete,
-            )),
+            ))),
         );
         assert!(
             evaluation
@@ -77391,11 +80431,11 @@ pub mod tests {
 
         answers.insert(
             reference,
-            Arc::new(ResolutionAnswer::new(
+            AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                 [source],
                 [],
                 ResolutionCompletion::Complete,
-            )),
+            ))),
         );
         assert!(
             evaluation
@@ -77410,11 +80450,11 @@ pub mod tests {
         );
         answers.insert(
             reference,
-            Arc::new(ResolutionAnswer::new(
+            AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                 [],
                 [],
                 ResolutionCompletion::Complete,
-            )),
+            ))),
         );
         assert!(
             evaluation
@@ -78911,7 +81951,11 @@ pub mod tests {
         // An unchanged hierarchy refinement must still preserve the whole value.
         let original_answer = Arc::new(answer.binding().clone());
         let mut answers = AnswerMap::default();
-        answers.insert(reference, Arc::clone(&original_answer));
+        // Cross-reference fixture copy; PR2 decides its route evidence.
+        answers.insert(
+            reference,
+            AnswerEntry::pending_member_evidence(Arc::clone(&original_answer)),
+        );
         assert!(
             evaluation
                 .refine_type_reference_lookup_gaps(&[reference], &mut answers)
@@ -80671,6 +83715,55 @@ pub mod tests {
             ResolutionGapKind::UnsupportedPlacementBoundary,
         ));
         java_fixture_from_facts(facts)
+    }
+
+    #[test]
+    fn convention_qualified_callable_records_worklist_dependencies() {
+        let _neutral_rules =
+            crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+                Language::Java,
+            ]);
+        let run = |kind| {
+            let mut facts = java_chain_facts();
+            facts.sites[11].kind = kind;
+            let fixture = java_fixture_from_facts(facts);
+            let reference = fixture.references[&11];
+            let cancellation = CancellationToken::new();
+            let mut session = preloaded_session(&fixture.service, &cancellation);
+            let mut hierarchy = HierarchyOperationArena::default();
+            let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, reference);
+            let metadata = fixture
+                .lexical
+                .semantics()
+                .iter()
+                .find(|site| {
+                    site.semantic() == reference && site.role() == LoweredSemanticRole::Reference
+                })
+                .unwrap()
+                .site_metadata();
+            evaluation.root_site_metadata = metadata;
+            evaluation
+                .refine_reference_answers(
+                    &[reference],
+                    &HashMap::default(),
+                    AnswerMap::default(),
+                    &StateMap::default(),
+                    None,
+                )
+                .unwrap();
+            evaluation
+                .typed_worklist
+                .inputs
+                .get(&TypedWorkItem::Reference(reference))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let callable = run(ResolutionSiteKind::CallableReference);
+        let convention = run(ResolutionSiteKind::ConventionReference);
+        assert!(callable.contains(&TypedInput::AllAnswers));
+        assert!(callable.contains(&TypedInput::AllStates));
+        assert!(convention.contains(&TypedInput::AllAnswers));
+        assert!(convention.contains(&TypedInput::AllStates));
     }
 
     #[cfg(test)]
@@ -88112,12 +91205,15 @@ pub mod tests {
         let mut session = preloaded_session(&fixture.service, &cancellation);
         let mut hierarchy = HierarchyOperationArena::default();
         let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, call_reference);
+        // Cross-reference fixture copy; PR2 decides its route evidence.
         assert!(
             evaluation
                 .lexical_answers
                 .insert(
                     receiver_reference,
-                    std::sync::Arc::new(lexical_answer.clone())
+                    AnswerEntry::pending_member_evidence(std::sync::Arc::new(
+                        lexical_answer.clone()
+                    ))
                 )
                 .is_none()
         );
@@ -88160,15 +91256,18 @@ pub mod tests {
         let mut open_hierarchy = HierarchyOperationArena::default();
         let mut open_answer =
             FactEvaluation::new(&mut open_session, &mut open_hierarchy, call_reference);
+        // Cross-reference fixture copy; PR2 decides its route evidence.
         assert!(
             open_answer
                 .lexical_answers
                 .insert(
                     receiver_reference,
-                    std::sync::Arc::new(ResolutionAnswer::new(
-                        lexical_answer.targets().to_vec(),
-                        lexical_answer.witnesses().to_vec(),
-                        incomplete(unrelated),
+                    AnswerEntry::pending_member_evidence(std::sync::Arc::new(
+                        ResolutionAnswer::new(
+                            lexical_answer.targets().to_vec(),
+                            lexical_answer.witnesses().to_vec(),
+                            incomplete(unrelated),
+                        )
                     )),
                 )
                 .is_none()
@@ -88190,11 +91289,11 @@ pub mod tests {
                 .lexical_answers
                 .insert(
                     receiver_reference,
-                    std::sync::Arc::new(ResolutionAnswer::new(
+                    AnswerEntry::no_member_lookup(std::sync::Arc::new(ResolutionAnswer::new(
                         Vec::new(),
                         Vec::new(),
                         ResolutionCompletion::Complete,
-                    )),
+                    ))),
                 )
                 .is_none()
         );
@@ -88215,11 +91314,11 @@ pub mod tests {
                 .lexical_answers
                 .insert(
                     receiver_reference,
-                    std::sync::Arc::new(ResolutionAnswer::new(
+                    AnswerEntry::no_member_lookup(std::sync::Arc::new(ResolutionAnswer::new(
                         [module],
                         Vec::new(),
                         ResolutionCompletion::Complete,
-                    )),
+                    ))),
                 )
                 .is_none()
         );
@@ -88284,10 +91383,14 @@ pub mod tests {
             &mut cancelled_hierarchy,
             call_reference,
         );
+        // Cross-reference fixture copy; PR2 decides its route evidence.
         assert!(
             cancelled_evaluation
                 .lexical_answers
-                .insert(receiver_reference, std::sync::Arc::new(lexical_answer))
+                .insert(
+                    receiver_reference,
+                    AnswerEntry::pending_member_evidence(std::sync::Arc::new(lexical_answer))
+                )
                 .is_none()
         );
         cancelled.cancel();
@@ -89417,7 +92520,7 @@ pub mod tests {
                 .insert(
                     reference,
                     ClosedQueryValue::new(
-                        std::sync::Arc::new(returned_answer),
+                        AnswerEntry::no_member_lookup(std::sync::Arc::new(returned_answer)),
                         super::super::QueryObligations::empty()
                     )
                 )
@@ -89429,6 +92532,9 @@ pub mod tests {
             .get(&reference)
             .cloned()
             .expect("the later evaluation hits the immutable hierarchy reference cache");
+        let mut cached_scope = super::super::QueryObligations::empty();
+        let cached_answer = Arc::clone(&cached.read(&mut cached_scope).answer);
+        let cached = ClosedQueryValue::new(cached_answer, cached_scope);
         assert_eq!(
             &**cached.read(&mut super::super::QueryObligations::empty()),
             &*returned_answers[0].1
@@ -90425,11 +93531,11 @@ pub mod tests {
         assert!(!worklist.dirty.contains(&item));
         answers.insert(
             reference,
-            Arc::new(ResolutionAnswer::new(
+            AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                 Vec::new(),
                 Vec::new(),
                 ResolutionCompletion::Complete,
-            )),
+            ))),
         );
         for &changed in answers.written_keys() {
             worklist.changed(TypedInput::Answer(changed));
@@ -90872,6 +93978,121 @@ pub mod tests {
     }
 
     #[test]
+    fn demanded_reference_memo_replays_pair_and_scope_in_both_drivers() {
+        let _neutral =
+            crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+                Language::Java,
+            ]);
+        let fixture = java_fixture();
+        let reference = fixture.references[&8];
+        let other_root = fixture.references[&7];
+        assert_ne!(reference, other_root);
+        let cancellation = CancellationToken::new();
+        let mut observed = ObservedBatchSource::new(&fixture.service.source);
+        observed.selection_authority = Some(PRELOADED_FIXTURE_AUTHORITY);
+        let mut operation =
+            FactResolutionOperation::new(&observed, &fixture.service, &cancellation);
+        let route = RouteKey {
+            lookup: reference,
+            namespace: ResolutionNamespace::Value,
+            access: Some(DeclarationAccessContext::Unproven),
+            route: ContributingRoute::Qualified(reference),
+        };
+        let candidate = DeniedMemberCandidate {
+            declaration: reference,
+            declaring_owner: reference,
+            direct_parent_edge: None,
+            access_context: route.access,
+            reason: reference,
+        };
+        let entry = AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
+            [],
+            [],
+            ResolutionCompletion::Complete,
+        )))
+        .replace_complete_route(route, vec![candidate], vec![]);
+        let mut scope = super::super::QueryObligations::empty();
+        scope.insert(super::super::QueryObligation::new(
+            "memo", "paired", "closed",
+        ));
+        {
+            let mut writer = FactEvaluation::new_with_forward_artifacts(
+                &mut operation.session,
+                &mut operation.hierarchy,
+                &mut operation.forward_candidate_artifacts,
+                &mut operation.candidate_paths,
+                reference,
+            );
+            writer
+                .root_prefixes
+                .insert(reference, RootPrefixRead::NotApplicable);
+            writer
+                .query_obligations
+                .node(QueryNode::Lexical(reference))
+                .union(&scope);
+            writer.lexical_answers.insert(reference, entry.clone());
+            writer.retain_memoized_demanded_reference(reference, &ResolutionCompletion::Complete);
+            assert!(writer.has_memoized_demanded_reference(reference));
+        }
+        for polling in [false, true] {
+            let mut reader = FactEvaluation::new_with_forward_artifacts(
+                &mut operation.session,
+                &mut operation.hierarchy,
+                &mut operation.forward_candidate_artifacts,
+                &mut operation.candidate_paths,
+                other_root,
+            );
+            reader
+                .root_prefixes
+                .insert(reference, RootPrefixRead::NotApplicable);
+            reader.query_obligations.begin_round();
+            assert!(reader.lexical_answers.is_empty());
+            if polling {
+                let mut frame = DemandReferenceEvaluationFrame {
+                    references: vec![reference],
+                    cursor: 0,
+                    routes: HashMap::default(),
+                    calls: HashMap::default(),
+                    answers: AnswerMap::default(),
+                    literal_keys: PreparedCompositeLiteralKeys::default(),
+                    expression_reference: None,
+                    active: None,
+                    qualified: None,
+                    registered_qualified: None,
+                    scheduler_members: true,
+                    root_metadata: None,
+                    lexical_hierarchy: None,
+                    implicit: None,
+                    implicit_answer: None,
+                    applied_members: None,
+                    applied_hierarchy: None,
+                };
+                frame
+                    .poll_lexical(
+                        &mut reader,
+                        &mut |_| Ok(DemandForwardReadiness::Ready),
+                        &mut |_| DemandedReferenceClaim::Claimed,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    frame.answers.get_entry(&reference).unwrap().evidence,
+                    entry.evidence
+                );
+            } else {
+                reader.demand_reference(reference);
+                let answers = reader
+                    .evaluate_references(&AnswerMap::default(), &StateMap::default())
+                    .unwrap();
+                assert_eq!(
+                    answers.get_entry(&reference).unwrap().evidence,
+                    entry.evidence
+                );
+            }
+            assert_eq!(reader.query_obligations.published(), scope);
+        }
+    }
+
+    #[test]
     fn lexical_entry_replays_a_fixed_binding_and_its_closed_provider_scope() {
         let _neutral =
             crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
@@ -90914,12 +94135,9 @@ pub mod tests {
             .unwrap()
             .retain_demanded_reference_answer(
                 key,
-                FinalizedLexicalAnswer {
-                    answer: Arc::new(cold.binding().clone()),
-                    withheld: None,
-                    consumed_walk: false,
-                    labelled_incomplete: false,
-                },
+                MemoizedLexicalAnswer::fixture(AnswerEntry::pending_member_evidence(Arc::new(
+                    cold.binding().clone(),
+                ))),
                 None,
                 scope.clone(),
             );
@@ -91064,12 +94282,9 @@ pub mod tests {
             .unwrap()
             .retain_demanded_reference_answer(
                 key,
-                FinalizedLexicalAnswer {
-                    answer: Arc::new(dependency.binding().clone()),
-                    withheld: None,
-                    consumed_walk: false,
-                    labelled_incomplete: false,
-                },
+                MemoizedLexicalAnswer::fixture(AnswerEntry::pending_member_evidence(Arc::new(
+                    dependency.binding().clone(),
+                ))),
                 None,
                 lexical_scope,
             );
@@ -94965,6 +98180,325 @@ pub mod tests {
         );
     }
 
+    #[test]
+    fn paired_entries_preserve_routes_and_wake_readers() {
+        let id = |name: &'static [u8]| SemanticId::for_test(name);
+        let reference = id(b"paired-reference");
+        let target = id(b"paired-target");
+        let owner = id(b"paired-owner");
+        let context_a = Some(DeclarationAccessContext::EnclosingType(id(b"context-a")));
+        let context_b = Some(DeclarationAccessContext::Unproven);
+        let key = |route, access| RouteKey {
+            lookup: id(b"paired-lookup"),
+            namespace: ResolutionNamespace::Value,
+            access,
+            route,
+        };
+        let route_a = key(ContributingRoute::Qualified(id(b"route-a")), context_a);
+        let route_b = key(ContributingRoute::Implicit(id(b"route-b")), context_b);
+        let candidate = |access, parent| DeniedMemberCandidate {
+            declaration: target,
+            declaring_owner: owner,
+            direct_parent_edge: Some((owner, parent)),
+            access_context: access,
+            reason: id(b"reason"),
+        };
+        let a1 = candidate(context_a, id(b"parent-1"));
+        let a2 = candidate(context_a, id(b"parent-2"));
+        let b1 = candidate(context_b, id(b"parent-1"));
+        let answer = Arc::new(ResolutionAnswer::new(
+            [],
+            [],
+            ResolutionCompletion::Complete,
+        ));
+        let empty = AnswerEntry::no_member_lookup(Arc::clone(&answer));
+        let a = empty.clone().replace_complete_route(
+            route_a.clone(),
+            vec![a2.clone(), a1.clone(), a1.clone()],
+            vec![],
+        );
+        let both = a
+            .clone()
+            .replace_complete_route(route_b.clone(), vec![], vec![b1.clone()]);
+        let mut seen = HashSet::default();
+        let first = both.structural_bytes(&mut seen);
+        let second = both.clone().structural_bytes(&mut seen);
+        let empty_bytes = empty.structural_bytes(&mut seen);
+        assert_eq!(second, empty_bytes, "shared evidence is charged only once");
+        assert!(
+            first > second,
+            "the first entry charges its evidence payload"
+        );
+        let replaced =
+            both.clone()
+                .replace_complete_route(route_a.clone(), vec![a2.clone()], vec![]);
+        assert_ne!(replaced, both);
+        assert_eq!(replaced.evidence.as_ref().unwrap().len(), 2);
+        let reversed = empty
+            .clone()
+            .replace_complete_route(route_b.clone(), vec![], vec![b1])
+            .replace_complete_route(route_a.clone(), vec![a1, a2], vec![]);
+        assert_eq!(both, reversed);
+        assert_eq!(both.evidence.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            both.clone()
+                .replace_complete_route(route_b.clone(), vec![], vec![]),
+            a
+        );
+        assert!(
+            a.clone()
+                .replace_complete_route(route_a, vec![], vec![])
+                .evidence
+                .is_none()
+        );
+        let refined_answer = Arc::new(ResolutionAnswer::new(
+            [target],
+            [],
+            ResolutionCompletion::Complete,
+        ));
+        let refined = both.clone().refine_same_lookup(refined_answer);
+        assert_eq!(refined.evidence, both.evidence);
+        assert_ne!(refined.answer, both.answer);
+        let unique = AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
+            [target],
+            [],
+            ResolutionCompletion::Complete,
+        )));
+        let target_ptr = unique.answer.targets().as_ptr();
+        let (moved, evidence) = unique.into_owned_answer();
+        assert_eq!(target_ptr, moved.targets().as_ptr());
+        assert!(evidence.is_none());
+        let mut old = AnswerMap::default();
+        old.insert(reference, empty.clone());
+        let mut current = old.clone();
+        current.insert(reference, both.clone());
+        let fixture = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture, &cancellation);
+        let mut hierarchy = HierarchyOperationArena::default();
+        let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, reference);
+        let reader = TypedWorkItem::Slot(id(b"paired-reader"));
+        let mut reads = TypedItemReads::default();
+        reads.answers.insert(reference);
+        evaluation.typed_worklist.replace_reads(reader, reads);
+        assert!(evaluation.mark_typed_answer_changes(&old, &current));
+        assert!(evaluation.typed_worklist.dirty.contains(&reader));
+        let snapshot_for = |answers: &AnswerMap| {
+            snapshot(
+                &HashSet::default(),
+                &HashSet::default(),
+                answers,
+                &StateMap::default(),
+            )
+        };
+        assert!(
+            !snapshots_equal_with_poll(&snapshot_for(&old), &snapshot_for(&current), || false)
+                .unwrap()
+        );
+        let mut copied = current.clone();
+        std::mem::swap(&mut copied, &mut old);
+        assert_eq!(old.get_entry(&reference), Some(&both));
+        old.insert(reference, AnswerEntry::pending_member_evidence(answer));
+        assert!(old.get_entry(&reference).unwrap().evidence.is_none());
+    }
+
+    #[test]
+    fn eager_noop_lexical_replay_keeps_evidence() {
+        let _neutral =
+            crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+                Language::Java,
+            ]);
+        let fixture = java_fixture();
+        let root = fixture.references[&8];
+        let route = RouteKey {
+            lookup: root,
+            namespace: ResolutionNamespace::Type,
+            access: Some(DeclarationAccessContext::Unproven),
+            route: ContributingRoute::Qualified(root),
+        };
+        let candidate = DeniedMemberCandidate {
+            declaration: root,
+            declaring_owner: root,
+            direct_parent_edge: None,
+            access_context: route.access,
+            reason: root,
+        };
+        let entry = AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
+            [],
+            [],
+            ResolutionCompletion::Complete,
+        )))
+        .replace_complete_route(route, vec![candidate], vec![]);
+        let expected = entry.evidence.clone();
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let mut hierarchy = HierarchyOperationArena::default();
+        let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, root);
+        evaluation.lexical_answers.insert(root, entry);
+        let mut visited = false;
+        evaluation
+            .run_with_rounds_and_inspection(
+                |evaluation, _, _| {
+                    visited = true;
+                    assert_eq!(
+                        evaluation
+                            .lexical_answers
+                            .get_entry(&root)
+                            .unwrap()
+                            .evidence,
+                        expected
+                    );
+                    Ok(None)
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(visited, "the eager loop consumed the replayed root");
+    }
+
+    #[test]
+    fn implicit_receiver_without_levels_keeps_lexical_evidence() {
+        let fixture = java_fixture();
+        let root = fixture.references[&8];
+        let route = RouteKey {
+            lookup: root,
+            namespace: ResolutionNamespace::Value,
+            access: Some(DeclarationAccessContext::Unproven),
+            route: ContributingRoute::Qualified(root),
+        };
+        let candidate = DeniedMemberCandidate {
+            declaration: root,
+            declaring_owner: root,
+            direct_parent_edge: None,
+            access_context: route.access,
+            reason: root,
+        };
+        let raw = Arc::new(ResolutionAnswer::new(
+            [],
+            [],
+            ResolutionCompletion::Complete,
+        ));
+        let entry = AnswerEntry::no_member_lookup(Arc::clone(&raw)).replace_complete_route(
+            route,
+            vec![candidate],
+            vec![],
+        );
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let mut hierarchy = HierarchyOperationArena::default();
+        let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, root);
+        let seed = evaluation
+            .session
+            .lexical_source
+            .reference_seed(ResolutionQuery::new(root), &cancellation)
+            .unwrap()
+            .unwrap();
+        let implicit = DemandImplicitReceiverFrame::empty_levels_for_test(seed, Arc::clone(&raw));
+        let mut answers = AnswerMap::default();
+        answers.insert(root, entry.clone());
+        let mut frame = DemandReferenceEvaluationFrame {
+            references: vec![root],
+            cursor: 0,
+            routes: HashMap::default(),
+            calls: HashMap::default(),
+            answers,
+            literal_keys: PreparedCompositeLiteralKeys::default(),
+            expression_reference: None,
+            active: None,
+            qualified: None,
+            registered_qualified: None,
+            scheduler_members: true,
+            root_metadata: None,
+            lexical_hierarchy: None,
+            implicit: Some(implicit),
+            implicit_answer: Some(raw),
+            applied_members: None,
+            applied_hierarchy: None,
+        };
+        assert!(matches!(
+            frame
+                .poll_implicit(&mut evaluation, &StateMap::default(), &mut |_| Ok(
+                    DemandForwardReadiness::Ready
+                ))
+                .unwrap(),
+            DemandFactEvaluationPoll::Continue
+        ));
+        assert_eq!(frame.cursor, 1);
+        assert_eq!(
+            frame.answers.get_entry(&root).unwrap().evidence,
+            entry.evidence
+        );
+    }
+
+    #[test]
+    fn hierarchy_publication_and_warm_lexical_read_keep_paired_evidence() {
+        use super::super::query_obligations::QueryObligation;
+        let reference = SemanticId::for_test(b"paired-hierarchy-reference");
+        let lookup = SemanticId::for_test(b"paired-hierarchy-lookup");
+        let owner = SemanticId::for_test(b"paired-hierarchy-owner");
+        let access = Some(DeclarationAccessContext::Unproven);
+        let route = RouteKey {
+            lookup,
+            namespace: ResolutionNamespace::Type,
+            access,
+            route: ContributingRoute::Qualified(reference),
+        };
+        let candidate = DeniedMemberCandidate {
+            declaration: lookup,
+            declaring_owner: owner,
+            direct_parent_edge: Some((owner, reference)),
+            access_context: access,
+            reason: lookup,
+        };
+        let answer = AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
+            [],
+            [],
+            ResolutionCompletion::Complete,
+        )))
+        .replace_complete_route(route, vec![candidate], vec![]);
+        let mut scope = super::super::QueryObligations::empty();
+        scope.insert(QueryObligation::new("paired", "hierarchy", "closed"));
+        let fixture = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture, &cancellation);
+        let mut hierarchy = HierarchyOperationArena::default();
+        let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, reference);
+        evaluation
+            .query_obligations
+            .node(QueryNode::Hierarchy(reference))
+            .union(&scope);
+        let mut staged = AnswerMap::default();
+        staged.insert(reference, answer.clone());
+        assert!(
+            evaluation
+                .publish_hierarchy_references(PreparedHierarchyReferences {
+                    requested: 1,
+                    lexical_answers: staged,
+                    cached_references: HashSet::default(),
+                    reference_cancellation_evidence: HashMap::default(),
+                    missing_references: vec![reference],
+                })
+                .unwrap()
+        );
+        evaluation.query_obligations.begin_round();
+        evaluation.query_obligations.end_round();
+        evaluation.flush_query_node_changes();
+        evaluation.query_obligations.begin_round();
+        let replayed = evaluation.read_hierarchy_lexical_entry(reference).unwrap();
+        assert_eq!(replayed.evidence, answer.evidence);
+        assert_eq!(evaluation.query_obligations.published(), scope);
+        let mut frame = PendingLexicalHierarchy::new(
+            vec![(reference, replayed)],
+            ResolutionCompletion::Complete,
+        );
+        frame
+            .poll(&mut evaluation, &mut |_| Ok(DemandForwardReadiness::Ready))
+            .unwrap();
+        assert!(frame.is_finished());
+        let (values, _) = frame.into_answers();
+        assert_eq!(values[0].1.evidence, answer.evidence);
+    }
+
     fn detector_snapshot(label: u8) -> EvaluationSnapshot {
         let references = [SemanticId::for_test([label])].into_iter().collect();
         snapshot(
@@ -95280,7 +98814,10 @@ pub mod tests {
             }
             let original = ResolutionAnswer::new([], [], ResolutionCompletion::incomplete(reasons));
             let mut answers = AnswerMap::default();
-            answers.insert(reference, Arc::new(original.clone()));
+            answers.insert(
+                reference,
+                AnswerEntry::no_member_lookup(Arc::new(original.clone())),
+            );
             let result = evaluation
                 .admit_java_explicit_import(reference, &mut answers)
                 .unwrap();
@@ -95517,9 +99054,11 @@ pub mod tests {
         let answer = std::sync::Arc::new(answer);
         let left_answers = [(reference_a, answer.clone()), (reference_b, answer.clone())]
             .into_iter()
+            .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
             .collect();
         let right_answers = [(reference_b, answer.clone()), (reference_a, answer)]
             .into_iter()
+            .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
             .collect();
         let state = std::sync::Arc::new(state);
         let empty = std::sync::Arc::new(TypedFrontierState::new(

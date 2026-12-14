@@ -420,6 +420,16 @@ function classify($status, $items) {
 <!-- code-query-case:match-arm-conditions:expected -->
 ```json
 {
+  "diagnostics": [
+    {
+      "code": "structural_role_coverage_incomplete",
+      "impact": "incomplete",
+      "incompleteness": "content",
+      "language": "workspace",
+      "message": "php/structural.php:3 (bytes 91..109): elements role coverage is unknown; ordered role matching is incomplete",
+      "withheld_rows_path": "php/structural.php"
+    }
+  ],
   "results": [
     {
       "captures": [

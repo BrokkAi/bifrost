@@ -2076,7 +2076,7 @@ impl StructuralFactProvider for TreeSitterAnalyzerCore {
     fn structural_supports_role(&self, role: Role) -> bool {
         self.adapter().structural_spec().is_some_and(|spec| {
             spec.supports_role(role)
-                && (!role.list_match_checks_coverage()
+                && (!role.support_requires_certified_kinds()
                     || !spec.certified_role_kinds(role).is_empty())
         })
     }

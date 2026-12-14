@@ -1817,4 +1817,31 @@ func work(err error) {
         );
         trace_scope.assert_no_resolution_checkout();
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20469: a comment or syntax error inside a Go type parameter list aborted resolution indexing"
+    )]
+    fn malformed_type_parameter_lists_do_not_abort_resolution() {
+        let source = "package p\n\
+            func ok[A any, // first\n\tB any /* second */]() {}\n\
+            func T /* ERROR \"missing\" */ [P] /* ERROR \"missing\" */ m /* ERROR \"unexpected\" */ () /* ERROR \")\" */ { /* ERROR \"{\" */ } /* ERROR \"}\" */\n\
+            func f[a b,  /* ERROR expected ] */ 0] () {}\n";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Go,
+            &[("go.mod", "module example.com/app\n"), ("main.go", source)],
+        );
+        let token = CancellationToken::new();
+        let outcome = fixture
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
 }

@@ -5780,6 +5780,62 @@ pub fn rust_parameter_is_receiver(parameter: Node<'_>) -> bool {
                 .is_some_and(|pattern| pattern.kind() == "self")
 }
 
+/// The outer attributes that leave a function a plain function the source calls:
+/// each does not make the runtime, the linker or a macro a caller.
+const RUST_INERT_FN_ATTRIBUTES: [&str; 11] = [
+    "inline",
+    "cold",
+    "must_use",
+    "doc",
+    "allow",
+    "warn",
+    "deny",
+    "expect",
+    "cfg",
+    "track_caller",
+    "deprecated",
+];
+
+/// Whether a function item may have callers that are not source calls: the
+/// runtime, the linker, a panic or language hook, a macro, or code outside the
+/// workspace. A strict allow-list, so everything unknown is open: only a function
+/// with no extern ABI, whose every outer attribute is one single-segment inert
+/// attribute from `RUST_INERT_FN_ATTRIBUTES` (and which is not the entry point
+/// `main`), is called by source alone. `cfg_attr` is not expanded and
+/// `unsafe(..)`, path-qualified and unknown attributes, and an attribute shape
+/// that cannot be read, are not inert.
+pub fn rust_fn_may_have_non_source_callers(function_item: Node<'_>, source: &str) -> bool {
+    let mut cursor = function_item.walk();
+    let has_abi = function_item
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "function_modifiers")
+        .any(|modifiers| {
+            let mut inner = modifiers.walk();
+            modifiers
+                .children(&mut inner)
+                .any(|modifier| matches!(modifier.kind(), "extern_modifier" | "extern"))
+        });
+    if has_abi {
+        return true;
+    }
+    if function_item
+        .child_by_field_name("name")
+        .is_some_and(|name| rust_node_text(name, source).trim() == "main")
+    {
+        return true;
+    }
+    !crate::syntax::outer_attributes(function_item).all(|attribute_item| {
+        attribute_item
+            .named_child(0)
+            .filter(|child| child.kind() == "attribute")
+            .and_then(|attribute| attribute.named_child(0))
+            .is_some_and(|path| {
+                path.kind() == "identifier"
+                    && RUST_INERT_FN_ATTRIBUTES.contains(&rust_node_text(path, source).trim())
+            })
+    })
+}
+
 pub fn rust_parameters_have_self(parameters: Node<'_>) -> bool {
     let mut cursor = parameters.walk();
     parameters
@@ -11404,6 +11460,7 @@ mod inner {
             module_names: HashMap::default(),
             imports: facts.imports.clone(),
             impl_spans: HashMap::default(),
+            blob_oid: None,
         };
         let index = RustSourceContextIndex::new(&hierarchy, &|| true).unwrap();
         let module = hierarchy

@@ -53,3 +53,8 @@
 
 # #13791: track dropped pointees and initialization writes.
 13791-rust-drop-in-place
+# #18156: a directly awaited Rust async call delivers its result port at the await resume and binds the async body it activates.
+18156-direct-await-delivery
+# #18156: a directly awaited Python async call delivers its result port at the await resume.
+18156-python-direct-await-delivery
+18156-unmodeled-await-result

@@ -13,6 +13,56 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
 };
 use rusqlite::{OptionalExtension, params};
 
+pub(in crate::analyzer::store) fn go_rarest_method_lookup(
+    connection: &rusqlite::Connection,
+    context_id: i64,
+    keys: &[crate::analyzer::store::resolution_typed::GoLookupReadKey],
+    cancellation: &CancellationToken,
+    session: &ResolutionSession,
+) -> Result<(Option<SemanticId>, bool)> {
+    let mut rarest = None;
+    for key in keys {
+        if cancellation.is_cancelled() || !session.scope_steps(1) {
+            return Ok((rarest.map(|(_, name)| name), true));
+        }
+        let count: i64 = match key.identity_id {
+            Some(identity) => connection
+                .prepare_cached(GO_METHOD_LOOKUP_COUNT_SQL.as_str())?
+                .query_row(params![identity, context_id], |row| row.get(0))?,
+            None => 0,
+        };
+        let candidate = (count, key.name);
+        if rarest.is_none_or(|current| candidate < current) {
+            rarest = Some(candidate);
+        }
+    }
+    Ok((rarest.map(|(_, name)| name), false))
+}
+
+/// Whether a nominated blob holds an interface method named `name` that has
+/// no declaring interface identity. `excluded` is the queried method's own
+/// definition key when the nomination is its blob: a method is never its own
+/// competitor, so an unprojected subject does not open its own forward family.
+fn go_interface_method_unbound(
+    connection: &rusqlite::Connection,
+    blob_id: i64,
+    name: &str,
+    owners: &[u32],
+    excluded: Option<u32>,
+) -> Result<bool> {
+    // With no declaring owner in the blob, the nominated method is either the
+    // excluded subject itself or another unprojected method, which the query
+    // below finds. Without an exclusion an ownerless nomination is unbound.
+    if owners.is_empty() && excluded.is_none() {
+        return Ok(true);
+    }
+    Ok(connection
+        .prepare_cached(GO_UNPROJECTED_INTERFACE_METHOD_SQL.as_str())?
+        .query_row(params![blob_id, name, excluded], |row| {
+            row.get::<_, bool>(0)
+        })?)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 mod strict_positive_stop_probe {
     use super::*;
@@ -255,9 +305,25 @@ pub use brokk_bifrost_resolution::operation::go::GoSupertypeOrigin;
 
 /// Names are nomination seeds only. The selected satisfaction proof decides
 /// membership, including receiver form and promoted-method shadowing.
-static GO_OWNER_METHOD_NAMES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    format!(
-        r#"WITH RECURSIVE root AS (
+// Materialize receiver chains once and use an uncorrelated membership query;
+// this avoids traversing ordinary uses of the owner's type in peer files.
+// View inputs are materialized per unit before joins; raw singleton SQL
+// retains its original text and query plan.
+#[derive(Clone, Copy)]
+pub(in crate::analyzer::store) enum GoNominationNamespace {
+    RawTables,
+}
+
+pub(in crate::analyzer::store) static GO_OWNER_METHOD_NAMES_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| go_owner_method_names_sql(GoNominationNamespace::RawTables));
+
+pub(in crate::analyzer::store) fn go_owner_method_names_sql(
+    namespace: GoNominationNamespace,
+) -> String {
+    let (root, callables, types, result) = match namespace {
+        GoNominationNamespace::RawTables => (
+            format!(
+                r#"WITH RECURSIVE root AS (
           SELECT declaration.blob_id,declaration.type_id,declaration.name,file.package_id
           FROM temp.selected_resolution_mounts mount
           JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=mount.mount_ordinal
@@ -282,32 +348,40 @@ static GO_OWNER_METHOD_NAMES_SQL: std::sync::LazyLock<String> = std::sync::LazyL
             AND file.context_id=?3 AND file.source_role IN ('go',?4)
           JOIN root ON root.package_id=file.package_id
           WHERE mount.storage_language='go'
-        ), receivers(mount_ordinal,blob_id,declaration_id,type_id) AS (
-          SELECT peer.mount_ordinal,peer.blob_id,callable.declaration_id,callable.receiver_type_id
-          FROM peers peer JOIN main.source_go_callables callable ON callable.blob_id=peer.blob_id
-          WHERE callable.is_method=1 AND callable.receiver_type_id IS NOT NULL
-          UNION
-          SELECT receiver.mount_ordinal,receiver.blob_id,receiver.declaration_id,type.child1
-          FROM receivers receiver JOIN main.source_go_types type ON type.blob_id=receiver.blob_id
-            AND type.type_id=receiver.type_id WHERE type.child1 IS NOT NULL
-        )
+        )"#,
+                super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+                super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
+            ),
+            "main.source_go_callables",
+            "main.source_go_types",
+            r#"
         SELECT callable.name FROM peers peer
         JOIN main.source_go_callables callable ON callable.blob_id=peer.blob_id
         JOIN root ON 1=1
         WHERE callable.is_method=1 AND (
           (callable.blob_id=root.blob_id AND callable.owner_type_id=root.type_id)
-          OR EXISTS (SELECT 1 FROM receivers receiver
+          OR (peer.mount_ordinal,callable.blob_id,callable.declaration_id) IN (
+            SELECT receiver.mount_ordinal,receiver.blob_id,receiver.declaration_id
+            FROM receivers receiver
             JOIN main.source_go_type_names receiver_name ON receiver_name.blob_id=receiver.blob_id
               AND receiver_name.type_id=receiver.type_id
-            WHERE receiver.mount_ordinal=peer.mount_ordinal
-              AND receiver.blob_id=callable.blob_id
-              AND receiver.declaration_id=callable.declaration_id
-              AND receiver_name.name=root.name))
-        ORDER BY callable.name"#,
-        super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
-        super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+            JOIN root ON receiver_name.name=root.name))
+        ORDER BY callable.name"#
+                .to_owned(),
+        ),
+    };
+    format!(
+        r#"{root}, receivers(mount_ordinal,blob_id,declaration_id,type_id) AS MATERIALIZED (
+          SELECT peer.mount_ordinal,peer.blob_id,callable.declaration_id,callable.receiver_type_id
+          FROM peers peer JOIN {callables} callable ON callable.blob_id=peer.blob_id
+          WHERE callable.is_method=1 AND callable.receiver_type_id IS NOT NULL
+          UNION
+          SELECT receiver.mount_ordinal,receiver.blob_id,receiver.declaration_id,type.child1
+          FROM receivers receiver JOIN {types} type ON type.blob_id=receiver.blob_id
+            AND type.type_id=receiver.type_id WHERE type.child1 IS NOT NULL
+        ){result}"#
     )
-});
+}
 
 static GO_SELECTED_INTERFACES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
@@ -616,6 +690,21 @@ impl SelectedResolutionOperation<'_, '_> {
                     |row| row.get::<_, u32>(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let excluded = (method.ordinal() == Some(nomination.mount.get()))
+                .then(|| method.local_key())
+                .flatten();
+            if go_interface_method_unbound(
+                connection,
+                nomination.blob_id,
+                &name,
+                &owners,
+                excluded,
+            )? {
+                answer
+                    .implements
+                    .open_reasons
+                    .push("interface method has no declaring interface identity");
+            }
             interfaces.extend(
                 owners
                     .into_iter()
@@ -1135,12 +1224,8 @@ impl SelectedResolutionOperation<'_, '_> {
                     |row| row.get::<_, u32>(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let unbound = owners.is_empty()
-                || connection
-                    .prepare_cached(GO_UNPROJECTED_INTERFACE_METHOD_SQL.as_str())?
-                    .query_row(params![nomination.blob_id, name], |row| {
-                        row.get::<_, bool>(0)
-                    })?;
+            let unbound =
+                go_interface_method_unbound(connection, nomination.blob_id, name, &owners, None)?;
             candidate_owners.extend(owners.into_iter().map(|key| {
                 crate::analyzer::resolution::ResolutionTypeRef::new(
                     SemanticId::local(nomination.mount.get(), key),
@@ -1719,9 +1804,10 @@ impl SelectedResolutionOperation<'_, '_> {
                         Some(methods) if !methods.complete => answer
                             .open_reasons
                             .push("interface method set is incomplete"),
-                        Some(methods) if methods.methods.is_empty() => answer
-                            .open_reasons
-                            .push("empty interface method set is unenumerable"),
+                        // Every type satisfies an empty interface, but `interface{}`
+                        // is not a hierarchy ancestor (#7509): it is supported and
+                        // never expanded. Only its embedding subtypes are edges.
+                        Some(methods) if methods.methods.is_empty() => {}
                         Some(methods) => {
                             let mut names = methods
                                 .methods
@@ -1742,26 +1828,19 @@ impl SelectedResolutionOperation<'_, '_> {
                                 return Ok(answer);
                             };
                             answer.read_keys.names.extend(keys.iter().copied());
-                            let mut rarest = None;
-                            for key in keys {
-                                if cancellation.is_cancelled() || !session.scope_steps(1) {
-                                    answer.open_reasons.push(
-                                        "method name count cancelled or exhausted its budget",
-                                    );
-                                    break;
-                                }
-                                let count: i64 = match key.identity_id {
-                                    Some(identity) => connection
-                                        .prepare_cached(GO_METHOD_LOOKUP_COUNT_SQL)?
-                                        .query_row([identity], |row| row.get(0))?,
-                                    None => 0,
-                                };
-                                let candidate = (count, key.name);
-                                if rarest.is_none_or(|current| candidate < current) {
-                                    rarest = Some(candidate);
-                                }
+                            let (rarest, stopped) = go_rarest_method_lookup(
+                                connection,
+                                context_id,
+                                &keys,
+                                cancellation,
+                                session,
+                            )?;
+                            if stopped {
+                                answer
+                                    .open_reasons
+                                    .push("method name count cancelled or exhausted its budget");
                             }
-                            if let Some((_, lookup)) = rarest {
+                            if let Some(lookup) = rarest {
                                 let Some(definition) = methods
                                     .methods
                                     .iter()
@@ -2042,7 +2121,6 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut scan = GoForwardEmptyInterfaceScan {
             context_id,
             source_role: source_role.to_owned(),
-            empty: Vec::new(),
             open_reasons: Vec::new(),
             complete: true,
         };
@@ -2078,15 +2156,13 @@ impl SelectedResolutionOperation<'_, '_> {
                 scan.complete = false;
                 break;
             }
-            // A declared method excludes an empty interface, but supplies no
-            // completeness proof for its method set. Only the producer's
-            // exact kind-13 syntax flag proves an otherwise methodless body
-            // empty; absent or malformed type evidence still needs inventory.
-            if has_own_method {
-                continue;
-            }
-            if has_named_children == Some(0) {
-                scan.empty.push(interface);
+            // An interface with a declared method is nominated by that
+            // method. An empty interface is no hierarchy ancestor (#7509), so
+            // only a methodless body with embedded or unknown members needs its
+            // inventory closed: the producer's exact kind-13 syntax flag proves
+            // an otherwise methodless body empty; absent or malformed type
+            // evidence still needs inventory.
+            if has_own_method || has_named_children == Some(0) {
                 continue;
             }
             match self.go_interface_method_inventory(
@@ -2096,9 +2172,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 cancellation,
                 session,
             )? {
-                Some(inventory) if inventory.complete && inventory.methods.is_empty() => {
-                    scan.empty.push(interface);
-                }
                 Some(inventory) if !inventory.complete => {
                     scan.open_reasons
                         .push("forward interface inventory is incomplete");
@@ -2635,7 +2708,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 }
             }
         }
-        candidates.extend(scan.empty.iter().copied());
         let forms: &[u32] = &[0];
         let mut candidates = candidates.into_iter().collect::<Vec<_>>();
         candidates.sort_unstable();
@@ -3159,6 +3231,24 @@ const GO_SOURCE_TYPE_HEAD_DEPTH: usize = 32;
 /// the caller's owner and request identities through the same walk used for
 /// reference mapping, inverse nomination and alias-literal classification.
 pub(crate) fn go_source_type_head_sql(seed: &str, carried_columns: &[&str]) -> String {
+    go_source_type_head_with_tables_sql(
+        seed,
+        carried_columns,
+        "main.source_go_types",
+        "main.source_go_type_children",
+        "JOIN",
+        "",
+    )
+}
+
+fn go_source_type_head_with_tables_sql(
+    seed: &str,
+    carried_columns: &[&str],
+    types: &str,
+    children: &str,
+    relation_join: &str,
+    leading_ctes: &str,
+) -> String {
     let extra_column = carried_columns
         .iter()
         .map(|column| format!(",{column}"))
@@ -3171,24 +3261,35 @@ pub(crate) fn go_source_type_head_sql(seed: &str, carried_columns: &[&str]) -> S
         .iter()
         .map(|column| format!(",input.{column}"))
         .collect::<String>();
+    let single_child = if leading_ctes.is_empty() {
+        format!(
+            r#"NOT EXISTS (
+    SELECT 1 FROM {children} sibling
+    WHERE sibling.blob_id=wrapper.blob_id AND sibling.type_id=wrapper.type_id AND sibling.ordinal=1)"#
+        )
+    } else {
+        format!(
+            r#"(wrapper.blob_id,wrapper.type_id) NOT IN (
+    SELECT sibling.blob_id,sibling.type_id FROM {children} sibling
+    WHERE sibling.ordinal=1 AND sibling.type_id IS NOT NULL)"#
+        )
+    };
     format!(
-        r#"WITH RECURSIVE input(blob_id,type_id,depth{extra_column}) AS ({seed}),
+        r#"WITH RECURSIVE {leading_ctes}input(blob_id,type_id,depth{extra_column}) AS ({seed}),
 head(blob_id,type_id,depth,pointer_hops{extra_column}) AS (
   SELECT input.blob_id,input.type_id,input.depth,0{extra_seed} FROM input
   UNION ALL
   SELECT head.blob_id,child.child1,head.depth+1,
          head.pointer_hops+(child.kind=1){extra_value} FROM head
-  JOIN main.source_go_types child ON child.blob_id=head.blob_id AND child.type_id=head.type_id
+  {relation_join} {types} child ON child.blob_id=head.blob_id AND child.type_id=head.type_id
   WHERE child.kind IN (1,7) AND child.child1 IS NOT NULL AND head.depth<{GO_SOURCE_TYPE_HEAD_DEPTH}
   UNION ALL
   SELECT head.blob_id,element.child_id,head.depth+1,head.pointer_hops{extra_value} FROM head
-  JOIN main.source_go_types wrapper ON wrapper.blob_id=head.blob_id AND wrapper.type_id=head.type_id
+  {relation_join} {types} wrapper ON wrapper.blob_id=head.blob_id AND wrapper.type_id=head.type_id
    AND wrapper.kind IN (8,9,10)
-  JOIN main.source_go_type_children element ON element.blob_id=wrapper.blob_id
+  {relation_join} {children} element ON element.blob_id=wrapper.blob_id
    AND element.type_id=wrapper.type_id AND element.ordinal=0
-  WHERE head.depth<{GO_SOURCE_TYPE_HEAD_DEPTH} AND NOT EXISTS (
-    SELECT 1 FROM main.source_go_type_children sibling
-    WHERE sibling.blob_id=wrapper.blob_id AND sibling.type_id=wrapper.type_id AND sibling.ordinal=1)
+  WHERE head.depth<{GO_SOURCE_TYPE_HEAD_DEPTH} AND {single_child}
 )"#
     )
 }
@@ -3288,10 +3389,27 @@ fn go_alias_literal_method_pairs_from_head_sql(head: &str, member_joins: &str) -
 // exact alias/method pair was projected. Named interfaces have a named source declaration.
 pub(crate) static GO_UNPROJECTED_INTERFACE_METHOD_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
-        format!(
-            r#"{}
-SELECT EXISTS (
- SELECT 1 FROM main.resolution_member_owner_properties owner
+        go_unprojected_interface_method_sql(GoNominationNamespace::RawTables)
+    });
+
+pub(in crate::analyzer::store) fn go_unprojected_interface_method_sql(
+    namespace: GoNominationNamespace,
+) -> String {
+    let (head, projection, owner_source, member_predicate, excluded, closing) = match namespace {
+        GoNominationNamespace::RawTables => (
+            go_alias_literal_method_pairs_sql(
+                "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM main.source_go_aliases alias WHERE alias.blob_id=?1 AND alias.target_type_id IS NOT NULL",
+            ),
+            "SELECT EXISTS (\n SELECT 1",
+            "main.resolution_member_owner_properties owner",
+            "owner.blob_id=?1 AND owner.member_name=?2\n  AND ",
+            "  AND (?3 IS NULL OR owner.definition_semantic_key<>?3)\n",
+            ")",
+        ),
+    };
+    format!(
+        r#"{head}
+{projection} FROM {owner_source}
  JOIN main.resolution_declaration_types literal_type
   ON literal_type.blob_id=owner.blob_id
   AND literal_type.definition=owner.owner_definition_semantic_key
@@ -3307,17 +3425,13 @@ SELECT EXISTS (
   ON named.blob_id=bridge.blob_id
   AND named.declaration_id=bridge.declaration_id
   AND named.name_occurrence_id IS NOT NULL
- WHERE owner.blob_id=?1 AND owner.member_name=?2
-  AND owner.member_kind='method' AND named.declaration_id IS NULL
-  AND NOT EXISTS (SELECT 1 FROM alias_method_pairs pair
+ WHERE {member_predicate}owner.member_kind='method' AND named.declaration_id IS NULL
+{excluded}  AND NOT EXISTS (SELECT 1 FROM alias_method_pairs pair
    WHERE pair.blob_id=owner.blob_id
     AND pair.method_key=owner.definition_semantic_key)
-)"#,
-            go_alias_literal_method_pairs_sql(
-                "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM main.source_go_aliases alias WHERE alias.blob_id=?1 AND alias.target_type_id IS NOT NULL"
-            )
-        )
-    });
+{closing}"#
+    )
+}
 
 pub(crate) static GO_EMBEDDED_REFERENCE_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
@@ -3352,31 +3466,69 @@ ORDER BY site.site
     });
 
 pub(crate) static GO_INVERSE_EMBEDDING_OWNERS_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            "{}{}",
+    std::sync::LazyLock::new(|| go_inverse_embedding_owners_sql(GoNominationNamespace::RawTables));
+
+pub(in crate::analyzer::store) fn go_inverse_embedding_owners_sql(
+    namespace: GoNominationNamespace,
+) -> String {
+    let (
+        head,
+        between,
+        projection,
+        types,
+        blob,
+        names,
+        name_predicate,
+        declarations,
+        bridges,
+        semantic_sites,
+        ordering,
+        relation_join,
+        owner_alias,
+    ) = match namespace {
+        GoNominationNamespace::RawTables => (
             go_source_type_head_sql(
                 "SELECT embedding.blob_id,embedding.type_id,0,embedding.owner_type_id FROM main.source_go_embeddings embedding WHERE embedding.blob_id=?1",
                 &["owner_type_id"],
             ),
-            r#"
-SELECT DISTINCT semantic.semantic_key
+            "",
+            "semantic.semantic_key",
+            "main.source_go_types",
+            "?1",
+            "main.source_go_type_names",
+            " AND name.name=?2",
+            "main.source_go_type_declarations",
+            "main.source_native_declaration_bridges",
+            "main.resolution_semantic_sites",
+            "ORDER BY semantic.semantic_key",
+            "JOIN",
+            "owner",
+        ),
+    };
+    let last_name = match namespace {
+        GoNominationNamespace::RawTables => format!(
+            r#"NOT EXISTS (SELECT 1 FROM {names} later
+   WHERE later.blob_id=name.blob_id AND later.type_id=name.type_id AND later.ordinal>name.ordinal)"#
+        ),
+    };
+    format!(
+        r#"{head}{between}
+SELECT DISTINCT {projection}
 FROM head
-JOIN main.source_go_types type ON type.blob_id=?1 AND type.type_id=head.type_id AND type.kind=0
-JOIN main.source_go_type_names name ON name.blob_id=type.blob_id
- AND name.type_id=type.type_id AND name.name=?2
- AND NOT EXISTS (SELECT 1 FROM main.source_go_type_names later
-   WHERE later.blob_id=name.blob_id AND later.type_id=name.type_id AND later.ordinal>name.ordinal)
-JOIN main.source_go_type_declarations owner ON owner.blob_id=type.blob_id
- AND owner.type_id=head.owner_type_id
-JOIN main.source_native_declaration_bridges bridge ON bridge.blob_id=owner.blob_id
- AND bridge.declaration_id=owner.declaration_id
-JOIN main.resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id
+{relation_join} {types} type ON type.blob_id={blob} AND type.type_id=head.type_id AND type.kind=0
+{relation_join} {names} name ON name.blob_id=type.blob_id
+ AND name.type_id=type.type_id{name_predicate}
+ AND {last_name}
+{relation_join} {declarations} {owner_alias} ON {owner_alias}.blob_id=type.blob_id
+ AND {owner_alias}.type_id=head.owner_type_id
+{relation_join} {bridges} bridge ON bridge.blob_id={owner_alias}.blob_id
+ AND bridge.declaration_id={owner_alias}.declaration_id
+{relation_join} {semantic_sites} semantic ON semantic.blob_id=bridge.blob_id
  AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition'
-ORDER BY semantic.semantic_key
+{ordering}
 "#
-        )
-    });
+    )
+}
 
 pub(crate) static GO_INVERSE_ALIAS_NOMINEES_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
@@ -3400,30 +3552,59 @@ ORDER BY alias.declaration_id
         )
     });
 
-pub(crate) const GO_METHOD_LOOKUP_COUNT_SQL: &str = r#"
-SELECT COUNT(*) FROM main.resolution_typed_fact_lookups
- INDEXED BY resolution_typed_fact_lookups_identity
-WHERE relation=22 AND identity_id=?1
-"#;
-
-pub(crate) static GO_METHOD_INTERFACE_OWNERS_SQL: std::sync::LazyLock<String> =
+pub(crate) static GO_METHOD_LOOKUP_COUNT_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         format!(
-            r#"{}
+            r#"
+SELECT COUNT(*) FROM main.resolution_typed_fact_lookups l
+ INDEXED BY resolution_typed_fact_lookups_identity
+WHERE l.relation=22 AND l.identity_id=?1 AND EXISTS (
+ SELECT 1
+ FROM temp.selected_resolution_mounts mount INDEXED BY selected_resolution_mounts_blob_ordinal
+ JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=mount.mount_ordinal
+ JOIN ({}) file ON file.file_version_id=coalesce(mount.file_version_id,
+   (SELECT p.file_version_id FROM temp.selected_go_transient_placements p
+    WHERE p.mount_ordinal=mount.mount_ordinal))
+ WHERE mount.blob_id=l.blob_id AND mount.storage_language='go'
+   AND file.context_id=?2 AND file.source_role<>'ignored'
+)
+"#,
+            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
+        )
+    });
+
+pub(crate) static GO_METHOD_INTERFACE_OWNERS_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| go_method_interface_owners_sql(GoNominationNamespace::RawTables));
+
+pub(in crate::analyzer::store) fn go_method_interface_owners_sql(
+    namespace: GoNominationNamespace,
+) -> String {
+    let (
+        prefix,
+        suffix,
+        declarations,
+        types,
+        callables,
+        bridges,
+        semantic_sites,
+        member_blob,
+        callable_index,
+        method_predicate,
+        relation_join,
+    ) = match namespace {
+        GoNominationNamespace::RawTables => (
+            format!(
+                r#"{}
             SELECT DISTINCT semantic.semantic_key
             FROM temp.selected_resolution_mounts mount
             JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=mount.mount_ordinal
-            JOIN main.source_go_type_declarations declaration ON declaration.blob_id=mount.blob_id
-            JOIN main.source_go_types type ON type.blob_id=declaration.blob_id
-             AND type.type_id=declaration.type_id AND type.kind=13
-            JOIN main.source_go_callables method INDEXED BY source_go_callables_by_owner
-             ON method.blob_id=declaration.blob_id AND method.owner_type_id=declaration.type_id
-             AND method.name=?3 AND method.is_method=1
-            JOIN main.source_native_declaration_bridges bridge ON bridge.blob_id=declaration.blob_id
-             AND bridge.declaration_id=declaration.declaration_id
-            JOIN main.resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id
-             AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition'
-            JOIN ({}) file ON file.file_version_id=coalesce(mount.file_version_id,
+"#,
+                go_alias_literal_method_pairs_sql(
+                    "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM main.source_go_aliases alias WHERE alias.blob_id=?2 AND alias.target_type_id IS NOT NULL"
+                )
+            ),
+            format!(
+                r#"            JOIN ({}) file ON file.file_version_id=coalesce(mount.file_version_id,
               (SELECT placement.file_version_id FROM temp.selected_go_transient_placements placement
                WHERE placement.mount_ordinal=mount.mount_ordinal))
              AND file.context_id=?4 AND file.source_role IN ('go',?5)
@@ -3440,13 +3621,34 @@ pub(crate) static GO_METHOD_INTERFACE_OWNERS_SQL: std::sync::LazyLock<String> =
              AND file.context_id=?4 AND file.source_role IN ('go',?5)
             WHERE pair.member_name=?3
             ORDER BY 1"#,
-            go_alias_literal_method_pairs_sql(
-                "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM main.source_go_aliases alias WHERE alias.blob_id=?2 AND alias.target_type_id IS NOT NULL"
+                super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+                super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
             ),
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
-        )
-    });
+            "main.source_go_type_declarations",
+            "main.source_go_types",
+            "main.source_go_callables",
+            "main.source_native_declaration_bridges",
+            "main.resolution_semantic_sites",
+            "mount.blob_id",
+            " INDEXED BY source_go_callables_by_owner",
+            "method.name=?3 AND method.is_method=1",
+            "JOIN",
+        ),
+    };
+    format!(
+        r#"{prefix}            {relation_join} {declarations} declaration ON declaration.blob_id={member_blob}
+            {relation_join} {types} type ON type.blob_id=declaration.blob_id
+             AND type.type_id=declaration.type_id AND type.kind=13
+            {relation_join} {callables} method{callable_index}
+             ON method.blob_id=declaration.blob_id AND method.owner_type_id=declaration.type_id
+             AND {method_predicate}
+            {relation_join} {bridges} bridge ON bridge.blob_id=declaration.blob_id
+             AND bridge.declaration_id=declaration.declaration_id
+            {relation_join} {semantic_sites} semantic ON semantic.blob_id=bridge.blob_id
+             AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition'
+{suffix}"#
+    )
+}
 
 // Exact selected source ownership is independent of a named interface bridge.
 const GO_ANONYMOUS_INTERFACE_METHOD_SQL: &str = r#"
@@ -3550,3 +3752,216 @@ pub(crate) static GO_HIERARCHY_METHOD_IDENTITY_SQL: std::sync::LazyLock<String> 
             super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
         )
     });
+
+#[cfg(test)]
+mod nomination_sql_original_text {
+    use super::*;
+    use crate::analyzer::store::resolution_operation::go_context;
+    fn original_head(seed: &str, carried_columns: &[&str]) -> String {
+        let extra_column = carried_columns
+            .iter()
+            .map(|column| format!(",{column}"))
+            .collect::<String>();
+        let extra_value = carried_columns
+            .iter()
+            .map(|column| format!(",head.{column}"))
+            .collect::<String>();
+        let extra_seed = carried_columns
+            .iter()
+            .map(|column| format!(",input.{column}"))
+            .collect::<String>();
+        format!(
+            r#"WITH RECURSIVE input(blob_id,type_id,depth{extra_column}) AS ({seed}),
+head(blob_id,type_id,depth,pointer_hops{extra_column}) AS (
+  SELECT input.blob_id,input.type_id,input.depth,0{extra_seed} FROM input
+  UNION ALL
+  SELECT head.blob_id,child.child1,head.depth+1,
+         head.pointer_hops+(child.kind=1){extra_value} FROM head
+  JOIN main.source_go_types child ON child.blob_id=head.blob_id AND child.type_id=head.type_id
+  WHERE child.kind IN (1,7) AND child.child1 IS NOT NULL AND head.depth<{GO_SOURCE_TYPE_HEAD_DEPTH}
+  UNION ALL
+  SELECT head.blob_id,element.child_id,head.depth+1,head.pointer_hops{extra_value} FROM head
+  JOIN main.source_go_types wrapper ON wrapper.blob_id=head.blob_id AND wrapper.type_id=head.type_id
+   AND wrapper.kind IN (8,9,10)
+  JOIN main.source_go_type_children element ON element.blob_id=wrapper.blob_id
+   AND element.type_id=wrapper.type_id AND element.ordinal=0
+  WHERE head.depth<{GO_SOURCE_TYPE_HEAD_DEPTH} AND NOT EXISTS (
+    SELECT 1 FROM main.source_go_type_children sibling
+    WHERE sibling.blob_id=wrapper.blob_id AND sibling.type_id=wrapper.type_id AND sibling.ordinal=1)
+)"#
+        )
+    }
+
+    static ORIGINAL_OWNER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"WITH RECURSIVE root AS (
+          SELECT declaration.blob_id,declaration.type_id,declaration.name,file.package_id
+          FROM temp.selected_resolution_mounts mount
+          JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=mount.mount_ordinal
+          JOIN main.resolution_semantic_sites semantic ON semantic.blob_id=mount.blob_id
+            AND semantic.semantic_key=?2 AND semantic.semantic_role='definition'
+          JOIN main.source_native_declaration_bridges bridge ON bridge.blob_id=semantic.blob_id
+            AND bridge.source_site=semantic.source_site
+          JOIN main.source_go_type_declarations declaration ON declaration.blob_id=bridge.blob_id
+            AND declaration.declaration_id=bridge.declaration_id
+          JOIN ({}) file ON file.file_version_id=coalesce(mount.file_version_id,
+            (SELECT placement.file_version_id FROM temp.selected_go_transient_placements placement
+             WHERE placement.mount_ordinal=mount.mount_ordinal))
+            AND file.context_id=?3 AND file.source_role IN ('go',?4)
+          WHERE mount.mount_ordinal=?1 AND mount.storage_language='go'
+        ), peers AS (
+          SELECT mount.mount_ordinal,mount.blob_id
+          FROM temp.selected_resolution_mounts mount
+          JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=mount.mount_ordinal
+          JOIN ({}) file ON file.file_version_id=coalesce(mount.file_version_id,
+            (SELECT placement.file_version_id FROM temp.selected_go_transient_placements placement
+             WHERE placement.mount_ordinal=mount.mount_ordinal))
+            AND file.context_id=?3 AND file.source_role IN ('go',?4)
+          JOIN root ON root.package_id=file.package_id
+          WHERE mount.storage_language='go'
+        ), receivers(mount_ordinal,blob_id,declaration_id,type_id) AS MATERIALIZED (
+          SELECT peer.mount_ordinal,peer.blob_id,callable.declaration_id,callable.receiver_type_id
+          FROM peers peer JOIN main.source_go_callables callable ON callable.blob_id=peer.blob_id
+          WHERE callable.is_method=1 AND callable.receiver_type_id IS NOT NULL
+          UNION
+          SELECT receiver.mount_ordinal,receiver.blob_id,receiver.declaration_id,type.child1
+          FROM receivers receiver JOIN main.source_go_types type ON type.blob_id=receiver.blob_id
+            AND type.type_id=receiver.type_id WHERE type.child1 IS NOT NULL
+        )
+        SELECT callable.name FROM peers peer
+        JOIN main.source_go_callables callable ON callable.blob_id=peer.blob_id
+        JOIN root ON 1=1
+        WHERE callable.is_method=1 AND (
+          (callable.blob_id=root.blob_id AND callable.owner_type_id=root.type_id)
+          OR (peer.mount_ordinal,callable.blob_id,callable.declaration_id) IN (
+            SELECT receiver.mount_ordinal,receiver.blob_id,receiver.declaration_id
+            FROM receivers receiver
+            JOIN main.source_go_type_names receiver_name ON receiver_name.blob_id=receiver.blob_id
+              AND receiver_name.type_id=receiver.type_id
+            JOIN root ON receiver_name.name=root.name))
+        ORDER BY callable.name"#,
+            go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+            go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+        )
+    });
+
+    static ORIGINAL_INVERSE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "{}{}",
+            original_head(
+                "SELECT embedding.blob_id,embedding.type_id,0,embedding.owner_type_id FROM main.source_go_embeddings embedding WHERE embedding.blob_id=?1",
+                &["owner_type_id"],
+            ),
+            r#"
+SELECT DISTINCT semantic.semantic_key
+FROM head
+JOIN main.source_go_types type ON type.blob_id=?1 AND type.type_id=head.type_id AND type.kind=0
+JOIN main.source_go_type_names name ON name.blob_id=type.blob_id
+ AND name.type_id=type.type_id AND name.name=?2
+ AND NOT EXISTS (SELECT 1 FROM main.source_go_type_names later
+   WHERE later.blob_id=name.blob_id AND later.type_id=name.type_id AND later.ordinal>name.ordinal)
+JOIN main.source_go_type_declarations owner ON owner.blob_id=type.blob_id
+ AND owner.type_id=head.owner_type_id
+JOIN main.source_native_declaration_bridges bridge ON bridge.blob_id=owner.blob_id
+ AND bridge.declaration_id=owner.declaration_id
+JOIN main.resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id
+ AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition'
+ORDER BY semantic.semantic_key
+"#
+        )
+    });
+
+    static ORIGINAL_INTERFACE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"{}
+            SELECT DISTINCT semantic.semantic_key
+            FROM temp.selected_resolution_mounts mount
+            JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=mount.mount_ordinal
+            JOIN main.source_go_type_declarations declaration ON declaration.blob_id=mount.blob_id
+            JOIN main.source_go_types type ON type.blob_id=declaration.blob_id
+             AND type.type_id=declaration.type_id AND type.kind=13
+            JOIN main.source_go_callables method INDEXED BY source_go_callables_by_owner
+             ON method.blob_id=declaration.blob_id AND method.owner_type_id=declaration.type_id
+             AND method.name=?3 AND method.is_method=1
+            JOIN main.source_native_declaration_bridges bridge ON bridge.blob_id=declaration.blob_id
+             AND bridge.declaration_id=declaration.declaration_id
+            JOIN main.resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id
+             AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition'
+            JOIN ({}) file ON file.file_version_id=coalesce(mount.file_version_id,
+              (SELECT placement.file_version_id FROM temp.selected_go_transient_placements placement
+               WHERE placement.mount_ordinal=mount.mount_ordinal))
+             AND file.context_id=?4 AND file.source_role IN ('go',?5)
+            WHERE mount.mount_ordinal=?1 AND mount.blob_id=?2 AND mount.storage_language='go'
+            UNION
+            SELECT pair.alias_key
+            FROM alias_method_pairs pair
+            JOIN temp.selected_resolution_mounts mount ON mount.blob_id=pair.blob_id
+             AND mount.mount_ordinal=?1 AND mount.storage_language='go'
+            JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=mount.mount_ordinal
+            JOIN ({}) file ON file.file_version_id=coalesce(mount.file_version_id,
+              (SELECT placement.file_version_id FROM temp.selected_go_transient_placements placement
+               WHERE placement.mount_ordinal=mount.mount_ordinal))
+             AND file.context_id=?4 AND file.source_role IN ('go',?5)
+            WHERE pair.member_name=?3
+            ORDER BY 1"#,
+            go_alias_literal_method_pairs_sql(
+                "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM main.source_go_aliases alias WHERE alias.blob_id=?2 AND alias.target_type_id IS NOT NULL"
+            ),
+            go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
+            go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
+        )
+    });
+
+    #[test]
+    fn raw_singleton_statements_are_byte_identical() {
+        let unprojected_original = format!(
+            "{}{}",
+            go_alias_literal_method_pairs_sql(
+                "SELECT alias.blob_id,alias.target_type_id,0,alias.declaration_id FROM main.source_go_aliases alias WHERE alias.blob_id=?1 AND alias.target_type_id IS NOT NULL"
+            ),
+            r#"
+SELECT EXISTS (
+ SELECT 1 FROM main.resolution_member_owner_properties owner
+ JOIN main.resolution_declaration_types literal_type
+  ON literal_type.blob_id=owner.blob_id
+  AND literal_type.definition=owner.owner_definition_semantic_key
+  AND literal_type.role=3
+ JOIN main.resolution_semantic_sites literal_site
+  ON literal_site.blob_id=owner.blob_id
+  AND literal_site.semantic_key=owner.owner_definition_semantic_key
+  AND literal_site.semantic_role='definition'
+ LEFT JOIN main.source_native_declaration_bridges bridge
+  ON bridge.blob_id=literal_site.blob_id
+  AND bridge.source_site=literal_site.source_site
+ LEFT JOIN main.source_declarations named
+  ON named.blob_id=bridge.blob_id
+  AND named.declaration_id=bridge.declaration_id
+  AND named.name_occurrence_id IS NOT NULL
+ WHERE owner.blob_id=?1 AND owner.member_name=?2
+  AND owner.member_kind='method' AND named.declaration_id IS NULL
+  AND (?3 IS NULL OR owner.definition_semantic_key<>?3)
+  AND NOT EXISTS (SELECT 1 FROM alias_method_pairs pair
+   WHERE pair.blob_id=owner.blob_id
+    AND pair.method_key=owner.definition_semantic_key)
+)"#
+        );
+        assert_eq!(
+            GO_UNPROJECTED_INTERFACE_METHOD_SQL.as_str(),
+            unprojected_original
+        );
+
+        assert_eq!(GO_OWNER_METHOD_NAMES_SQL.as_str(), ORIGINAL_OWNER.as_str());
+        assert_eq!(
+            GO_INVERSE_EMBEDDING_OWNERS_SQL.as_str(),
+            ORIGINAL_INVERSE.as_str()
+        );
+        assert_eq!(
+            GO_METHOD_INTERFACE_OWNERS_SQL.as_str(),
+            ORIGINAL_INTERFACE.as_str()
+        );
+        assert_eq!(
+            go_source_type_head_sql("SELECT 1,2,0,3", &["owner_type_id"]),
+            original_head("SELECT 1,2,0,3", &["owner_type_id"])
+        );
+    }
+}

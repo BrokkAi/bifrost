@@ -11,8 +11,9 @@ use brokk_bifrost_analysis::analyzer::operation::go::{
 
 use crate::analyzer::go::GoAnalyzer;
 use brokk_bifrost_analysis::analyzer::operation::go::GoReverseConfirmationMemoHandle as GoReverseConfirmationMemo;
+use brokk_bifrost_analysis::analyzer::store_bridge::{SelectedStop, open_selected};
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
-    SelectedInverseIndexOutcome, SelectedInverseReferenceIndex, SelectedInverseReferenceProvider,
+    SelectedInverseIndexOutcome, SelectedInverseReferenceProvider, SelectedReferenceFileState,
 };
 use brokk_bifrost_analysis::analyzer::structural::selected_inverse::{
     LazySelectedInverse, SelectedInverseAdapter, SelectedInverseFailure,
@@ -48,13 +49,7 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_reverse_ro
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
-
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
@@ -77,8 +72,6 @@ use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncomplet
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeSite;
 
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::ReferenceEdgeRow;
-
-use brokk_bifrost_analysis::analyzer::structural::reference_edges::ReferenceSiteClassifier;
 
 use brokk_bifrost_analysis::analyzer::structural::reference_edges::classify_owner_relation;
 
@@ -331,48 +324,26 @@ fn go_selected_inverse_in_context(
             "Go resolution is not prepared".into(),
         ));
     }
-    let (masks, content_mounts) = match go
-        .inner
-        .selected_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?
-    {
-        SelectedResolutionOverlayInputsOutcome::Ready {
-            masks,
-            content_mounts,
-        } => (masks, content_mounts),
-        SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-            return Ok(GoSelectedReverseOutcome::Unavailable(format!("{reason:?}")));
-        }
-        SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-            return Ok(GoSelectedReverseOutcome::Stale(format!("{reason:?}")));
-        }
-        SelectedResolutionOverlayInputsOutcome::Cancelled => {
-            return Ok(GoSelectedReverseOutcome::Cancelled);
-        }
-    };
     let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
-    let input = SelectedResolutionOperationInput::new(
-        go.inner.project(),
-        go.inner.workspace_id(),
+    let mut owned_operation = match open_selected(
+        &go.inner,
         snapshots.as_ref(),
         &languages,
-        &masks,
-    )
-    .with_content_mounts(content_mounts)
-    .with_go_summaries_ready()
-    .with_model_authority(super::selected_go_model_overlay(go).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>));
-    let mut owned_operation = match go
-        .inner
-        .analyzer_store()
-        .open_selected_operation(input, cancellation)?
-    {
-        SelectedOperationOpenOutcome::Ready(operation) => operation,
-        SelectedOperationOpenOutcome::Unavailable(reason) => {
+        cancellation,
+        |input| {
+            input
+                .with_go_summaries_ready()
+                .with_model_authority(super::selected_go_model_overlay(go).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>))
+        },
+    )? {
+        Ok(operation) => operation,
+        Err(SelectedStop::Unavailable(reason)) => {
             return Ok(GoSelectedReverseOutcome::Unavailable(format!("{reason:?}")));
         }
-        SelectedOperationOpenOutcome::Stale(reason) => {
+        Err(SelectedStop::Stale(reason)) => {
             return Ok(GoSelectedReverseOutcome::Stale(format!("{reason:?}")));
         }
-        SelectedOperationOpenOutcome::Cancelled => {
+        Err(SelectedStop::Cancelled) => {
             return Ok(GoSelectedReverseOutcome::Cancelled);
         }
     };
@@ -1069,14 +1040,15 @@ fn project_confirmed_references(
             );
         }
         let owner_relation = classify_owner_relation(go, owner.as_ref(), target);
-        let reference_kind = projected_file.classifier.as_ref().map(|classifier| {
+        let reference_kind = projected_file.state.classifier.as_ref().map(|classifier| {
             classifier.classify_reference_facets(metadata.start_byte(), metadata.end_byte(), target)
         });
         let ast_id = projected_file
+            .state
             .classifier
             .as_ref()
             .and_then(|classifier| classifier.ast_id(metadata.start_byte(), metadata.end_byte()));
-        if projected_file.classifier.is_none() {
+        if projected_file.state.classifier.is_none() {
             push_reason(
                 &mut reasons,
                 EdgeIncompleteReason::InverseIndexMetadataIncomplete,
@@ -1097,8 +1069,11 @@ fn project_confirmed_references(
         let mut edge = ReferenceEdgeRow {
             dispatch_extensibility: None,
             site: EdgeSite {
+                site_kind: Some(metadata.site_kind()),
                 file,
-                range: projected_file.range(metadata.start_byte(), metadata.end_byte()),
+                range: projected_file
+                    .state
+                    .range(metadata.start_byte(), metadata.end_byte()),
                 ast_id,
                 enclosing: owner,
             },
@@ -1216,19 +1191,15 @@ fn push_reason(reasons: &mut Vec<EdgeIncompleteReason>, reason: EdgeIncompleteRe
 }
 
 struct GoSelectedReferenceFile<'analyzer> {
-    source_len: usize,
-    line_starts: Box<[usize]>,
+    state: SelectedReferenceFileState<'analyzer>,
     receiver_type_references: Box<[(usize, usize)]>,
-    classifier: Option<ReferenceSiteClassifier<'analyzer>>,
 }
 
 impl<'analyzer> GoSelectedReferenceFile<'analyzer> {
     fn new(go: &'analyzer GoAnalyzer, file: &ProjectFile, source: &str) -> Self {
         Self {
-            source_len: source.len(),
-            line_starts: compute_line_starts(source).into_boxed_slice(),
+            state: SelectedReferenceFileState::new(go, file, source),
             receiver_type_references: go_receiver_type_reference_ranges(go, source),
-            classifier: ReferenceSiteClassifier::new(go, file),
         }
     }
 
@@ -1236,19 +1207,6 @@ impl<'analyzer> GoSelectedReferenceFile<'analyzer> {
         self.receiver_type_references
             .binary_search(&(start_byte, end_byte))
             .is_ok()
-    }
-
-    fn range(&self, start_byte: usize, end_byte: usize) -> Range {
-        assert!(
-            start_byte <= end_byte && end_byte <= self.source_len,
-            "selected Go reference range must fit indexed source: {start_byte}..{end_byte} of {}",
-            self.source_len,
-        );
-        brokk_bifrost_core::analyzer::semantic_diagnostics::range_for_byte_span(
-            &self.line_starts,
-            start_byte,
-            end_byte,
-        )
     }
 }
 
@@ -1323,20 +1281,6 @@ fn go_selected_usage_kind(
     }
 }
 
-/// A generation-bound lazy facade retaining no workspace inverse map.
-pub struct GoNativeSelectedReferenceIndex {
-    index: LazySelectedInverse<GoInverseAdapter>,
-}
-
-impl SelectedInverseReferenceIndex for GoNativeSelectedReferenceIndex {
-    fn generation(&self) -> u64 {
-        self.index.generation()
-    }
-    fn inverse_for(&self, target: &CodeUnit) -> EdgeDerivationResult {
-        self.index.inverse_for(target)
-    }
-}
-
 struct GoInverseAdapter {
     go: Box<GoAnalyzer>,
 }
@@ -1403,11 +1347,7 @@ impl SelectedInverseReferenceProvider for GoNativeSelectedInverseProvider {
     ) -> SelectedInverseIndexOutcome {
         let token = cancellation.cloned().unwrap_or_default();
         match LazySelectedInverse::<GoInverseAdapter>::build(analyzer, &token) {
-            Ok(index) => {
-                SelectedInverseIndexOutcome::Ready(Arc::new(GoNativeSelectedReferenceIndex {
-                    index,
-                }))
-            }
+            Ok(index) => SelectedInverseIndexOutcome::Ready(Arc::new(index)),
             Err(failure) => failure.into(),
         }
     }

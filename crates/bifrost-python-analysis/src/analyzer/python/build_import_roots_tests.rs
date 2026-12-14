@@ -451,65 +451,6 @@ fn cold_external_lookup_scans_with_operation_roots() {
 }
 
 #[test]
-fn usage_index_reuses_roots_for_duplicate_module_edges() {
-    let mut builder = crate::inline_project::InlineTestProject::with_language(Language::Python)
-        .file(
-            "a/pyproject.toml",
-            "[tool.setuptools.packages.find]\nwhere = [\"src\"]\n",
-        )
-        .file(
-            "b/pyproject.toml",
-            "[tool.setuptools.packages.find]\nwhere = [\"src\"]\n",
-        )
-        .file("a/src/pkg/__init__.py", "")
-        .file("b/src/pkg/__init__.py", "")
-        .file("a/src/pkg/dep.py", "def value(): return 1\n")
-        .file("b/src/pkg/dep.py", "def value(): return 2\n");
-    for i in 0..30 {
-        builder = builder.file(
-            format!("a/src/pkg/client{i}.py"),
-            "from pkg.dep import value\n",
-        );
-    }
-    let fixture = builder.build();
-    let ws = workspace(&fixture);
-    let analyzer = python(&ws);
-    let roots = BuildImportRoots::new();
-    let resolver = OperationRoots {
-        analyzer,
-        roots: &roots,
-        prefetched: None,
-    };
-    let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
-    let index =
-        PythonUsageIndex::build_with_roots(analyzer, scope.token(), &|| true, &resolver).unwrap();
-    let target = fixture.file("a/src/pkg/dep.py");
-    let seeds = index.seeds_for_target(&target, "value");
-    let importers = index.importer_files_for_seeds(&seeds);
-    for i in 0..30 {
-        assert!(importers.contains(&fixture.file(format!("a/src/pkg/client{i}.py"))));
-    }
-    assert!(
-        roots
-            .effective
-            .cell(&std::path::PathBuf::from("a/src/pkg"))
-            .get()
-            .is_some()
-    );
-    assert!(
-        roots
-            .effective
-            .cell(&std::path::PathBuf::from("b/src/pkg"))
-            .get()
-            .is_some()
-    );
-    assert!(
-        roots.fills.load(Ordering::Relaxed) <= 6,
-        "root work must scale with directories, not import edges"
-    );
-}
-
-#[test]
 fn prefetched_path_answers_keep_per_file_receipts() {
     // #19647 publishes declaration-free initializer anchors; the test-only
     // old-root hook recreates an older projection with a prefetched anchor miss.
@@ -1082,4 +1023,60 @@ fn retained_import_prefetch_shares_state_and_honors_cancellation() {
             .bulk_import_infos_unretained(&[file, fixture.file("clean.py")], &token)
             .is_empty()
     );
+}
+
+#[cfg(unix)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20757: Python module lookup can miss a certified directory-link alias without a path refusal"
+)]
+fn certified_directory_link_module_lookup_is_an_index_miss() {
+    use brokk_bifrost_analysis::analyzer::capture_query_reads;
+    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+    use brokk_bifrost_python::source_support::resolve_module_code_unit;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("real_pkg/helper.py", "def f(): pass\n")
+        .file(
+            "caller.py",
+            "from link_pkg import helper\nimport link_pkg.helper\n",
+        )
+        .file("other.py", "def other(): pass\n")
+        .build();
+    std::os::unix::fs::symlink("real_pkg", fixture.root().join("link_pkg")).unwrap();
+    let workspace = fixture
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let listing = workspace
+        .analyzer()
+        .project()
+        .all_files_with_omissions()
+        .unwrap();
+    let row = listing
+        .omissions()
+        .iter()
+        .find(|o| o.path == std::path::Path::new("link_pkg"))
+        .unwrap();
+    assert_eq!(row.reason, WorkspaceFileOmissionReason::SymlinkToDirectory);
+    assert!(row.directory_entries.is_some(), "{row:?}");
+    let analyzer = python(&workspace);
+    let (answer, reads) = capture_query_reads(analyzer, || {
+        resolve_module_code_unit(
+            analyzer,
+            Some(&fixture.file("caller.py")),
+            "link_pkg.helper",
+        )
+    });
+    assert!(answer.is_none(), "{answer:?}");
+    assert!(
+        !format!("{:?}", reads.keys()).contains("link_pkg/helper.py"),
+        "{:?}",
+        reads.keys()
+    );
+    let gaps = brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_sources(
+        workspace.analyzer(),
+    );
+    let gap = gaps
+        .iter()
+        .find(|g| g.path == "link_pkg/helper.py")
+        .unwrap();
+    assert!(gap.language_wide() && gap.is_unattributable(), "{gap:?}");
 }

@@ -17,5 +17,6 @@ pub mod identifier_typos;
 pub mod analysis_context;
 pub use analysis_context::*;
 pub mod host_reports;
+pub mod terminal_text;
 pub use brokk_bifrost_analysis::analyzer::structural::*;
 pub use host_reports::*;

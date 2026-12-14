@@ -19,6 +19,7 @@ use crate::analyzer::semantic::partial_flow::ports::PortId;
 
 use crate::analyzer::semantic::partial_flow::ports::PortTable;
 
+use crate::analyzer::semantic::partial_flow::ports::DirectAwaits;
 use crate::analyzer::semantic::partial_flow::ports::call_port_values;
 use crate::analyzer::semantic::partial_flow::ports::canonical_field_member_matches;
 
@@ -2185,6 +2186,7 @@ fn compute_partial_flows_filtered_impl<
     // each ordinary call.
     let mut certified_calls = semantics.certified_calls().iter();
     let mut next_certified_call = certified_calls.next();
+    let direct_awaits = DirectAwaits::of(procedure);
     for call in semantics.call_sites() {
         let certificate = if next_certified_call.is_some_and(|row| row.call() == call.id) {
             let current = next_certified_call;
@@ -2428,13 +2430,31 @@ fn compute_partial_flows_filtered_impl<
                         }
                     }
                 }
-                PartialFlowPort::CallResult { .. } => {
+                PartialFlowPort::CallResult { ordinal, .. } => {
                     plan.defined.push(carrier);
-                    match call.normal_continuation {
+                    // A directly awaited lazy call delivers its result at the
+                    // await's normal resume, not as the constructed object.
+                    let (delivered, continuation) = direct_awaits
+                        .call_result_delivery(call, ordinal)
+                        .expect("call_port_values yields only present call results");
+                    let delivered_carrier = if delivered == value {
+                        carrier
+                    } else {
+                        carriers.intern(&ValueFlowEndpoint::for_value(
+                            procedure
+                                .value_handle(delivered)
+                                .expect("an await result is a live semantic value"),
+                        ))
+                    };
+                    match continuation {
                         ControlContinuation::Target(point) => {
                             let seed = builtin_seeds.push(ports.intern(port));
-                            if normal_seed_feasible {
-                                continuation_seeds[point.index()].push((seed, carrier, false));
+                            if normal_seed_feasible && !feasibility.is_dead(point) {
+                                continuation_seeds[point.index()].push((
+                                    seed,
+                                    delivered_carrier,
+                                    false,
+                                ));
                             }
                         }
                         ControlContinuation::Absent => {}
@@ -2550,7 +2570,7 @@ fn compute_partial_flows_filtered_impl<
     // A member of a call result becomes live at that call's normal
     // continuation. It is never an entry seed or an exit output.
     let mut unbound_result_member = false;
-    let call_results = CallResultIndex::new(semantics, snapshot);
+    let call_results = CallResultIndex::new(procedure, snapshot);
     for relation in snapshot.relations() {
         let ValueFlowEndpoint::Location(_) = &relation.source else {
             continue;
@@ -2576,7 +2596,7 @@ fn compute_partial_flows_filtered_impl<
         let PartialFlowPort::Heap { root, .. } = &port else {
             unreachable!()
         };
-        let PartialFlowPort::CallResult { call, .. } = root.as_ref() else {
+        let PartialFlowPort::CallResult { call, ordinal } = root.as_ref() else {
             continue;
         };
         let row = semantics
@@ -2585,19 +2605,29 @@ fn compute_partial_flows_filtered_impl<
         if feasibility.is_dead(row.point) {
             continue;
         }
-        let ControlContinuation::Target(point) = row.normal_continuation else {
+        let ControlContinuation::Target(continuation) = row.normal_continuation else {
             continuation_open = true;
             continue;
         };
-        if feasibility.is_dead(point)
+        if feasibility.is_dead(continuation)
             || !feasibility.allows_continuation(
                 semantics,
                 row.point,
-                point,
+                continuation,
                 ControlEdgeKind::Normal,
                 &[],
             )
         {
+            continue;
+        }
+        // A directly awaited lazy call's members become live at its resume.
+        let Some((_, ControlContinuation::Target(point))) =
+            direct_awaits.call_result_delivery(row, *ordinal)
+        else {
+            continuation_open = true;
+            continue;
+        };
+        if feasibility.is_dead(point) {
             continue;
         }
         let carrier = carriers.intern(&relation.source);
@@ -3773,7 +3803,9 @@ struct CallResultIndex {
 }
 
 impl CallResultIndex {
-    fn new(semantics: &ProcedureSemantics, snapshot: &ValueFlowSnapshot) -> Self {
+    fn new(procedure: &ProcedureHandle, snapshot: &ValueFlowSnapshot) -> Self {
+        let semantics = procedure.semantics();
+        let direct_awaits = DirectAwaits::of(procedure);
         let projected = snapshot
             .payload_projection()
             .replacements
@@ -3783,12 +3815,15 @@ impl CallResultIndex {
         let mut live_at = HashMap::<_, Vec<_>>::new();
         let mut results = HashSet::new();
         for call in semantics.call_sites() {
-            for (port, value) in call_port_values(call) {
-                if !matches!(port, PartialFlowPort::CallResult { .. }) {
+            for (port, _) in call_port_values(call) {
+                let PartialFlowPort::CallResult { ordinal, .. } = port else {
                     continue;
-                }
+                };
+                let (value, continuation) = direct_awaits
+                    .call_result_delivery(call, ordinal)
+                    .expect("call_port_values yields only present call results");
                 results.insert(value);
-                if let ControlContinuation::Target(point) = call.normal_continuation {
+                if let ControlContinuation::Target(point) = continuation {
                     live_at.entry(point).or_default().push((value, port));
                 }
             }
@@ -3894,7 +3929,7 @@ pub fn input_port_seed(
         PartialFlowPort::Heap { root, .. }
             if matches!(root.as_ref(), PartialFlowPort::CallResult { .. }) =>
         {
-            let call_results = CallResultIndex::new(semantics, snapshot);
+            let call_results = CallResultIndex::new(procedure, snapshot);
             let carrier = snapshot.relations().iter().find_map(|relation| {
                 (call_result_member_port(
                     procedure,
@@ -3908,13 +3943,16 @@ pub fn input_port_seed(
                     == Some(port))
                 .then(|| relation.source.clone())
             })?;
-            let PartialFlowPort::CallResult { call, .. } = root.as_ref() else {
+            let PartialFlowPort::CallResult { call, ordinal } = root.as_ref() else {
                 unreachable!()
             };
             let row = semantics
                 .call_site(*call)
                 .expect("a call-result member names a live call");
-            let ControlContinuation::Target(point) = row.normal_continuation else {
+            let ControlContinuation::Target(point) =
+                DirectAwaits::call_result_delivery_for(procedure, row, *ordinal)
+                    .map_or(row.normal_continuation, |(_, continuation)| continuation)
+            else {
                 return None;
             };
             ExtraSeed {
@@ -3927,11 +3965,9 @@ pub fn input_port_seed(
             let row = semantics
                 .call_site(*call)
                 .expect("a call-result port names a call of its procedure");
-            let value = match ordinal {
-                None => row.result,
-                Some(ordinal) => row.normal_results.get(*ordinal as usize).copied(),
-            }?;
-            let ControlContinuation::Target(point) = row.normal_continuation else {
+            let (value, ControlContinuation::Target(point)) =
+                DirectAwaits::call_result_delivery_for(procedure, row, *ordinal)?
+            else {
                 return None;
             };
             ExtraSeed {
@@ -4891,6 +4927,8 @@ mod return_boundary_tests {
             event: 0,
             relations: Box::default(),
             constructor_path: None,
+            exclusive_variant_output: None,
+            absent_variant_outputs: Box::default(),
         };
         let mut projection = SelectedPayloadProjection {
             identity: Some(StableDigest::sha256(b"test-only-12250")),

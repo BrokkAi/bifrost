@@ -345,14 +345,18 @@ impl ScopeCheck<'_, '_> {
     /// jar could supply.
     fn supertype_member(&self, file: &ProjectFile, name: &JavaTypeName) -> Option<ClosureMember> {
         let token = self.site.token;
-        match self.java.resolve_type_name_at(
-            token,
-            self.packs.clone(),
-            file,
-            name,
-            self.selected_jdk_identity,
-            None,
-        )? {
+        match self
+            .java
+            .resolve_type_name_at(
+                token,
+                self.packs.clone(),
+                file,
+                name,
+                self.selected_jdk_identity,
+                None,
+            )
+            .ok()??
+        {
             JavaTypeResolution::Source(unit) => Some(ClosureMember::Workspace(unit)),
             JavaTypeResolution::External(hit) => hit
                 .is_unshadowable_jdk()
@@ -414,10 +418,10 @@ fn read_member_type_closure(
         }
         match member {
             ClosureMember::Jdk(fqn) => {
-                if !external
-                    .get()
-                    .jdk_owner_has_no_member_type(&fqn, simple_name)
-                {
+                let Ok(surface) = external.get() else {
+                    return ClosureReading::Uninspectable;
+                };
+                if !surface.jdk_owner_has_no_member_type(&fqn, simple_name) {
                     return ClosureReading::Uninspectable;
                 }
             }
@@ -441,7 +445,7 @@ fn read_member_type_closure(
                                 java,
                                 packs: packs.clone(),
                                 selected_jdk_identity,
-                                external: external.get(),
+                                external: external.get().ok()?,
                                 file: unit.source(),
                                 site,
                                 simple_name,
@@ -555,14 +559,17 @@ pub(crate) fn resolve_java_direct_external_supertypes(
         let Some(type_name) = JavaTypeName::from_normalized_spelling(raw.trim()) else {
             return Err(());
         };
-        match java.resolve_type_name_outcome_at(
-            token,
-            packs.clone(),
-            unit.source(),
-            &type_name,
-            selected_jdk_identity,
-            None,
-        ) {
+        match java
+            .resolve_type_name_outcome_at(
+                token,
+                packs.clone(),
+                unit.source(),
+                &type_name,
+                selected_jdk_identity,
+                None,
+            )
+            .map_err(|_| ())?
+        {
             TypeNameOutcome::Resolved(JavaTypeResolution::External(hit)) => {
                 supertypes.resolved.push(hit.into_type());
             }
@@ -589,12 +596,10 @@ pub(crate) fn inherited_external_member_types_with_lazy(
         return Ok(Vec::new());
     }
     let recorder = QueryGapRecorder::new(java);
-    external.get().inherited_member_types_of_supertypes(
-        &recorder,
-        roots,
-        subtype_package,
-        simple_name,
-    )
+    external
+        .get()
+        .map_err(|_| ())?
+        .inherited_member_types_of_supertypes(&recorder, roots, subtype_package, simple_name)
 }
 
 /// Shared helper: direct external supertype FQNs of `fqn` via `external`.
@@ -604,7 +609,10 @@ pub(crate) fn external_supertypes_with_lazy(
     fqn: &str,
 ) -> Result<Vec<String>, ()> {
     let recorder = QueryGapRecorder::new(java);
-    external.get().direct_supertypes_of(&recorder, fqn)
+    external
+        .get()
+        .map_err(|_| ())?
+        .direct_supertypes_of(&recorder, fqn)
 }
 
 /// Shared lookup view for Java workspace member-type inheritance and lexical
@@ -649,11 +657,11 @@ pub(crate) struct JavaAnalyzerMemberTypeEnv<'a, 'q, 'x> {
 
 impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
     fn is_live(&self) -> bool {
-        true
+        self.external.stop().is_none()
     }
 
     fn charge_step(&self) -> bool {
-        true
+        self.external.stop().is_none()
     }
 
     fn package_name_of_file(&self, file: &ProjectFile) -> String {
@@ -670,7 +678,9 @@ impl WorkspaceMemberTypeEnv for JavaAnalyzerMemberTypeEnv<'_, '_, '_> {
             unit,
             self.site.map(|(file, site)| (file, site.node)),
         ) {
-            self.external.get();
+            if self.external.get().is_err() {
+                return raw;
+            }
             if !raw.iter().any(|s| s == implicit) {
                 raw.push(implicit.to_owned());
             }
@@ -972,6 +982,9 @@ fn direct_supertypes<E: WorkspaceMemberTypeEnv>(
         });
     }
     let raw_supertypes = env.raw_supertypes_of(unit);
+    if !env.is_live() {
+        return Err(unit.clone());
+    }
     if raw_supertypes.is_empty() {
         return Ok(DirectSupertypes {
             workspace: Vec::new(),

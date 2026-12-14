@@ -47,7 +47,8 @@ use brokk_bifrost_core::analyzer::structural::resolution::{
 };
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_core::analyzer::tree_walk::{
-    expression_target_node, node_range, unwrap_parenthesized_expression,
+    expression_target_node, first_non_extra_named_child, named_children_iter, node_range,
+    unwrap_parenthesized_expression,
 };
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -55,7 +56,9 @@ use tree_sitter::Node;
 use crate::constructor_site::ConstructorSite;
 use crate::resolution_scan_index::ResolutionScanIndex;
 use crate::scala::imports::scala_export_info_from_node;
-use crate::scala::structural::{SCALA_STRUCTURAL_SPEC, scala_occurrence_role};
+use crate::scala::structural::{
+    SCALA_STRUCTURAL_SPEC, postfix_operator_node, scala_occurrence_role,
+};
 use crate::scala::supertypes::{scala_self_type_lookup_nodes, scala_supertype_lookup_nodes};
 
 /// Scala templates, enum bodies and anonymous instance bodies.
@@ -95,6 +98,301 @@ pub(crate) const SCALA_MEMBER_TYPE_CENSUS: crate::member_type_coverage::MemberTy
         entry_bodies: &[],
         declaration_site: scala_member_type_site,
     };
+
+// Derived from the pinned Scala NODE_TYPES; the grammar census test below
+// checks these tables, including shared expression/pattern kinds.
+const SCALA_EXPRESSION_FIELDS: &[(&str, &str)] = &[
+    ("assignment_expression", "right"),
+    ("catch_clause", "body"),
+    ("class_parameter", "default_value"),
+    ("do_while_expression", "body"),
+    ("do_while_expression", "condition"),
+    ("for_expression", "body"),
+    ("function_definition", "body"),
+    ("generic_function", "function"),
+    ("if_expression", "alternative"),
+    ("if_expression", "condition"),
+    ("if_expression", "consequence"),
+    ("match_expression", "body"),
+    ("match_expression", "value"),
+    ("parameter", "default_value"),
+    ("try_expression", "body"),
+    ("val_definition", "value"),
+    ("var_definition", "value"),
+    ("while_expression", "body"),
+    ("while_expression", "condition"),
+];
+// These fields also contain declarations; only a child that is itself an
+// expression may inherit the field's expression role.
+const SCALA_MIXED_EXPRESSION_FIELDS: &[(&str, &str)] =
+    &[("case_clause", "body"), ("extension_definition", "body")];
+// These fields contain only argument-list or expression-block containers.
+const SCALA_EXPRESSION_ARGUMENT_FIELDS: &[(&str, &str)] = &[
+    ("annotation", "arguments"),
+    ("call_expression", "arguments"),
+    ("extends_clause", "arguments"),
+    ("given_definition", "arguments"),
+    ("instance_expression", "arguments"),
+];
+const SCALA_UNFIELDED_EXPRESSION_PARENTS: &[&str] = &[
+    "arguments",
+    "block",
+    "catch_clause",
+    "compilation_unit",
+    "early_defs",
+    "enum_body",
+    "finally_clause",
+    "indented_block",
+    "lambda_expression",
+    "parenthesized_expression",
+    "refinement",
+    "return_expression",
+    "splice_expression",
+    "structural_type",
+    "template_body",
+    "throw_expression",
+    "tuple_expression",
+    "with_template_body",
+];
+const SCALA_EXPRESSION_KINDS: &[&str] = &[
+    "ascription_expression",
+    "assignment_expression",
+    "block",
+    "boolean_literal",
+    "call_expression",
+    "case_block",
+    "character_literal",
+    "do_while_expression",
+    "field_expression",
+    "floating_point_literal",
+    "for_expression",
+    "generic_function",
+    "identifier",
+    "if_expression",
+    "indented_block",
+    "indented_cases",
+    "infix_expression",
+    "instance_expression",
+    "integer_literal",
+    "interpolated_string_expression",
+    "lambda_expression",
+    "macro_body",
+    "match_expression",
+    "method_value",
+    "null_literal",
+    "operator_identifier",
+    "parenthesized_expression",
+    "postfix_expression",
+    "prefix_expression",
+    "quote_expression",
+    "return_expression",
+    "splice_expression",
+    "string",
+    "throw_expression",
+    "try_expression",
+    "tuple_expression",
+    "unit",
+    "while_expression",
+    "wildcard",
+    "xml_expression",
+];
+
+/// Every concrete named kind of brokk-tree-sitter-scala 0.26.3 in exactly
+/// one class, in the shared census shape. `type_identifier` tokens and
+/// `ERROR` recovery nodes are real tree kinds the grammar's `NODE_TYPES`
+/// does not list as concrete entries; `scala_node_kind_class` dispositions
+/// them around this table (type identifiers are lowered; `ERROR` is
+/// unsupported and already receives the malformed-syntax enumeration gap).
+pub(crate) const SCALA_NODE_CENSUS: crate::member_type_coverage::NodeKindCensus =
+    crate::member_type_coverage::NodeKindCensus {
+        lowered: &[
+            "access_modifier",
+            "alternative_pattern",
+            "annotated_type",
+            "annotation",
+            "arguments",
+            "arrow_renamed_identifier",
+            "as_renamed_identifier",
+            "assignment_expression",
+            "binding",
+            "bindings",
+            "call_expression",
+            "capture_pattern",
+            "case_class_pattern",
+            "case_clause",
+            "catch_clause",
+            "class_definition",
+            "class_parameter",
+            "class_parameters",
+            "context_bound",
+            "contravariant_type_parameter",
+            "covariant_type_parameter",
+            "enum_body",
+            "enum_case_definitions",
+            "enum_definition",
+            "enumerator",
+            "export_declaration",
+            "extension_definition",
+            "field_expression",
+            "full_enum_case",
+            "function_declaration",
+            "function_definition",
+            "generic_function",
+            "generic_type",
+            "given_definition",
+            "given_pattern",
+            "identifier",
+            "identifiers",
+            "import_declaration",
+            "infix_expression",
+            "infix_pattern",
+            "instance_expression",
+            "lambda_expression",
+            "named_pattern",
+            "named_tuple_pattern",
+            "object_definition",
+            "operator_identifier",
+            "package_clause",
+            "package_object",
+            "parameter",
+            "parameters",
+            "postfix_expression",
+            "projected_type",
+            "repeat_pattern",
+            "self_type",
+            "simple_enum_case",
+            "stable_identifier",
+            "stable_type_identifier",
+            "template_body",
+            "trait_definition",
+            "tuple_pattern",
+            "type_definition",
+            "type_lambda",
+            "type_parameters",
+            "typed_pattern",
+            "val_declaration",
+            "val_definition",
+            "var_declaration",
+            "var_definition",
+            "with_template_body",
+        ],
+        descended: &[
+            "access_qualifier",
+            "applied_constructor_type",
+            "ascription_expression",
+            "block",
+            "capture_ref",
+            "capture_set",
+            "capture_variable",
+            "capturing_type",
+            "case_block",
+            "colon_argument",
+            "comment",
+            "compilation_unit",
+            "compound_type",
+            "derives_clause",
+            "do_while_expression",
+            "early_defs",
+            "enumerators",
+            "existential_type",
+            "extends_clause",
+            "finally_clause",
+            "for_expression",
+            "function_type",
+            "given_conditional",
+            "guard",
+            "if_expression",
+            "indented_block",
+            "indented_cases",
+            "infix_type",
+            "interpolated_string",
+            "interpolated_string_expression",
+            "interpolation",
+            "lazy_parameter_type",
+            "literal_type",
+            "lower_bound",
+            "macro_body",
+            "match_expression",
+            "match_type",
+            "method_value",
+            "modifiers",
+            "name_and_type",
+            "named_tuple_type",
+            "named_type_argument",
+            "namespace_selectors",
+            "package_identifier",
+            "parameter_types",
+            "parenthesized_expression",
+            "prefix_expression",
+            "quote_expression",
+            "refinement",
+            "repeated_parameter_type",
+            "return_expression",
+            "singleton_type",
+            "splice_expression",
+            "string",
+            "structural_type",
+            "throw_expression",
+            "try_expression",
+            "tuple_expression",
+            "tuple_type",
+            "type_arguments",
+            "type_case_clause",
+            "upper_bound",
+            "uses_clause",
+            "using_directive",
+            "using_directive_key",
+            "using_directive_value",
+            "vararg",
+            "view_bound",
+            "while_expression",
+            "xml_attribute",
+            "xml_element",
+            "xml_expression",
+            "xml_pattern",
+        ],
+        leaf: &[
+            "block_comment",
+            "boolean_literal",
+            "character_literal",
+            "consume_modifier",
+            "end_marker",
+            "erased_modifier",
+            "escape_sequence",
+            "floating_point_literal",
+            "infix_modifier",
+            "inline_modifier",
+            "integer_literal",
+            "into_modifier",
+            "namespace_wildcard",
+            "null_literal",
+            "opaque_modifier",
+            "open_modifier",
+            "tracked_modifier",
+            "transparent_modifier",
+            "unit",
+            "update_modifier",
+            "wildcard",
+            "xml_cdata",
+            "xml_comment",
+            "xml_name",
+            "xml_processing_instruction",
+            "xml_string",
+            "xml_text",
+        ],
+        unsupported: &[],
+    };
+
+/// The census class of one Scala node kind, including the two kinds real
+/// trees carry that `NODE_TYPES` does not list concretely.
+pub(crate) fn scala_node_kind_class(kind: &str) -> crate::member_type_coverage::NodeKindClass {
+    use crate::member_type_coverage::NodeKindClass;
+    match kind {
+        "type_identifier" => NodeKindClass::Lowered,
+        "ERROR" => NodeKindClass::Unsupported,
+        _ => SCALA_NODE_CENSUS.classify(kind),
+    }
+}
 
 fn scala_member_type_site(declaration: Node<'_>) -> Option<Node<'_>> {
     declaration_name(declaration).map(|_| declaration)
@@ -159,6 +457,16 @@ struct ScalaCaseMemberParameter<'source> {
     has_default: bool,
 }
 
+struct ScalaConventionReceiverIndex {
+    projections: HashMap<(ResolutionSiteId, BindingProjectionKind), ResolutionTypeSlotId>,
+    namespaces: HashMap<ResolutionSiteId, ResolutionNamespace>,
+    expression_slots: HashMap<ResolutionSiteId, ResolutionTypeSlotId>,
+}
+
+/// The first and last index into `FileResolutionFacts::identifiers` for each
+/// site, so a repair reads a site's rows without scanning the whole list.
+type IdentifierBounds = HashMap<ResolutionSiteId, (usize, usize)>;
+
 struct ScalaResolutionBuilder<'a, 'source> {
     source: &'source str,
     collector: &'a mut PrimarySourceFactCollector<'source>,
@@ -170,12 +478,14 @@ struct ScalaResolutionBuilder<'a, 'source> {
     sites_by_node: HashMap<usize, ResolutionSiteId>,
     declaration_sites: HashMap<usize, ResolutionSiteId>,
     declaration_nodes: HashMap<ResolutionSiteId, Node<'source>>,
+    declaration_owner_parents: HashMap<ResolutionSiteId, Option<ResolutionSiteId>>,
     package_declarations: HashMap<usize, ResolutionSiteId>,
     scopes_by_node: HashMap<usize, ResolutionScopeId>,
     package_objects: Vec<(ResolutionSiteId, ResolutionScopeId)>,
     member_type_bodies: Vec<crate::member_type_coverage::MemberTypeBody>,
     expression_slots_by_node: HashMap<usize, ResolutionTypeSlotId>,
     call_result_slots_by_node: HashMap<usize, ResolutionTypeSlotId>,
+    call_ranges: HashSet<(usize, usize)>,
     qualified_type_prefixes: HashMap<usize, ResolutionSiteId>,
     parameter_list_ordinals: HashMap<usize, u32>,
     scope_ranges: Vec<Range>,
@@ -183,8 +493,18 @@ struct ScalaResolutionBuilder<'a, 'source> {
     case_class_members: HashMap<usize, (Option<ResolutionSiteId>, Option<ResolutionSiteId>)>,
     synthesized_companions: HashMap<usize, ResolutionSiteId>,
     next_parameter_ordinal: HashMap<ResolutionSiteId, u32>,
-    pending_declared_value_types: Vec<(ResolutionSiteId, ResolutionTypeSlotId, Node<'source>)>,
-    pending_function_types: Vec<(ResolutionSiteId, ResolutionTypeSlotId, Node<'source>)>,
+    pending_declared_value_types: Vec<(
+        ResolutionSiteId,
+        ResolutionTypeSlotId,
+        Node<'source>,
+        ResolutionScopeId,
+    )>,
+    pending_function_types: Vec<(
+        ResolutionSiteId,
+        ResolutionTypeSlotId,
+        Node<'source>,
+        ResolutionScopeId,
+    )>,
     pending_type_aliases: Vec<(ResolutionSiteId, ResolutionTypeSlotId, Node<'source>)>,
     pending_initializers: Vec<(ResolutionTypeSlotId, Node<'source>, ResolutionScopeId)>,
     pending_initializer_values: Vec<(ResolutionTypeSlotId, Node<'source>, ResolutionScopeId)>,
@@ -198,6 +518,29 @@ struct ScalaResolutionBuilder<'a, 'source> {
     /// in the body of the template that contains `this`.
     current_instance_members: HashSet<ResolutionSiteId>,
     wildcard_imports: Vec<(ResolutionSiteId, ResolutionScopeId, usize)>,
+    /// Identifier tokens accounted for as listed non-reference roles (see
+    /// the shared closed-world audit): package/import path segments, access
+    /// qualifiers, the `super` keyword, a `this` self alias, an auxiliary
+    /// constructor's `this`, and named type argument labels. Each is marked
+    /// where its role is decided, with the reason at that site.
+    non_reference_tokens: HashSet<usize>,
+    /// Sites that already carry a reference enumeration gap, seeded
+    /// once from published facts and updated on insert, so dedup is
+    /// a hash lookup instead of a scan of the growing gap list.
+    enumeration_gap_sites: HashSet<ResolutionSiteId>,
+    convention_gaps: HashSet<(
+        ResolutionNameId,
+        ResolutionNamespace,
+        ResolutionIdentifierRole,
+    )>,
+    /// Merged byte ranges of the enumeration gaps published before the
+    /// shared audit, indexed by `prepare_closed_world_audit`.
+    audit_covered_ranges: Vec<(usize, usize)>,
+    /// Declaration name token ids, indexed by `prepare_closed_world_audit`.
+    audit_declaration_names: HashSet<usize>,
+    /// Identifier fact names by site range, indexed by
+    /// `prepare_closed_world_audit`.
+    audit_identifier_ranges: HashMap<(usize, usize), Vec<ResolutionNameId>>,
     root_scope: ResolutionScopeId,
     placement_site: ResolutionSiteId,
 }
@@ -236,12 +579,14 @@ pub(super) fn extract_scala_resolution<'source>(
         sites_by_node: HashMap::default(),
         declaration_sites: HashMap::default(),
         declaration_nodes: HashMap::default(),
+        declaration_owner_parents: HashMap::default(),
         package_declarations: HashMap::default(),
         scopes_by_node: HashMap::default(),
         package_objects: Vec::new(),
         member_type_bodies: Vec::new(),
         expression_slots_by_node: HashMap::default(),
         call_result_slots_by_node: HashMap::default(),
+        call_ranges: HashSet::default(),
         qualified_type_prefixes: HashMap::default(),
         parameter_list_ordinals: HashMap::default(),
         scope_ranges: vec![node_range(root)],
@@ -258,6 +603,12 @@ pub(super) fn extract_scala_resolution<'source>(
         super_receiver_slots_by_node: HashMap::default(),
         current_instance_members: HashSet::default(),
         wildcard_imports: Vec::new(),
+        non_reference_tokens: HashSet::default(),
+        enumeration_gap_sites: HashSet::default(),
+        convention_gaps: HashSet::default(),
+        audit_covered_ranges: Vec::new(),
+        audit_declaration_names: HashSet::default(),
+        audit_identifier_ranges: HashMap::default(),
         root_scope,
         placement_site,
     };
@@ -275,14 +626,32 @@ pub(super) fn extract_scala_resolution<'source>(
     builder.finish_supertypes(root);
     builder.finish_super_receivers();
     builder.finish_calls(root);
+    builder.finish_s4b_boundaries(root);
+    builder.finish_infix_conventions(root);
+    builder.finish_apply_conventions(root);
+    builder.finish_argument_labels(root);
+    builder.finish_prefix_operators(root);
     builder.finish_writes();
     builder.finish_import_demands();
     builder.finish_function_types();
     builder.finish_shape_dependent_gaps(root);
+    builder.finish_export_references(root);
     builder.finish_generic_formals();
     // Companion relations and projected aliases must exist before regions are
     // copied from their canonical source declarations.
     builder.finish_access_boundaries(root, source_declarations);
+    builder.repair_value_reference_owners();
+    // The shared lowering contracts are checked against the finished fact set,
+    // so each repair runs after every pass that can publish a row.
+    builder.repair_repeated_parameters();
+    // The repairs below each scanned the finished identifier rows per fact,
+    // which is quadratic on large or generated files. One index by site serves
+    // all three.
+    let identifier_bounds = builder.identifier_bounds_by_site();
+    builder.repair_local_writes(&identifier_bounds);
+    builder.repair_receiver_origins(&identifier_bounds);
+    builder.repair_root_exports(&identifier_bounds);
+    crate::closed_world::audit_closed_world(&mut builder, root);
     // The AST package index is the authority at each exact reference site,
     // including qualified heads and references outside declaration ranges.
     let mut contexts = std::collections::BTreeMap::new();
@@ -366,15 +735,19 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     "identifier" | "type_identifier" | "operator_identifier"
                 ) && crate::recovered_name(node, self.source))
             {
-                let site =
-                    self.add_site(node, ResolutionSiteKind::UnsupportedDeclaration, item.scope);
-                self.gap(site, ResolutionGapKind::MalformedSyntax);
-                self.facts
-                    .reference_enumeration_gaps
-                    .push(ResolutionReferenceEnumerationGapFact {
-                        site,
-                        kind: ResolutionGapKind::MalformedSyntax,
-                    });
+                if let Some(&site) = self.sites_by_node.get(&node.id()) {
+                    self.gap(site, ResolutionGapKind::MalformedSyntax);
+                    self.facts.reference_enumeration_gaps.push(
+                        ResolutionReferenceEnumerationGapFact {
+                            site,
+                            kind: ResolutionGapKind::MalformedSyntax,
+                        },
+                    );
+                } else {
+                    let site =
+                        self.add_site(node, ResolutionSiteKind::UnsupportedDeclaration, item.scope);
+                    crate::add_malformed_enumeration_gap(&mut self.facts, site);
+                }
                 continue;
             }
 
@@ -391,6 +764,10 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             } else {
                 declaration
             };
+            if let Some(declaration) = declaration {
+                self.declaration_owner_parents
+                    .insert(declaration, item.owner);
+            }
             let mut child_owner = declaration.or(item.owner);
             let mut child_type_owner = item.type_owner;
             if is_type_declaration(node.kind()) {
@@ -412,6 +789,12 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         }
                     }
                     identifiers.sort_unstable_by_key(Node::start_byte);
+                    // Package path segments are listed non-references: only
+                    // the last segment declares the package, and the earlier
+                    // segments are its scope (the last is site-backed too).
+                    for segment in &identifiers {
+                        self.non_reference_tokens.insert(segment.id());
+                    }
                     if let Some(last) = identifiers.last().copied() {
                         self.identifier(
                             site,
@@ -427,19 +810,14 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
 
             if node.kind() == "import_declaration" {
                 self.lower_import(node, item.scope);
+                self.mark_identifier_tokens_non_reference(node);
             }
 
             if (node.kind() == "assignment_expression" && !is_named_argument(node))
                 || (node.kind() == "infix_expression"
                     && node
                         .child_by_field_name("operator")
-                        .is_some_and(|operator| {
-                            let name = node_text(operator, self.source);
-                            operator.kind() == "operator_identifier"
-                                && name.ends_with('=')
-                                && !name.starts_with('=')
-                                && !matches!(name, "<=" | ">=" | "!=")
-                        }))
+                        .is_some_and(|operator| scala_assignment_operator(operator, self.source)))
             {
                 self.pending_writes.push((node, item.scope));
             }
@@ -461,20 +839,38 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     self.call_result_slots_by_node.insert(node.id(), result);
                 }
             }
+            // `f(a)[T]` applies `[T]` to the value `f(a)` returns. That
+            // application is its own call site, which fails closed because its
+            // callee is an expression value rather than a named member.
+            if type_application_applies_call_result(node) {
+                let call = self.add_site(node, ResolutionSiteKind::Call, item.scope);
+                let result = self.add_slot(call, ResolutionTypeSlotRole::CallResult);
+                self.call_result_slots_by_node.insert(node.id(), result);
+            }
             if node.kind() == "context_bound" {
                 let site =
                     self.add_site(node, ResolutionSiteKind::UnsupportedDeclaration, item.scope);
                 self.gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
             }
 
-            self.lower_occurrence(
-                node,
-                item.scope,
-                item.owner,
-                item.type_owner,
-                parsed,
-                source_declarations,
-            );
+            // An interpolator prefix names a member on an implicit
+            // StringContext, not an unqualified lexical reference.
+            let interpolator_prefix = node.parent().is_some_and(|parent| {
+                parent.kind() == "interpolated_string_expression"
+                    && parent.child_by_field_name("interpolator") == Some(node)
+            });
+            if interpolator_prefix {
+                self.non_reference_tokens.insert(node.id());
+            } else {
+                self.lower_occurrence(
+                    node,
+                    item.scope,
+                    item.owner,
+                    item.type_owner,
+                    parsed,
+                    source_declarations,
+                );
+            }
 
             let (child_scope, child_owner, child_type_owner) =
                 self.scope_for_children(node, item.scope, child_owner, child_type_owner);
@@ -759,15 +1155,32 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         },
                     );
                 }
-                self.publish_declaration_binder(
-                    node,
-                    site,
-                    scope,
-                    type_owner,
-                    namespace,
-                    binder,
-                    member_kind,
-                );
+                // A val or var declared directly in a structural type does
+                // not bind in the enclosing root/package scope. These local
+                // binders would also create an invalid source-order root
+                // export. Keep type-body cases for the separate member-scope
+                // correction.
+                let root_refinement_value =
+                    matches!(node.kind(), "val_declaration" | "var_declaration")
+                        && node
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == "structural_type")
+                        && type_owner.is_none()
+                        && matches!(
+                            self.scope(scope).kind,
+                            ResolutionScopeKind::CompilationUnit | ResolutionScopeKind::Package
+                        );
+                if !root_refinement_value {
+                    self.publish_declaration_binder(
+                        node,
+                        site,
+                        scope,
+                        type_owner,
+                        namespace,
+                        binder,
+                        member_kind,
+                    );
+                }
                 if matches!(node.kind(), "val_declaration" | "var_declaration") {
                     self.add_declared_value_slot(
                         site,
@@ -1646,11 +2059,82 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     .named_child(0)
                     .is_some_and(|binder| binder.id() == node.id())
         }) {
+            // A self alias spelled `self` publishes a declaration; spelled
+            // `this` it is the keyword itself and declares nothing.
+            if node_text(node, self.source).trim() == "this" {
+                self.non_reference_tokens.insert(node.id());
+            }
+            return;
+        }
+        // An anonymous type formal occupies an ordinal but binds no name.
+        if node.kind() == "wildcard" && is_type_parameter_name(node) {
+            let site = self.add_site(node, ResolutionSiteKind::TypeDeclaration, scope);
+            self.identifier(
+                site,
+                node,
+                ResolutionIdentifierRole::Declaration,
+                ResolutionNamespace::Type,
+                None,
+            );
+            let occurrence = self.collector.intern_node(node);
+            let declaration = self.collector.declare(occurrence, Some(occurrence));
+            self.publish_unitless_declaration(site, declaration, DeclarationKind::Parameter);
+            let slot = self.add_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
+            self.facts
+                .declaration_type_slots
+                .push(DeclarationTypeSlotFact {
+                    declaration: site,
+                    slot,
+                    role: DeclarationTypeRole::Identity,
+                });
+            self.gap(site, ResolutionGapKind::UnsupportedExpressionType);
+            return;
+        }
+        // A nested projection owner is itself selected through a type. It is
+        // not a fresh lexical root; leave its terminal enumeration incomplete.
+        if is_projected_selector(node)
+            && node
+                .parent()
+                .and_then(|parent| parent.child_by_field_name("type"))
+                .and_then(unwrap_type_grouping)
+                .is_some_and(|owner| owner.kind() == "projected_type")
+        {
+            let site = self.add_site(node, ResolutionSiteKind::UnsupportedRoute, scope);
+            let name = self.intern_synthetic(node_text(node, self.source));
+            self.facts.add_route_gap(
+                site,
+                ResolutionRouteGap::OmittedReference {
+                    scope,
+                    terminal: Some(name),
+                    namespace: Some(ResolutionNamespace::Type),
+                },
+            );
+            self.enumeration_gap_at(node, scope);
             return;
         }
         let Some(role) = scala_occurrence_role(node, self.source) else {
+            // An identifier token with no role is never dropped silently: it
+            // opens the file's reference enumeration instead.
+            if matches!(
+                node.kind(),
+                "identifier" | "operator_identifier" | "type_identifier"
+            ) {
+                self.enumeration_gap_at(node, scope);
+            }
             return;
         };
+        // A type-lambda binder (`[x] =>> x`) is a listed non-reference
+        // role in S4a: no declaration row is published for it (declarations
+        // for type-lambda binders move to S4b/S5), and its uses are
+        // accounted by their ordinary reference rows.
+        if role == OccurrenceRole::DeclarationName
+            && node.parent().is_some_and(|parent| {
+                parent.kind() == "type_lambda" && field_name_in_parent(parent, node) == Some("name")
+            })
+        {
+            self.non_reference_tokens.insert(node.id());
+            return;
+        }
         if role == OccurrenceRole::DeclarationName && is_type_parameter_name(node) {
             self.lower_type_parameter(node, scope, parsed);
             return;
@@ -1660,18 +2144,27 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             return;
         }
         if role == OccurrenceRole::PathSegment {
-            let qualified_root_route = qualified_path_segments_for_prefix(node)
-                .and_then(|segments| {
-                    segments
-                        .last()
-                        .copied()
-                        .map(|terminal| (segments, terminal))
-                })
-                .and_then(|(segments, terminal)| {
+            let path_segments = qualified_path_segments_for_prefix(node);
+            let qualified_root_route = path_segments
+                .as_ref()
+                .and_then(|segments| segments.last().copied())
+                .and_then(|terminal| {
                     let role = scala_occurrence_role(terminal, self.source)?;
-                    scala_occurrence_namespace(terminal, role, self.source).map(|_| segments)
+                    scala_occurrence_namespace(terminal, role, self.source)
                 })
                 .is_some();
+            if qualified_root_route
+                && let Some(segments) = &path_segments
+                && scala_qualified_path_anchor(segments, self.source)
+                    == ResolutionRootImportAnchor::Absolute
+            {
+                // Segments of a `_root_`-rooted path publish no rows of
+                // their own; the terminal's absolute root reference carries
+                // the whole path.
+                for segment in segments {
+                    self.non_reference_tokens.insert(segment.id());
+                }
+            }
             if !qualified_root_route
                 && nearest_ancestor(node, "import_declaration").is_none()
                 && nearest_ancestor(node, "package_clause").is_none()
@@ -1714,14 +2207,44 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             .parent()
             .is_some_and(|parent| parent.kind() == "access_qualifier")
         {
+            // An access qualifier (`private[pkg]`, `private[this]`) names the
+            // region, not a declaration this relation can target; its
+            // package reading is published by access-boundary finishing.
+            self.non_reference_tokens.insert(node.id());
             return;
         }
-        if self.sites_by_node.contains_key(&node.id())
-            || role == OccurrenceRole::DeclarationName
-            || role == OccurrenceRole::ImportAlias
-            || role == OccurrenceRole::ImportTarget
-            || role == OccurrenceRole::LabelOrKey
-        {
+        if role == OccurrenceRole::LabelOrKey {
+            // Argument labels select a callee parameter (never a reverse
+            // target: declarations have no parameter kind) or an annotation
+            // element; `finish_argument_labels` publishes their final-form
+            // rows, and `publish_call_argument_lists` already published the
+            // ordinary-call ones. A named type argument's label selects a
+            // type parameter, a binder that is likewise never a target.
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "named_type_argument")
+            {
+                self.non_reference_tokens.insert(node.id());
+            }
+            return;
+        }
+        if self.sites_by_node.contains_key(&node.id()) {
+            return;
+        }
+        if role == OccurrenceRole::DeclarationName {
+            // An auxiliary constructor's `this` publishes under the class
+            // name as a constructor declaration; the keyword itself
+            // declares nothing.
+            if node_text(node, self.source).trim() == "this" {
+                self.non_reference_tokens.insert(node.id());
+            }
+            return;
+        }
+        if matches!(
+            role,
+            OccurrenceRole::ImportAlias | OccurrenceRole::ImportTarget
+        ) {
+            // The import clause publishing accounts for these tokens.
             return;
         }
         if role == OccurrenceRole::Binder {
@@ -1729,6 +2252,9 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             return;
         }
         if is_super_identifier(node, self.source) {
+            // The `super` keyword selects the parent linearization; the
+            // member token after it carries the reference.
+            self.non_reference_tokens.insert(node.id());
             return;
         }
         let import_ancestor = nearest_ancestor(node, "import_declaration");
@@ -1736,6 +2262,12 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             return;
         }
         let Some(namespace) = scala_occurrence_namespace(node, role, self.source) else {
+            if matches!(
+                node.kind(),
+                "identifier" | "operator_identifier" | "type_identifier"
+            ) {
+                self.enumeration_gap_at(node, scope);
+            }
             return;
         };
         let kind = if is_call_target(node) {
@@ -1753,7 +2285,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         } else {
             None
         };
-        let qualified_segments = if matches!(
+        let path_segments = if matches!(
             namespace,
             ResolutionNamespace::Type
                 | ResolutionNamespace::Value
@@ -1764,8 +2296,42 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             qualified_path_segments(node, self.source)
         } else {
             None
+        };
+        // A path headed by `this` selects a member of the current instance. An
+        // expression path keeps its receiver, so the terminal is qualified by
+        // that receiver's slot and `this.member` is answered by the this_scope
+        // route below. A path written without a receiver - a stable type path
+        // such as `this.a.T` or `this.T`, and the same spelling in a pattern -
+        // has neither: there is no receiver slot to qualify the terminal and no
+        // member route to look it up in. Lowering its terminal unqualified would
+        // let it bind a shadowing type parameter or an enclosing declaration of
+        // the same name, so this producer leaves the site incomplete instead.
+        if receiver.is_none()
+            && path_segments.as_ref().is_some_and(|segments| {
+                segments
+                    .first()
+                    .is_some_and(|head| is_this_identifier(*head, self.source))
+            })
+        {
+            let site = self.add_site(node, ResolutionSiteKind::UnsupportedRoute, scope);
+            let name = self.intern_synthetic(node_text(node, self.source));
+            self.facts.add_route_gap(
+                site,
+                ResolutionRouteGap::OmittedReference {
+                    scope,
+                    terminal: Some(name),
+                    namespace: Some(namespace),
+                },
+            );
+            self.enumeration_gap_at(node, scope);
+            return;
         }
-        .filter(|_| !receiver.is_some_and(|receiver| is_this_identifier(receiver, self.source)));
+        let qualified_segments = path_segments.filter(|segments| {
+            !receiver.is_some_and(|receiver| is_this_identifier(receiver, self.source))
+                && !segments
+                    .first()
+                    .is_some_and(|head| is_this_identifier(*head, self.source))
+        });
         // `this.member` looks the member up in the body of the template that
         // contains `this`, with no qualifier value, as Java and Kotlin do.
         let this_scope = receiver
@@ -1854,6 +2420,31 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         if this_scope.is_some() {
             self.current_instance_members.insert(site);
         }
+        // A root route keeps a structured type qualifier only where lowering
+        // can read its receiver: a bare route names that prefix as its lexical
+        // prefix reference, and an explicit module route keeps its whole route,
+        // whose final segment is the receiver. An absolute route whose prefix
+        // is a single segment - `_root_.foo.B` - can express neither, so its
+        // terminal keeps no qualifier, and the ambiguity gap says why.
+        if qualifier.is_some()
+            && qualified_route_segments.is_some_and(|segments| {
+                let prefix_segments = &segments[..segments.len().saturating_sub(1)];
+                let prefix_reference_published = qualified_anchor
+                    == Some(ResolutionRootImportAnchor::Lexical)
+                    && qualified_prefix.is_some();
+                let module_route_receiver = prefix_segments.len() >= 2
+                    && prefix_segments.last().is_some_and(|segment| {
+                        !matches!(
+                            node_text(*segment, self.source).trim(),
+                            "crate" | "self" | "super"
+                        )
+                    });
+                !(prefix_reference_published || module_route_receiver)
+            })
+        {
+            qualifier = None;
+            self.gap(site, ResolutionGapKind::AmbiguousQualifiedType);
+        }
         self.identifier(
             site,
             node,
@@ -1919,19 +2510,29 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         }
         if qualifier.is_some()
             && receiver.is_some_and(|receiver| {
-                if matches!(
-                    receiver.kind(),
-                    "call_expression" | "infix_expression" | "instance_expression"
-                ) {
+                // Parentheses do not change which expression produces the
+                // receiver value, so they get the answer of what they wrap.
+                let receiver = expression_target_node(receiver);
+                let literal =
+                    scala_literal_type_name(receiver.kind(), receiver, self.source).is_some();
+                if literal
+                    || matches!(
+                        receiver.kind(),
+                        "call_expression" | "infix_expression" | "instance_expression"
+                    )
+                {
                     let selected_slot = self
                         .call_result_slots_by_node
                         .get(&receiver.id())
                         .or_else(|| self.expression_slots_by_node.get(&receiver.id()))
                         .copied();
+                    // A literal's value is its own slot, typed by syntax alone;
+                    // a call or construction is typed by what it produces.
                     return selected_slot == qualifier
                         && selected_slot.is_some_and(|slot| {
                             self.facts.type_slots[slot.index()].site != site
-                                && (self.call_result_slots_by_node.contains_key(&receiver.id())
+                                && (literal
+                                    || self.call_result_slots_by_node.contains_key(&receiver.id())
                                     || self.scan_index.has_transfer_output(
                                         &self.facts,
                                         slot,
@@ -1987,15 +2588,26 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             self.facts.typed_receiver_prefix_absences.push(site);
         }
         if namespace == ResolutionNamespace::Callable {
+            let origin = if this_scope.is_some() {
+                ResolutionCallableReceiverOrigin::CurrentInstance
+            } else {
+                scala_callable_receiver_origin(node, self.source)
+            };
+            // A qualified path lowers its prefix into this site's qualifier
+            // slot, so its receiver is an explicit expression even where the
+            // grammar spells no `field_expression` receiver. An implicit origin
+            // would contradict the qualified identifier row.
+            let origin = match origin {
+                ResolutionCallableReceiverOrigin::Implicit if qualifier.is_some() => {
+                    ResolutionCallableReceiverOrigin::ExplicitExpression
+                }
+                origin => origin,
+            };
             self.facts
                 .callable_receiver_origins
                 .push(ResolutionCallableReceiverOriginFact {
                     reference: site,
-                    origin: if this_scope.is_some() {
-                        ResolutionCallableReceiverOrigin::CurrentInstance
-                    } else {
-                        scala_callable_receiver_origin(node, self.source)
-                    },
+                    origin,
                 });
         }
         if role == OccurrenceRole::PatternPosition
@@ -2082,31 +2694,19 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 // formal declaration to one callable owner.
                 continue;
             };
-            let parameters = owner_node
-                .child_by_field_name("type_parameters")
-                .or_else(|| {
-                    let mut cursor = owner_node.walk();
-                    owner_node
-                        .named_children(&mut cursor)
-                        .find(|child| child.kind() == "type_parameters")
-                });
-            let parameters = parameters.expect("generic Scala callable has type parameters");
-            let mut cursor = parameters.walk();
-            let names = parameters
-                .named_children(&mut cursor)
+            let names: Vec<_> = type_parameters(owner_node)
+                .into_iter()
                 .filter_map(|parameter| {
                     if matches!(
                         parameter.kind(),
                         "covariant_type_parameter" | "contravariant_type_parameter"
                     ) {
                         parameter.child_by_field_name("name")
-                    } else if field_name_in_parent(parameters, parameter) == Some("name") {
-                        Some(parameter)
                     } else {
-                        None
+                        Some(parameter)
                     }
                 })
-                .collect::<Vec<_>>();
+                .collect();
             assert_eq!(
                 names.len(),
                 usize::try_from(signature.type_parameter_count)
@@ -2925,6 +3525,13 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 .iter()
                 .any(|segment| crate::recovered_name(*segment, self.source))
             {
+                self.gap(self.placement_site, ResolutionGapKind::MalformedSyntax);
+                continue;
+            }
+            // An unnamed package route carries no path segments: a clause whose
+            // declaration site is missing leaves the placement open, and segment
+            // rows would claim a package this file never declares.
+            if declaration.is_none() && !segments.is_empty() {
                 self.gap(self.placement_site, ResolutionGapKind::MalformedSyntax);
                 continue;
             }
@@ -3922,7 +4529,10 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 contextual: false,
             });
         // The parameters live in a scope of their own, so that their names do
-        // not become binders of the owner's body.
+        // not become binders of the owner's body. The scope spans this
+        // member's anchor token only: a mirrored parameter's written type is
+        // positioned in the class's scope, where the source writes it and its
+        // names resolve, and a site must be contained by its scope.
         let scope = ResolutionScopeId::try_from_index(self.facts.scopes.len())
             .expect("Scala scope count fits u32");
         self.facts.scopes.push(ResolutionScopeFact {
@@ -3935,6 +4545,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             end_byte: range.end_byte,
         });
         self.scope_ranges.push(range);
+        let class_scope = self.facts.sites[class.site.index()].scope;
         let scope_fact = *self.scope(scope);
         for (ordinal, parameter) in parameters.iter().enumerate() {
             let ordinal = u32::try_from(ordinal).expect("Scala parameter count fits u32");
@@ -3961,10 +4572,11 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         let declaration = self.collector.declare(declaration, Some(name));
                         self.declaration_sources.push((parameter_site, declaration));
                     }
-                    self.add_declared_value_slot(
+                    self.add_declared_value_slot_in(
                         parameter_site,
                         DeclarationTypeRole::Parameter,
                         declared.child_by_field_name("type"),
+                        self.scope_containing(class_scope, declared),
                     )
                 }
                 None => {
@@ -4266,6 +4878,16 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 self.finish_constructor_call(node);
                 continue;
             }
+            // A type-argument application of an application's result is its own
+            // call site on that returned value; its callee is an expression
+            // value, so it resolves incomplete rather than folding into the
+            // inner call.
+            if type_application_applies_call_result(node) {
+                if let Some(call) = self.sites_by_node.get(&node.id()).copied() {
+                    self.gap(call, ResolutionGapKind::UnsupportedCallApplicability);
+                }
+                continue;
+            }
             if !matches!(node.kind(), "call_expression" | "infix_expression")
                 || scala_constructor_instance(node).is_some()
             {
@@ -4275,7 +4897,12 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 continue;
             };
             let mut application_nodes = Vec::new();
+            let mut chain_generic_functions = Vec::new();
             let mut infix_receiver = None;
+            // A type-argument application written on an application in this
+            // chain applies the value that application returns, not the chain's
+            // callee. The outer site then has no named callee and fails closed.
+            let mut applies_a_call_result = false;
             let mut function = if node.kind() == "call_expression" {
                 let mut function = node.child_by_field_name("function");
                 application_nodes.push(node);
@@ -4300,6 +4927,24 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                             function = application.child_by_field_name("operator");
                             break;
                         }
+                        // A type-argument application of the callee wraps the
+                        // next application, as `f[T](a)(b)` does: the chain
+                        // stays one call and this list belongs to that call.
+                        // Written on an application it applies that
+                        // application's result instead.
+                        "generic_function" => {
+                            if type_application_applies_call_result(application) {
+                                applies_a_call_result = true;
+                                break;
+                            }
+                            chain_generic_functions.push(application);
+                            function = application.child_by_field_name("function");
+                        }
+                        // An eta-expansion applied to arguments, as
+                        // `(o()_)("")` does, keeps the chain in one call too.
+                        "method_value" => {
+                            function = first_non_extra_named_child(application);
+                        }
                         _ => {
                             function = Some(application);
                             break;
@@ -4315,20 +4960,34 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 node.child_by_field_name("operator")
             };
             application_nodes.reverse();
+            chain_generic_functions.reverse();
+            if applies_a_call_result {
+                // The outer application calls the value the inner application
+                // returns. Its callee is an expression value, never the inner
+                // callee, so this site resolves incomplete.
+                self.gap(call, ResolutionGapKind::UnsupportedCallApplicability);
+                continue;
+            }
             let Some(function) = function.take() else {
                 self.gap(call, ResolutionGapKind::UnsupportedCallApplicability);
                 continue;
             };
-            let generic_function = (function.kind() == "generic_function").then_some(function);
-            let explicit_type_arguments = generic_function
-                .and_then(|function| function.child_by_field_name("type_arguments"))
-                .map(|arguments| {
-                    let mut cursor = arguments.walk();
-                    arguments.named_children(&mut cursor).collect::<Vec<_>>()
-                });
-            let callable_function = generic_function
-                .and_then(|function| function.child_by_field_name("function"))
-                .unwrap_or(function);
+            // Every type-argument application of the chain belongs to this one
+            // call, in source order, so the explicit count and the published
+            // rows stay one list. A comment inside the list is an extra node,
+            // never a type argument.
+            let explicit_type_argument_nodes = chain_generic_functions
+                .iter()
+                .filter_map(|function| function.child_by_field_name("type_arguments"))
+                .flat_map(|arguments| {
+                    named_children_iter(arguments)
+                        .filter(|argument| !argument.is_extra())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let explicit_type_arguments =
+                (!explicit_type_argument_nodes.is_empty()).then_some(explicit_type_argument_nodes);
+            let callable_function = function;
             let Some(callee_node) = terminal_identifier(callable_function) else {
                 self.gap(call, ResolutionGapKind::UnsupportedCallApplicability);
                 continue;
@@ -4371,11 +5030,13 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             // lowerer excludes this origin from lexical declaration gaps.
             self.gap(callee, ResolutionGapKind::UnsupportedCallApplicability);
             // `this.m(x)` and `this m x` both call a member of the current
-            // instance, which carries no receiver input of its own.
+            // instance, which carries no receiver input of its own. An
+            // explicit type argument list wraps the selection, so the receiver
+            // belongs to the wrapped function: `w.m[T](x)` is still `w.m`.
             let receiver_node = infix_receiver
                 .or_else(|| {
-                    (function.kind() == "field_expression")
-                        .then(|| function.child_by_field_name("value"))
+                    (callable_function.kind() == "field_expression")
+                        .then(|| callable_function.child_by_field_name("value"))
                         .flatten()
                 })
                 .filter(|_| !self.current_instance_members.contains(&callee));
@@ -4494,6 +5155,286 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         }
     }
 
+    /// Convention lowering may select inherited or implicit members, so only
+    /// publish the open name frontier for these forms.
+    fn finish_s4b_boundaries(&mut self, root: Node<'source>) {
+        // The third field proves expression position; the fourth records a
+        // recovery or quoted subtree in which no descendant can be proven.
+        let mut stack = vec![(root, self.root_scope, false, false)];
+        while let Some((node, parent_scope, expression, blocked)) = stack.pop() {
+            let scope = self
+                .scopes_by_node
+                .get(&node.id())
+                .copied()
+                .unwrap_or(parent_scope);
+            match node.kind() {
+                "for_expression" => {
+                    // Any step may select an object or value whose apply is called.
+                    self.convention_boundary_gap(node, scope, "apply");
+                    let mut names = [false; 5];
+                    let mut generators = 0;
+                    let mut valid = !node.has_error();
+                    let mut cursor = node.walk();
+                    let enumerators = node
+                        .named_children(&mut cursor)
+                        .find(|n| n.kind() == "enumerators");
+                    if let Some(enumerators) = enumerators {
+                        let mut cursor = enumerators.walk();
+                        for enumerator in enumerators
+                            .named_children(&mut cursor)
+                            .filter(|n| !n.is_extra())
+                        {
+                            if enumerator.kind() == "guard" && generators > 0 {
+                                names[2] = true;
+                                names[3] = true;
+                                continue;
+                            }
+                            if enumerator.kind() != "enumerator" || enumerator.has_error() {
+                                valid = false;
+                                break;
+                            }
+                            let mut children = enumerator.walk();
+                            let named: Vec<_> = enumerator
+                                .named_children(&mut children)
+                                .filter(|n| !n.is_extra())
+                                .collect();
+                            let mut children = enumerator.walk();
+                            let operators: Vec<_> = enumerator
+                                .children(&mut children)
+                                .filter(|n| matches!(n.kind(), "<-" | "="))
+                                .collect();
+                            if !(2..=3).contains(&named.len())
+                                || operators.len() != 1
+                                || (named.len() == 3 && named[2].kind() != "guard")
+                            {
+                                valid = false;
+                                break;
+                            }
+                            if named.len() == 3 {
+                                names[2] = true;
+                                names[3] = true;
+                            }
+                            if operators[0].kind() == "<-" {
+                                generators += 1;
+                                let pattern = named[0];
+                                let simple = pattern.kind() == "wildcard"
+                                    || (pattern.kind() == "identifier"
+                                        && node_text(pattern, self.source)
+                                            .chars()
+                                            .next()
+                                            .is_some_and(char::is_lowercase));
+                                let mut children = enumerator.walk();
+                                let case_pattern = enumerator
+                                    .children(&mut children)
+                                    .any(|n| n.kind() == "case");
+                                if !simple || case_pattern {
+                                    names[2] = true;
+                                    names[3] = true;
+                                }
+                            } else if generators > 0 {
+                                names[0] = true;
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        valid = false;
+                    }
+                    if generators == 0 || node.child_by_field_name("body").is_none() {
+                        valid = false;
+                    }
+                    if valid {
+                        let mut cursor = node.walk();
+                        let yielding = node.children(&mut cursor).any(|n| n.kind() == "yield");
+                        if yielding {
+                            names[0] = true;
+                            names[1] = generators > 1;
+                        } else {
+                            names[4] = true;
+                        }
+                    } else {
+                        names.fill(true);
+                    }
+                    for (name, needed) in ["map", "flatMap", "withFilter", "filter", "foreach"]
+                        .into_iter()
+                        .zip(names)
+                    {
+                        if needed {
+                            self.convention_boundary_gap(node, scope, name);
+                        }
+                    }
+                }
+                "interpolated_string_expression" => {
+                    let recovered_prefix = node
+                        .child_by_field_name("interpolator")
+                        .is_none_or(|prefix| crate::recovered_name(prefix, self.source));
+                    if !expression || blocked || node.has_error() || recovered_prefix {
+                        self.convention_boundary_gap(node, scope, "unapply");
+                        self.convention_boundary_gap(node, scope, "unapplySeq");
+                    }
+                    self.convention_boundary_gap(node, scope, "StringContext");
+                    self.convention_boundary_gap(node, scope, "apply");
+                    if let Some(prefix) = node.child_by_field_name("interpolator")
+                        && !prefix.is_missing()
+                        && !prefix.has_error()
+                    {
+                        let name = scala_identifier_spelling(node_text(prefix, self.source).trim())
+                            .to_owned();
+                        if name.is_empty() {
+                            self.enumeration_gap_at(node, scope);
+                        } else {
+                            self.convention_boundary_gap(prefix, scope, &name);
+                        }
+                    } else {
+                        self.enumeration_gap_at(node, scope);
+                    }
+                }
+                "derives_clause" => self.convention_boundary_gap(node, scope, "derived"),
+                _ => {}
+            }
+            for index in 0..node.child_count() {
+                let Some(child) = node.child(index).filter(|child| child.is_named()) else {
+                    continue;
+                };
+                let field = node.field_name_for_child(index as u32);
+                let blocked = blocked
+                    || node.is_error()
+                    || node.is_missing()
+                    || scala_recovered_subtree(child, self.source)
+                    || matches!(
+                        node.kind(),
+                        "quote_expression"
+                            | "splice_expression"
+                            | "interpolation"
+                            | "xml_pattern"
+                            | "xml_expression"
+                    );
+                // Unrecognized edges are uncertain. In particular, pattern
+                // nodes and pattern fields never inherit expression status.
+                let child_expression = !blocked
+                    && match field {
+                        Some(field) => {
+                            let key = (node.kind(), field);
+                            SCALA_EXPRESSION_FIELDS.binary_search(&key).is_ok()
+                                || (SCALA_MIXED_EXPRESSION_FIELDS.binary_search(&key).is_ok()
+                                    && SCALA_EXPRESSION_KINDS.binary_search(&child.kind()).is_ok())
+                                || (expression
+                                    && SCALA_EXPRESSION_ARGUMENT_FIELDS.binary_search(&key).is_ok())
+                        }
+                        None if node.kind() == "enumerator" => {
+                            let mut cursor = node.walk();
+                            let mut named =
+                                node.named_children(&mut cursor).filter(|n| !n.is_extra());
+                            let first = named.next();
+                            let second = named.next();
+                            let mut cursor = node.walk();
+                            let operator = node
+                                .children(&mut cursor)
+                                .any(|n| matches!(n.kind(), "<-" | "="));
+                            operator
+                                && first.is_some()
+                                && second == Some(child)
+                                && !node.has_error()
+                        }
+                        None if expression => {
+                            SCALA_UNFIELDED_EXPRESSION_PARENTS
+                                .binary_search(&node.kind())
+                                .is_ok()
+                                && SCALA_EXPRESSION_KINDS.binary_search(&child.kind()).is_ok()
+                        }
+                        None => false,
+                    };
+                stack.push((child, scope, child_expression, blocked));
+            }
+        }
+    }
+
+    /// Cover every application; inherited members can shadow lexical methods.
+    fn finish_apply_conventions(&mut self, root: Node<'source>) {
+        if !self.convention_gap_pending("apply") {
+            return;
+        }
+        let mut stack = vec![(root, self.root_scope)];
+        while let Some((node, parent_scope)) = stack.pop() {
+            let scope = self
+                .scopes_by_node
+                .get(&node.id())
+                .copied()
+                .unwrap_or(parent_scope);
+            if matches!(node.kind(), "call_expression" | "infix_expression") {
+                self.convention_boundary_gap(node, scope, "apply");
+                return;
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor).map(|child| (child, scope)));
+        }
+    }
+
+    /// Cover operator and member spellings before resolving a target.
+    fn finish_infix_conventions(&mut self, root: Node<'source>) {
+        let mut stack = vec![(root, self.root_scope)];
+        while let Some((node, parent_scope)) = stack.pop() {
+            let scope = self
+                .scopes_by_node
+                .get(&node.id())
+                .copied()
+                .unwrap_or(parent_scope);
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor).map(|child| (child, scope)));
+            // Recovery can split `c(0) =` into a call followed by an ERROR
+            // containing the assignment token. Preserve its update frontier.
+            if node.is_error() && self.convention_gap_pending("update") {
+                let mut children = node.walk();
+                let assignment = node
+                    .children(&mut children)
+                    .any(|child| child.kind() == "=");
+                let mut previous = node.prev_named_sibling();
+                while previous.is_some_and(|sibling| sibling.is_extra()) {
+                    previous = previous.and_then(|sibling| sibling.prev_named_sibling());
+                }
+                if assignment
+                    && let Some(call) =
+                        previous.filter(|sibling| sibling.kind() == "call_expression")
+                {
+                    self.convention_boundary_gap(call, scope, "update");
+                }
+            }
+            let member = match node.kind() {
+                "infix_expression" => node.child_by_field_name("operator"),
+                "field_expression" => node.child_by_field_name("field"),
+                "postfix_expression" => postfix_operator_node(node),
+                "call_expression" => node.child_by_field_name("function").filter(|function| {
+                    matches!(function.kind(), "identifier" | "operator_identifier")
+                }),
+                _ => None,
+            };
+            let Some(member) = member.filter(|member| !member.is_missing() && !member.has_error())
+            else {
+                continue;
+            };
+            let spelling = scala_identifier_spelling(node_text(member, self.source).trim());
+            if matches!(spelling, "==" | "!=") && self.convention_gap_pending("equals") {
+                self.convention_boundary_gap(member, scope, "equals");
+            }
+            if scala_assignment_operator(member, self.source)
+                && let Some(fallback) = spelling.strip_suffix('=')
+                && !fallback.is_empty()
+                && self.convention_gap_pending(fallback)
+            {
+                self.convention_boundary_gap(member, scope, fallback);
+            }
+            if (matches!(
+                spelling,
+                "apply" | "update" | "unary_!" | "unary_~" | "unary_-" | "unary_+"
+            ) || (spelling.ends_with("_=") && spelling.len() > 2))
+                && self.convention_gap_pending(spelling)
+            {
+                self.convention_boundary_gap(member, scope, spelling);
+            }
+        }
+    }
+
     /// A written type is the identity slot of its head reference; a type
     /// whose head is not a plain, qualified, applied or projected name has no
     /// identity and keeps an `UnsupportedTypeSyntax` gap on its own site, so
@@ -4503,8 +5444,21 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         declaration: ResolutionSiteId,
         type_node: Node<'source>,
     ) -> ResolutionTypeSlotId {
+        let scope = self.facts.sites[declaration.index()].scope;
+        self.declared_type_identity_slot_in(declaration, scope, type_node)
+    }
+
+    /// The identity slot of a written type, positioned in `scope`: the scope
+    /// that contains the type, where its names resolve. That is the
+    /// declaration's own scope for a written declaration, and the class's
+    /// scope for a parameter a compiler-added member mirrors.
+    fn declared_type_identity_slot_in(
+        &mut self,
+        declaration: ResolutionSiteId,
+        scope: ResolutionScopeId,
+        type_node: Node<'source>,
+    ) -> ResolutionTypeSlotId {
         if let Some(name) = scala_intrinsic_declared_type_name(type_node) {
-            let scope = self.facts.sites[declaration.index()].scope;
             let type_site = self.add_site(type_node, ResolutionSiteKind::TypeReference, scope);
             let slot = self.add_slot(type_site, ResolutionTypeSlotRole::TargetTypeIdentity);
             if type_node.kind() == "function_type"
@@ -4525,7 +5479,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             );
             if type_node.kind() == "function_type" {
                 self.pending_function_types
-                    .push((declaration, slot, type_node));
+                    .push((declaration, slot, type_node, scope));
             }
             return slot;
         }
@@ -4535,7 +5489,6 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 self.projected_slot(reference, BindingProjectionKind::TargetTypeIdentity)
             })
             .unwrap_or_else(|| {
-                let scope = self.facts.sites[declaration.index()].scope;
                 let type_site = self.add_site(type_node, ResolutionSiteKind::TypeReference, scope);
                 self.gap(type_site, ResolutionGapKind::UnsupportedTypeSyntax);
                 self.add_slot(type_site, ResolutionTypeSlotRole::TargetTypeIdentity)
@@ -4553,6 +5506,19 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         role: DeclarationTypeRole,
         type_node: Option<Node<'source>>,
     ) -> ResolutionTypeSlotId {
+        let scope = self.facts.sites[declaration.index()].scope;
+        self.add_declared_value_slot_in(declaration, role, type_node, scope)
+    }
+
+    /// `scope` is the scope that contains the written type; see
+    /// [`Self::declared_type_identity_slot_in`].
+    fn add_declared_value_slot_in(
+        &mut self,
+        declaration: ResolutionSiteId,
+        role: DeclarationTypeRole,
+        type_node: Option<Node<'source>>,
+        scope: ResolutionScopeId,
+    ) -> ResolutionTypeSlotId {
         let slot = self.add_slot(declaration, ResolutionTypeSlotRole::DeclaredValue);
         self.facts
             .declaration_type_slots
@@ -4563,20 +5529,35 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             });
         if let Some(type_node) = type_node {
             self.pending_declared_value_types
-                .push((declaration, slot, type_node));
+                .push((declaration, slot, type_node, scope));
         }
         slot
     }
 
+    /// The innermost scope at or above `scope` whose range contains `node`.
+    /// The compilation-unit scope spans the whole file, so the walk ends.
+    fn scope_containing(&self, scope: ResolutionScopeId, node: Node<'source>) -> ResolutionScopeId {
+        let mut current = scope;
+        loop {
+            let fact = self.scope(current);
+            if fact.start_byte <= node.start_byte() && node.end_byte() <= fact.end_byte {
+                return current;
+            }
+            current = fact
+                .parent
+                .expect("the compilation-unit scope contains every node");
+        }
+    }
+
     fn finish_declared_value_types(&mut self) {
         let mut explicit_functions = HashSet::default();
-        for (declaration, output, type_node) in
+        for (declaration, output, type_node, scope) in
             std::mem::take(&mut self.pending_declared_value_types)
         {
             if type_node.kind() == "function_type" {
                 explicit_functions.insert(output);
             }
-            let input = self.declared_type_identity_slot(declaration, type_node);
+            let input = self.declared_type_identity_slot_in(declaration, scope, type_node);
             crate::call_arguments::publish_jvm_declared_type_transfer(
                 &mut self.facts,
                 input,
@@ -4635,6 +5616,62 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         }
     }
 
+    /// Every write requires setter or update coverage (#20793).
+    fn finish_write_conventions(&mut self, node: Node<'source>, scope: ResolutionScopeId) {
+        let Some(left) = node.child_by_field_name("left").map(expression_target_node) else {
+            return;
+        };
+        // Setter and update conventions apply their selected member to arguments.
+        self.convention_boundary_gap(node, scope, "apply");
+        match left.kind() {
+            "identifier" | "operator_identifier" => {
+                let spelling = node_text(left, self.source).trim();
+                self.convention_boundary_gap(
+                    node,
+                    scope,
+                    &format!("{}_=", scala_identifier_spelling(spelling)),
+                );
+            }
+            "field_expression" => {
+                let Some(field) = left.child_by_field_name("field") else {
+                    return;
+                };
+                if field.is_missing()
+                    || field.has_error()
+                    || crate::recovered_name(field, self.source)
+                {
+                    return;
+                }
+                let spelling = node_text(field, self.source).trim();
+                if spelling.is_empty() {
+                    return;
+                }
+                self.convention_boundary_gap(
+                    node,
+                    scope,
+                    &format!("{}_=", scala_identifier_spelling(spelling)),
+                );
+            }
+            "prefix_expression" => {
+                let mut cursor = left.walk();
+                if let Some(operator) = left.children(&mut cursor).find(|child| !child.is_extra()) {
+                    let name = match operator.kind() {
+                        "!" => Some("unary_!"),
+                        "~" => Some("unary_~"),
+                        "-" => Some("unary_-"),
+                        "+" => Some("unary_+"),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        self.convention_boundary_gap(operator, scope, &format!("{name}_="));
+                    }
+                }
+            }
+            "call_expression" => self.convention_boundary_gap(left, scope, "update"),
+            _ => {}
+        }
+    }
+
     fn finish_writes(&mut self) {
         for (node, scope) in std::mem::take(&mut self.pending_writes) {
             if super::graph::syntax::is_infix_named_argument(node)
@@ -4650,6 +5687,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             {
                 continue;
             }
+            self.finish_write_conventions(node, scope);
             let target = node.child_by_field_name("left").filter(|left| {
                 matches!(left.kind(), "identifier" | "operator_identifier")
                     && !left.is_missing()
@@ -4684,7 +5722,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
     }
 
     fn finish_function_types(&mut self) {
-        while let Some((declaration, owner, function)) = self.pending_function_types.pop() {
+        while let Some((declaration, owner, function, scope)) = self.pending_function_types.pop() {
             let mut types = Vec::new();
             if let Some(parameters) = function.child_by_field_name("parameter_types") {
                 let mut cursor = parameters.walk();
@@ -4703,7 +5741,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             types.push(result);
             let arguments = types
                 .into_iter()
-                .map(|ty| self.declared_type_identity_slot(declaration, ty))
+                .map(|ty| self.declared_type_identity_slot_in(declaration, scope, ty))
                 .collect::<Vec<_>>();
             let site = self.facts.type_slots[owner.index()].site;
             crate::call_arguments::publish_jvm_function_type_arguments(
@@ -6338,6 +7376,248 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         let _ = role;
     }
 
+    fn convention_gap_pending(&self, spelling: &str) -> bool {
+        let missing = |name: &str| {
+            self.name_ids.get(name).is_none_or(|id| {
+                !self.convention_gaps.contains(&(
+                    *id,
+                    ResolutionNamespace::Callable,
+                    ResolutionIdentifierRole::Reference,
+                ))
+            })
+        };
+        let encoded = scala_jvm_member_name(spelling);
+        missing(spelling) || (encoded != spelling && missing(&encoded))
+    }
+
+    fn convention_boundary_gap(
+        &mut self,
+        anchor: Node<'source>,
+        scope: ResolutionScopeId,
+        spelling: &str,
+    ) {
+        // The reverse lookup frontier includes authored Scala names and JVM aliases.
+        let encoded = scala_jvm_member_name(spelling);
+        self.convention_boundary_gap_key(anchor, scope, spelling);
+        if encoded != spelling {
+            self.convention_boundary_gap_key(anchor, scope, &encoded);
+        }
+    }
+
+    fn convention_boundary_gap_key(
+        &mut self,
+        anchor: Node<'source>,
+        scope: ResolutionScopeId,
+        spelling: &str,
+    ) {
+        let name = self.intern_synthetic(spelling);
+        if !self.convention_gaps.insert((
+            name,
+            ResolutionNamespace::Callable,
+            ResolutionIdentifierRole::Reference,
+        )) {
+            return;
+        }
+        let site = self.add_site(anchor, ResolutionSiteKind::UnsupportedRoute, scope);
+        self.facts.gaps.push(ResolutionGapFact::convention_call(
+            site,
+            ResolutionGapKind::ConventionBoundary,
+            name,
+            ResolutionNamespace::Callable,
+        ));
+    }
+
+    /// Unary conventions anchor on their operator token, not the operand.
+    fn convention_member_reference(
+        &mut self,
+        anchor: Node<'source>,
+        expression: Node<'source>,
+        scope: ResolutionScopeId,
+        name: &str,
+        input: ResolutionTypeSlotId,
+    ) {
+        if anchor.is_missing()
+            || anchor.is_error()
+            || anchor.has_error()
+            || expression.is_missing()
+            || expression.is_error()
+            || expression.has_error()
+        {
+            self.convention_boundary_gap(anchor, scope, name);
+            return;
+        }
+        if self
+            .call_ranges
+            .contains(&(expression.start_byte(), expression.end_byte()))
+        {
+            self.convention_boundary_gap(anchor, scope, name);
+            return;
+        }
+        let occurrence = self.collector.intern_node(anchor);
+        let site = self.push_site(occurrence, ResolutionSiteKind::ConventionReference, scope);
+        let name = self.intern_synthetic(name);
+        self.facts.identifiers.push(PositionedIdentifierFact {
+            site,
+            name,
+            role: ResolutionIdentifierRole::Reference,
+            namespace: ResolutionNamespace::Callable,
+            qualifier: Some(input),
+        });
+        self.facts
+            .reference_owners
+            .push(ResolutionReferenceOwnerFact {
+                reference: site,
+                owner: self.declaration_owner(self.scope(scope).owner),
+            });
+        // The qualifier already types the entire convention receiver; the
+        // implied callee has no separate authored root prefix. Keep the
+        // receiver origin explicit for downstream call and graph projection.
+        self.facts.typed_receiver_prefix_absences.push(site);
+        assert_eq!(expression.kind(), "prefix_expression");
+        let mut cursor = expression.walk();
+        let receiver_node = expression
+            .named_children(&mut cursor)
+            .filter(|child| !child.is_extra())
+            .last()
+            .expect("unary convention has an operand");
+        self.facts
+            .callable_receiver_origins
+            .push(ResolutionCallableReceiverOriginFact {
+                reference: site,
+                origin: if is_this_identifier(receiver_node, self.source)
+                    && self.this_type_body_scope(receiver_node).is_some()
+                {
+                    ResolutionCallableReceiverOrigin::CurrentInstance
+                } else if expression_target_node(receiver_node).kind() == "super"
+                    || is_super_identifier(expression_target_node(receiver_node), self.source)
+                {
+                    ResolutionCallableReceiverOrigin::Super
+                } else {
+                    ResolutionCallableReceiverOrigin::ExplicitExpression
+                },
+            });
+        // A qualified convention reference also needs its seeded route:
+        // lowering builds one only for identifiers carrying a binding
+        // projection, and the callable-result projection requires a
+        // call fact. The receiver output slot mirrors an ordinary
+        // member call's receiver transfer.
+        {
+            let occurrence = self.collector.intern_node(expression);
+            let call_site = self.push_site(occurrence, ResolutionSiteKind::Call, scope);
+            let receiver = self.add_slot(call_site, ResolutionTypeSlotRole::Receiver);
+            self.add_call_input_transfer(input, receiver, ResolutionTypeTransferKind::Receiver);
+            let result = self.add_slot(call_site, ResolutionTypeSlotRole::CallResult);
+            self.facts.binding_projections.push(BindingProjectionFact {
+                reference: site,
+                output: result,
+                kind: BindingProjectionKind::TargetCallableResultType,
+            });
+            self.facts
+                .call_argument_lists
+                .push(ResolutionCallArgumentListFact {
+                    call: call_site,
+                    list_ordinal: 0,
+                });
+            self.facts.calls.push(ResolutionCallFact {
+                call: call_site,
+                callee: site,
+                receiver: Some(receiver),
+                result,
+                extra_result_slots: Vec::new(),
+                explicit_type_argument_count: 0,
+            });
+            self.facts
+                .invocation_roles
+                .push(ResolutionInvocationRoleFact {
+                    site: call_site,
+                    role: ResolutionInvocationRole::Direct,
+                    receiver: Some(receiver),
+                    result: Some(result),
+                });
+        }
+        // A qualified convention reference publishes only a sink lexical
+        // path, so nomination cannot reach it by path lead identity.
+        // Requesting its lookup identity publishes the spelling inventory
+        // row the lookup-identity candidate arm reads.
+        self.facts.reference_lookup_requests.push(site);
+    }
+
+    /// The input slot typing a convention receiver expression: a call or
+    /// construction result, a member value slot registered by the walk, the
+    /// declared value type of the bound terminal, or the expression's own
+    /// slot (a literal's syntax type). A plain call target registers no
+    /// value slot in the walk, so its terminal takes the declared-value
+    /// projection here, deduplicated against the walk's own projections.
+    fn convention_receiver_slot(
+        &mut self,
+        node: Node<'source>,
+        scope: ResolutionScopeId,
+        index: &mut ScalaConventionReceiverIndex,
+    ) -> ResolutionTypeSlotId {
+        let expression = expression_target_node(node);
+        if let Some(slot) = self.call_result_slots_by_node.get(&expression.id()) {
+            return *slot;
+        }
+        let terminal = match expression.kind() {
+            "generic_function" => expression
+                .child_by_field_name("function")
+                .map(expression_target_node),
+            "field_expression" => expression.child_by_field_name("field"),
+            "identifier" | "type_identifier" | "operator_identifier" => Some(expression),
+            _ => None,
+        };
+        if let Some(terminal) = terminal
+            && let Some(&site) = self.sites_by_node.get(&terminal.id())
+        {
+            if let Some(slot) = self.expression_slots_by_node.get(&terminal.id()) {
+                return *slot;
+            }
+            if let Some(slot) = [
+                BindingProjectionKind::TargetDeclaredValueType,
+                BindingProjectionKind::TargetTypeOrDeclaredValueType,
+                BindingProjectionKind::TargetCallableResultType,
+            ]
+            .into_iter()
+            .find_map(|kind| index.projections.get(&(site, kind)).copied())
+            {
+                return slot;
+            }
+            let namespace = index.namespaces.get(&site).copied();
+            // A plain call target stands in the Callable namespace, whose
+            // projection contract carries no declared-value kind: its
+            // receiver slot stays untyped, so confirmation reports the
+            // convention Undecided instead of guessing a binding at
+            // lowering time. Value and TypeOrValue terminals take their
+            // declared-value projection.
+            let (slot, kind) = match namespace {
+                Some(ResolutionNamespace::Value) => (
+                    self.projected_identity_slot(site, ResolutionNamespace::Value),
+                    Some(BindingProjectionKind::TargetDeclaredValueType),
+                ),
+                Some(ResolutionNamespace::TypeOrValue) => (
+                    self.projected_identity_slot(site, ResolutionNamespace::TypeOrValue),
+                    Some(BindingProjectionKind::TargetTypeOrDeclaredValueType),
+                ),
+                _ => {
+                    let slot = if let Some(&slot) = index.expression_slots.get(&site) {
+                        slot
+                    } else {
+                        let slot = self.add_slot(site, ResolutionTypeSlotRole::ExpressionValue);
+                        index.expression_slots.insert(site, slot);
+                        slot
+                    };
+                    (slot, None)
+                }
+            };
+            if let Some(kind) = kind {
+                index.projections.entry((site, kind)).or_insert(slot);
+                index.expression_slots.entry(site).or_insert(slot);
+            }
+            return slot;
+        }
+        self.expression_slot(expression, scope)
+    }
+
     /// Lower the head and the intermediate segments of a qualified path. The
     /// head is an ordinary reference that shadows the package reading. Stable
     /// type paths and term paths admit both types and terms as owners; a type
@@ -6382,7 +7662,11 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                             && identifier.role == ResolutionIdentifierRole::Reference
                             && identifier.namespace == namespace
                             && identifier.qualifier.is_none()
-                    })
+                    }) && !self
+                        .facts
+                        .root_references
+                        .iter()
+                        .any(|root| root.reference == *site && !root.owner_continued)
                 });
             let site = existing.unwrap_or_else(|| {
                 if self.sites_by_node.contains_key(&prefix.id()) {
@@ -6582,6 +7866,10 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         kind: ResolutionSiteKind,
         scope: ResolutionScopeId,
     ) -> ResolutionSiteId {
+        if kind == ResolutionSiteKind::Call {
+            self.call_ranges
+                .insert((node.start_byte(), node.end_byte()));
+        }
         if let Some(site) = self.sites_by_node.get(&node.id()) {
             return *site;
         }
@@ -6610,6 +7898,9 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         scope: ResolutionScopeId,
     ) -> ResolutionSiteId {
         let range = self.collector.occurrence(occurrence).range;
+        if kind == ResolutionSiteKind::Call {
+            self.call_ranges.insert((range.start_byte, range.end_byte));
+        }
         let id = ResolutionSiteId::try_from_index(self.facts.sites.len())
             .expect("Scala resolution site count fits u32");
         self.facts.sites.push(ResolutionSiteFact {
@@ -6715,6 +8006,289 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         &self.facts.scopes[id.index()]
     }
 
+    // A value binder without a field membership cannot own a reference in
+    // the lowered graph. Preserve valid rows exactly, and walk the syntax
+    // owner chain of invalid owners to the nearest accepted declaration. If no
+    // declaration is known, omit the row: an explicit None means file root.
+    /// The first and last finished identifier row of each site, built once per
+    /// file. Every repair that reads a site's identifier row uses this instead
+    /// of scanning the whole row list per fact.
+    fn identifier_bounds_by_site(&self) -> IdentifierBounds {
+        let mut bounds = IdentifierBounds::default();
+        for (index, identifier) in self.facts.identifiers.iter().enumerate() {
+            bounds
+                .entry(identifier.site)
+                .and_modify(|(_, last)| *last = index)
+                .or_insert((index, index));
+        }
+        bounds
+    }
+
+    fn repair_value_reference_owners(&mut self) {
+        let fields = self
+            .facts
+            .member_owners
+            .iter()
+            .filter(|member| member.kind == ResolutionMemberKind::Field)
+            .map(|member| member.member)
+            .collect::<HashSet<_>>();
+        let declarations = self
+            .facts
+            .identifiers
+            .iter()
+            .filter(|identifier| identifier.role == ResolutionIdentifierRole::Declaration)
+            .map(|identifier| identifier.site)
+            .collect::<HashSet<_>>();
+        let valid = |site: ResolutionSiteId| {
+            declarations.contains(&site)
+                && match self.facts.sites[site.index()].kind {
+                    ResolutionSiteKind::ValueDeclaration => fields.contains(&site),
+                    ResolutionSiteKind::TypeDeclaration
+                    | ResolutionSiteKind::TypeAliasDeclaration
+                    | ResolutionSiteKind::CallableDeclaration
+                    | ResolutionSiteKind::ConstructorDeclaration => true,
+                    _ => false,
+                }
+        };
+        let mut replacements = HashMap::default();
+        for row in &self.facts.reference_owners {
+            let Some(owner) = row.owner else { continue };
+            if self.facts.sites[owner.index()].kind != ResolutionSiteKind::ValueDeclaration
+                || fields.contains(&owner)
+            {
+                continue;
+            }
+            replacements.entry(owner).or_insert_with(|| {
+                let mut ancestor = self
+                    .declaration_owner_parents
+                    .get(&owner)
+                    .copied()
+                    .flatten();
+                while let Some(site) = ancestor {
+                    if valid(site) {
+                        return Some(site);
+                    }
+                    ancestor = self.declaration_owner_parents.get(&site).copied().flatten();
+                }
+                None
+            });
+        }
+        self.facts.reference_owners.retain_mut(|row| {
+            if let Some(replacement) = row.owner.and_then(|owner| replacements.get(&owner)) {
+                if let Some(owner) = replacement {
+                    row.owner = Some(*owner);
+                } else {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    // A repeated parameter must be the last parameter of its list. Scala 3
+    // admits `def m(a: A*, b: B)` and Scala 2 negative tests write it, so the
+    // producer meets that shape; shared typed lowering requires the
+    // last-in-list form. A parameter that is not last keeps no repeated claim,
+    // and the gap says this callable's applicability is unproven.
+    fn repair_repeated_parameters(&mut self) {
+        let mut last_ordinal = HashMap::<(ResolutionSiteId, u32), u32>::default();
+        for parameter in &self.facts.callable_parameters {
+            let last = last_ordinal
+                .entry((parameter.callable, parameter.list_ordinal))
+                .or_insert(parameter.ordinal);
+            *last = (*last).max(parameter.ordinal);
+        }
+        let mut unproven = Vec::new();
+        for parameter in &mut self.facts.callable_parameters {
+            if !parameter.repeated {
+                continue;
+            }
+            if last_ordinal.get(&(parameter.callable, parameter.list_ordinal))
+                == Some(&parameter.ordinal)
+            {
+                continue;
+            }
+            parameter.repeated = false;
+            unproven.push(parameter.parameter);
+        }
+        for site in unproven {
+            self.gap(site, ResolutionGapKind::UnsupportedCallApplicability);
+        }
+    }
+
+    // A local write targets a bare value reference: a positioned value
+    // reference whose identifier reads a value with no qualifier and is not a
+    // named argument label, writing a slot that carries an expression or call
+    // result. Any other target shape - a callable reference selected through an
+    // applied lambda, a qualified receiver - keeps no write row, and the gap
+    // says the write is unproven.
+    fn repair_local_writes(&mut self, identifier_bounds: &IdentifierBounds) {
+        let named_labels = self
+            .facts
+            .named_argument_labels
+            .iter()
+            .map(|label| label.reference)
+            .collect::<HashSet<_>>();
+        let mut unproven = Vec::new();
+        self.facts.local_writes.retain(|write| {
+            let target = write.target;
+            let valid = self.facts.sites[target.index()].kind == ResolutionSiteKind::ValueReference
+                && identifier_bounds
+                    .get(&target)
+                    .map(|(_, last)| &self.facts.identifiers[*last])
+                    .is_some_and(|identifier| {
+                        identifier.role == ResolutionIdentifierRole::Reference
+                            && identifier.qualifier.is_none()
+                            && matches!(
+                                identifier.namespace,
+                                ResolutionNamespace::Value | ResolutionNamespace::TypeOrValue
+                            )
+                    })
+                && !named_labels.contains(&target)
+                && matches!(
+                    self.facts.type_slots[write.value.index()].role,
+                    ResolutionTypeSlotRole::ExpressionValue | ResolutionTypeSlotRole::CallResult
+                );
+            if !valid {
+                unproven.push(target);
+            }
+            valid
+        });
+        for site in unproven {
+            self.gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+        }
+    }
+
+    // A receiver origin must agree with the reference's final identifier row:
+    // its role, namespace, site kind and qualification. A later pass can
+    // qualify a reference whose origin was published as implicit, so a row that
+    // no longer matches is dropped rather than kept as a contradiction, and the
+    // gap says the receiver is unproven. One row per reference is kept.
+    fn repair_receiver_origins(&mut self, identifier_bounds: &IdentifierBounds) {
+        let mut seen = HashSet::default();
+        let mut unproven = Vec::new();
+        self.facts.callable_receiver_origins.retain(|origin| {
+            let reference = origin.reference;
+            let valid = seen.insert(reference)
+                && identifier_bounds
+                    .get(&reference)
+                    .map(|(first, _)| &self.facts.identifiers[*first])
+                    .is_some_and(|identifier| {
+                        identifier.role == ResolutionIdentifierRole::Reference
+                            && origin.origin.is_reference_valid(
+                                identifier.namespace,
+                                self.facts.sites[reference.index()].kind,
+                                identifier.qualifier.is_none(),
+                            )
+                    });
+            if !valid {
+                unproven.push(reference);
+            }
+            valid
+        });
+        for site in unproven {
+            self.gap(site, ResolutionGapKind::UnsupportedImplicitReceiver);
+        }
+    }
+
+    // A root export names a declaration that its root scope must place: one
+    // binder in that scope whose hoisting is scope-wide, or a declared
+    // additional definition namespace for its hoisting class. A declaration
+    // that binds only from its own source position onward - a root-scope local
+    // written after the fact - is not exported, and the gap says its root
+    // availability is unproven. Rows derived from an export follow it.
+    fn repair_root_exports(&mut self, identifier_bounds: &IdentifierBounds) {
+        let additional = self
+            .facts
+            .additional_definition_namespaces
+            .iter()
+            .map(|fact| (fact.declaration, fact.namespace, fact.hoisting))
+            .collect::<HashSet<_>>();
+        let mut binders_by_declaration = HashMap::<ResolutionSiteId, Vec<_>>::default();
+        for binder in &self.facts.binders {
+            binders_by_declaration
+                .entry(binder.declaration)
+                .or_default()
+                .push(binder);
+        }
+        let mut unproven = Vec::new();
+        let validity = self
+            .facts
+            .root_exports
+            .iter()
+            .map(|export| {
+                let site = &self.facts.sites[export.declaration.index()];
+                let identifier = identifier_bounds
+                    .get(&export.declaration)
+                    .map(|(first, _)| &self.facts.identifiers[*first]);
+                let route_owned = self
+                    .facts
+                    .route_owned_module_declarations
+                    .contains(&export.declaration)
+                    && site.kind == ResolutionSiteKind::ModuleDeclaration
+                    && identifier.is_some_and(|identifier| {
+                        identifier.namespace == ResolutionNamespace::Type
+                            && export.namespace == ResolutionNamespace::Type
+                    });
+                let root_scope = self.scope(export.root_scope);
+                let valid = match binders_by_declaration
+                    .get(&export.declaration)
+                    .map(Vec::as_slice)
+                {
+                    Some(binders) if route_owned => binders.is_empty(),
+                    Some([binder]) => {
+                        let namespace = identifier.map_or(export.namespace, |row| row.namespace);
+                        binder.scope == export.root_scope
+                            && (binder.hoisting == HoistingClass::ScopeWide
+                                || additional.contains(&(
+                                    binder.declaration,
+                                    export.namespace,
+                                    binder.hoisting,
+                                )))
+                            && (binder.hoisting == HoistingClass::SourceOrder
+                                || binder.activation_start == root_scope.start_byte)
+                            && binder.activation_end == root_scope.end_byte
+                            && (scala_binder_namespace_matches_kind(binder.kind, namespace)
+                                || additional.contains(&(
+                                    binder.declaration,
+                                    namespace,
+                                    binder.hoisting,
+                                )))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    unproven.push(export.declaration);
+                }
+                valid
+            })
+            .collect::<Vec<_>>();
+        let mut position = 0;
+        self.facts.root_exports.retain(|_| {
+            let valid = validity[position];
+            position += 1;
+            valid
+        });
+        if unproven.is_empty() {
+            return;
+        }
+        let kept = self
+            .facts
+            .root_exports
+            .iter()
+            .map(|export| (export.root_scope, export.declaration))
+            .collect::<HashSet<_>>();
+        self.facts
+            .package_members
+            .retain(|member| kept.contains(&(member.root_scope, member.declaration)));
+        self.facts
+            .package_object_exports
+            .retain(|export| kept.contains(&(export.package_scope, export.member)));
+        for site in unproven {
+            self.gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+        }
+    }
+
     fn declaration_owner(&self, owner: Option<ResolutionSiteId>) -> Option<ResolutionSiteId> {
         owner.filter(|owner| {
             let site = self.facts.sites[owner.index()];
@@ -6742,12 +8316,411 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         }
     }
 
+    /// Mark every identifier-kind token under `node` as accounted for by
+    /// listed non-reference roles. Used for import clauses, whose tokens are
+    /// accounted by the route, reference, and gap facts import publishing
+    /// emits; tokens that also carry a reference row keep it.
+    fn mark_identifier_tokens_non_reference(&mut self, node: Node<'source>) {
+        crate::closed_world::mark_identifier_tokens(
+            node,
+            &["identifier", "operator_identifier", "type_identifier"],
+            &mut self.non_reference_tokens,
+        );
+    }
+
+    /// Open this node's reference enumeration: an `UnsupportedRoute` gap
+    /// plus its enumeration facet, deduplicated per site.
+    fn enumeration_gap_at(&mut self, node: Node<'source>, scope: ResolutionScopeId) {
+        let site = self.add_site(node, ResolutionSiteKind::UnsupportedRoute, scope);
+        if self.enumeration_gap_sites.insert(site) {
+            self.facts
+                .reference_enumeration_gaps
+                .push(ResolutionReferenceEnumerationGapFact {
+                    site,
+                    kind: ResolutionGapKind::UnsupportedRoute,
+                });
+        }
+    }
+
+    /// Disposition argument labels the walk left site-less. An
+    /// annotation key (`@A(key = v)`) reads the annotation type's
+    /// member `key`, but the element's namespace differs by declaring
+    /// language (a Scala annotation-class constructor parameter is a
+    /// value, a Java `@interface` element is a callable), so the key
+    /// spelling carries deduplicated `ConventionBoundary` gaps in the
+    /// Value and Callable namespaces and no confident member row.
+    /// Positional annotation arguments spell no identifier; their
+    /// ordinal row on the annotation type reference is deferred to
+    /// the reverse-confirmation work that maps ordinals to elements.
+    /// Ordinary named-argument labels whose call finishing did not
+    /// publish, and parent-constructor (`extends`) labels, select a
+    /// callee parameter — never a reverse target — so they are listed
+    /// non-reference roles with no row (an unqualified value row
+    /// could bind a same-named parameter of the enclosing class).
+    fn finish_argument_labels(&mut self, root: Node<'source>) {
+        let mut stack = vec![root];
+        let mut assignments = Vec::new();
+        while let Some(node) = stack.pop() {
+            if node.kind() == "assignment_expression" && is_named_argument(node) {
+                assignments.push(node);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        let mut emitted: HashSet<(ResolutionNameId, ResolutionNamespace)> = HashSet::default();
+        for assignment in assignments {
+            let Some(label) = assignment.child_by_field_name("left") else {
+                continue;
+            };
+            if self.sites_by_node.contains_key(&label.id())
+                || crate::recovered_name(label, self.source)
+            {
+                continue;
+            }
+            // Every label reaching here is accounted without a row.
+            self.non_reference_tokens.insert(label.id());
+            let mut annotation = None;
+            let mut current = assignment.parent();
+            while let Some(parent) = current {
+                match parent.kind() {
+                    "annotation" => {
+                        annotation = Some(parent);
+                        break;
+                    }
+                    "extends_clause"
+                    | "call_expression"
+                    | "infix_expression"
+                    | "instance_expression" => break,
+                    _ => current = parent.parent(),
+                }
+            }
+            let Some(annotation) = annotation else {
+                continue;
+            };
+            // Recovery can leave an annotation whose type was never
+            // published (the walk already recorded the malformed gap);
+            // emit key gaps only when the type facts exist.
+            let Some(terminal) = annotation
+                .child_by_field_name("name")
+                .and_then(terminal_identifier)
+            else {
+                continue;
+            };
+            if !self.sites_by_node.contains_key(&terminal.id()) {
+                continue;
+            }
+            let spelling = node_text(label, self.source).trim();
+            let Some(name_id) = self.intern_name(spelling) else {
+                continue;
+            };
+            for namespace in [ResolutionNamespace::Value, ResolutionNamespace::Callable] {
+                if emitted.insert((name_id, namespace)) {
+                    let scope = self
+                        .enclosing_resolution_scope(label)
+                        .unwrap_or(self.root_scope);
+                    let site = self.add_site(label, ResolutionSiteKind::UnsupportedRoute, scope);
+                    // Fresh anchor site from this pass, deduplicated above
+                    // by (name, namespace): push directly instead of
+                    // the shared helper's linear scan over the gap list.
+                    self.facts.gaps.push(ResolutionGapFact::convention_call(
+                        site,
+                        ResolutionGapKind::ConventionBoundary,
+                        name_id,
+                        namespace,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Convention rows for prefix operators: `-a` calls the operand
+    /// type's `unary_-` member (likewise `!`, `~`, `+`). A signed numeric
+    /// literal (`-1`) is a literal, not a call: the structural producer's
+    /// signed-numeric classification suppresses the row. Other prefixes
+    /// retain a boundary gap because implicit conversions may redirect them.
+    fn finish_prefix_operators(&mut self, root: Node<'source>) {
+        let mut stack = vec![(root, self.root_scope)];
+        let mut prefixes = Vec::new();
+        while let Some((node, parent_scope)) = stack.pop() {
+            if scala_recovered_subtree(node, self.source) {
+                continue;
+            }
+            let scope = self
+                .scopes_by_node
+                .get(&node.id())
+                .copied()
+                .unwrap_or(parent_scope);
+            if node.kind() == "prefix_expression" {
+                prefixes.push((node, scope));
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor).map(|child| (child, scope)));
+        }
+        // Snapshot file-wide facts once; new entries created below are added to
+        // the same index so each operand lookup remains constant-time.
+        let mut index = ScalaConventionReceiverIndex {
+            projections: HashMap::default(),
+            namespaces: HashMap::default(),
+            expression_slots: HashMap::default(),
+        };
+        for projection in &self.facts.binding_projections {
+            index
+                .projections
+                .entry((projection.reference, projection.kind))
+                .or_insert(projection.output);
+        }
+        for identifier in &self.facts.identifiers {
+            index
+                .namespaces
+                .entry(identifier.site)
+                .or_insert(identifier.namespace);
+        }
+        for slot in &self.facts.type_slots {
+            if slot.role == ResolutionTypeSlotRole::ExpressionValue {
+                index.expression_slots.entry(slot.site).or_insert(slot.id);
+            }
+        }
+        for (prefix, scope) in prefixes {
+            // Comments are extras among the children; the operator is the
+            // first non-extra child.
+            let mut cursor = prefix.walk();
+            let Some(operator) = prefix.children(&mut cursor).find(|child| !child.is_extra())
+            else {
+                continue;
+            };
+            let name = match operator.kind() {
+                "-" => "unary_-",
+                "!" => "unary_!",
+                "~" => "unary_~",
+                "+" => "unary_+",
+                _ => continue,
+            };
+            if operator.is_missing() || operator.is_error() {
+                continue;
+            }
+            if super::structural::is_signed_numeric_prefix(prefix) {
+                continue;
+            }
+            let operand = (0..prefix.child_count())
+                .filter_map(|index| prefix.child(index))
+                .rfind(|child| child.is_named() && !child.is_extra());
+            let Some(operand) = operand else {
+                continue;
+            };
+            self.convention_boundary_gap(operator, scope, name);
+            let mut write = prefix;
+            while write
+                .parent()
+                .is_some_and(|parent| parent.kind() == "parenthesized_expression")
+            {
+                write = write.parent().expect("parent exists");
+            }
+            let is_write = write.parent().is_some_and(|parent| {
+                (parent.kind() == "assignment_expression"
+                    || (parent.kind() == "infix_expression"
+                        && parent
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| scala_assignment_operator(op, self.source))))
+                    && parent.child_by_field_name("left") == Some(write)
+            });
+            if is_write
+                || prefix.is_missing()
+                || prefix.is_error()
+                || prefix.has_error()
+                || operand.is_missing()
+                || operand.is_error()
+                || operand.has_error()
+            {
+                continue;
+            }
+            if scala_literal_type_name(
+                expression_target_node(operand).kind(),
+                expression_target_node(operand),
+                self.source,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            let receiver = self.convention_receiver_slot(operand, scope, &mut index);
+            self.convention_member_reference(operator, prefix, scope, name, receiver);
+        }
+    }
+
+    /// Open every export clause's reference enumeration with ONE
+    /// reference enumeration gap anchored at the clause site. Selector
+    /// name-keyed gaps and export reference rows move to S4b/S5; in S4a
+    /// every export clause uniformly fails closed (plain, braced,
+    /// renamed, wildcard, and given exports alike) while
+    /// `finish_exports`' own facts stay exactly master's. All
+    /// export-clause identifier tokens are accounted by this gap.
+    fn finish_export_references(&mut self, root: Node<'source>) {
+        let mut stack = vec![root];
+        let mut exports = Vec::new();
+        while let Some(node) = stack.pop() {
+            if node.kind() == "export_declaration" {
+                exports.push(node);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        // Seed by site once: a clause site could already carry an
+        // enumeration gap from the walk, and membership stays O(1) for
+        // every clause instead of scanning the growing gap list.
+        let mut gap_sites: HashSet<ResolutionSiteId> = self
+            .facts
+            .reference_enumeration_gaps
+            .iter()
+            .map(|gap| gap.site)
+            .collect();
+        for export in exports {
+            self.mark_identifier_tokens_non_reference(export);
+            let scope = self
+                .enclosing_resolution_scope(export)
+                .unwrap_or(self.root_scope);
+            let site = self.add_site(export, ResolutionSiteKind::UnsupportedRoute, scope);
+            if gap_sites.insert(site) {
+                self.enumeration_gap_sites.insert(site);
+                self.facts
+                    .reference_enumeration_gaps
+                    .push(ResolutionReferenceEnumerationGapFact {
+                        site,
+                        kind: ResolutionGapKind::UnsupportedRoute,
+                    });
+            }
+        }
+    }
+
     fn validate(&self) {
         assert_eq!(self.site_occurrences.len(), self.facts.sites.len());
         assert!(self.facts.scopes.first().is_some_and(|scope| {
             scope.id == self.root_scope && scope.kind == ResolutionScopeKind::CompilationUnit
         }));
         self.facts.validate_package_relations();
+    }
+}
+
+/// Whether the walk refuses `node`'s subtree as recovered syntax: the node
+/// itself is an ERROR or MISSING node, or an identifier token whose spelling
+/// was recovered. Mirrors the walk's recovery boundary so the shared audit
+/// skips exactly the subtrees the walk never lowered.
+fn scala_recovered_subtree(node: Node<'_>, source: &str) -> bool {
+    node.is_error()
+        || node.is_missing()
+        || (matches!(
+            node.kind(),
+            "identifier" | "type_identifier" | "operator_identifier"
+        ) && crate::recovered_name(node, source))
+}
+
+/// The closed-world accounting hooks for Scala. Every identifier-kind token
+/// in the tree must be site-backed (a reference row, declaration name, or
+/// binder), listed as a non-reference, or inside a pre-existing enumeration
+/// gap; every node kind must be census-classified. Anything else receives a
+/// reference enumeration gap from the shared audit, after the walk has
+/// descended under it, so an unaccounted class opens the file instead of
+/// silently certifying completeness.
+impl<'collector, 'source> crate::closed_world::ClosedWorldAudit<'source>
+    for ScalaResolutionBuilder<'collector, 'source>
+{
+    fn identifier_kinds(&self) -> &'static [&'static str] {
+        &["identifier", "operator_identifier", "type_identifier"]
+    }
+
+    fn census_class(&self, kind: &str) -> crate::member_type_coverage::NodeKindClass {
+        scala_node_kind_class(kind)
+    }
+
+    fn skip_recovered_subtree(&self, node: Node<'source>) -> bool {
+        scala_recovered_subtree(node, self.source)
+    }
+
+    fn identifier_is_published(&self, node: Node<'source>) -> bool {
+        // Only a real identifier fact accounts for a token here: gap
+        // anchor sites (including finish passes' own sites) must never
+        // count as published references. A declaration name token is
+        // accounted by its declaration's identifier fact even though the
+        // declaration site spans the whole declaration node, not the
+        // token, so declaration names keep their own index.
+        node.is_missing()
+            || self.audit_declaration_names.contains(&node.id())
+            || self
+                .audit_identifier_ranges
+                .get(&(node.start_byte(), node.end_byte()))
+                .is_some_and(|name_ids| {
+                    name_ids.iter().any(|name_id| {
+                        self.facts.names[name_id.index()].spelling
+                            == node_text(node, self.source).trim()
+                    })
+                })
+    }
+
+    fn identifier_is_listed_non_reference(&self, node: Node<'source>) -> bool {
+        self.non_reference_tokens.contains(&node.id())
+    }
+
+    fn gap_already_covers(&self, start_byte: usize, end_byte: usize) -> bool {
+        let index = self
+            .audit_covered_ranges
+            .partition_point(|&(low, _)| low <= start_byte);
+        index > 0 && end_byte <= self.audit_covered_ranges[index - 1].1
+    }
+
+    fn enumeration_gap_scope(&self, node: Node<'source>) -> ResolutionScopeId {
+        self.enclosing_resolution_scope(node)
+            .unwrap_or(self.root_scope)
+    }
+
+    fn prepare_closed_world_audit(&mut self) {
+        self.enumeration_gap_sites.extend(
+            self.facts
+                .reference_enumeration_gaps
+                .iter()
+                .map(|gap| gap.site),
+        );
+        // Merge the ranges of the gaps published so far into disjoint
+        // intervals, so coverage is a binary search per node.
+        let mut existing_gaps = self
+            .facts
+            .reference_enumeration_gaps
+            .iter()
+            .map(|gap| {
+                let site = &self.facts.sites[gap.site.index()];
+                (site.start_byte, site.end_byte)
+            })
+            .collect::<Vec<_>>();
+        existing_gaps.sort_unstable();
+        let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
+        for (low, high) in existing_gaps {
+            if let Some(last) = covered_ranges.last_mut()
+                && low <= last.1
+            {
+                last.1 = last.1.max(high);
+            } else {
+                covered_ranges.push((low, high));
+            }
+        }
+        self.audit_covered_ranges = covered_ranges;
+        self.audit_declaration_names = self
+            .declaration_nodes
+            .values()
+            .filter_map(|node| declaration_name(*node))
+            .map(|name| name.id())
+            .collect();
+        let mut identifier_ranges: HashMap<(usize, usize), Vec<ResolutionNameId>> =
+            HashMap::default();
+        for identifier in &self.facts.identifiers {
+            let site = &self.facts.sites[identifier.site.index()];
+            identifier_ranges
+                .entry((site.start_byte, site.end_byte))
+                .or_default()
+                .push(identifier.name);
+        }
+        self.audit_identifier_ranges = identifier_ranges;
+    }
+
+    fn open_enumeration_gap(&mut self, node: Node<'source>, scope: ResolutionScopeId) {
+        self.enumeration_gap_at(node, scope);
     }
 }
 
@@ -6927,28 +8900,34 @@ fn scala_parameter_list_is_contextual(parameters: Node<'_>) -> bool {
         .any(|child| matches!(child.kind(), "implicit" | "using"))
 }
 
-fn type_parameter_count(node: Node<'_>) -> u32 {
+fn type_parameters(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| {
-            child.kind() == "type_parameters"
-                && matches!(
-                    field_name_in_parent(node, *child),
-                    Some("type_parameters" | "parameters")
-                )
-        })
-        .map(|parameters| {
-            (0..parameters.named_child_count())
-                .filter_map(|index| parameters.named_child(index))
-                .filter(|child| {
+    let mut result = Vec::new();
+    for parameters in node.named_children(&mut cursor).filter(|child| {
+        child.kind() == "type_parameters"
+            && matches!(
+                field_name_in_parent(node, *child),
+                Some("type_parameters" | "parameters")
+            )
+    }) {
+        let mut clause_cursor = parameters.walk();
+        result.extend(
+            parameters
+                .named_children(&mut clause_cursor)
+                .filter(|parameter| {
                     matches!(
-                        child.kind(),
+                        parameter.kind(),
                         "covariant_type_parameter" | "contravariant_type_parameter"
-                    ) || field_name_in_parent(parameters, *child) == Some("name")
-                })
-                .count()
-        })
-        .sum::<usize>()
+                    ) || field_name_in_parent(parameters, *parameter) == Some("name")
+                }),
+        );
+    }
+    result
+}
+
+fn type_parameter_count(node: Node<'_>) -> u32 {
+    type_parameters(node)
+        .len()
         .try_into()
         .expect("Scala type parameter count fits u32")
 }
@@ -7180,17 +9159,27 @@ fn scala_literal_type_name(kind: &str, literal: Node<'_>, source: &str) -> Optio
     })
 }
 
+fn scala_assignment_operator(operator: Node<'_>, source: &str) -> bool {
+    let name = node_text(operator, source);
+    operator.kind() == "operator_identifier"
+        && name.ends_with('=')
+        && !name.starts_with('=')
+        && !matches!(name, "<=" | ">=" | "!=")
+}
+
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     &source[node.byte_range()]
 }
 
-fn scala_identifier_spelling(name: &str) -> &str {
+#[doc(hidden)]
+pub fn scala_identifier_spelling(name: &str) -> &str {
     name.strip_prefix('`')
         .and_then(|name| name.strip_suffix('`'))
         .unwrap_or(name)
 }
 
-fn scala_jvm_member_name(name: &str) -> String {
+/// Encode the supported Scala operator spellings in a JVM member name.
+pub fn scala_jvm_member_name(name: &str) -> String {
     let name = scala_identifier_spelling(name);
     let mut encoded = String::with_capacity(name.len());
     for character in name.chars() {
@@ -7475,6 +9464,16 @@ fn is_call_target(node: Node<'_>) -> bool {
     }
     let mut child = node;
     while let Some(parent) = child.parent() {
+        // The type an instance expression constructs is never a callee. With
+        // early definitions the grammar wraps that expression in an
+        // application whose arguments are its template body - `new { ... }
+        // with pkg.Trait { ... }` - and the constructed type would otherwise
+        // read as a call target with no call.
+        if parent.kind() == "instance_expression"
+            && !matches!(child.kind(), "early_defs" | "template_body")
+        {
+            return false;
+        }
         if parent.kind() == "call_expression" {
             let is_function = parent
                 .child_by_field_name("function")
@@ -7575,6 +9574,28 @@ fn scala_member_receiver<'tree>(node: Node<'tree>, source: &str) -> Option<Node<
             super::graph::syntax::infix_receiver_and_argument(source, parent)
                 .map(|(receiver, _)| receiver)
         }
+        // `rows toList`: the grammar spells neither operand in a field, so
+        // the operator is the last identifier-kind named child and the
+        // named child before it is the receiver (mirrors the structural
+        // postfix reading).
+        "postfix_expression" => {
+            // The structural reading classifies the operator child; the
+            // receiver is the non-extra named child before it.
+            if postfix_operator_node(parent).map(|operator| operator.id()) != Some(node.id()) {
+                return None;
+            }
+            let mut cursor = parent.walk();
+            let named = parent
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .collect::<Vec<_>>();
+            let operator_index = named.iter().position(|child| child.id() == node.id())?;
+            if operator_index > 0 {
+                Some(named[operator_index - 1])
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -7589,6 +9610,27 @@ fn scala_callable_receiver_origin(
             ResolutionCallableReceiverOrigin::Super
         }
         Some(_) => ResolutionCallableReceiverOrigin::ExplicitExpression,
+    }
+}
+
+/// Whether a binder kind declares a definition in `namespace`, the shape a
+/// root export's binder must have for that namespace.
+fn scala_binder_namespace_matches_kind(
+    kind: ResolutionBinderKind,
+    namespace: ResolutionNamespace,
+) -> bool {
+    match kind {
+        ResolutionBinderKind::Type => namespace == ResolutionNamespace::Type,
+        ResolutionBinderKind::Callable => namespace == ResolutionNamespace::Callable,
+        ResolutionBinderKind::Constructor => namespace == ResolutionNamespace::Constructor,
+        ResolutionBinderKind::Field
+        | ResolutionBinderKind::Local
+        | ResolutionBinderKind::Parameter
+        | ResolutionBinderKind::Pattern => namespace == ResolutionNamespace::Value,
+        ResolutionBinderKind::Alias { .. } | ResolutionBinderKind::Import => {
+            namespace != ResolutionNamespace::TypeOrValue
+        }
+        ResolutionBinderKind::Macro => namespace == ResolutionNamespace::Macro,
     }
 }
 
@@ -7632,6 +9674,29 @@ fn is_projected_selector(node: Node<'_>) -> bool {
     })
 }
 
+/// The type a projection owner is written as, without the grouping forms the
+/// grammar puts around it: a type application (`F[A]`) and a parenthesized
+/// type, which Scala's grammar spells as a one-element `tuple_type`. A real
+/// tuple has two or more elements and is returned unchanged, so `(A#B)#C` and
+/// `F[A]#B` read their owner exactly as `A#B#C` does. A comment is an extra
+/// node, never an element, so `(A#B /* c */)#C` is still one element.
+fn unwrap_type_grouping(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        match node.kind() {
+            "generic_type" => node = node.child_by_field_name("type")?,
+            "tuple_type" => {
+                let mut elements = named_children_iter(node).filter(|element| !element.is_extra());
+                let only = elements.next()?;
+                if elements.next().is_some() {
+                    return Some(node);
+                }
+                node = only;
+            }
+            _ => return Some(node),
+        }
+    }
+}
+
 fn qualified_path_segments<'source>(
     terminal: Node<'source>,
     source: &'source str,
@@ -7641,10 +9706,7 @@ fn qualified_path_segments<'source>(
             .child_by_field_name("selector")
             .is_some_and(|selector| selector.id() == terminal.id())
     {
-        let mut owner_type = projected.child_by_field_name("type")?;
-        while owner_type.kind() == "generic_type" {
-            owner_type = owner_type.child_by_field_name("type")?;
-        }
+        let owner_type = unwrap_type_grouping(projected.child_by_field_name("type")?)?;
         let owner_terminal = terminal_identifier(owner_type)?;
         let mut segments = if let Some(root) = scala_path_root(owner_terminal) {
             scala_path_segments(root)?
@@ -7881,14 +9943,69 @@ fn scala_constructor_instance(mut node: Node<'_>) -> Option<Node<'_>> {
 fn application_is_curried_function(node: Node<'_>) -> bool {
     let mut expression = node;
     while let Some(parent) = expression.parent() {
-        if parent.kind() == "parenthesized_expression" {
-            expression = parent;
-            continue;
+        // A wrapper that keeps the chain in one application: parentheses, a
+        // type-argument application of the callee, or an eta-expansion of the
+        // next application. `f[T](a)(b)` and `(o()_)("")` apply one callee,
+        // exactly as `f(a)(b)` does, so the outer application owns every list.
+        // A type-argument application written on an application applies the
+        // value that application returns, which is a separate call site.
+        let wraps_application = match parent.kind() {
+            "parenthesized_expression" => true,
+            // `f[T](a)` applies type arguments to the callee and keeps one
+            // application, but `f(a)[T]` applies them to the value `f(a)`
+            // returns: a polymorphic function, not `f`'s own type arguments.
+            "generic_function" => {
+                field_name_in_parent(parent, expression) == Some("function")
+                    && !applies_an_application(expression)
+            }
+            "method_value" => first_non_extra_named_child(parent)
+                .is_some_and(|wrapped| wrapped.id() == expression.id()),
+            _ => false,
+        };
+        if !wraps_application {
+            return parent.kind() == "call_expression"
+                && field_name_in_parent(parent, expression) == Some("function");
         }
-        return parent.kind() == "call_expression"
-            && field_name_in_parent(parent, expression) == Some("function");
+        expression = parent;
     }
     false
+}
+
+/// Does this expression apply arguments or an operator, so that anything
+/// written on it applies the value it returns rather than its callee?
+///
+/// `f(a)` and `a op b` apply; a callee such as `f`, `w.m` or `f[T]` does not.
+/// Parentheses and a type-argument application of the callee are looked
+/// through, so `(f(a))[T]` and `f(a)[T][U]` answer for `f(a)`.
+fn applies_an_application(mut expression: Node<'_>) -> bool {
+    loop {
+        match expression.kind() {
+            "call_expression" | "infix_expression" => return true,
+            "parenthesized_expression" => {
+                let inner = unwrap_parenthesized_expression(expression);
+                if inner.id() == expression.id() {
+                    return false;
+                }
+                expression = inner;
+            }
+            "generic_function" => match expression.child_by_field_name("function") {
+                Some(function) => expression = function,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+/// A type-argument application written on an application rather than on a
+/// callee: `f(a)[T]` applies `[T]` to the value `f(a)` returns. Scala 3 admits
+/// a method returning a polymorphic function, so this is a separate call site
+/// on that returned value and never part of `f`'s own call.
+fn type_application_applies_call_result(node: Node<'_>) -> bool {
+    node.kind() == "generic_function"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(applies_an_application)
 }
 
 /// Only definitions directly owned by an extension group inherit its receiver.
@@ -7909,6 +10026,130 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scala_expression_edges_match_pinned_grammar() {
+        let nodes: Vec<serde_json::Value> =
+            serde_json::from_str(brokk_tree_sitter_scala::NODE_TYPES).unwrap();
+        let named = |kind: &str| {
+            nodes
+                .iter()
+                .find(|n| n["named"] == true && n["type"] == kind)
+                .unwrap()
+        };
+        let subtypes = |kind: &str| -> HashSet<&str> {
+            named(kind)["subtypes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["type"].as_str().unwrap())
+                .collect()
+        };
+        let expressions = subtypes("expression");
+        let patterns = subtypes("_pattern");
+        let mut family: HashSet<&str> = expressions.difference(&patterns).copied().collect();
+        family.extend([
+            "expression",
+            "do_while_expression",
+            "indented_block",
+            "indented_cases",
+        ]);
+        let mut kinds = expressions.clone();
+        kinds.extend(["do_while_expression", "indented_block", "indented_cases"]);
+        assert_eq!(kinds, SCALA_EXPRESSION_KINDS.iter().copied().collect());
+        let mut fields = HashSet::default();
+        let mut mixed = HashSet::default();
+        let mut arguments = HashSet::default();
+        let mut parents = HashSet::default();
+        for node in nodes.iter().filter(|n| n["named"] == true) {
+            let parent = node["type"].as_str().unwrap();
+            if parent != "enumerator"
+                && !patterns.contains(parent)
+                && node["children"]["types"].as_array().is_some_and(|types| {
+                    types
+                        .iter()
+                        .any(|t| t["named"] == true && t["type"] == "expression")
+                })
+            {
+                parents.insert(parent);
+            }
+            let Some(entries) = node["fields"].as_object() else {
+                continue;
+            };
+            for (field, value) in entries {
+                let types: HashSet<&str> = value["types"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| t["named"] == true)
+                    .map(|t| t["type"].as_str().unwrap())
+                    .collect();
+                if !types.is_empty() && types.is_subset(&family) {
+                    fields.insert((parent, field.as_str()));
+                }
+                if types.contains("expression")
+                    && types.contains("_definition")
+                    && types
+                        .iter()
+                        .all(|t| *t == "_definition" || family.contains(t))
+                {
+                    mixed.insert((parent, field.as_str()));
+                }
+                if types.contains("arguments")
+                    && types
+                        .iter()
+                        .all(|t| ["arguments", "block", "case_block", "colon_argument"].contains(t))
+                {
+                    arguments.insert((parent, field.as_str()));
+                }
+            }
+        }
+        assert_eq!(fields, SCALA_EXPRESSION_FIELDS.iter().copied().collect());
+        assert_eq!(
+            mixed,
+            SCALA_MIXED_EXPRESSION_FIELDS.iter().copied().collect()
+        );
+        assert_eq!(
+            arguments,
+            SCALA_EXPRESSION_ARGUMENT_FIELDS.iter().copied().collect()
+        );
+        assert_eq!(
+            parents,
+            SCALA_UNFIELDED_EXPRESSION_PARENTS.iter().copied().collect()
+        );
+    }
+
+    #[test]
+    fn comprehension_boundaries_follow_enumerator_shape() {
+        for (expression, expected) in [
+            ("for (x <- xs) consume(x)", vec!["foreach"]),
+            ("for (x <- xs; y <- xs) yield x", vec!["map", "flatMap"]),
+            ("for (x <- xs; y = x) consume(y)", vec!["map", "foreach"]),
+            (
+                "for (x <- xs if x > 0) consume(x)",
+                vec!["withFilter", "filter", "foreach"],
+            ),
+            (
+                "for ((x, y) <- xs) consume(x)",
+                vec!["withFilter", "filter", "foreach"],
+            ),
+            (
+                "for (x: T <- xs) consume(x)",
+                vec!["withFilter", "filter", "foreach"],
+            ),
+            (
+                "for (x <- xs; y <- ) yield x",
+                vec!["map", "flatMap", "withFilter", "filter", "foreach"],
+            ),
+        ] {
+            let parsed = parse(&format!("object O {{ def f = {expression} }}"));
+            let facts = &parsed.resolution_facts;
+            for name in ["map", "flatMap", "withFilter", "filter", "foreach"] {
+                let present = facts.gaps.iter().any(|gap| gap.kind == ResolutionGapKind::ConventionBoundary && matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name: actual, .. }) if facts.names[actual.index()].spelling == name));
+                assert_eq!(present, expected.contains(&name), "{expression}: {name}");
+            }
+        }
+    }
+
+    #[test]
     fn member_type_census_classifies_every_scala_type_body_member() {
         crate::member_type_coverage::assert_census_covers_grammar(
             brokk_tree_sitter_scala::NODE_TYPES,
@@ -7920,6 +10161,860 @@ mod tests {
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionRootImportDemandTarget;
     use brokk_bifrost_test_macros::hardwon;
     use tree_sitter::Parser;
+
+    #[test]
+    #[hardwon("#20905: this-qualified paths reused value members as type-or-value routes")]
+    fn issue_20905_this_path() {
+        let parsed = parse("object O { object a { val B = 1 }; this.a.B }");
+        let facts = &parsed.resolution_facts;
+        let find = |name: &str| {
+            facts
+                .identifiers
+                .iter()
+                .find(|i| {
+                    i.role == ResolutionIdentifierRole::Reference
+                        && facts.names[i.name.index()].spelling == name
+                })
+                .unwrap()
+        };
+        let a = find("a");
+        let b = find("B");
+        assert_eq!(a.namespace, ResolutionNamespace::Value);
+        assert!(a.qualifier.is_none());
+        assert!(b.qualifier.is_some());
+        assert!(!facts.root_references.iter().any(|r| r.reference == b.site));
+        assert!(
+            !facts
+                .reference_enumeration_gaps
+                .iter()
+                .any(|gap| gap.site == a.site || gap.site == b.site)
+        );
+    }
+
+    #[test]
+    #[hardwon("#20905: a this-qualified type path fell back to an unqualified type lookup")]
+    fn issue_20905_this_qualified_type_path_is_never_unqualified() {
+        // `this.a.T` and `this.T` have no receiver to qualify their terminal
+        // and no this_scope member route in type position, so the producer must
+        // leave them incomplete. An unqualified terminal would bind the
+        // enclosing `C.T` or the method's own type parameter `T`.
+        for source in [
+            "class C { object a { type T = Int }; type T = String; type X = this.a.T }",
+            "class C { type T = String; def f[T]: this.T = ??? }",
+        ] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            let terminal = source.rfind('T').expect("the path terminal");
+            assert!(
+                !facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && facts.sites[identifier.site.index()].start_byte == terminal
+                }),
+                "{source:?}: the path terminal must publish no unqualified reference"
+            );
+            assert!(
+                facts.reference_enumeration_gaps.iter().any(|gap| {
+                    facts.sites[gap.site.index()].start_byte == terminal
+                        && gap.kind == ResolutionGapKind::UnsupportedRoute
+                }),
+                "{source:?}: the path terminal must leave its enumeration incomplete"
+            );
+        }
+        // `C.this.a.T` keeps its whole route: the terminal stays qualified and
+        // carries the ambiguity gap, so it cannot bind `C.T` either.
+        let qualified =
+            "class C { object a { type T = Int }; type T = String; type X = C.this.a.T }";
+        let parsed = parse(qualified);
+        let facts = &parsed.resolution_facts;
+        let terminal = qualified.rfind('T').expect("the path terminal");
+        let identifier = facts
+            .identifiers
+            .iter()
+            .find(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && facts.sites[identifier.site.index()].start_byte == terminal
+            })
+            .expect("the qualified terminal keeps its reference");
+        assert!(
+            identifier.qualifier.is_some(),
+            "C.this.a.T must keep its receiver"
+        );
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                gap.site == identifier.site && gap.kind == ResolutionGapKind::AmbiguousQualifiedType
+            }),
+            "C.this.a.T must stay ambiguous"
+        );
+        // The value-position this_scope route is unchanged.
+        let parsed = parse("object O { val x = 1; val y = this.x }");
+        let facts = &parsed.resolution_facts;
+        let x = facts
+            .identifiers
+            .iter()
+            .find(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && facts.names[identifier.name.index()].spelling == "x"
+            })
+            .expect("this.x keeps its member reference");
+        assert_eq!(x.namespace, ResolutionNamespace::Value);
+        assert!(x.qualifier.is_none());
+        assert!(
+            !facts
+                .reference_enumeration_gaps
+                .iter()
+                .any(|gap| gap.site == x.site)
+        );
+    }
+
+    #[test]
+    #[hardwon("#20905: nested projected type reused a terminal as a root")]
+    fn issue_20905_nested_projection() {
+        let parsed = parse("type X = A#B#C");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts
+                .reference_enumeration_gaps
+                .iter()
+                .any(|gap| facts.sites[gap.site.index()].start_byte == 13)
+        );
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .any(|i| facts.names[i.name.index()].spelling == "B"
+                    && i.role == ResolutionIdentifierRole::Reference)
+        );
+        // Scala 2 writes a parenthesized projection owner as a one-element
+        // tuple_type. The outer selector must read as incomplete here too,
+        // never as a `B.C` lookup that could select an unrelated lexical B.
+        let parsed = parse("type X = (A#B)#C");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts
+                .reference_enumeration_gaps
+                .iter()
+                .any(|gap| facts.sites[gap.site.index()].start_byte == 15),
+            "the outer selector of (A#B)#C must leave its enumeration incomplete: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .any(|i| facts.names[i.name.index()].spelling == "B"
+                    && i.role == ResolutionIdentifierRole::Reference)
+        );
+        // A comment inside the grouping parentheses is an extra node, never a
+        // second tuple element, so the owner still reads as one element.
+        for source in ["type X = (A#B /* c */)#C", "type X = (A#B // c\n)#C"] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            let selector = source.rfind("#C").expect("outer projection") + 1;
+            assert!(
+                facts
+                    .reference_enumeration_gaps
+                    .iter()
+                    .any(|gap| facts.sites[gap.site.index()].start_byte == selector),
+                "{source:?}: the outer selector must leave its enumeration incomplete: {:?}",
+                facts.reference_enumeration_gaps
+            );
+            assert!(
+                facts
+                    .identifiers
+                    .iter()
+                    .any(|i| facts.names[i.name.index()].spelling == "B"
+                        && i.role == ResolutionIdentifierRole::Reference)
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#20905: wildcard and named imports reused incompatible root route roles")]
+    fn issue_20905_import_roles() {
+        let parsed = parse("import O.{_, a}");
+        let facts = &parsed.resolution_facts;
+        let roots = facts
+            .root_references
+            .iter()
+            .filter(|r| {
+                facts
+                    .identifiers
+                    .iter()
+                    .any(|i| i.site == r.reference && facts.names[i.name.index()].spelling == "O")
+            })
+            .collect::<Vec<_>>();
+        assert!(roots.iter().any(|r| !r.owner_continued));
+        assert!(roots.iter().any(|r| r.owner_continued));
+        assert!(!roots.iter().any(|root| {
+            facts
+                .reference_enumeration_gaps
+                .iter()
+                .any(|gap| gap.site == root.reference)
+        }));
+        assert_ne!(
+            roots.iter().find(|r| r.owner_continued).unwrap().reference,
+            roots.iter().find(|r| !r.owner_continued).unwrap().reference
+        );
+    }
+
+    #[test]
+    #[hardwon("#20905: anonymous type formals were counted without a site")]
+    fn issue_20905_anonymous_formal() {
+        let parsed = parse("def f[_, T] = 1");
+        let facts = &parsed.resolution_facts;
+        assert_eq!(facts.callable_signatures[0].type_parameter_count, 2);
+        assert_eq!(facts.generic_formals.len(), 2);
+        let anonymous = &facts.generic_formals[0];
+        assert_eq!(anonymous.ordinal, 0);
+        assert_eq!(facts.generic_formals[1].ordinal, 1);
+        assert!(facts.identifiers.iter().any(|i| {
+            i.site == anonymous.parameter
+                && i.role == ResolutionIdentifierRole::Declaration
+                && i.namespace == ResolutionNamespace::Type
+                && facts.names[i.name.index()].spelling == "_"
+        }));
+        assert!(
+            !facts
+                .binders
+                .iter()
+                .any(|binder| binder.declaration == anonymous.parameter)
+        );
+        assert!(facts.gaps.iter().any(|g| g.site == anonymous.parameter));
+    }
+
+    // Shared typed lowering validates these file facts against contracts the
+    // Scala producer must meet: a repeated parameter is last in its list, one
+    // call per callee reference, a site inside its scope, a local write to a
+    // bare value reference, a receiver origin that matches its reference's
+    // qualification, a root-route qualifier with a receiver, a root export with
+    // a scope-wide binder, and an unnamed package route without segments.
+    // These regressions pin each contract on the shape that used to break it;
+    // they cannot run the consumer itself, which sits above this crate.
+    fn declared_spelling(
+        facts: &FileResolutionFacts,
+        site: ResolutionSiteId,
+        role: ResolutionIdentifierRole,
+    ) -> Option<&str> {
+        facts
+            .identifiers
+            .iter()
+            .find(|identifier| identifier.site == site && identifier.role == role)
+            .map(|identifier| facts.names[identifier.name.index()].spelling.as_str())
+    }
+
+    #[test]
+    #[hardwon("#20905: a repeated parameter that was not last in its list broke typed lowering")]
+    fn issue_20905_repeated_parameter_is_last_in_its_list() {
+        let parsed = parse("object T {\n  def m(a: Int*, b: Int): Array[Int] = a.toArray\n}");
+        let facts = &parsed.resolution_facts;
+        for repeated in facts
+            .callable_parameters
+            .iter()
+            .filter(|parameter| parameter.repeated)
+        {
+            assert!(
+                facts.callable_parameters.iter().all(|other| {
+                    other.callable != repeated.callable
+                        || other.list_ordinal != repeated.list_ordinal
+                        || other.ordinal <= repeated.ordinal
+                }),
+                "repeated parameter must be last in its parameter list: {repeated:?}"
+            );
+        }
+        // The unprovable claim is gone; the parameter and its gap remain.
+        let a = facts
+            .callable_parameters
+            .iter()
+            .find(|parameter| {
+                declared_spelling(
+                    facts,
+                    parameter.parameter,
+                    ResolutionIdentifierRole::Declaration,
+                ) == Some("a")
+            })
+            .expect("parameter a");
+        assert!(!a.repeated);
+        assert!(facts.gaps.iter().any(|gap| {
+            gap.site == a.parameter && gap.kind == ResolutionGapKind::UnsupportedCallApplicability
+        }));
+        assert!(facts.callable_parameters.iter().any(|parameter| {
+            declared_spelling(
+                facts,
+                parameter.parameter,
+                ResolutionIdentifierRole::Declaration,
+            ) == Some("b")
+        }));
+    }
+
+    #[test]
+    #[hardwon("#20905: a curried chain with type arguments published two calls for one callee")]
+    fn issue_20905_one_call_per_callee_reference() {
+        // A type-argument application of the callee keeps one call, which owns
+        // every argument list and type argument of the chain.
+        let parsed = parse(
+            "object T {\n  def f(): Int => String => Unit = ???\n  def g = f[Int]()(String)()\n}",
+        );
+        let facts = &parsed.resolution_facts;
+        let callees = facts
+            .calls
+            .iter()
+            .map(|call| call.callee)
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            callees.len(),
+            facts.calls.len(),
+            "one call-applicability obligation per callee reference: {:?}",
+            facts.calls
+        );
+        // The one call owns every argument list and type argument of the chain.
+        let call = facts
+            .calls
+            .iter()
+            .find(|call| {
+                declared_spelling(facts, call.callee, ResolutionIdentifierRole::Reference)
+                    == Some("f")
+            })
+            .expect("call of f");
+        assert_eq!(call.explicit_type_argument_count, 1);
+        let lists = facts
+            .call_argument_lists
+            .iter()
+            .filter(|list| list.call == call.call)
+            .map(|list| list.list_ordinal)
+            .collect::<HashSet<_>>();
+        assert_eq!(lists, [0, 1, 2].into_iter().collect::<HashSet<_>>());
+        let type_arguments = facts
+            .call_type_arguments
+            .iter()
+            .filter(|argument| argument.call == call.call)
+            .count();
+        assert_eq!(type_arguments, 1);
+        assert!(
+            facts
+                .call_type_arguments
+                .iter()
+                .all(|argument| facts.calls.iter().any(|call| call.call == argument.call)),
+            "every call type argument names an emitted call"
+        );
+    }
+
+    #[test]
+    #[hardwon("#20905: a type application on a call result folded into the inner call")]
+    fn issue_20905_type_application_of_a_call_result_is_its_own_site() {
+        // Scala 3 admits a method returning a polymorphic function, so
+        // `make()[Int](1)` applies `[Int]` and `(1)` to the value `make()`
+        // returns. Folding them into `make`'s call gives `make` the wrong type
+        // arguments and argument lists, so the inner application stays its own
+        // call site and the outer application fails closed.
+        for (source, callee, inner_text, outer_text) in [
+            (
+                "object T {\n  def make(): [A] => A => A = [A] => (a: A) => a\n  def g = make()[Int](1)\n}",
+                "make",
+                "make()",
+                "make()[Int](1)",
+            ),
+            (
+                "object T {\n  def f(x: Int): [A] => A => A = ???\n  def g = f(1)[String](\"x\")\n}",
+                "f",
+                "f(1)",
+                "f(1)[String](\"x\")",
+            ),
+        ] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            // The inner application resolves as an ordinary call of its callee,
+            // with its own result slot and no type arguments of its own.
+            let inner = facts
+                .calls
+                .iter()
+                .find(|call| {
+                    declared_spelling(facts, call.callee, ResolutionIdentifierRole::Reference)
+                        == Some(callee)
+                })
+                .unwrap_or_else(|| panic!("inner call of {callee}: {:?}", facts.calls));
+            let inner_site = &facts.sites[inner.call.index()];
+            assert_eq!(
+                &source[inner_site.start_byte..inner_site.end_byte],
+                inner_text
+            );
+            assert_eq!(
+                facts.type_slots[inner.result.index()].role,
+                ResolutionTypeSlotRole::CallResult,
+                "{callee}: the inner call owns a result slot"
+            );
+            assert_eq!(inner.explicit_type_argument_count, 0);
+            // The outer application is a separate site on the returned value:
+            // its callee is an expression value, so it resolves incomplete and
+            // never publishes a call attributed to the inner callee.
+            let outer = facts
+                .sites
+                .iter()
+                .find(|site| {
+                    site.kind == ResolutionSiteKind::Call
+                        && &source[site.start_byte..site.end_byte] == outer_text
+                })
+                .unwrap_or_else(|| panic!("outer call site {outer_text}: {:?}", facts.sites));
+            assert!(
+                facts.gaps.iter().any(|gap| {
+                    gap.site == outer.id
+                        && gap.kind == ResolutionGapKind::UnsupportedCallApplicability
+                }),
+                "{outer_text}: the outer application must resolve incomplete"
+            );
+            assert!(
+                !facts.calls.iter().any(|call| call.call == outer.id),
+                "{outer_text}: the outer application must not publish a call"
+            );
+            let callees = facts
+                .calls
+                .iter()
+                .map(|call| call.callee)
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                callees.len(),
+                facts.calls.len(),
+                "{outer_text}: one call-applicability obligation per callee reference: {:?}",
+                facts.calls
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#20905: a synthetic case-class parameter scope did not contain its mirrored type")]
+    fn issue_20905_site_is_contained_by_its_scope() {
+        // A compiler-added member mirrors the constructor's parameters, whose
+        // written types sit outside the member's own anchor token - and, for a
+        // companion, outside the companion's body.
+        for source in [
+            "case class M[A](in: (A => Answer) => Answer)",
+            "case class Search(tpe: Search.Value)\n\nobject Search {\n   type Value = String\n}",
+            "object O {\n  case class Search(tpe: Search.Value)\n}\nobject Search {\n  type Value = String\n}",
+            "case class RS(self: String) { def f = self }",
+        ] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            for site in &facts.sites {
+                let scope = facts
+                    .scopes
+                    .iter()
+                    .find(|scope| scope.id == site.scope)
+                    .expect("site scope");
+                assert!(
+                    scope.start_byte <= site.start_byte && site.end_byte <= scope.end_byte,
+                    "site must be contained by its scope: {site:?}, {scope:?}"
+                );
+            }
+            for scope in &facts.scopes {
+                let Some(parent) = scope.parent else {
+                    continue;
+                };
+                let parent = facts
+                    .scopes
+                    .iter()
+                    .find(|candidate| candidate.id == parent)
+                    .expect("parent scope");
+                assert!(
+                    parent.start_byte <= scope.start_byte && scope.end_byte <= parent.end_byte,
+                    "child scope must be contained by its parent: {scope:?}, {parent:?}"
+                );
+            }
+        }
+        // Every mirrored parameter still publishes its written type, placed
+        // where the source writes it.
+        let parsed = parse("case class M[A](in: (A => Answer) => Answer)");
+        let facts = &parsed.resolution_facts;
+        let mirrored = facts
+            .callable_parameters
+            .iter()
+            .filter(|parameter| {
+                declared_spelling(
+                    facts,
+                    parameter.parameter,
+                    ResolutionIdentifierRole::Declaration,
+                ) == Some("in")
+            })
+            .collect::<Vec<_>>();
+        assert!(!mirrored.is_empty(), "mirrored parameters exist");
+        for parameter in mirrored {
+            let transfer = facts
+                .type_transfers
+                .iter()
+                .find(|transfer| {
+                    transfer.output == parameter.value_type
+                        && transfer.kind == ResolutionTypeTransferKind::DeclaredType
+                })
+                .expect("declared type transfer");
+            let identity = &facts.sites[facts.type_slots[transfer.input.index()].site.index()];
+            assert_eq!(identity.kind, ResolutionSiteKind::TypeReference);
+            assert!(
+                identity.end_byte - identity.start_byte > 1,
+                "the mirrored type keeps its written range: {identity:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#20905: a local write targeted a callable reference instead of a bare value")]
+    fn issue_20905_local_write_target_is_a_bare_value_reference() {
+        let parsed = parse("object T {\n  var member = 0\n  def foo() = (() => member = 1)()\n}");
+        let facts = &parsed.resolution_facts;
+        let named_labels = facts
+            .named_argument_labels
+            .iter()
+            .map(|label| label.reference)
+            .collect::<HashSet<_>>();
+        for write in &facts.local_writes {
+            assert_eq!(
+                facts.sites[write.target.index()].kind,
+                ResolutionSiteKind::ValueReference,
+                "a local write target must be a bare value reference"
+            );
+            let identifier = facts
+                .identifiers
+                .iter()
+                .rev()
+                .find(|identifier| identifier.site == write.target)
+                .expect("local write target identifier");
+            assert_eq!(identifier.role, ResolutionIdentifierRole::Reference);
+            assert!(identifier.qualifier.is_none(), "local write target is bare");
+            assert!(matches!(
+                identifier.namespace,
+                ResolutionNamespace::Value | ResolutionNamespace::TypeOrValue
+            ));
+            assert!(!named_labels.contains(&write.target));
+            assert!(matches!(
+                facts.type_slots[write.value.index()].role,
+                ResolutionTypeSlotRole::ExpressionValue | ResolutionTypeSlotRole::CallResult
+            ));
+        }
+        // The unprovable write is gone, and says so where the write was made.
+        let target = facts
+            .gaps
+            .iter()
+            .find(|gap| gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder)
+            .map(|gap| gap.site)
+            .expect("unproven write gap");
+        assert_eq!(
+            facts.sites[target.index()].kind,
+            ResolutionSiteKind::CallableReference
+        );
+        // An ordinary assignment still publishes its write.
+        let plain = parse("object T {\n  def foo() = {\n    var x = 0\n    x = 1\n  }\n}");
+        let plain_facts = &plain.resolution_facts;
+        assert!(plain_facts.local_writes.iter().any(|write| {
+            declared_spelling(
+                plain_facts,
+                write.target,
+                ResolutionIdentifierRole::Reference,
+            ) == Some("x")
+        }));
+    }
+
+    #[test]
+    #[hardwon("#20905: a qualified member reference kept an implicit receiver origin")]
+    fn issue_20905_receiver_origin_matches_its_reference() {
+        let parsed = parse(
+            "object O {\n  val compiler = new C\n  val x = new { override val global: compiler.type = compiler } with model.MemberLookup { def f = global }\n}",
+        );
+        let facts = &parsed.resolution_facts;
+        let mut references = HashSet::default();
+        for origin in &facts.callable_receiver_origins {
+            let identifier = facts
+                .identifiers
+                .iter()
+                .find(|identifier| identifier.site == origin.reference)
+                .expect("receiver origin names an identifier");
+            assert_eq!(identifier.role, ResolutionIdentifierRole::Reference);
+            assert!(
+                origin.origin.is_reference_valid(
+                    identifier.namespace,
+                    facts.sites[origin.reference.index()].kind,
+                    identifier.qualifier.is_none(),
+                ),
+                "receiver origin must match its reference: {origin:?}, {identifier:?}"
+            );
+            assert!(
+                references.insert(origin.reference),
+                "one callable receiver origin per positioned reference: {origin:?}"
+            );
+        }
+        // The trait in the `with` clause is the constructed type, not a
+        // callee: it reads in the Type namespace and carries no receiver.
+        let member = facts
+            .identifiers
+            .iter()
+            .find(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && identifier.qualifier.is_some()
+                    && facts.names[identifier.name.index()].spelling == "MemberLookup"
+            })
+            .expect("qualified MemberLookup reference");
+        assert_eq!(member.namespace, ResolutionNamespace::Type);
+        assert!(
+            !facts
+                .callable_receiver_origins
+                .iter()
+                .any(|origin| origin.reference == member.site)
+        );
+        // A qualified call keeps an explicit receiver; an unqualified call
+        // keeps its implicit one.
+        let qualified = parse("object O {\n  val x = a.b.c()\n}");
+        let qualified_facts = &qualified.resolution_facts;
+        assert!(
+            qualified_facts
+                .callable_receiver_origins
+                .iter()
+                .any(|origin| {
+                    declared_spelling(
+                        qualified_facts,
+                        origin.reference,
+                        ResolutionIdentifierRole::Reference,
+                    ) == Some("c")
+                        && origin.origin == ResolutionCallableReceiverOrigin::ExplicitExpression
+                })
+        );
+        let plain = parse("object O {\n  def f = g(1)\n}");
+        let plain_facts = &plain.resolution_facts;
+        assert!(plain_facts.callable_receiver_origins.iter().any(|origin| {
+            declared_spelling(
+                plain_facts,
+                origin.reference,
+                ResolutionIdentifierRole::Reference,
+            ) == Some("g")
+                && origin.origin == ResolutionCallableReceiverOrigin::Implicit
+        }));
+    }
+
+    #[test]
+    #[hardwon("#20905: a constructed trait in a `with` clause read as a call target with no call")]
+    fn issue_20905_callable_root_reference_is_a_callee() {
+        // Lowering gives a root scope one call-target ladder, so every callable
+        // root reference in that scope must be a call's callee.
+        let parsed = parse(
+            "object O {\n  val x = new { val a = 1 } with model.MemberLookup { def f = model.MemberLookup.create() }\n}",
+        );
+        let facts = &parsed.resolution_facts;
+        let callees = facts
+            .calls
+            .iter()
+            .map(|call| call.callee)
+            .collect::<HashSet<_>>();
+        for root in &facts.root_references {
+            let identifier = facts
+                .identifiers
+                .iter()
+                .find(|identifier| identifier.site == root.reference)
+                .expect("root reference identifier");
+            if identifier.namespace == ResolutionNamespace::Callable {
+                assert!(
+                    callees.contains(&root.reference),
+                    "a callable root reference is a call target: {root:?}"
+                );
+            }
+        }
+        // The call-target route and the constructed type are both published.
+        assert!(callees.iter().any(|callee| {
+            declared_spelling(facts, *callee, ResolutionIdentifierRole::Reference) == Some("create")
+        }));
+        assert!(facts.root_references.iter().any(|root| {
+            declared_spelling(facts, root.reference, ResolutionIdentifierRole::Reference)
+                == Some("MemberLookup")
+        }));
+    }
+
+    #[test]
+    #[hardwon(
+        "#20905: an absolute root route kept a qualifier its single segment could not receive"
+    )]
+    fn issue_20905_root_route_qualifier_has_a_receiver() {
+        let parsed = parse("object T {\n  println(reify(_root_.foo1.B).eval)\n}");
+        let facts = &parsed.resolution_facts;
+        for root in &facts.root_references {
+            let mut segments = facts
+                .root_reference_segments
+                .iter()
+                .filter(|segment| segment.reference == root.reference)
+                .collect::<Vec<_>>();
+            segments.sort_by_key(|segment| segment.position);
+            let qualified = facts
+                .identifiers
+                .iter()
+                .find(|identifier| identifier.site == root.reference)
+                .expect("root reference identifier")
+                .qualifier
+                .is_some();
+            assert!(
+                !qualified
+                    || root.prefix_reference.is_some()
+                    || (segments.len() >= 2
+                        && segments.last().is_some_and(|segment| {
+                            !matches!(
+                                facts.names[segment.name.index()].spelling.as_str(),
+                                "crate" | "self" | "super"
+                            )
+                        })),
+                "a root route keeps a structured qualifier only with a receiver: {root:?}, {segments:?}"
+            );
+        }
+        // The terminal keeps its route, without the qualifier it cannot express.
+        let terminal = facts
+            .root_references
+            .iter()
+            .find(|root| {
+                declared_spelling(facts, root.reference, ResolutionIdentifierRole::Reference)
+                    == Some("B")
+            })
+            .expect("root route to B");
+        assert_eq!(
+            facts
+                .root_reference_segments
+                .iter()
+                .filter(|segment| segment.reference == terminal.reference)
+                .map(|segment| facts.names[segment.name.index()].spelling.as_str())
+                .collect::<Vec<_>>(),
+            ["foo1"]
+        );
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .filter(|identifier| identifier.site == terminal.reference)
+                .all(|identifier| identifier.qualifier.is_none())
+        );
+        assert!(facts.gaps.iter().any(|gap| {
+            gap.site == terminal.reference && gap.kind == ResolutionGapKind::AmbiguousQualifiedType
+        }));
+    }
+
+    #[test]
+    #[hardwon("#20905: a root export named a declaration whose binder was not scope-wide")]
+    fn issue_20905_root_export_needs_a_scope_wide_binder() {
+        let parsed = parse(
+            "
+    val modelFactory = (
+      new { override val global: compiler.type = compiler }
+        with model.ModelFactory(compiler, settings)
+        }
+    )
+
+    modelFactory.makeModel match {
+      case Some(madeModel) =>
+        if (settings.verbose.value)
+",
+        );
+        let facts = &parsed.resolution_facts;
+        for export in &facts.root_exports {
+            let root_scope = facts
+                .scopes
+                .iter()
+                .find(|scope| scope.id == export.root_scope)
+                .expect("root export scope");
+            let binders = facts
+                .binders
+                .iter()
+                .filter(|binder| binder.declaration == export.declaration)
+                .collect::<Vec<_>>();
+            let namespace = facts
+                .identifiers
+                .iter()
+                .find(|identifier| identifier.site == export.declaration)
+                .map_or(export.namespace, |identifier| identifier.namespace);
+            let declares = |binder: &ResolutionBinderFact, namespace: ResolutionNamespace| {
+                facts.additional_definition_namespaces.iter().any(|fact| {
+                    fact.declaration == binder.declaration
+                        && fact.namespace == namespace
+                        && fact.hoisting == binder.hoisting
+                })
+            };
+            assert!(
+                matches!(binders.as_slice(), [binder]
+                    if binder.scope == export.root_scope
+                        && (binder.hoisting == HoistingClass::ScopeWide
+                            || declares(binder, export.namespace))
+                        && (binder.hoisting == HoistingClass::SourceOrder
+                            || binder.activation_start == root_scope.start_byte)
+                        && binder.activation_end == root_scope.end_byte
+                        && (scala_binder_namespace_matches_kind(binder.kind, namespace)
+                            || declares(binder, namespace))),
+                "root export needs one matching scope-wide binder: {export:?}, {binders:?}"
+            );
+        }
+        // The unprovable export is dropped and reports a gap; the scope-wide
+        // declaration in the same scope still exports.
+        let unproven = facts
+            .gaps
+            .iter()
+            .find(|gap| gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder)
+            .map(|gap| gap.site)
+            .expect("unproven export gap");
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .any(|identifier| identifier.site == unproven
+                    && identifier.role == ResolutionIdentifierRole::Declaration)
+        );
+        assert!(facts.root_exports.iter().any(|export| {
+            declared_spelling(
+                facts,
+                export.declaration,
+                ResolutionIdentifierRole::Declaration,
+            ) == Some("modelFactory")
+        }));
+    }
+
+    #[test]
+    #[hardwon("#20905: a package route without a declaration site still carried path segments")]
+    fn issue_20905_unnamed_package_route_has_no_segments() {
+        // The unterminated trait body leaves the clause without a declaration
+        // site; the route must then claim no package path.
+        let parsed = parse(
+            "package base\ntrait CommentFactoryBase { this: MemberLookupBase =>\n  val global: Global\n  import global.{ runReporting, Symbol, NoSymbol }",
+        );
+        let facts = &parsed.resolution_facts;
+        for package in &facts.packages {
+            let segments = facts
+                .package_segments
+                .iter()
+                .filter(|segment| segment.root_scope == package.root_scope)
+                .count();
+            assert!(
+                package.declaration.is_some() || segments == 0,
+                "unnamed package routes do not carry path segments: {package:?}"
+            );
+        }
+        // The unnamed route is still published, with the syntax gap that says
+        // why it has no declaration.
+        assert!(
+            facts
+                .packages
+                .iter()
+                .any(|package| package.declaration.is_none())
+        );
+        assert!(
+            facts
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == ResolutionGapKind::MalformedSyntax)
+        );
+        // A clause the parser completes keeps its declaration and its segments.
+        let declared = parse("package base\ntrait T\n");
+        let declared_facts = &declared.resolution_facts;
+        assert!(
+            declared_facts
+                .packages
+                .iter()
+                .all(|package| package.declaration.is_some())
+        );
+        assert_eq!(
+            declared_facts
+                .package_segments
+                .iter()
+                .map(|segment| declared_facts.names[segment.name.index()].spelling.as_str())
+                .collect::<Vec<_>>(),
+            ["base"]
+        );
+    }
 
     fn parse(source: &str) -> ParsedFile {
         let file = ProjectFile::new(
@@ -9160,6 +12255,8 @@ mod tests {
                 .iter()
                 .any(|row| row.kind == ResolutionMemberKind::Method)
         );
+        // One spelled call; the field-access callee emits no convention
+        // apply row (only a value-namespace callee selects apply).
         assert_eq!(facts.calls.len(), 1, "calls={:?}", facts.calls);
         assert_eq!(facts.call_argument_lists.len(), 1);
         assert_eq!(facts.invocation_roles.len(), 1);
@@ -10435,6 +13532,58 @@ object Writes {
     }
 
     #[test]
+    #[hardwon(
+        "#20740: multiple Scala type parameter clauses panicked during generic formal lowering"
+    )]
+    fn scala_resolution_multiple_type_parameter_clauses() {
+        let parsed =
+            parse(r#"object O { def f[A]()[B](x: B) = x; def use = f[Int]()[String]("hi") }"#);
+        let facts = &parsed.resolution_facts;
+        let declaration = |name: &str| {
+            facts
+                .identifiers
+                .iter()
+                .find(|id| {
+                    id.role == ResolutionIdentifierRole::Declaration
+                        && facts.names[id.name.index()].spelling == name
+                })
+                .unwrap()
+                .site
+        };
+        let owner = declaration("f");
+        let formals: Vec<_> = facts
+            .generic_formals
+            .iter()
+            .filter(|formal| formal.owner == owner)
+            .map(|formal| (formal.ordinal, formal.parameter))
+            .collect();
+        assert_eq!(formals, vec![(0, declaration("A")), (1, declaration("B"))]);
+        assert_eq!(
+            facts
+                .callable_signatures
+                .iter()
+                .find(|s| s.callable == owner)
+                .unwrap()
+                .type_parameter_count,
+            2
+        );
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .any(|id| id.role == ResolutionIdentifierRole::Reference
+                    && facts.names[id.name.index()].spelling == "B")
+        );
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .any(|id| id.role == ResolutionIdentifierRole::Reference
+                    && facts.names[id.name.index()].spelling == "f")
+        );
+    }
+
+    #[test]
     fn scala_resolution_lowers_patterns_lambdas_type_parameters_and_shape_gaps() {
         let source = concat!(
             "package demo\n",
@@ -11311,5 +14460,967 @@ object Writes {
             );
         }
         assert!(saw_missing, "recovery inserts a MISSING node in this table");
+    }
+
+    #[test]
+    fn reference_census_classifies_every_scala_named_kind() {
+        crate::member_type_coverage::assert_node_census_covers_grammar(
+            brokk_tree_sitter_scala::NODE_TYPES,
+            &SCALA_NODE_CENSUS,
+        );
+        use crate::member_type_coverage::NodeKindClass;
+        // Real trees also carry `type_identifier` and `ERROR` nodes, which
+        // NODE_TYPES does not list concretely; the wrapper dispositions
+        // them around the grammar table.
+        assert_eq!(
+            scala_node_kind_class("type_identifier"),
+            NodeKindClass::Lowered
+        );
+        assert_eq!(scala_node_kind_class("ERROR"), NodeKindClass::Unsupported);
+        assert_eq!(
+            scala_node_kind_class("class_definition"),
+            NodeKindClass::Lowered
+        );
+        assert_eq!(
+            scala_node_kind_class("integer_literal"),
+            NodeKindClass::Leaf
+        );
+        // An absent kind is unclassified, which the audit turns into an
+        // enumeration gap instead of silently descending past it.
+        assert_eq!(
+            scala_node_kind_class("s4a_unclassified_kind"),
+            NodeKindClass::Absent
+        );
+    }
+
+    #[test]
+    fn annotation_named_keys_emit_boundary_gaps_without_member_rows() {
+        let parsed = parse(
+            "object O {\n  @A(key = 1, other = foo(2)) def f = 3\n  @B(\"pos\") def g = 4\n  @p.C(k = 1) def h = 5\n}\n",
+        );
+        let facts = &parsed.resolution_facts;
+        let boundary_gaps = |name: &str| {
+            facts
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    gap.kind == ResolutionGapKind::ConventionBoundary
+                        && matches!(
+                            gap.route(),
+                            Some(ResolutionRouteGap::ConventionCall {
+                                name: gap_name,
+                                ..
+                            }) if facts.names[gap_name.index()].spelling == name
+                        )
+                })
+                .count()
+        };
+        for key in ["key", "other", "k"] {
+            assert!(
+                !facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && facts.names[identifier.name.index()].spelling == key
+                        && facts.sites[identifier.site.index()].kind
+                            == ResolutionSiteKind::MemberReference
+                }),
+                "annotation key {key} publishes no member row (deferred to S4b/S5)"
+            );
+            assert_eq!(
+                boundary_gaps(key),
+                2,
+                "annotation key {key} carries Value and Callable boundary gaps"
+            );
+        }
+        // The annotation type references themselves are master's rows.
+        for annotation_type in ["A", "B", "C"] {
+            assert!(
+                facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && facts.names[identifier.name.index()].spelling == annotation_type
+                }),
+                "annotation type {annotation_type} keeps its type reference row"
+            );
+        }
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "clean annotation source opens no enumeration gap: {:?}",
+            facts.reference_enumeration_gaps
+        );
+    }
+
+    #[test]
+    fn parent_constructor_named_labels_are_listed_non_references() {
+        let source = "open class Parent(flag: Boolean)\n                      class Child(flag: Boolean) extends Parent(flag = true)\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let offset = source.find("flag = true").expect("extends named argument");
+        assert!(
+            !facts
+                .identifiers
+                .iter()
+                .any(|identifier| { facts.sites[identifier.site.index()].start_byte == offset }),
+            "extends-clause label publishes no value row that could bind the enclosing parameter"
+        );
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "extends named label is accounted as a listed non-reference: {:?}",
+            facts.reference_enumeration_gaps
+        );
+    }
+
+    #[test]
+    fn export_clauses_open_one_enumeration_gap_per_clause() {
+        // Every export-clause shape opens the file uniformly in S4a:
+        // unbraced, braced, renamed, wildcard, and given exports each
+        // carry a reference enumeration gap at the clause. Selector
+        // name-keyed gaps move to S4b/S5.
+        let source = "object A { val f = 1; val g = 2; class B; trait T; given int as g2 = 3 }\n\
+                      object C { export A.f; export A.{g as gee, B as Bee}; export A.*; export A.given; export A.{f => _} }\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        assert!(
+            !facts.reference_enumeration_gaps.is_empty(),
+            "every export clause shape opens an enumeration gap: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        // One gap per export clause (five clauses in C), keyed by the
+        // clause sites.
+        let export_offsets: Vec<usize> = source
+            .match_indices("export")
+            .map(|(offset, _)| offset)
+            .collect();
+        assert_eq!(export_offsets.len(), 5);
+        for offset in &export_offsets {
+            assert!(
+                facts
+                    .reference_enumeration_gaps
+                    .iter()
+                    .any(|gap| { facts.sites[gap.site.index()].start_byte == *offset }),
+                "export clause at {offset} carries its enumeration gap"
+            );
+        }
+        assert_eq!(
+            facts
+                .reference_enumeration_gaps
+                .iter()
+                .filter(|gap| gap.kind == ResolutionGapKind::UnsupportedRoute
+                    && export_offsets.contains(&facts.sites[gap.site.index()].start_byte))
+                .count(),
+            5,
+            "exactly one enumeration gap per export clause"
+        );
+    }
+
+    #[test]
+    fn unpublished_call_labels_are_listed_non_references() {
+        let source = "open class Parent(flag: Boolean)\n\
+                      object O { val p = new Parent(flag = true) {} }\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let offset = source
+            .find("flag = true")
+            .expect("anonymous subclass label");
+        assert!(
+            !facts
+                .identifiers
+                .iter()
+                .any(|identifier| { facts.sites[identifier.site.index()].start_byte == offset }),
+            "a label whose call cannot be published gets no value row"
+        );
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "unpublished label is a listed non-reference: {:?}",
+            facts.reference_enumeration_gaps
+        );
+    }
+
+    #[test]
+    fn closed_world_accounting_leaves_a_clean_file_closed() {
+        let source = "package a.b.c\n\
+                      import x.{Foo => Bar}\n\
+                      trait T { this: S => def m = this.n }\n\
+                      trait U { self: S => def m = self.n }\n\
+                      open class B { def m[T] = 1 }\n\
+                      class C extends B {\n\
+                        def this() = this()\n\
+                        override def m[T] = super[T]()\n\
+                        def n = this.m\n\
+                        private[c] def hidden = 1\n\
+                      }\n\
+                      type F = [x, y] =>> x\n\
+                      object O {\n\
+                        val v: Foo[Zz = Int] = Bar\n\
+                        @A(k = 1) def f = g(a = 1)\n\
+                        def g(a: Int) = a\n\
+                      }\n";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "every token is row-backed or a listed non-reference: {:?}",
+            facts
+                .reference_enumeration_gaps
+                .iter()
+                .map(|gap| facts.sites[gap.site.index()].start_byte)
+                .collect::<Vec<_>>()
+        );
+        // Type-lambda binders are listed non-reference roles in S4a:
+        // they publish no declaration row (declarations move to S4b/S5).
+        for param in ["x", "y"] {
+            assert!(
+                !facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Declaration
+                        && facts.names[identifier.name.index()].spelling == param
+                }),
+                "type lambda parameter {param} publishes no declaration in S4a"
+            );
+        }
+        // A named type argument's label selects a type parameter (a binder,
+        // never a reverse target), so it publishes no identifier row.
+        assert!(
+            !facts
+                .identifiers
+                .iter()
+                .any(|identifier| facts.names[identifier.name.index()].spelling == "Zz"),
+            "named type argument label is a listed non-reference"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#20451: a Scala postfix operator published a member reference with no receiver qualifier"
+    )]
+    fn postfix_operator_is_qualified_by_its_receiver() {
+        let parsed = parse("object O { def f(xs: List[Int]) = xs reverse }\n");
+        let facts = &parsed.resolution_facts;
+        let row = facts
+            .identifiers
+            .iter()
+            .find(|identifier| facts.names[identifier.name.index()].spelling == "reverse")
+            .expect("postfix operator reference");
+        assert_eq!(
+            facts.sites[row.site.index()].kind,
+            ResolutionSiteKind::MemberReference
+        );
+        assert!(
+            row.qualifier.is_some(),
+            "postfix operator is qualified by its receiver operand"
+        );
+    }
+
+    #[test]
+    fn prefix_operators_emit_convention_rows() {
+        let parsed =
+            parse("object O { def f(a: Int) = -a; def g(a: Int) = -a; def h(b: Boolean) = !b }\n");
+        let facts = &parsed.resolution_facts;
+        // The operand keeps its master's value reference.
+        assert!(
+            facts.identifiers.iter().any(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && facts.names[identifier.name.index()].spelling == "a"
+                    && facts.sites[identifier.site.index()].kind
+                        == ResolutionSiteKind::ValueReference
+            }),
+            "prefix operand keeps its master's value reference"
+        );
+        for (name, expected) in [("unary_-", 2), ("unary_!", 1)] {
+            let rows = facts
+                .identifiers
+                .iter()
+                .filter(|identifier| {
+                    facts.names[identifier.name.index()].spelling == name
+                        && identifier.role == ResolutionIdentifierRole::Reference
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), expected, "convention rows for {name}");
+            let row = rows[0];
+            assert_eq!(row.role, ResolutionIdentifierRole::Reference);
+            assert_eq!(row.namespace, ResolutionNamespace::Callable);
+            assert!(row.qualifier.is_some(), "{name} row is receiver-qualified");
+            assert!(
+                facts.typed_receiver_prefix_absences.contains(&row.site),
+                "{name} has no independent root prefix"
+            );
+            assert!(
+                facts
+                    .callable_receiver_origins
+                    .iter()
+                    .any(|origin| origin.reference == row.site
+                        && origin.origin == ResolutionCallableReceiverOrigin::ExplicitExpression),
+                "{name} has an explicit operand receiver"
+            );
+            assert_eq!(
+                facts.sites[row.site.index()].kind,
+                ResolutionSiteKind::ConventionReference,
+                "{name} row carries its real anchor"
+            );
+            assert!(
+                facts.gaps.iter().any(|gap| {
+                    gap.kind == ResolutionGapKind::ConventionBoundary
+                        && matches!(
+                            gap.route(),
+                            Some(ResolutionRouteGap::ConventionCall { name: gap_name, .. })
+                            if facts.names[gap_name.index()].spelling == name
+                        )
+                }),
+                "implicit conversion boundary for {name}"
+            );
+        }
+        assert!(
+            facts
+                .calls
+                .iter()
+                .any(|call| facts.identifiers.iter().any(|identifier| {
+                    identifier.site == call.callee
+                        && facts.names[identifier.name.index()].spelling == "unary_-"
+                })),
+            "prefix convention carries a call fact"
+        );
+    }
+
+    #[test]
+    fn convention_gaps_cover_source_and_jvm_spellings() {
+        for (expression, source, encoded) in [
+            ("foo = 1", "foo_=", "foo_$eq"),
+            ("c.foo = 1", "foo_=", "foo_$eq"),
+            ("!c", "unary_!", "unary_$bang"),
+            ("a += 1", "+", "$plus"),
+        ] {
+            let parsed = parse(&format!(
+                "object O {{ def f(c: C, a: C) = {{ {expression} }} }}"
+            ));
+            let facts = &parsed.resolution_facts;
+            for spelling in [source, encoded] {
+                assert!(facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if facts.names[name.index()].spelling == spelling)), "{expression}: missing {spelling}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_indexed_writes_do_not_publish_update_calls() {
+        for expression in ["c(0) = ", "c(,) = 1"] {
+            let parsed = parse(&format!(
+                "class C {{ def update(i: Int, v: Int): Unit = {{}} }}; object O {{ def f(c: C) = {{ {expression} }} }}"
+            ));
+            let facts = &parsed.resolution_facts;
+            assert!(facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if facts.names[name.index()].spelling == "update")), "{expression}: no update boundary");
+            assert!(
+                !facts
+                    .identifiers
+                    .iter()
+                    .any(|id| id.role == ResolutionIdentifierRole::Reference
+                        && facts.names[id.name.index()].spelling == "update"
+                        && facts.sites[id.site.index()].kind
+                            == ResolutionSiteKind::ConventionReference),
+                "{expression}: unexpected update reference"
+            );
+        }
+    }
+
+    #[test]
+    fn many_unary_this_operands_keep_distinct_convention_calls() {
+        let expressions = "-this; ".repeat(200);
+        let parsed = parse(&format!(
+            "class C {{ def unary_-(): C = this; def f = {{ {expressions} this }} }}"
+        ));
+        let facts = &parsed.resolution_facts;
+        let count = facts
+            .identifiers
+            .iter()
+            .filter(|id| {
+                id.role == ResolutionIdentifierRole::Reference
+                    && facts.names[id.name.index()].spelling == "unary_-"
+                    && facts.sites[id.site.index()].kind == ResolutionSiteKind::ConventionReference
+            })
+            .count();
+        assert_eq!(count, 200);
+    }
+
+    #[test]
+    fn long_fluent_chain_keeps_convention_coverage() {
+        let chain = format!("x{}", ".f()".repeat(300));
+        let parsed = parse(&format!("object O {{ def f(x: C) = {chain} }}"));
+        let facts = &parsed.resolution_facts;
+        assert!(facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if facts.names[name.index()].spelling == "apply")));
+    }
+
+    #[test]
+    fn update_conventions_with_comments_or_names_are_gap_only() {
+        for args in ["/* i */ 0", "i = 0"] {
+            let parsed = parse(&format!(
+                "class C {{ def update(i: Int, v: Int): Unit = {{}} }}; object O {{ def f(c: C) = {{ c({args}) = 1 }} }}"
+            ));
+            let facts = &parsed.resolution_facts;
+            assert!(facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if facts.names[name.index()].spelling == "update")));
+            assert!(!facts.identifiers.iter().any(|id| id.role
+                == ResolutionIdentifierRole::Reference
+                && facts.names[id.name.index()].spelling == "update"
+                && facts.sites[id.site.index()].kind == ResolutionSiteKind::ConventionReference));
+        }
+    }
+
+    #[test]
+    fn selected_operators_and_convention_members_open_gaps() {
+        for (expression, expected) in [
+            ("a.==(b)", "equals"),
+            ("a.!=(b)", "equals"),
+            ("a.== _", "equals"),
+            ("a.+= (b)", "+"),
+            ("a += b", "+"),
+            ("a += _", "+"),
+            ("a +=", "+"),
+            ("a.+= _", "+"),
+            ("a ==", "equals"),
+            ("a.unary_-", "unary_-"),
+            ("a.apply _", "apply"),
+            ("a.update _", "update"),
+            ("a.foo_= _", "foo_="),
+        ] {
+            let parsed = parse(&format!(
+                "object O {{ def f(a: C, b: C) = {{ {expression} }} }}"
+            ));
+            let facts = &parsed.resolution_facts;
+            assert!(facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if facts.names[name.index()].spelling == expected)), "{expression}: {expected}");
+        }
+    }
+
+    #[test]
+    fn unary_receiver_with_nested_super_is_explicit_expression() {
+        let parsed = parse(
+            "class Base { def value: Int = 1 }; class Child extends Base { def f = -super.value }",
+        );
+        let facts = &parsed.resolution_facts;
+        let reference = facts
+            .identifiers
+            .iter()
+            .find(|id| {
+                id.role == ResolutionIdentifierRole::Reference
+                    && facts.names[id.name.index()].spelling == "unary_-"
+            })
+            .expect("unary site");
+        assert!(
+            facts
+                .callable_receiver_origins
+                .iter()
+                .any(|origin| origin.reference == reference.site
+                    && origin.origin == ResolutionCallableReceiverOrigin::ExplicitExpression)
+        );
+    }
+
+    #[test]
+    fn signed_numeric_literals_emit_no_unary_row() {
+        for source in [
+            "object O { val f = -1 }\n",
+            "object O { val f = - 1 }\n",
+            "object O { val f = +2 }\n",
+            "object O { val f = -1.5 }\n",
+        ] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            assert!(
+                !facts.identifiers.iter().any(|identifier| {
+                    facts.names[identifier.name.index()]
+                        .spelling
+                        .starts_with("unary_")
+                }),
+                "signed literal emits no unary row: {source:?}"
+            );
+            assert!(
+                !facts
+                    .gaps
+                    .iter()
+                    .any(|gap| { gap.kind == ResolutionGapKind::ConventionBoundary }),
+                "signed literal emits no boundary gap: {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_conventions_emit_member_rows() {
+        let synthetic_named = |facts: &ParsedFile, name: &str| {
+            facts
+                .resolution_facts
+                .identifiers
+                .iter()
+                .filter(|identifier| {
+                    facts.resolution_facts.names[identifier.name.index()].spelling == name
+                        && facts.resolution_facts.sites[identifier.site.index()].kind
+                            == ResolutionSiteKind::ConventionReference
+                })
+                .count()
+        };
+        // Value apply and index update.
+        let parsed = parse(
+            "class C { def apply(i: Int): Int = i; def update(i: Int, v: Int): Unit = {} }\n\
+             object O { def f(c: C) = c(0); def g(c: C): Unit = c(0) = 1 }\n",
+        );
+        assert_eq!(
+            synthetic_named(&parsed, "apply"),
+            0,
+            "duplicate call is represented by a boundary gap"
+        );
+        assert_eq!(
+            synthetic_named(&parsed, "update"),
+            0,
+            "write keeps an update boundary"
+        );
+        // Equality and compound-assignment fallback.
+        let parsed = parse(
+            "class C { override def equals(o: Any): Boolean = true; def +(o: C): C = this }\n\
+             object O { def f(a: C, b: C) = a == b; def g(a0: C, b: C) = { var a = a0; a += b; a } }\n",
+        );
+        assert_eq!(
+            synthetic_named(&parsed, "equals"),
+            0,
+            "== has an existing call and opens a boundary gap"
+        );
+        assert_eq!(synthetic_named(&parsed, "+"), 0, "+= fallback is unproven");
+        assert!(parsed.resolution_facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if parsed.resolution_facts.names[name.index()].spelling == "+")));
+        // Qualified write applies the setter under its JVM-encoded name.
+        let parsed =
+            parse("class C { var foo: Int = 0 }\nobject O { def f(c: C): Unit = c.foo = 1 }\n");
+        assert_eq!(
+            synthetic_named(&parsed, "foo_$eq"),
+            0,
+            "setter remains gap-only"
+        );
+        assert!(parsed.resolution_facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if parsed.resolution_facts.names[name.index()].spelling == "foo_$eq")));
+        // Backticked keywords and operators use the same JVM encoding as declarations.
+        let parsed = parse(
+            "class C { var `type`: Int = 0; var `a+b`: Int = 0 }\nobject O { def f(c: C): Unit = { c.`type` = 1; c.`a+b` = 2 } }\n",
+        );
+        for name in ["type_$eq", "a$plusb_$eq"] {
+            assert_eq!(synthetic_named(&parsed, name), 0);
+            assert!(parsed.resolution_facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name: gap_name, .. }) if parsed.resolution_facts.names[gap_name.index()].spelling == name)));
+        }
+        // Literal equality selects the built-in member: no convention row.
+        let parsed = parse("object O { val f = 1 == 2 }\n");
+        assert_eq!(
+            synthetic_named(&parsed, "equals"),
+            0,
+            "literal == has no equals row"
+        );
+    }
+
+    #[test]
+    fn convention_gaps_default_to_coverage_without_positive_proof() {
+        for (source, name, expected) in [
+            (
+                "object O { def foo_=(v: Int): Unit = (); def g = { foo = 1 } }",
+                "foo_$eq",
+                true,
+            ),
+            (
+                "class C { def apply(i: Int) = i }; object O { def f: C = new C; def g = f(1) }",
+                "apply",
+                true,
+            ),
+            (
+                "object O { def make(i: Int) = (j: Int) => j; def g = make(0)(1) }",
+                "apply",
+                true,
+            ),
+            (
+                "class C(i: Int)(j: Int); object O { def g = new C(1)(2) }",
+                "apply",
+                true,
+            ),
+            (
+                "object O { def g = { var foo = 0; foo = 1 } }",
+                "foo_$eq",
+                true,
+            ),
+            (
+                "class Base { def foo_=(v: Int): Unit = () }; object O { def outer = { var foo = 0; new Base { def run = { foo = 1 } } } }",
+                "foo_$eq",
+                true,
+            ),
+            (
+                "class O { var foo = 0; def g = { foo = 1 } }",
+                "foo_$eq",
+                true,
+            ),
+            (
+                "class Callable { def apply(i: Int) = i }; class Base { val f = new Callable }; object Outer { def f(i: Int) = i; class Inner extends Base { def g = f(1) } }",
+                "apply",
+                true,
+            ),
+            (
+                "object O { def f(i: Int) = i; def g = f(1) }",
+                "apply",
+                true,
+            ),
+        ] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            let found = facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name: id, .. }) if facts.names[id.index()].spelling == name));
+            assert_eq!(found, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn application_coverage_includes_reads_and_writes() {
+        for expression in [
+            "c(0) == 1",
+            "c(0) != 1",
+            "c(0) <= 1",
+            "c(0) >= 1",
+            "c(0) += 1",
+            "c(0) = 1",
+            "(c(0)) = 1",
+        ] {
+            let source = format!(
+                "class Box {{ def apply(i: Int): Int = i; def update(i: Int, v: Int): Unit = {{}} }}\nobject O {{ def f(c: Box) = {{ {expression} }} }}\n"
+            );
+            let parsed = parse(&source);
+            let facts = &parsed.resolution_facts;
+            let apply_gap = facts.gaps.iter().any(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, namespace: ResolutionNamespace::Callable }) if facts.names[name.index()].spelling == "apply")
+            });
+            assert!(apply_gap, "apply boundary for {expression}");
+            assert!(
+                !facts.calls.is_empty(),
+                "production call path ran for {expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_conventions_cover_term_binders() {
+        for source in [
+            "object Factory { def apply(i: Int): Int = i }; object O { val x = Factory(0) }",
+            "class C { def apply(i: Int): Int = i }; object O { class Factory; val Factory = new C; val x = Factory(0) }",
+        ] {
+            let parsed = parse(source);
+            let facts = &parsed.resolution_facts;
+            assert!(facts.gaps.iter().any(|gap| gap.kind == ResolutionGapKind::ConventionBoundary && matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, namespace: ResolutionNamespace::Callable }) if facts.names[name.index()].spelling == "apply")), "missing apply coverage for {source}");
+            assert!(!facts.calls.is_empty(), "production call path ran");
+        }
+    }
+
+    #[test]
+    fn equals_prefixed_infix_does_not_open_assignment_fallback() {
+        let parsed = parse(
+            "class C { def =:=(other: C): Boolean = true }; object O { def f(a: C, b: C) = a =:= b }",
+        );
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .any(|id| facts.names[id.name.index()].spelling == "=:=")
+        );
+        assert!(!facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if facts.names[name.index()].spelling == "=:") ));
+    }
+
+    #[test]
+    fn unary_literal_boundaries_cover_implicit_conversion() {
+        let source = "class C { def unary_! : Boolean = true }; object O { implicit def convert(i: Int): C = new C; val x = !1; val y = !true; val z = ~1 }";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        assert!(facts.gaps.iter().any(|gap| gap.kind == ResolutionGapKind::ConventionBoundary && matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, namespace: ResolutionNamespace::Callable }) if facts.names[name.index()].spelling == "unary_!")));
+        assert!(facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if facts.names[name.index()].spelling == "unary_~")));
+    }
+
+    #[test]
+    fn unary_literal_operators_open_boundaries() {
+        for (expression, name, expect_gap) in [
+            ("!true", "unary_!", true),
+            ("!1", "unary_!", true),
+            ("~1", "unary_~", true),
+            ("~1L", "unary_~", true),
+            ("~1.0", "unary_~", true),
+            ("-true", "unary_-", true),
+            ("+true", "unary_+", true),
+        ] {
+            let parsed = parse(&format!("object O {{ val x = {expression} }}"));
+            let facts = &parsed.resolution_facts;
+            let gap = facts.gaps.iter().any(|gap| gap.kind == ResolutionGapKind::ConventionBoundary && matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name: actual, .. }) if facts.names[actual.index()].spelling == name));
+            assert_eq!(gap, expect_gap, "{expression}");
+        }
+    }
+
+    #[test]
+    fn malformed_annotations_fail_closed_without_panicking() {
+        for source in [
+            "object O { @A(key = ) def f = 3 }\n",
+            "object O { @(key = 1) def f = 3 }\n",
+            "object O { @A(`` = 1) def f = 3 }\n",
+            "object A { val f = 1 }\nobject C { export A.{f as } }\n",
+        ] {
+            let parsed = parse(source);
+            assert!(
+                !parsed
+                    .resolution_facts
+                    .reference_enumeration_gaps
+                    .is_empty(),
+                "malformed source opens its enumeration: {source:?}"
+            );
+        }
+        // A recovered annotation type still emits its key boundary gaps.
+        let parsed = parse("object O { @.A(k = 1) def f = 3 }\n");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && matches!(
+                        gap.route(),
+                        Some(ResolutionRouteGap::ConventionCall { name, .. })
+                        if facts.names[name.index()].spelling == "k"
+                    )
+            }),
+            "recovered annotation still emits its key boundary gaps"
+        );
+        assert!(!facts.reference_enumeration_gaps.is_empty());
+        // A MISSING anonymous token (unclosed annotation arguments) is not
+        // visited by the named walk: no panic, and the recovered key row
+        // above still publishes.
+        let parsed = parse("object O { @A(key = 1 def f = 3 }\n");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && matches!(
+                        gap.route(),
+                        Some(ResolutionRouteGap::ConventionCall { name, .. })
+                        if facts.names[name.index()].spelling == "key"
+                    )
+            }),
+            "unclosed annotation arguments still emit the key boundary gaps"
+        );
+    }
+
+    #[test]
+    fn catch_for_and_parameter_binders_publish_declarations() {
+        let parsed = parse(
+            "object O {\n\
+             def a = try { 1 } catch { case exception: Exception => exception }\n\
+             def b(xs: List[Int]) = for ((kk, vv) <- xs; yy <- List(1)) yield kk + vv + yy\n\
+             def c(p: (Int, Int)) = { val (aa, bb) = p; aa + bb }\n\
+             def d(using ord: Ordering[Int]) = ord\n\
+             def e[T: Ordering as ord2] = ord2\n\
+             def g = ((xx, yy) => xx + yy)(1, 2)\n\
+             }\n",
+        );
+        let facts = &parsed.resolution_facts;
+        for binder in [
+            "exception",
+            "kk",
+            "vv",
+            "yy",
+            "aa",
+            "bb",
+            "ord",
+            "ord2",
+            "xx",
+        ] {
+            assert!(
+                facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Declaration
+                        && facts.names[identifier.name.index()].spelling == binder
+                }),
+                "binder {binder} publishes a declaration, not a value reference"
+            );
+        }
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "binder battery opens no enumeration gap: {:?}",
+            facts.reference_enumeration_gaps
+        );
+    }
+
+    #[test]
+    fn comments_do_not_displace_operator_or_label_positions() {
+        let parsed = parse(
+            "object O {\n\
+             def f(a: Int, b: Int, xs: List[Int]) = {\n\
+               val p = a /* plus */ + /* right */ b\n\
+               val q = xs /* rev */ reverse\n\
+               val r = /* neg */ -a\n\
+               @A(/* before */ key /* mid */ = /* value */ 1) def g = p\n\
+               p + q + r\n\
+             }\n\
+             }\n",
+        );
+        let facts = &parsed.resolution_facts;
+        let qualified = |name: &str| {
+            facts.identifiers.iter().any(|identifier| {
+                facts.names[identifier.name.index()].spelling == name
+                    && identifier.qualifier.is_some()
+            })
+        };
+        assert!(qualified("+"), "infix operator stays receiver-qualified");
+        assert!(
+            qualified("reverse"),
+            "postfix operator stays receiver-qualified past a comment"
+        );
+        assert!(
+            facts.identifiers.iter().any(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && identifier.namespace == ResolutionNamespace::Callable
+                    && identifier.qualifier.is_some()
+                    && facts.names[identifier.name.index()].spelling == "unary_-"
+            }),
+            "prefix operator past a leading comment emits its convention row"
+        );
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && matches!(
+                        gap.route(),
+                        Some(ResolutionRouteGap::ConventionCall { name, .. })
+                        if facts.names[name.index()].spelling == "key"
+                    )
+            }),
+            "annotation key past comments emits its boundary gap"
+        );
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "commented source opens no enumeration gap: {:?}",
+            facts.reference_enumeration_gaps
+        );
+    }
+
+    #[test]
+    fn infix_operators_carry_call_obligations() {
+        let parsed = parse("object O { def f(a: Int, b: Int) = a + b }\n");
+        let facts = &parsed.resolution_facts;
+        let callee = facts
+            .identifiers
+            .iter()
+            .find(|identifier| facts.names[identifier.name.index()].spelling == "+")
+            .expect("infix callee reference");
+        let call = facts
+            .calls
+            .iter()
+            .find(|call| call.callee == callee.site)
+            .expect("infix call fact");
+        assert!(
+            call.receiver.is_some(),
+            "infix call carries its receiver slot"
+        );
+        assert!(
+            facts
+                .invocation_roles
+                .iter()
+                .any(|role| role.site == call.call),
+            "infix call carries an invocation role"
+        );
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                gap.site == callee.site
+                    && gap.kind == ResolutionGapKind::UnsupportedCallApplicability
+            }),
+            "infix callee carries the applicability marker"
+        );
+        assert!(
+            facts
+                .call_arguments
+                .iter()
+                .any(|argument| argument.call == call.call && argument.ordinal == 0),
+            "infix call carries its right-operand argument"
+        );
+    }
+
+    #[test]
+    fn audit_anchor_site_alone_does_not_publish_a_token() {
+        use crate::closed_world::ClosedWorldAudit as _;
+        let source = "object O { @A(key = 1) def f = 3 }\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let mut key_node = None;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "identifier" && node_text(node, source).trim() == "key" {
+                key_node = Some(node);
+                break;
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        let key_node = key_node.expect("annotation key token");
+        let mut collector = PrimarySourceFactCollector::new(source);
+        let root_scope = ResolutionScopeId::new(0);
+        let root_occurrence = collector.intern_node(root);
+        let root_range = collector.occurrence(root_occurrence).range;
+        let mut builder = ScalaResolutionBuilder {
+            source,
+            collector: &mut collector,
+            facts: FileResolutionFacts {
+                scopes: vec![ResolutionScopeFact {
+                    id: root_scope,
+                    parent: None,
+                    owner: None,
+                    kind: ResolutionScopeKind::CompilationUnit,
+                    inheritance: ResolutionScopeInheritance::Lexical,
+                    start_byte: root_range.start_byte,
+                    end_byte: root_range.end_byte,
+                }],
+                ..FileResolutionFacts::default()
+            },
+            scan_index: ResolutionScanIndex::default(),
+            site_occurrences: Vec::new(),
+            declaration_sources: Vec::new(),
+            name_ids: HashMap::default(),
+            sites_by_node: HashMap::default(),
+            declaration_sites: HashMap::default(),
+            declaration_nodes: HashMap::default(),
+            declaration_owner_parents: HashMap::default(),
+            package_declarations: HashMap::default(),
+            scopes_by_node: HashMap::default(),
+            package_objects: Vec::new(),
+            member_type_bodies: Vec::new(),
+            expression_slots_by_node: HashMap::default(),
+            call_result_slots_by_node: HashMap::default(),
+            call_ranges: HashSet::default(),
+            qualified_type_prefixes: HashMap::default(),
+            parameter_list_ordinals: HashMap::default(),
+            scope_ranges: vec![node_range(root)],
+            case_class_members: HashMap::default(),
+            synthesized_companions: HashMap::default(),
+            next_parameter_ordinal: HashMap::default(),
+            pending_declared_value_types: Vec::new(),
+            pending_function_types: Vec::new(),
+            pending_type_aliases: Vec::new(),
+            pending_initializers: Vec::new(),
+            pending_initializer_values: Vec::new(),
+            pending_writes: Vec::new(),
+            super_receivers: Vec::new(),
+            super_receiver_slots_by_node: HashMap::default(),
+            current_instance_members: HashSet::default(),
+            wildcard_imports: Vec::new(),
+            non_reference_tokens: HashSet::default(),
+            enumeration_gap_sites: HashSet::default(),
+            convention_gaps: HashSet::default(),
+            audit_covered_ranges: Vec::new(),
+            audit_declaration_names: HashSet::default(),
+            audit_identifier_ranges: HashMap::default(),
+            root_scope,
+            placement_site: ResolutionSiteId::new(0),
+        };
+        let anchor = builder.add_site(key_node, ResolutionSiteKind::UnsupportedRoute, root_scope);
+        builder.prepare_closed_world_audit();
+        assert!(
+            !builder.identifier_is_published(key_node),
+            "an anchor-only token is not accounted as published"
+        );
+        let name = builder.intern_name("key").expect("key name interns");
+        builder.facts.identifiers.push(PositionedIdentifierFact {
+            site: anchor,
+            name,
+            role: ResolutionIdentifierRole::Reference,
+            namespace: ResolutionNamespace::Value,
+            qualifier: None,
+        });
+        builder.prepare_closed_world_audit();
+        assert!(
+            builder.identifier_is_published(key_node),
+            "a real identifier fact over the token range publishes it"
+        );
     }
 }

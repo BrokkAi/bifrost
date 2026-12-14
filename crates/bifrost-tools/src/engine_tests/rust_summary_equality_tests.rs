@@ -13,6 +13,7 @@ fn rust_summary_duplicate_placement_membership_is_exact() {
         .file("kernel/src/twin.rs", "pub enum Event { Log, Metric }\n")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -59,14 +60,14 @@ fn rust_feature_reads_survive_failed_close_and_standalone_retry() {
         conn.execute_batch("CREATE TRIGGER fail_feature_close BEFORE INSERT ON rust_feature_discoveries BEGIN SELECT RAISE(ABORT,'injected feature close failure'); END;")?;
         Ok::<_,brokk_bifrost_store::analyzer::store::StoreError>(())
     }).unwrap();
-    assert!(
-        WorkspaceAnalyzer::build_with_store_context_for_test(
-            fixture.project_dyn(),
-            AnalyzerConfig::default(),
-            context.clone()
-        )
-        .is_err()
-    );
+    let failed = WorkspaceAnalyzer::build_with_store_context_for_test(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        context.clone(),
+    )
+    .unwrap();
+    let cancellation = brokk_bifrost_core::CancellationToken::default();
+    assert!(failed.analyzer().ensure_resolution_for_tool(&cancellation, &cancellation).is_err());
     let snapshot = {
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
             .read_conn()
@@ -168,6 +169,7 @@ fn rust_feature_reads_survive_failed_close_and_standalone_retry() {
     )
     .unwrap();
     let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
     let outputs = |workspace: &WorkspaceAnalyzer| {
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),

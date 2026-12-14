@@ -227,6 +227,317 @@ pub static GO_RELATIONS: &[Relation] = &[
     },
 ];
 
+// The native Go hierarchy summary's per-blob input surface (design 7509 G4).
+// It is a second list, not an extension of GO_RELATIONS: the persisted Go unit
+// summary keys stay on GO_RELATIONS until the H5 flip, and this list's rows are
+// published only while BIFROST_TRIAL_NATIVE_GO_HIERARCHY is set in a
+// test/test-support build.
+//
+// Seeds are by ROW KIND, never by lexical position. Rows that matter but sit
+// inside a function body are seeds in their own right: type declarations
+// (including local types), interface types wherever they are written (a field's
+// inline interface, a `var x interface{...}` literal, a parameter type),
+// embeddings, aliases and methods/interface methods. Every other row is reached
+// from one of those declarations through a typed reference, so a body-only
+// edit that adds no declaration-level row leaves the fingerprint unchanged.
+// Positions are Excluded: the closure uses surface ordinals, which do not move
+// when unrelated occurrences are inserted before a declaration.
+//
+// Imports are seeded rather than declaration-reachable. A file's import alias
+// table is part of its declaration surface, and the alias binding is what gives
+// a qualified type spelling its meaning; over-including an unused import only
+// loses fingerprint precision, never soundness. Narrowing this is part of the
+// conditional Fingerprint Sufficiency work, which changes the list digest when
+// it lands.
+//
+// Spaces: site=0, semantic=1, declaration=2, type=3, occurrence=4, import=5,
+// node=6. Numbers are persisted only inside this list's namespace.
+pub static GO_HIERARCHY_RELATIONS: &[Relation] = &[
+    // Seed: every type-declaration row, including local types in bodies.
+    Relation {
+        name: "surface_go_hierarchy_type_declarations",
+        source: RelationSource::Table("source_go_type_declarations"),
+        language: "go",
+        membership: O(2, "declaration_id"),
+        seed: Some("1"),
+        columns: &[
+            ("declaration_id", R(2)),
+            ("name", V),
+            ("type_id", R(3)),
+            ("file_scope", V),
+        ],
+    },
+    // Seed: every interface type row, wherever it appears. Other type rows are
+    // reached from the declarations that write them.
+    Relation {
+        name: "surface_go_hierarchy_types",
+        source: RelationSource::Table("source_go_types"),
+        language: "go",
+        membership: O(3, "type_id"),
+        seed: Some("b.kind=13"),
+        columns: &[
+            ("type_id", R(3)),
+            ("occurrence_id", R(4)),
+            ("kind", V),
+            ("child1", R(3)),
+            ("child2", R(3)),
+            ("detail_occurrence_id", R(4)),
+            ("text", V),
+            ("direction", V),
+            ("has_named_children", V),
+        ],
+    },
+    // Seed: every embedding row, for any owner including a local type. This is
+    // also the seed for a struct type that only an embedding makes relevant.
+    Relation {
+        name: "surface_go_hierarchy_embeddings",
+        source: RelationSource::Table("source_go_embeddings"),
+        language: "go",
+        membership: O(3, "owner_type_id"),
+        seed: Some("1"),
+        columns: &[
+            ("owner_type_id", R(3)),
+            ("ordinal", V),
+            ("occurrence_id", R(4)),
+            ("type_id", R(3)),
+        ],
+    },
+    // Seed: every alias row, including local aliases in bodies.
+    Relation {
+        name: "surface_go_hierarchy_aliases",
+        source: RelationSource::Table("source_go_aliases"),
+        language: "go",
+        membership: O(2, "declaration_id"),
+        seed: Some("1"),
+        columns: &[
+            ("declaration_id", R(2)),
+            ("name", V),
+            ("target_type_id", R(3)),
+        ],
+    },
+    // Seed: every method and interface method. The body and result occurrence
+    // ids are deliberately absent: they identify body syntax, and the parameter
+    // and result type forms are the signature surface.
+    Relation {
+        name: "surface_go_hierarchy_callables",
+        source: RelationSource::Table("source_go_callables"),
+        language: "go",
+        membership: O(2, "declaration_id"),
+        seed: Some("b.is_method=1"),
+        columns: &[
+            ("declaration_id", R(2)),
+            ("name", V),
+            ("owner_type_id", R(3)),
+            ("receiver_type_id", R(3)),
+            ("is_method", V),
+            ("parameters_present", V),
+            ("file_scope", V),
+        ],
+    },
+    // Closure of a type: its written name, its component types and its fields.
+    Relation {
+        name: "surface_go_hierarchy_type_names",
+        source: RelationSource::Table("source_go_type_names"),
+        language: "go",
+        membership: M(3, "type_id"),
+        seed: None,
+        columns: &[("type_id", R(3)), ("ordinal", V), ("name", V)],
+    },
+    Relation {
+        name: "surface_go_hierarchy_type_children",
+        source: RelationSource::Table("source_go_type_children"),
+        language: "go",
+        membership: M(3, "type_id"),
+        seed: None,
+        columns: &[("type_id", R(3)), ("ordinal", V), ("child_id", R(3))],
+    },
+    Relation {
+        name: "surface_go_hierarchy_fields",
+        source: RelationSource::Table("source_go_fields"),
+        language: "go",
+        membership: M(3, "owner_type_id"),
+        seed: None,
+        columns: &[
+            ("owner_type_id", R(3)),
+            ("declaration_id", R(2)),
+            ("type_id", R(3)),
+            ("name", V),
+            ("embedded", V),
+            ("tag", V),
+        ],
+    },
+    // Closure of a callable: its parameter and result type forms.
+    Relation {
+        name: "surface_go_hierarchy_callable_parameters",
+        source: RelationSource::Table("source_go_callable_parameters"),
+        language: "go",
+        membership: M(2, "declaration_id"),
+        seed: None,
+        columns: &[
+            ("declaration_id", R(2)),
+            ("result", V),
+            ("ordinal", V),
+            ("group_occurrence_id", R(4)),
+            ("name_occurrence_id", R(4)),
+            ("type_id", R(3)),
+            ("variadic", V),
+        ],
+    },
+    Relation {
+        name: "surface_go_hierarchy_occurrences",
+        source: RelationSource::Table("source_occurrences"),
+        language: "go",
+        membership: O(4, "occurrence_id"),
+        seed: None,
+        columns: &[("occurrence_id", R(4)), ("start_byte", X), ("end_byte", X)],
+    },
+    // A file's import alias table. The binding pairs bridge an import to the
+    // resolution definition it binds, exactly as the Go unit summary reads it.
+    Relation {
+        name: "surface_go_hierarchy_imports",
+        source: RelationSource::Table("source_imports"),
+        language: "go",
+        membership: O(5, "import_id"),
+        seed: Some("1"),
+        columns: &[
+            ("import_id", R(5)),
+            ("alias", V),
+            ("declaration_start_byte", X),
+            ("declaration_end_byte", X),
+        ],
+    },
+    Relation {
+        name: "surface_go_hierarchy_import_segments",
+        source: RelationSource::Table("source_import_segments"),
+        language: "go",
+        membership: M(5, "import_id"),
+        seed: None,
+        columns: &[("import_id", R(5)), ("ordinal", V), ("segment", V)],
+    },
+    Relation {
+        name: "surface_go_hierarchy_import_bindings",
+        source: RelationSource::Table("resolution_go_package_imports"),
+        language: "go",
+        membership: O(1, "definition_key"),
+        seed: Some("1"),
+        columns: &[
+            ("definition_key", R(1)),
+            ("kind", V),
+            ("start_byte", X),
+            ("end_byte", X),
+        ],
+    },
+    Relation {
+        name: "surface_go_hierarchy_import_binding_pairs",
+        source: RelationSource::Derived(
+            "SELECT imports.blob_id, imports.import_id, bindings.definition_key
+             FROM main.source_imports imports
+             JOIN main.resolution_go_package_imports bindings
+               ON bindings.blob_id=imports.blob_id
+              AND bindings.start_byte=imports.declaration_start_byte
+              AND bindings.end_byte=imports.declaration_end_byte",
+        ),
+        language: "go",
+        membership: M(5, "import_id"),
+        seed: None,
+        columns: &[("import_id", R(5)), ("definition_key", R(1))],
+    },
+    // The typed resolution rows keyed by a declaration's definition: its
+    // package member, native bridge and semantic site, then the semantic
+    // catalog identity, generic formals and declared type slots.
+    Relation {
+        name: "surface_go_hierarchy_members",
+        source: RelationSource::Table("resolution_package_members"),
+        language: "go",
+        membership: O(0, "source_site"),
+        seed: None,
+        columns: &[
+            ("source_site", R(0)),
+            ("definition_key", R(1)),
+            ("lookup_key", R(1)),
+            ("namespace", V),
+        ],
+    },
+    Relation {
+        name: "surface_go_hierarchy_native_bridges",
+        source: RelationSource::Table("source_native_declaration_bridges"),
+        language: "go",
+        membership: M(2, "declaration_id"),
+        seed: None,
+        columns: &[("declaration_id", R(2)), ("source_site", R(0))],
+    },
+    Relation {
+        name: "surface_go_hierarchy_sites",
+        source: RelationSource::Table("resolution_sites"),
+        language: "go",
+        membership: O(0, "site"),
+        seed: None,
+        columns: &[
+            ("site", R(0)),
+            ("role", V),
+            ("start_byte", X),
+            ("end_byte", X),
+        ],
+    },
+    Relation {
+        name: "surface_go_hierarchy_semantic_sites",
+        source: RelationSource::Table("resolution_semantic_sites"),
+        language: "go",
+        membership: M(0, "source_site"),
+        seed: None,
+        columns: &[
+            ("source_site", R(0)),
+            ("namespace", V),
+            ("semantic_role", V),
+            ("semantic_key", R(1)),
+        ],
+    },
+    Relation {
+        name: "surface_go_hierarchy_catalog",
+        source: RelationSource::Table("resolution_semantic_catalog"),
+        language: "go",
+        membership: O(1, "local_key"),
+        seed: None,
+        columns: &[("local_key", R(1)), ("shared_identity", I)],
+    },
+    Relation {
+        name: "surface_go_hierarchy_generic_formals",
+        source: RelationSource::Table("resolution_generic_formals"),
+        language: "go",
+        membership: M(1, "owner_definition"),
+        seed: None,
+        columns: &[
+            ("owner_definition", R(1)),
+            ("ordinal", V),
+            ("parameter_definition", R(1)),
+        ],
+    },
+    Relation {
+        name: "surface_go_hierarchy_declaration_types",
+        source: RelationSource::Table("resolution_declaration_types"),
+        language: "go",
+        membership: M(1, "definition"),
+        seed: None,
+        // The slot is a dense intra-file type-slot id that renumbers when any
+        // body adds one. The role and the row multiset per definition are the
+        // declaration-level fact; the slot identity is excluded like positions.
+        columns: &[("definition", R(1)), ("role", V), ("slot", X)],
+    },
+    Relation {
+        name: "surface_go_hierarchy_paths",
+        source: RelationSource::Table("resolution_paths"),
+        language: "go",
+        membership: M(0, "start_node"),
+        seed: None,
+        columns: &[
+            ("start_node", R(0)),
+            ("end_node", R(6)),
+            ("end_lead_identity", I),
+            ("root_terminal", I),
+        ],
+    },
+];
+
 // Python module syntax allocates its module slots before function inventories.
 // Ordinary body reads, locals, calls, nested functions and lambdas cannot change
 // their dense rank. A function-body global write can allocate a module slot and
@@ -1075,6 +1386,60 @@ fn description(language: &str) -> Option<SurfaceDescription<'static>> {
             header_version: super::python_binding_rows::NATIVE_SOURCE_FORMAT,
         }),
         _ => None,
+    }
+}
+
+/// The Go hierarchy summary's surface description: the same language, source
+/// header and versions as `description("go")`, over `GO_HIERARCHY_RELATIONS`.
+#[cfg(any(test, feature = "test-support"))]
+fn go_hierarchy_description() -> SurfaceDescription<'static> {
+    SurfaceDescription {
+        relations: GO_HIERARCHY_RELATIONS,
+        ..description("go").expect("Go surface description")
+    }
+}
+
+/// Whether the test-support hierarchy trial is enabled.
+#[cfg(any(test, feature = "test-support"))]
+fn go_hierarchy_trial_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(value) = GO_HIERARCHY_TRIAL_OVERRIDE.with(std::cell::Cell::get) {
+        return value;
+    }
+    std::env::var_os("BIFROST_TRIAL_NATIVE_GO_HIERARCHY").is_some()
+}
+
+// Test-only override for the trial gate. The environment read stays the only
+// non-test switch, so a lib test never mutates process-wide state; the
+// measurement binary (feature `test-support`, not `cfg(test)`) still reads the
+// environment.
+#[cfg(test)]
+thread_local! {
+    static GO_HIERARCHY_TRIAL_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn cancel_go_hierarchy_after_first_commit_for_test() {
+    GO_HIERARCHY_CANCEL_AFTER_COMMIT.set(true);
+}
+
+#[cfg(test)]
+struct GoHierarchyTrialGuard(Option<bool>);
+
+#[cfg(test)]
+impl GoHierarchyTrialGuard {
+    fn set(value: bool) -> Self {
+        let previous = GO_HIERARCHY_TRIAL_OVERRIDE.with(|slot| slot.replace(Some(value)));
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for GoHierarchyTrialGuard {
+    fn drop(&mut self) {
+        GO_HIERARCHY_TRIAL_OVERRIDE.with(|slot| slot.set(self.0));
     }
 }
 
@@ -2088,6 +2453,36 @@ fn is_refusal(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::UserFunctionError(cause) if cause.is::<DanglingSurfaceRef>() || cause.is::<UnknownSurfaceOwner>())
 }
 
+pub(super) const RUST_SURFACE_BLOB_OID_SQL: &str =
+    "SELECT blob_oid FROM blobs WHERE id = ?1 AND lang = 'rust'";
+
+pub(super) fn guard_rust_surface_write(
+    tx: &rusqlite::Transaction<'_>,
+    blob_id: i64,
+    extra_owner: Option<&super::WorkspaceId>,
+) -> rusqlite::Result<Option<super::writer::RustResolutionWriteGuard>> {
+    let Some(epochs) = super::writer::rust_resolution_epoch_for_connection(tx) else {
+        return Ok(None);
+    };
+    let Some(oid) = tx
+        .prepare_cached(RUST_SURFACE_BLOB_OID_SQL)?
+        .query_row([blob_id], |row| row.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if surface_set_current(tx, blob_id, "rust")? {
+        return Ok(None);
+    }
+    Ok(Some(super::writer::enter_rust_blob_write_guard(
+        tx,
+        &epochs,
+        std::slice::from_ref(&oid),
+        extra_owner,
+        super::writer::UnreferencedRustBlobGuard::Global,
+    )?))
+}
+
 /// Compute and atomically replace this list's set. Absent facts have no set.
 /// Callers replacing facts must delete *all* sets before publishing those facts.
 /// A dangling Ref retires this blob's sets and returns UserFunctionError carrying
@@ -2096,7 +2491,9 @@ pub fn ensure_surface_set(
     conn: &mut Connection,
     blob_id: i64,
 ) -> rusqlite::Result<Option<[u8; 32]>> {
+    let _rust_write;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    _rust_write = guard_rust_surface_write(&tx, blob_id, None)?;
     let result = compute_surface_set_tx(&tx, blob_id);
     if result.as_ref().err().is_none_or(is_refusal) {
         tx.commit()?;
@@ -2105,11 +2502,110 @@ pub fn ensure_surface_set(
 }
 
 /// Publish within the fact writer's transaction, so readers never see stale sets.
+///
+/// Under the trial switch this is the writer-side ensure at reconcile: the
+/// hierarchy list is fingerprinted first (so a hierarchy refusal falls back to
+/// the whole-blob identity without retiring the primary set), then the primary
+/// list. Reconcile already calls this per member, so no separate hook exists in
+/// the shared summary driver. Production takes the first branch and issues the
+/// same statements as before.
 pub(super) fn ensure_surface_set_tx(
     tx: &rusqlite::Transaction<'_>,
     blob_id: i64,
 ) -> rusqlite::Result<(Option<[u8; 32]>, super::PersistedMutationCost)> {
     surface_publication_result(compute_surface_set_tx(tx, blob_id))
+}
+
+/// Explicit trial-only publication of the Go hierarchy set for a blob whose
+/// primary set the master write paths already own. PR2's read seam is the only
+/// intended caller: nothing in production, publication or reconcile calls it, so
+/// every primary write path stays byte-identical to master with the trial on or
+/// off.
+///
+/// The publisher pins the owner. The blob and its admitted GO_RELATIONS set must
+/// both exist, and stale-list retirement keeps the primary digest. A hierarchy
+/// refusal (or an absent admitted identity) is rolled back to a savepoint, so a
+/// failed hierarchy publication can never discard the primary set. Other errors
+/// are propagated.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn ensure_go_hierarchy_set_tx(
+    tx: &rusqlite::Transaction<'_>,
+    blob_id: i64,
+) -> rusqlite::Result<Option<[u8; 32]>> {
+    if !go_hierarchy_trial_enabled() {
+        return Ok(None);
+    }
+    let Some((oid, generation, description)) = surface_input(tx, blob_id)? else {
+        return Ok(None);
+    };
+    if description.language != Language::Go {
+        return Ok(None);
+    }
+    let primary = list_digest(GO_RELATIONS);
+    if admitted_surface_fingerprint(tx, blob_id, &primary)?.is_none() {
+        // The publisher never creates the owner set; a blob without an admitted
+        // primary set is outside the hierarchy surface's contract.
+        return Ok(None);
+    }
+    if !go_hierarchy_refused_blobs(tx, &[blob_id])?.is_empty() {
+        return Ok(None);
+    }
+    create_materialized_sources(tx, GO_HIERARCHY_RELATIONS)?;
+    tx.execute_batch("SAVEPOINT go_hierarchy_trial")?;
+    let result = compute_surface_input_tx(
+        tx,
+        blob_id,
+        &oid,
+        generation,
+        go_hierarchy_description(),
+        &mut HashMap::default(),
+    );
+    let fingerprint = match result {
+        Ok((Some(fingerprint), _)) => fingerprint,
+        Ok((None, _)) => {
+            rollback_go_hierarchy_trial(tx)?;
+            return Ok(None);
+        }
+        Err(error) if is_refusal(&error) => {
+            // Dynamic surface refusals are not preflighted and may repeat a capped writer attempt per query.
+            rollback_go_hierarchy_trial(tx)?;
+            return Ok(None);
+        }
+        Err(error) => {
+            rollback_go_hierarchy_trial(tx)?;
+            return Err(error);
+        }
+    };
+    if let Err(error) = retire_unlisted_go_surface_lists_tx(tx, blob_id) {
+        rollback_go_hierarchy_trial(tx)?;
+        return Err(error);
+    }
+    tx.execute_batch("RELEASE go_hierarchy_trial")?;
+    Ok(Some(fingerprint))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rollback_go_hierarchy_trial(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch("ROLLBACK TO go_hierarchy_trial; RELEASE go_hierarchy_trial")
+}
+
+/// Delete a Go blob's surface sets whose list digest is neither list this
+/// binary publishes. Another binary's list survives fact-staleness retirement
+/// (that retirement is keyed by the publication facts, not the list digest) but
+/// it is stale for this binary's Go lists; retiring it here bounds a store to
+/// the live lists instead of accumulating one set per historical list
+/// definition. The rows still disappear with their blob through the
+/// `surface_sets.blob_id` cascade.
+#[cfg(any(test, feature = "test-support"))]
+fn retire_unlisted_go_surface_lists_tx(
+    tx: &rusqlite::Transaction<'_>,
+    blob_id: i64,
+) -> rusqlite::Result<()> {
+    let primary = list_digest(GO_RELATIONS);
+    let hierarchy = list_digest(GO_HIERARCHY_RELATIONS);
+    tx.prepare_cached("DELETE FROM surface_sets WHERE blob_id=?1 AND list_digest NOT IN (?2,?3)")?
+        .execute(params![blob_id, primary.as_slice(), hierarchy.as_slice()])?;
+    Ok(())
 }
 
 /// Reuse the temporary projection schema while publishing a transaction's
@@ -2376,6 +2872,255 @@ pub(super) fn admitted_surface_fingerprints(
         }
     }
     Ok(result)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct GoHierarchyPublication {
+    pub published: usize,
+    pub already_present: usize,
+    pub refused: usize,
+    pub skipped_by_cap: usize,
+    pub busy: bool,
+    pub cancelled: bool,
+    pub writer_jobs: usize,
+}
+
+// The measured xcrypto writer cost was 161 ms for 15 published blobs; at that
+// observed average, 32 attempts cost about 344 ms of writer CPU. Admission
+// still scans the snapshot in chunks of 256 before this cap is applied.
+#[cfg(any(test, feature = "test-support"))]
+const GO_HIERARCHY_PUBLICATION_CAP: usize = 32;
+
+#[cfg(any(test, feature = "test-support"))]
+const GO_HIERARCHY_BLOBS_SQL: &str = "SELECT DISTINCT blobs.id, blobs.blob_oid, blobs.lang, blobs.parse_variant FROM main.workspace_file_versions files JOIN main.blobs blobs ON blobs.blob_oid=files.blob_oid AND blobs.lang=files.lang AND blobs.parse_variant=COALESCE(files.decision_digest,x'') WHERE files.workspace_id=?1 AND files.lang='go' AND files.generation=?2 AND files.input_kind='source' AND files.valid_from<=?3 AND (files.valid_until IS NULL OR files.valid_until>?3) ORDER BY blobs.id";
+
+// Local declarations and unstructured anonymous interfaces can change the
+// hierarchy without changing the captured facts. Share this guard between the
+// reader census and writer transaction so those blobs retain OID fallback.
+#[cfg(any(test, feature = "test-support"))]
+const GO_HIERARCHY_REFUSED_SQL: &str = "SELECT ids.value FROM json_each(?1) AS ids WHERE EXISTS(
+ SELECT 1 FROM main.source_go_type_declarations AS declaration
+ WHERE declaration.blob_id=ids.value AND declaration.file_scope=0
+ UNION ALL
+ SELECT 1 FROM main.source_declarations AS declaration
+ WHERE declaration.blob_id=ids.value AND declaration.lexical_kind='block_local_item'
+ UNION ALL
+ SELECT 1 FROM main.source_go_types AS ty
+ WHERE ty.blob_id=ids.value AND ty.kind=13 AND ty.has_named_children=1
+ AND (ty.text IS NULL OR length(ty.text)=0)
+ AND NOT EXISTS(SELECT 1 FROM main.source_go_callables AS callable WHERE callable.blob_id=ty.blob_id AND callable.owner_type_id=ty.type_id)
+ AND NOT EXISTS(SELECT 1 FROM main.source_go_embeddings AS embedding WHERE embedding.blob_id=ty.blob_id AND embedding.owner_type_id=ty.type_id))";
+
+#[cfg(any(test, feature = "test-support"))]
+fn go_hierarchy_refused_blobs(conn: &Connection, ids: &[i64]) -> rusqlite::Result<HashSet<i64>> {
+    let mut refused = HashSet::default();
+    for chunk in ids.chunks(256) {
+        let values = serde_json::to_string(chunk).expect("blob IDs serialize");
+        let mut statement = conn.prepare_cached(GO_HIERARCHY_REFUSED_SQL)?;
+        for row in statement.query_map([values], |row| row.get(0))? {
+            refused.insert(row?);
+        }
+    }
+    Ok(refused)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn hierarchy_blob_key(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<super::BlobKey> {
+    let oid: String = row.get(column)?;
+    let oid = git2::Oid::from_str(&oid).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })?;
+    Ok(super::BlobKey {
+        oid,
+        lang: row.get(column + 1)?,
+        variant: row.get(column + 2)?,
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static GO_HIERARCHY_CANCEL_AFTER_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GO_HIERARCHY_WRITER_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GO_HIERARCHY_WRITER_CPU: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_go_hierarchy_translation_views(conn: &Connection) -> rusqlite::Result<()> {
+    let digest = lower_hex_string(&list_digest(GO_HIERARCHY_RELATIONS));
+    let current = current_surface_sql("sets", "blobs");
+    conn.execute_batch(&format!(
+        "DROP VIEW IF EXISTS temp.surface_go_hierarchy_dense;
+         CREATE TEMP VIEW surface_go_hierarchy_dense AS
+         SELECT sets.blob_id, ids.id_space, ids.surface_ordinal, ids.dense_id
+         FROM main.surface_sets AS sets
+         JOIN main.blobs AS blobs ON blobs.id=sets.blob_id
+         JOIN main.surface_ids AS ids ON ids.set_id=sets.set_id
+         WHERE sets.list_digest=x'{digest}' AND {current};"
+    ))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::AnalyzerStore {
+    pub fn go_hierarchy_writer_jobs_for_test(&self) -> usize {
+        GO_HIERARCHY_WRITER_JOBS.get()
+    }
+
+    pub fn go_hierarchy_writer_cpu_for_test(&self) -> std::time::Duration {
+        GO_HIERARCHY_WRITER_CPU.get()
+    }
+
+    pub fn ensure_go_hierarchy_sets(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> crate::analyzer::store::Result<GoHierarchyPublication> {
+        let mut outcome = GoHierarchyPublication::default();
+        if !go_hierarchy_trial_enabled() {
+            return Ok(outcome);
+        }
+        let mut missing = {
+            let snapshots = [(snapshot.lang.clone(), snapshot.clone())]
+                .into_iter()
+                .collect();
+            let mut conn = self.revision_read(&snapshots)?;
+            conn.with_read_transaction(|tx| {
+                let mut stmt = tx.prepare_cached(GO_HIERARCHY_BLOBS_SQL)?;
+                let blobs: Vec<(i64, super::BlobKey)> = stmt
+                    .query_map(
+                        params![
+                            snapshot.workspace_id.as_str(),
+                            snapshot.generation.get(),
+                            snapshot.revision
+                        ],
+                        |row| Ok((row.get(0)?, hierarchy_blob_key(row, 1)?)),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?;
+                let ids: Vec<_> = blobs.iter().map(|(id, _)| *id).collect();
+                let present =
+                    admitted_surface_fingerprints(tx, &ids, &list_digest(GO_HIERARCHY_RELATIONS))?;
+                outcome.already_present = present.len();
+                let missing_blobs: Vec<_> = blobs
+                    .into_iter()
+                    .filter(|(id, _)| !present.contains_key(id))
+                    .collect();
+                let missing_ids: Vec<_> = missing_blobs.iter().map(|(id, _)| *id).collect();
+                let primary =
+                    admitted_surface_fingerprints(tx, &missing_ids, &list_digest(GO_RELATIONS))?;
+                let eligible: Vec<_> = missing_blobs
+                    .into_iter()
+                    .filter(|(id, _)| primary.contains_key(id))
+                    .collect();
+                let eligible_ids: Vec<_> = eligible.iter().map(|(id, _)| *id).collect();
+                let refused = go_hierarchy_refused_blobs(tx, &eligible_ids)?;
+                outcome.refused = refused.len();
+                Ok(eligible
+                    .into_iter()
+                    .filter(|(id, _)| !refused.contains(id))
+                    .collect::<Vec<_>>())
+            })?
+        };
+        if cancellation.is_cancelled() {
+            outcome.cancelled = true;
+            return Ok(outcome);
+        }
+        if missing.is_empty() || brokk_bifrost_core::attribution::store_writes_forbidden() {
+            return Ok(outcome);
+        }
+        outcome.skipped_by_cap = missing.len().saturating_sub(GO_HIERARCHY_PUBLICATION_CAP);
+        missing.truncate(GO_HIERARCHY_PUBLICATION_CAP);
+        if cancellation.is_cancelled() {
+            outcome.cancelled = true;
+            return Ok(outcome);
+        }
+        let token = cancellation.clone();
+        let cancel_after_commit = GO_HIERARCHY_CANCEL_AFTER_COMMIT.replace(false);
+        outcome.writer_jobs = 1;
+        GO_HIERARCHY_WRITER_JOBS.set(GO_HIERARCHY_WRITER_JOBS.get() + 1);
+        let (result, cpu) = self.conn.execute(move |conn| {
+            let started = brokk_bifrost_core::profiling::thread_cpu_time();
+            let prior: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> rusqlite::Result<GoHierarchyPublication> {
+                    let mut result = outcome;
+                    for (id, key) in missing {
+                        if token.is_cancelled() {
+                            result.cancelled = true;
+                            break;
+                        }
+                        let attempted = (|| -> rusqlite::Result<Option<bool>> {
+                            let tx =
+                                conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                            let current = tx
+                                .query_row(
+                                    "SELECT blob_oid, lang, parse_variant FROM blobs WHERE id=?1",
+                                    [id],
+                                    |row| hierarchy_blob_key(row, 0),
+                                )
+                                .optional()?;
+                            if current.as_ref() != Some(&key) {
+                                return Ok(None);
+                            }
+                            let published = ensure_go_hierarchy_set_tx(&tx, id)?.is_some();
+                            if token.is_cancelled() {
+                                return Ok(None);
+                            }
+                            tx.commit()?;
+                            if published && cancel_after_commit {
+                                token.cancel();
+                            }
+                            Ok(Some(published))
+                        })();
+                        match attempted {
+                            Ok(Some(true)) => {
+                                result.published += 1;
+                            }
+                            Ok(Some(false)) => result.refused += 1,
+                            Ok(None) => {}
+                            Err(rusqlite::Error::SqliteFailure(error, _))
+                                if matches!(
+                                    error.code,
+                                    rusqlite::ErrorCode::DatabaseBusy
+                                        | rusqlite::ErrorCode::DatabaseLocked
+                                        | rusqlite::ErrorCode::ReadOnly
+                                ) =>
+                            {
+                                result.busy = true;
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    result.cancelled |= token.is_cancelled();
+                    Ok(result)
+                },
+            ));
+            let restored = conn.busy_timeout(std::time::Duration::from_millis(prior as u64));
+            let result = match result {
+                Ok(result) => {
+                    restored?;
+                    result
+                }
+                Err(panic) => {
+                    if let Err(error) = restored {
+                        eprintln!("failed to restore writer busy timeout after panic: {error}");
+                    }
+                    std::panic::resume_unwind(panic)
+                }
+            };
+            Ok::<_, rusqlite::Error>((
+                result,
+                brokk_bifrost_core::profiling::thread_cpu_time() - started,
+            ))
+        })?;
+        GO_HIERARCHY_WRITER_CPU.set(GO_HIERARCHY_WRITER_CPU.get() + cpu);
+        Ok(result?)
+    }
 }
 
 pub(super) fn admitted_surface_fingerprint_sql() -> &'static str {
@@ -2768,7 +3513,12 @@ pub(super) struct SurfaceOwnerPlanPin {
 pub(super) fn surface_owner_plan_pins() -> Vec<SurfaceOwnerPlanPin> {
     let mut pins = Vec::new();
     let mut owners = BTreeSet::new();
-    for relations in [RUST_RELATIONS, GO_RELATIONS, PYTHON_RELATIONS] {
+    for relations in [
+        RUST_RELATIONS,
+        GO_RELATIONS,
+        GO_HIERARCHY_RELATIONS,
+        PYTHON_RELATIONS,
+    ] {
         let language = description(relations[0].language).unwrap().language;
         for r in relations {
             if can_demand_load_by_owner(r) {
@@ -3399,6 +4149,177 @@ impl<'a> SurfaceReadGuard<'a> {
         let restore = super::connection_authorizer::restore_guard_on_drop(conn);
         install_surface_authorizer(conn, relations)?;
         Ok(Self { _restore: restore })
+    }
+}
+
+#[cfg(test)]
+mod rust_surface_write_epoch_tests {
+    use super::super::{AnalyzerStore, WorkspaceFileRow, WorkspaceId};
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn fixture(source: &str) -> (AnalyzerStore, git2::Oid, i64, super::super::GenerationId) {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "surface-guard-test")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let oid = super::super::rust_crates::tests::publish_member_with_source(
+            &store, generation, source,
+        );
+        let oid_text = oid.to_string();
+        let id = store.conn.execute(move |conn| {
+            conn.query_row(
+                "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+                [oid_text],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        (store, oid, id, generation)
+    }
+
+    fn add_consumer(store: &AnalyzerStore, blob_id: i64, seal: bool) {
+        store.conn.execute_fixture(move |conn| {
+            conn.execute_batch("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,zeroblob(32),'complete');").unwrap();
+            if seal {
+                conn.execute("INSERT INTO rust_placement_root_route_seals VALUES(1,'src/lib.rs',?1,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,0)", [blob_id]).unwrap();
+            } else {
+                conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,?1,'src/lib.rs','declared')", [blob_id]).unwrap();
+                conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',1,1)", ["b".repeat(64)]).unwrap();
+                conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',1,zeroblob(32),1,1)", ["b".repeat(64)]).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    #[hardwon(
+        "#3737: missing Rust member surfaces must invalidate carried sibling readiness while current surfaces do not"
+    )]
+    fn rust_member_surface_repair_scopes_shared_and_unshared_writes() {
+        let (store, oid, id, _generation) = fixture("// shared\n");
+        add_consumer(&store, id, false);
+        let sibling = WorkspaceId("b".repeat(64));
+        let no_mount: bool = store.conn.execute(move |conn| conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM workspace_file_versions WHERE workspace_id=?1 AND blob_oid=?2)", params!["b".repeat(64), oid.to_string()], |row| row.get(0)).unwrap());
+        assert!(no_mount);
+        let before = store
+            .rust_resolution_write_epoch_for_workspace(&sibling)
+            .unwrap();
+        let fingerprint = store
+            .conn
+            .execute(move |conn| {
+                super::super::unit_summaries::member_surface_fingerprint(conn, "rust", id)
+            })
+            .unwrap();
+        assert!(fingerprint.is_some());
+        let after = store
+            .rust_resolution_write_epoch_for_workspace(&sibling)
+            .unwrap();
+        assert!(after > before);
+        let any = store.rust_resolution_write_epoch();
+        assert_eq!(
+            store
+                .conn
+                .execute(
+                    move |conn| super::super::unit_summaries::member_surface_fingerprint(
+                        conn, "rust", id
+                    )
+                )
+                .unwrap(),
+            fingerprint
+        );
+        assert_eq!(store.rust_resolution_write_epoch(), any);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling),
+            Some(after)
+        );
+
+        let (store, oid, id, generation) = fixture("// unshared\n");
+        let owner = WorkspaceId("a".repeat(64));
+        store
+            .sync_workspace_inputs_for_workspace(
+                &owner,
+                "rust",
+                generation,
+                &[WorkspaceFileRow {
+                    rel_path: "src/lib.rs".into(),
+                    blob_oid: oid,
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let a = store
+            .rust_resolution_write_epoch_for_workspace(&owner)
+            .unwrap();
+        let b = store
+            .rust_resolution_write_epoch_for_workspace(&sibling)
+            .unwrap();
+        assert!(
+            store
+                .conn
+                .execute(
+                    move |conn| super::super::unit_summaries::member_surface_fingerprint(
+                        conn, "rust", id
+                    )
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .rust_resolution_write_epoch_for_workspace(&owner)
+                .unwrap()
+                > a
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling),
+            Some(b)
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#3737: standalone Rust surface repair must invalidate seal consumers only on mutation"
+    )]
+    fn rust_standalone_surface_repair_invalidates_seal_consumers() {
+        let (store, _oid, id, _generation) = fixture("// sealed\n");
+        add_consumer(&store, id, true);
+        let sibling = WorkspaceId("b".repeat(64));
+        let before = store
+            .rust_resolution_write_epoch_for_workspace(&sibling)
+            .unwrap();
+        let fingerprint = store
+            .conn
+            .execute(move |conn| ensure_surface_set(conn, id))
+            .unwrap();
+        assert!(fingerprint.is_some());
+        let after = store
+            .rust_resolution_write_epoch_for_workspace(&sibling)
+            .unwrap();
+        assert!(after > before);
+        let any = store.rust_resolution_write_epoch();
+        assert_eq!(
+            store
+                .conn
+                .execute(move |conn| ensure_surface_set(conn, id))
+                .unwrap(),
+            fingerprint
+        );
+        assert_eq!(store.rust_resolution_write_epoch(), any);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling),
+            Some(after)
+        );
     }
 }
 
@@ -4603,8 +5524,13 @@ mod demand_load_tests {
             .map(|pin| (pin.name.clone(), pin))
             .collect();
         let entries = surface_owner_plan_pins();
-        assert_eq!(entries.len(), 31);
-        for relations in [RUST_RELATIONS, GO_RELATIONS, PYTHON_RELATIONS] {
+        assert_eq!(entries.len(), 40);
+        for relations in [
+            RUST_RELATIONS,
+            GO_RELATIONS,
+            GO_HIERARCHY_RELATIONS,
+            PYTHON_RELATIONS,
+        ] {
             create_materialized_sources(&conn, relations).unwrap();
         }
         for state in PlannerStatisticsState::BOTH {
@@ -4636,7 +5562,12 @@ mod demand_load_tests {
                     entry.name
                 );
             }
-            for relations in [RUST_RELATIONS, GO_RELATIONS, PYTHON_RELATIONS] {
+            for relations in [
+                RUST_RELATIONS,
+                GO_RELATIONS,
+                GO_HIERARCHY_RELATIONS,
+                PYTHON_RELATIONS,
+            ] {
                 let mut spaces = BTreeSet::new();
                 for r in relations {
                     for (_, kind) in r.columns {
@@ -7532,5 +8463,842 @@ mod admission_trigger_coverage_tests {
             .unwrap();
         assert_eq!(admitted(200), 0, "sibling stays refused");
         assert_eq!(admitted(201), 1, "moved set keeps its own admission");
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_surface_tests {
+    use super::*;
+    use crate::analyzer::resolution::{
+        BindingFragmentId, lower_resolution_facts_for_selection, test_shared_names,
+    };
+    use crate::analyzer::store::AnalyzerStore;
+    use crate::analyzer::store::resolution::resolution_bundle_epoch;
+    use crate::analyzer::store::resolution::{IdentityInterner, insert_prepared_bundle_tx};
+    use crate::analyzer::store::resolution_prepare::{
+        ResolutionInteriorPreparation, prepare_resolution_bundle_with_source_facts,
+    };
+    use crate::analyzer::store::source_facts::{SourceDeclarationLinks, insert_source_facts_tx};
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_core::analyzer::ProjectFile;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_store_api::language_adapter::SourceFactWriterKind;
+    use brokk_bifrost_store_api::structural_vocabulary::structural_format_identity;
+
+    /// Declaration-level surface used by the mutation pairs below. Every class
+    /// the fingerprint must distinguish has one written row here.
+    const BASE: &str = r#"package pkg
+
+import (
+	"io"
+	"time"
+)
+
+type Reader interface {
+	Read(p []byte) (int, error)
+}
+
+type Base struct {
+	R    io.Reader
+	When time.Time
+}
+
+type Embed struct{}
+
+type Holder struct {
+	Base
+	Embed
+}
+
+type Alias = Base
+
+type Generic[T any] struct {
+	Value T
+}
+
+func (b Base) Read(p []byte) (int, error) { return 0, nil }
+
+func (b *Base) Close() error { return nil }
+
+func use() {
+	var r io.Reader
+	_ = r
+}
+"#;
+
+    fn publish_go(conn: &mut Connection, blob_id: i64, source: &str) {
+        let root = tempfile::tempdir().expect("temporary project root");
+        let rel_path = "pkg/a.go";
+        let file = ProjectFile::new(root.path(), rel_path);
+        let tree = brokk_bifrost_go::parse::parse_go(source).expect("Go source parses");
+        let parsed = brokk_bifrost_go::declarations::try_parse_go_file(&file, source, &tree)
+            .expect("Go package identity");
+        let source_facts = parsed.source_facts.as_ref().expect("Go source facts");
+        let identity = structural_format_identity(Language::Go);
+        let epoch = resolution_bundle_epoch(Language::Go);
+        let lowered = lower_resolution_facts_for_selection(
+            BindingFragmentId::for_test(rel_path.as_bytes()),
+            test_shared_names(),
+            Language::Go,
+            &parsed.resolution_facts,
+        );
+        let cancellation = CancellationToken::new();
+        let prepared = prepare_resolution_bundle_with_source_facts(
+            &lowered,
+            &HashMap::default(),
+            Some(source_facts),
+            Some(source),
+            &cancellation,
+        )
+        .expect("prepare the Go resolution bundle");
+        let ResolutionInteriorPreparation::Prepared(bundle) = prepared else {
+            panic!("uncancelled Go bundle preparation must complete");
+        };
+        let native_bridges = source_facts.native_declaration_sources.len();
+        let tx = conn.transaction().expect("publish transaction");
+        tx.execute(
+            "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(?1,?2,'go',0)",
+            params![blob_id, format!("{blob_id:040x}")],
+        )
+        .expect("blob row");
+        tx.execute(
+            "INSERT INTO analysis_epochs(lang,epoch,generation) VALUES('go','fixture',0)
+             ON CONFLICT(lang) DO NOTHING",
+            [],
+        )
+        .expect("analysis epoch");
+        tx.execute(
+            "INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES('go',?1)
+             ON CONFLICT(lang) DO NOTHING",
+            [epoch],
+        )
+        .expect("producer epoch");
+        tx.execute(
+            "INSERT INTO blob_meta(
+               blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,
+               signature_count,signature_metadata_count,supertype_count,child_count,
+               import_statement_count,type_identifier_count,is_complete,source_facts_version,
+               go_source_version,metadata_bridges_required,native_bridges_required)
+             VALUES(?1,'go',0,'pkg',0,0,0,0,0,0,0,0,1,?2,1,1,?3)",
+            params![
+                blob_id,
+                identity.facts_version,
+                i64::from(native_bridges > 0)
+            ],
+        )
+        .expect("blob meta");
+        let mut interner = IdentityInterner::default();
+        assert!(
+            insert_prepared_bundle_tx(&tx, blob_id, "go", &bundle, &mut interner, &cancellation)
+                .expect("resolution bundle insertion")
+        );
+        insert_source_facts_tx(
+            Some(SourceFactWriterKind::Go),
+            &tx,
+            blob_id,
+            identity,
+            source_facts,
+            SourceDeclarationLinks {
+                declaration_units: &[],
+                metadata_links: &[],
+            },
+            &cancellation,
+        )
+        .expect("source fact insertion");
+        tx.commit().expect("publish Go facts");
+    }
+
+    fn store_with_sources(sources: Vec<String>) -> (AnalyzerStore, Vec<i64>) {
+        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let blob_ids = (1..=sources.len() as i64).collect::<Vec<_>>();
+        let ids = blob_ids.clone();
+        store.conn.execute_fixture(move |conn| {
+            for (blob_id, source) in ids.iter().zip(&sources) {
+                publish_go(conn, *blob_id, source);
+            }
+        });
+        (store, blob_ids)
+    }
+
+    fn hierarchy_snapshot(
+        store: &AnalyzerStore,
+        blobs: &[i64],
+    ) -> brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId {
+        use brokk_bifrost_store_api::snapshot::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        let workspace = "a".repeat(64);
+        let conn = store.conn.lock().expect("store connection");
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'go',0,1)", [&workspace]).expect("workspace revision");
+        for id in blobs {
+            conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,input_kind,projection_digest,valid_from) VALUES(?1,'go',0,?2,?3,'source',?4,1)", params![workspace, format!("{id}.go"), format!("{id:040x}"), "b".repeat(64)]).expect("workspace file");
+        }
+        WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(workspace),
+            lang: "go".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn hierarchy_seam_publishes_once_and_skips_forbidden_writes() {
+        struct Forbids;
+        impl brokk_bifrost_core::attribution::StatementObserver for Forbids {
+            fn statement(&self, _: &str) {}
+            fn forbids_store_writes(&self) -> bool {
+                true
+            }
+        }
+        let (store, blobs) = store_with_sources(vec![BASE.to_owned()]);
+        let snapshot = hierarchy_snapshot(&store, &blobs);
+        primary_fingerprint(&mut store.conn.lock().expect("store"), blobs[0]);
+        let token = CancellationToken::new();
+        let _trial = GoHierarchyTrialGuard::set(true);
+        {
+            let _guard =
+                brokk_bifrost_core::attribution::observe_statements(std::sync::Arc::new(Forbids));
+            let result = store
+                .ensure_go_hierarchy_sets(&snapshot, &token)
+                .expect("forbidden fallback");
+            assert_eq!(result.writer_jobs, 0);
+            assert_eq!(result.already_present, 0);
+        }
+        let first = store
+            .ensure_go_hierarchy_sets(&snapshot, &token)
+            .expect("first publication");
+        assert_eq!((first.writer_jobs, first.published), (1, 1));
+        let second = store
+            .ensure_go_hierarchy_sets(&snapshot, &token)
+            .expect("warm publication");
+        assert_eq!((second.writer_jobs, second.already_present), (0, 1));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7509: refused blobs must not consume publication capacity"
+    )]
+    fn hierarchy_cap_counts_only_publishable_blobs() {
+        let publishable = GO_HIERARCHY_PUBLICATION_CAP + 1;
+        let mut sources = vec!["package pkg\nfunc f(){ type T struct{}; _ = T{} }\n".to_owned(); 2];
+        sources.extend(vec![BASE.to_owned(); publishable]);
+        let (store, blobs) = store_with_sources(sources);
+        let snapshot = hierarchy_snapshot(&store, &blobs);
+        {
+            let mut conn = store.conn.lock().unwrap();
+            for id in &blobs {
+                primary_fingerprint(&mut conn, *id);
+            }
+        }
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let token = CancellationToken::new();
+        let first = store.ensure_go_hierarchy_sets(&snapshot, &token).unwrap();
+        assert_eq!(
+            (first.published, first.refused, first.skipped_by_cap),
+            (GO_HIERARCHY_PUBLICATION_CAP, 2, 1)
+        );
+        let second = store.ensure_go_hierarchy_sets(&snapshot, &token).unwrap();
+        assert_eq!(second.published, 1);
+        assert_eq!(
+            store
+                .ensure_go_hierarchy_sets(&snapshot, &token)
+                .unwrap()
+                .writer_jobs,
+            0
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7509: republished facts could leave a refusal cached despite equal primary identity"
+    )]
+    fn hierarchy_republished_refusal_is_retried() {
+        let local = "package pkg\ntype Base struct{}\nfunc f(){ type Alias = Base; var x struct{ Alias }; _ = x }\n";
+        let clean = "package pkg\ntype Base struct{}\nfunc f(){ var x Base; _ = x }\n";
+        let (store, blobs) = store_with_sources(vec![local.to_owned()]);
+        let snapshot = hierarchy_snapshot(&store, &blobs);
+        let old_primary = primary_fingerprint(&mut store.conn.lock().unwrap(), blobs[0]);
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let token = CancellationToken::new();
+        let refused = store.ensure_go_hierarchy_sets(&snapshot, &token).unwrap();
+        assert_eq!((refused.writer_jobs, refused.refused), (0, 1));
+        let blob_id = blobs[0];
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("DELETE FROM blobs WHERE id=?1", [blob_id])
+                .unwrap();
+            publish_go(conn, blob_id, clean);
+            assert_eq!(primary_fingerprint(conn, blob_id), old_primary);
+        });
+        let result = store.ensure_go_hierarchy_sets(&snapshot, &token).unwrap();
+        assert_eq!((result.writer_jobs, result.published), (1, 1));
+    }
+
+    #[test]
+    fn hierarchy_seam_busy_falls_back_then_retries() {
+        let (store, blobs) = store_with_sources(vec![BASE.to_owned()]);
+        let snapshot = hierarchy_snapshot(&store, &blobs);
+        let path = {
+            let mut conn = store.conn.lock().expect("store");
+            primary_fingerprint(&mut conn, blobs[0]);
+            super::super::reader_source_path(&conn).expect("store path")
+        };
+        let lock = Connection::open(path).expect("second connection");
+        lock.execute_batch("BEGIN IMMEDIATE")
+            .expect("hold write lock");
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let token = CancellationToken::new();
+        let start = std::time::Instant::now();
+        let result = store
+            .ensure_go_hierarchy_sets(&snapshot, &token)
+            .expect("busy fallback");
+        assert!(result.busy);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(result.published, 0);
+        lock.execute_batch("ROLLBACK").expect("release write lock");
+        let result = store
+            .ensure_go_hierarchy_sets(&snapshot, &token)
+            .expect("retry");
+        assert_eq!(result.published, 1);
+    }
+
+    #[test]
+    fn hierarchy_seam_cancellation_keeps_committed_blobs() {
+        let (store, blobs) = store_with_sources(vec![BASE.to_owned(), BASE.to_owned()]);
+        let snapshot = hierarchy_snapshot(&store, &blobs);
+        {
+            let mut conn = store.conn.lock().expect("store");
+            for id in &blobs {
+                primary_fingerprint(&mut conn, *id);
+            }
+        }
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let token = CancellationToken::new();
+        GO_HIERARCHY_CANCEL_AFTER_COMMIT.set(true);
+        let result = store
+            .ensure_go_hierarchy_sets(&snapshot, &token)
+            .expect("cancelled publication");
+        assert!(result.cancelled);
+        assert_eq!(result.published, 1);
+        let conn = store.conn.lock().expect("store");
+        assert_eq!(
+            set_count(&conn, blobs[0], list_digest(GO_HIERARCHY_RELATIONS)),
+            1
+        );
+        assert_eq!(
+            set_count(&conn, blobs[1], list_digest(GO_HIERARCHY_RELATIONS)),
+            0
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7509: cancellation on the final committed blob was reported as complete"
+    )]
+    fn hierarchy_seam_cancellation_on_last_blob_keeps_commit() {
+        let (store, blobs) = store_with_sources(vec![BASE.to_owned()]);
+        let snapshot = hierarchy_snapshot(&store, &blobs);
+        primary_fingerprint(&mut store.conn.lock().unwrap(), blobs[0]);
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let token = CancellationToken::new();
+        GO_HIERARCHY_CANCEL_AFTER_COMMIT.set(true);
+        let result = store.ensure_go_hierarchy_sets(&snapshot, &token).unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.published, 1);
+        assert_eq!(
+            set_count(
+                &store.conn.lock().unwrap(),
+                blobs[0],
+                list_digest(GO_HIERARCHY_RELATIONS)
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn hierarchy_seam_disabled_runs_no_statements() {
+        struct Observer(std::sync::atomic::AtomicUsize);
+        impl brokk_bifrost_core::attribution::StatementObserver for Observer {
+            fn statement(&self, _: &str) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let (store, blobs) = store_with_sources(vec![BASE.to_owned()]);
+        let snapshot = hierarchy_snapshot(&store, &blobs);
+        let _trial = GoHierarchyTrialGuard::set(false);
+        let observer = std::sync::Arc::new(Observer(std::sync::atomic::AtomicUsize::new(0)));
+        let _guard = brokk_bifrost_core::attribution::observe_statements(observer.clone());
+        let result = store
+            .ensure_go_hierarchy_sets(&snapshot, &CancellationToken::new())
+            .expect("disabled seam");
+        assert_eq!(result.writer_jobs, 0);
+        assert_eq!(observer.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn hierarchy_translation_coexists_with_primary_translation() {
+        let (store, blobs) = store_with_sources(vec![BASE.to_owned()]);
+        let mut conn = store.conn.lock().expect("store");
+        let _trial = GoHierarchyTrialGuard::set(true);
+        primary_fingerprint(&mut conn, blobs[0]);
+        hierarchy_fingerprint(&mut conn, blobs[0]);
+        create_summary_translation_views(&conn).expect("primary views");
+        create_go_hierarchy_translation_views(&conn).expect("hierarchy views");
+        create_go_hierarchy_translation_views(&conn).expect("replace hierarchy views");
+        for (view, digest) in [
+            ("surface_dense", list_digest(GO_RELATIONS)),
+            (
+                "surface_go_hierarchy_dense",
+                list_digest(GO_HIERARCHY_RELATIONS),
+            ),
+        ] {
+            let sql = format!(
+                "SELECT count(*), count(*) FILTER (WHERE EXISTS(SELECT 1 FROM surface_sets sets JOIN surface_ids ids ON ids.set_id=sets.set_id WHERE sets.blob_id=v.blob_id AND sets.list_digest=?1 AND ids.id_space=v.id_space AND ids.surface_ordinal=v.surface_ordinal AND ids.dense_id=v.dense_id)) FROM temp.{view} v WHERE v.blob_id=?2"
+            );
+            let (all, matched): (i64, i64) = conn
+                .query_row(&sql, params![digest.as_slice(), blobs[0]], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .expect("view translation");
+            assert!(all > 0);
+            assert_eq!(all, matched);
+        }
+    }
+
+    fn primary_fingerprint(conn: &mut Connection, blob_id: i64) -> [u8; 32] {
+        ensure_surface_set(conn, blob_id)
+            .expect("primary surface ensure")
+            .expect("admitted facts must yield a primary fingerprint")
+    }
+
+    fn hierarchy_fingerprint(conn: &mut Connection, blob_id: i64) -> [u8; 32] {
+        let tx = conn.transaction().expect("hierarchy transaction");
+        let fingerprint = ensure_go_hierarchy_set_tx(&tx, blob_id)
+            .expect("explicit hierarchy ensure")
+            .expect("trial-on admitted facts must yield a hierarchy fingerprint");
+        tx.commit().expect("commit hierarchy ensure");
+        fingerprint
+    }
+
+    type FingerprintPair = ([u8; 32], [u8; 32]);
+
+    fn pair_fingerprints(base: &str, changed: &str) -> (FingerprintPair, FingerprintPair) {
+        let (store, blobs) = store_with_sources(vec![base.to_owned(), changed.to_owned()]);
+        let mut conn = store.conn.lock().expect("store connection");
+        let primary = (
+            primary_fingerprint(&mut conn, blobs[0]),
+            primary_fingerprint(&mut conn, blobs[1]),
+        );
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let hierarchy = (
+            hierarchy_fingerprint(&mut conn, blobs[0]),
+            hierarchy_fingerprint(&mut conn, blobs[1]),
+        );
+        (primary, hierarchy)
+    }
+
+    fn assert_hierarchy_moves(name: &str, base: &str, changed: &str) {
+        let (_, hierarchy) = pair_fingerprints(base, changed);
+        assert_ne!(
+            hierarchy.0, hierarchy.1,
+            "{name}: the hierarchy fingerprint did not move"
+        );
+    }
+
+    fn assert_all_fingerprints_equal(name: &str, base: &str, changed: &str) {
+        let (primary, hierarchy) = pair_fingerprints(base, changed);
+        assert_eq!(
+            primary.0, primary.1,
+            "{name}: the primary list fingerprint moved"
+        );
+        assert_eq!(
+            hierarchy.0, hierarchy.1,
+            "{name}: the hierarchy list fingerprint moved"
+        );
+    }
+
+    #[test]
+    fn hierarchy_fingerprint_moves_for_every_declaration_class() {
+        let method_added = BASE.replace(
+            "func (b *Base) Close() error { return nil }",
+            "func (b *Base) Close() error { return nil }\n\nfunc (b Base) Extra() {}",
+        );
+        assert_hierarchy_moves("method added", BASE, &method_added);
+
+        let method_removed = BASE.replace(
+            "func (b Base) Read(p []byte) (int, error) { return 0, nil }\n\n",
+            "",
+        );
+        assert_hierarchy_moves("method removed", BASE, &method_removed);
+
+        let method_resigned = BASE.replace(
+            "func (b Base) Read(p []byte) (int, error) { return 0, nil }",
+            "func (b Base) Read(p []byte, n int) (int, error) { return 0, nil }",
+        );
+        assert_hierarchy_moves("method re-signed", BASE, &method_resigned);
+
+        let receiver_form = BASE.replace(
+            "func (b *Base) Close() error { return nil }",
+            "func (b Base) Close() error { return nil }",
+        );
+        assert_hierarchy_moves("receiver form", BASE, &receiver_form);
+
+        let field_type = BASE.replace("When time.Time", "When int64");
+        assert_hierarchy_moves("field type", BASE, &field_type);
+
+        let embedding_added = BASE.replace(
+            "type Holder struct {\n\tBase\n\tEmbed\n}",
+            "type Holder struct {\n\tBase\n\tEmbed\n\tio.Reader\n}",
+        );
+        assert_hierarchy_moves("embedding added", BASE, &embedding_added);
+
+        let alias_target = BASE.replace("type Alias = Base", "type Alias = Embed");
+        assert_hierarchy_moves("alias target", BASE, &alias_target);
+
+        let type_kind = BASE.replace("type Embed struct{}", "type Embed int");
+        assert_hierarchy_moves("type kind", BASE, &type_kind);
+
+        let interface_element = BASE.replace(
+            "type Reader interface {\n\tRead(p []byte) (int, error)\n}",
+            "type Reader interface {\n\tRead(p []byte) (int, error)\n\tClose() error\n}",
+        );
+        assert_hierarchy_moves("interface element", BASE, &interface_element);
+
+        let import_binding = BASE.replace(
+            "import (\n\t\"io\"\n\t\"time\"\n)",
+            "import (\n\t\"io\"\n\t\"time\"\n\t\"strings\"\n)",
+        );
+        assert_hierarchy_moves("import added", BASE, &import_binding);
+
+        let generic_parameters = BASE.replace(
+            "type Generic[T any] struct {\n\tValue T\n}",
+            "type Generic[T any, U any] struct {\n\tValue T\n\tOther U\n}",
+        );
+        assert_hierarchy_moves("generic parameter list", BASE, &generic_parameters);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7509: local aliases can change promoted methods without changing source facts"
+    )]
+    fn local_alias_refuses_hierarchy_publication() {
+        let source = "package pkg\ntype B struct{}\ntype C struct{}\nfunc f() { type A = B; var x struct { A }; _ = x }\n";
+        let without_struct =
+            "package pkg\ntype B struct{}\nfunc f() { type A = B; var x A; _ = x }\n";
+        let (store, blobs) = store_with_sources(vec![
+            source.to_owned(),
+            source.replace("A = B", "A = C"),
+            without_struct.to_owned(),
+        ]);
+        let mut conn = store.conn.lock().expect("store connection");
+        let _trial = GoHierarchyTrialGuard::set(true);
+        for (index, blob_id) in blobs.into_iter().enumerate() {
+            let primary = primary_fingerprint(&mut conn, blob_id);
+            let (aliases, local_types): (i64, i64) = conn.query_row("SELECT (SELECT count(*) FROM source_declarations WHERE blob_id=?1 AND lexical_kind='block_local_item'), (SELECT count(*) FROM source_go_type_declarations WHERE blob_id=?1 AND file_scope=0)", [blob_id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!((aliases, local_types), (1, i64::from(index < 2)));
+            let tx = conn.transaction().expect("hierarchy transaction");
+            assert!(
+                ensure_go_hierarchy_set_tx(&tx, blob_id)
+                    .expect("publisher")
+                    .is_none()
+            );
+            tx.commit().expect("commit publisher");
+            assert_eq!(
+                set_count(&conn, blob_id, list_digest(GO_HIERARCHY_RELATIONS)),
+                0
+            );
+            assert_eq!(
+                stored_fingerprint(&conn, blob_id, list_digest(GO_RELATIONS)),
+                primary
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7509: empty interfaces are fully represented without member rows"
+    )]
+    fn empty_interface_publishes_hierarchy() {
+        let (store, blobs) =
+            store_with_sources(vec!["package pkg\ntype Empty interface{}\n".to_owned()]);
+        let mut conn = store.conn.lock().expect("store connection");
+        let _trial = GoHierarchyTrialGuard::set(true);
+        primary_fingerprint(&mut conn, blobs[0]);
+        hierarchy_fingerprint(&mut conn, blobs[0]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7509: a body-local anonymous interface left the hierarchy fingerprint unchanged"
+    )]
+    fn body_local_anonymous_interface_refuses_hierarchy_publication() {
+        let local = BASE.replace(
+            "\tvar r io.Reader\n\t_ = r\n",
+            "\tvar r io.Reader\n\t_ = r\n\tvar x interface{ F() }\n\t_ = x\n",
+        );
+        let edited = local.replace("F()", "G()");
+        let (store, blobs) = store_with_sources(vec![local, edited]);
+        let mut conn = store.conn.lock().expect("store connection");
+        let primary = list_digest(GO_RELATIONS);
+        let hierarchy = list_digest(GO_HIERARCHY_RELATIONS);
+        let _trial = GoHierarchyTrialGuard::set(true);
+        for blob_id in &blobs {
+            // The primary path is the master one and must publish regardless.
+            let primary_fingerprint = primary_fingerprint(&mut conn, *blob_id);
+            let tx = conn.transaction().expect("hierarchy transaction");
+            let published =
+                ensure_go_hierarchy_set_tx(&tx, *blob_id).expect("fail-closed publisher");
+            tx.commit().expect("commit publisher");
+            assert!(published.is_none(), "blob {blob_id} must fail closed");
+            assert_eq!(set_count(&conn, *blob_id, hierarchy), 0);
+            assert_eq!(set_count(&conn, *blob_id, primary), 1);
+            assert_eq!(
+                stored_fingerprint(&conn, *blob_id, primary),
+                primary_fingerprint,
+                "the primary set must be untouched"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#7509: the fail-closed probe must not refuse signature anonymous interfaces or miss their method rename"
+    )]
+    fn signature_anonymous_interface_publishes_and_moves() {
+        const SIGNATURE: &str =
+            "package pkg\n\ntype T struct{}\n\nfunc (t T) M(x interface{ F() error }) {}\n";
+        let renamed = SIGNATURE.replace("F() error", "G() error");
+        let (store, blobs) = store_with_sources(vec![SIGNATURE.to_owned(), renamed]);
+        let mut conn = store.conn.lock().expect("store connection");
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let mut fingerprints = Vec::new();
+        for blob_id in &blobs {
+            primary_fingerprint(&mut conn, *blob_id);
+            fingerprints.push(hierarchy_fingerprint(&mut conn, *blob_id));
+        }
+        assert_ne!(
+            fingerprints[0], fingerprints[1],
+            "a signature anonymous interface method rename must move the fingerprint"
+        );
+    }
+
+    #[test]
+    fn body_comment_and_format_edits_leave_the_hierarchy_fingerprint_equal() {
+        let body_edit = BASE.replace(
+            "func use() {\n\tvar r io.Reader\n\t_ = r\n}",
+            "func use() {\n\trenamed := 2 + 3\n\tif renamed > 0 {\n\t\t_ = renamed\n\t}\n\tvar reader io.Reader\n\t_ = reader\n\t_ = reader\n}",
+        );
+        assert_all_fingerprints_equal("body-only edit", BASE, &body_edit);
+
+        let comment_edit = BASE.replace(
+            "type Base struct {",
+            "// note added by the comment edit\n// another note\ntype Base struct {",
+        );
+        assert_all_fingerprints_equal("comment edit", BASE, &comment_edit);
+
+        let format_edit = BASE.replace(
+            "type Base struct {\n\tR    io.Reader\n\tWhen time.Time\n}",
+            "type Base struct {\n\tR io.Reader\n\n\tWhen time.Time\n}",
+        );
+        assert_all_fingerprints_equal("format edit", BASE, &format_edit);
+    }
+
+    #[test]
+    fn hierarchy_derivation_fence_enumerates_every_list_source() {
+        let conn = Connection::open_in_memory().expect("in-memory schema");
+        conn.execute_batch(include_str!(
+            "../../../../bifrost-core/migrations/cache/current-schema.sql"
+        ))
+        .expect("current schema");
+        create_surface_views(&conn, GO_HIERARCHY_RELATIONS).expect("hierarchy surface views");
+        install_surface_authorizer(&conn, GO_HIERARCHY_RELATIONS).expect("surface authorizer");
+        for relation in GO_HIERARCHY_RELATIONS {
+            let view = format!("SELECT * FROM temp.{} WHERE blob_id=1", relation.name);
+            let mut statement = conn.prepare(&view).unwrap_or_else(|error| {
+                panic!(
+                    "generated hierarchy view {} is not readable: {error}",
+                    relation.name
+                )
+            });
+            let mut rows = statement.query([]).unwrap_or_else(|error| {
+                panic!("generated view {} does not run: {error}", relation.name)
+            });
+            while rows.next().expect("generated view row").is_some() {}
+            if let RelationSource::Table(source) = relation.source
+                && FENCE_SCHEMA.0.contains(source)
+            {
+                // A relation may project a catalog view instead of a table
+                // (`source_occurrences`); the authorizer cannot distinguish a
+                // direct read of that view from a generated view using it, so
+                // the module-scan check owns that case. A base table must be
+                // unreachable without its generated view.
+                let direct = format!("SELECT * FROM main.{source} WHERE blob_id=1");
+                assert!(
+                    conn.prepare(&direct).is_err(),
+                    "derivation source {source} of {} is readable directly",
+                    relation.name
+                );
+            }
+        }
+    }
+
+    fn set_count(conn: &Connection, blob_id: i64, digest: [u8; 32]) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM surface_sets WHERE blob_id=?1 AND list_digest=?2",
+            params![blob_id, digest.as_slice()],
+            |row| row.get(0),
+        )
+        .expect("surface set count")
+    }
+
+    fn stored_fingerprint(conn: &Connection, blob_id: i64, digest: [u8; 32]) -> [u8; 32] {
+        let bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT fingerprint FROM surface_sets WHERE blob_id=?1 AND list_digest=?2",
+                params![blob_id, digest.as_slice()],
+                |row| row.get(0),
+            )
+            .expect("stored surface fingerprint");
+        bytes.try_into().expect("32-byte surface fingerprint")
+    }
+
+    #[test]
+    fn hierarchy_publisher_publishes_and_retires_lists_after_primary_reconcile() {
+        let _trial = GoHierarchyTrialGuard::set(true);
+        let (store, blobs) = store_with_sources(vec![BASE.to_owned()]);
+        let blob_id = blobs[0];
+        let mut conn = store.conn.lock().expect("store connection");
+        let primary = list_digest(GO_RELATIONS);
+        let hierarchy = list_digest(GO_HIERARCHY_RELATIONS);
+
+        // Reconcile the primary exactly as production does, then publish the
+        // hierarchy list explicitly.
+        let primary_before = primary_fingerprint(&mut conn, blob_id);
+        let hierarchy_before = hierarchy_fingerprint(&mut conn, blob_id);
+        assert_eq!(set_count(&conn, blob_id, primary), 1);
+        assert_eq!(set_count(&conn, blob_id, hierarchy), 1);
+        assert_eq!(stored_fingerprint(&conn, blob_id, primary), primary_before);
+        assert_eq!(
+            stored_fingerprint(&conn, blob_id, hierarchy),
+            hierarchy_before
+        );
+
+        // A repeated publisher call is a no-op for both live lists.
+        assert_eq!(hierarchy_fingerprint(&mut conn, blob_id), hierarchy_before);
+        assert_eq!(set_count(&conn, blob_id, primary), 1);
+        assert_eq!(set_count(&conn, blob_id, hierarchy), 1);
+        assert_eq!(stored_fingerprint(&conn, blob_id, primary), primary_before);
+
+        // A set from another binary's list definition is stale for this binary.
+        conn.execute(
+            "INSERT INTO surface_sets(
+               blob_id,generation,source_facts_version,go_source_version,producer_epoch,
+               publication_witness,list_digest,fingerprint)
+             SELECT blob_id,generation,source_facts_version,go_source_version,producer_epoch,
+                    publication_witness,?2,?3
+             FROM surface_sets WHERE blob_id=?1 AND list_digest=?4",
+            params![
+                blob_id,
+                [9u8; 32].as_slice(),
+                [7u8; 32].as_slice(),
+                primary.as_slice()
+            ],
+        )
+        .expect("stale list set");
+        assert_eq!(set_count(&conn, blob_id, [9u8; 32]), 1);
+        let _ = hierarchy_fingerprint(&mut conn, blob_id);
+        assert_eq!(set_count(&conn, blob_id, [9u8; 32]), 0);
+        assert_eq!(set_count(&conn, blob_id, primary), 1);
+        assert_eq!(set_count(&conn, blob_id, hierarchy), 1);
+        assert_eq!(stored_fingerprint(&conn, blob_id, primary), primary_before);
+        assert_eq!(
+            stored_fingerprint(&conn, blob_id, hierarchy),
+            hierarchy_before
+        );
+    }
+
+    #[test]
+    fn gc_cycles_keep_both_lists_and_retire_them_with_their_blob() {
+        let temp = tempfile::tempdir().expect("temporary repository");
+        let root = temp.path().canonicalize().expect("canonical root");
+        let repo = brokk_bifrost_core::gitblob::test_repo::init_repo(&root);
+        let db = root.join("cache.sqlite");
+        let store = AnalyzerStore::open_persistent(&db).expect("persistent store");
+        let primary = list_digest(GO_RELATIONS);
+        let hierarchy = list_digest(GO_HIERARCHY_RELATIONS);
+        let counts = |store: &AnalyzerStore| -> (i64, i64, i64) {
+            let conn = store.checkout_read_conn().expect("read connection");
+            (
+                set_count(&conn, 1, primary),
+                set_count(&conn, 1, hierarchy),
+                conn.query_row("SELECT count(*) FROM blobs WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .expect("blob count"),
+            )
+        };
+        store.conn.execute_fixture(move |conn| {
+            let _trial = GoHierarchyTrialGuard::set(true);
+            publish_go(conn, 1, BASE);
+            conn.execute(
+                "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision)
+                 VALUES(printf('%064x',1),'go',0,1)",
+                [],
+            )
+            .expect("workspace revision");
+            conn.execute(
+                "INSERT INTO workspace_file_versions(
+                   file_version_id,workspace_id,lang,generation,rel_path,blob_oid,
+                   projection_digest,valid_from)
+                 VALUES(1,printf('%064x',1),'go',0,'pkg/a.go',?1,printf('%064x',1),1)",
+                [format!("{:040x}", 1)],
+            )
+            .expect("workspace file version");
+            conn.execute(
+                "INSERT INTO workspace_heads VALUES(printf('%064x',1),'go',0,1)",
+                [],
+            )
+            .expect("workspace head");
+            conn.execute(
+                "INSERT INTO workspace_resolution_content_roots(
+                   workspace_id,lang,generation,revision,blob_id)
+                 VALUES(printf('%064x',1),'go',0,1,1)",
+                [],
+            )
+            .expect("workspace content root");
+            let fingerprint = ensure_surface_set(conn, 1).expect("primary ensure");
+            assert!(fingerprint.is_some());
+            let tx = conn.transaction().expect("hierarchy transaction");
+            ensure_go_hierarchy_set_tx(&tx, 1)
+                .expect("explicit hierarchy ensure")
+                .expect("trial-on admitted facts must yield a hierarchy fingerprint");
+            tx.commit().expect("commit hierarchy ensure");
+            assert_eq!(set_count(conn, 1, primary), 1);
+            assert_eq!(set_count(conn, 1, hierarchy), 1);
+        });
+        assert_eq!(counts(&store), (1, 1, 1));
+        for cycle in 0..2 {
+            brokk_bifrost_core::cache_gc::force_gc(&db, &repo, &root)
+                .unwrap_or_else(|error| panic!("GC cycle {cycle} failed: {error:?}"));
+            assert_eq!(
+                counts(&store),
+                (1, 1, 1),
+                "GC cycle {cycle} must keep both lists and the live blob"
+            );
+        }
+        store.conn.execute_fixture(|conn| {
+            conn.execute("DELETE FROM workspace_resolution_content_roots", [])
+                .expect("retire the content root");
+            conn.execute("DELETE FROM workspace_heads", [])
+                .expect("retire the workspace head");
+            conn.execute("DELETE FROM workspace_file_versions", [])
+                .expect("retire the file version");
+            conn.execute("DELETE FROM workspace_revisions", [])
+                .expect("retire the workspace revision");
+        });
+        brokk_bifrost_core::cache_gc::force_gc(&db, &repo, &root)
+            .expect("GC after retiring the blob");
+        assert_eq!(
+            counts(&store),
+            (0, 0, 0),
+            "a retired blob takes both surface lists with it"
+        );
     }
 }

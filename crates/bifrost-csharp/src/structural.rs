@@ -1,5 +1,7 @@
 //! C# structural spec for `query_code`.
 
+use brokk_bifrost_core::analyzer::tree_walk::{has_ancestor_of_kinds, has_recovery_ancestor};
+
 use crate::declarations::{csharp_parameter_list_has_params, csharp_parameter_list_node};
 use crate::syntax::{
     csharp_conditional_member_access, csharp_is_irrefutable_pattern, csharp_member_name,
@@ -200,7 +202,7 @@ pub fn csharp_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite
         || has_recovery_ancestor(call)
     {
         CallResultUse::Open(CallResultUseOpenReason::RecoveredSyntax)
-    } else if has_deferred_ancestor(call) {
+    } else if has_ancestor_of_kinds(call, &["lambda_expression", "anonymous_method_expression"]) {
         CallResultUse::Open(CallResultUseOpenReason::DeferredContext)
     } else if has_conditional_access(call) {
         CallResultUse::Open(CallResultUseOpenReason::UnsupportedSyntax)
@@ -259,43 +261,10 @@ pub fn csharp_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite
     CallResultUseSite::new(call.start_byte(), call.end_byte(), default)
 }
 
-fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.is_error() || parent.is_missing() {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
-fn has_deferred_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if matches!(
-            parent.kind(),
-            "lambda_expression" | "anonymous_method_expression"
-        ) {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
-fn has_conditional_access_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "conditional_access_expression" {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
 fn has_conditional_access(call: Node<'_>) -> bool {
     call.child_by_field_name("function")
         .is_some_and(|function| function.kind() == "conditional_access_expression")
-        || has_conditional_access_ancestor(call)
+        || has_ancestor_of_kinds(call, &["conditional_access_expression"])
 }
 
 /// One source-snapshot index of exact C# invocation spans.
@@ -306,16 +275,11 @@ pub struct CSharpCallResultUseIndex {
 
 impl CSharpCallResultUseIndex {
     pub fn new(root: Node<'_>, source: &str) -> Self {
-        let mut sites = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "invocation_expression" {
-                sites.push(csharp_call_result_use(node, source));
-            }
-            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
-        }
         Self {
-            inner: CallResultUseIndex::new(sites),
+            inner: CallResultUseIndex::from_tree(root, |node| {
+                (node.kind() == "invocation_expression")
+                    .then(|| csharp_call_result_use(node, source))
+            }),
         }
     }
 

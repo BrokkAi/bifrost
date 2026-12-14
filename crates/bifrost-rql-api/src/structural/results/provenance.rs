@@ -791,6 +791,12 @@ pub enum CodeQueryResultRef {
         range: Option<CodeQueryRange>,
         kind: super::ContractCaseKind,
     },
+    ValueTransfer {
+        transfer_id: String,
+        path: Option<String>,
+        range: Option<CodeQueryRange>,
+        port: super::ValueTransferPort,
+    },
     GuardedPath {
         path_id: String,
         path: Option<String>,
@@ -884,6 +890,7 @@ impl CodeQueryResultRef {
             Self::BranchRelation { .. } => QueryKind::BranchRelation,
             Self::GuardedPath { .. } => QueryKind::GuardedPath,
             Self::ContractCase { .. } => QueryKind::ContractCase,
+            Self::ValueTransfer { .. } => QueryKind::ValueTransfer,
             Self::LoopRelation { .. } => QueryKind::LoopRelation,
             Self::Directive { .. } => QueryKind::Directive,
             Self::CppExpression { .. } => QueryKind::CppExpression,
@@ -916,9 +923,9 @@ impl CodeQueryResultRef {
     /// the evidence file without knowing the family.
     pub fn path(&self) -> &str {
         match self {
-            Self::GuardedPath { path, .. } | Self::ContractCase { path, .. } => {
-                path.as_deref().unwrap_or_default()
-            }
+            Self::GuardedPath { path, .. }
+            | Self::ContractCase { path, .. }
+            | Self::ValueTransfer { path, .. } => path.as_deref().unwrap_or_default(),
             Self::StructuralMatch { path, .. }
             | Self::Declaration { path, .. }
             | Self::Procedure { path, .. }

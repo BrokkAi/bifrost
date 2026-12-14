@@ -597,6 +597,10 @@ pub struct RelationalObligation {
     /// solver root did not finish, and says which (#3205).
     pub partition: CoveragePartition,
     pub reasons: Vec<PolicyIncompleteReason>,
+    /// True when the verdict was withheld because contributing rows carried
+    /// only explicit `may` evidence under an `on-unknown` verdict other than
+    /// `treat-may-as-finding` (#20974).
+    pub withheld_may_evidence: bool,
 }
 
 impl RelationalObligation {
@@ -616,7 +620,15 @@ impl RelationalObligation {
             key,
             partition,
             reasons: canonical_reasons(reasons),
+            withheld_may_evidence: false,
         }
+    }
+
+    /// Mark that this obligation withheld a verdict backed only by `may`
+    /// evidence under the policy's `on-unknown` verdict.
+    pub fn with_may_evidence_withheld(mut self) -> Self {
+        self.withheld_may_evidence = true;
+        self
     }
 }
 

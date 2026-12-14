@@ -265,10 +265,32 @@ labelled_enum! {
         AliasBinding => "alias_binding",
         // Append-only: persisted site-kind codes are positions in this list.
         BindingSlotDeclaration => "binding_slot_declaration",
+        /// A member reference implied by source syntax whose anchor range
+        /// does NOT spell the member's name. It is resolved as a member
+        /// reference, published with the anchor's real range, reported by
+        /// usage projection, never returned by point lookup, and never
+        /// edited by rename. It is the callee of exactly one call fact and
+        /// denotes an implied method invocation, never a constructor, field
+        /// access, type reference, inheritance or super call.
+        ConventionReference => "convention_reference",
     }
 }
 
 impl ResolutionSiteKind {
+    /// Whether this site kind can carry the given receiver origin.
+    pub const fn permits_receiver_origin(
+        self,
+        origin: Option<ResolutionCallableReceiverOrigin>,
+    ) -> bool {
+        !matches!(
+            (self, origin),
+            (
+                Self::ConventionReference,
+                Some(ResolutionCallableReceiverOrigin::Super)
+            )
+        )
+    }
+
     /// Both authored variables and canonical name slots carry value properties.
     pub const fn is_value_declaration(self) -> bool {
         matches!(self, Self::ValueDeclaration | Self::BindingSlotDeclaration)
@@ -1222,7 +1244,9 @@ labelled_enum! {
 impl ResolutionCallableReceiverOrigin {
     /// Receiver identity belongs to a terminal callable or field reference.
     /// Value namespaces may carry it only on a member reference, never on a
-    /// standalone value, declaration, type, or import reference.
+    /// standalone value, declaration, type, or import reference. A
+    /// convention reference resolves as a member reference in the callable
+    /// namespace, so it carries receiver identity there like one.
     pub const fn is_reference_valid(
         self,
         namespace: ResolutionNamespace,
@@ -1232,14 +1256,18 @@ impl ResolutionCallableReceiverOrigin {
         let terminal = match namespace {
             ResolutionNamespace::Callable => matches!(
                 kind,
-                ResolutionSiteKind::CallableReference | ResolutionSiteKind::MemberReference
+                ResolutionSiteKind::CallableReference
+                    | ResolutionSiteKind::MemberReference
+                    | ResolutionSiteKind::ConventionReference
             ),
             ResolutionNamespace::Value | ResolutionNamespace::TypeOrValue => {
                 matches!(kind, ResolutionSiteKind::MemberReference)
             }
             _ => false,
         };
-        terminal && self.is_reference_qualification_valid(unqualified)
+        terminal
+            && kind.permits_receiver_origin(Some(self))
+            && self.is_reference_qualification_valid(unqualified)
     }
 
     /// Whether a source reference's qualification agrees with its receiver
@@ -2274,7 +2302,18 @@ labelled_enum! {
         UnknownMacroMeaning => "unknown_macro_meaning",
         UnsuffixedIntegerLiteral => "unsuffixed_integer_literal",
         UnsuffixedFloatLiteral => "unsuffixed_float_literal",
+    /// A name-keyed reverse boundary: this file may reach a declaration spelled
+    /// by the route's name through a syntactic convention the producer has no
+    /// receiver slot for. Published only through [`ResolutionRouteGap::ConventionCall`].
+        ConventionBoundary => "convention_boundary",
+    }
+}
 
+impl ResolutionGapKind {
+    /// Whether a gap of this kind is published through
+    /// [`ResolutionRouteGap::ConventionCall`] and by no other route.
+    pub const fn is_convention_call(self) -> bool {
+        matches!(self, Self::ConventionBoundary)
     }
 }
 
@@ -2315,6 +2354,16 @@ pub enum ResolutionRouteGap {
         name: ResolutionNameId,
         namespace: ResolutionNamespace,
     },
+    /// The file may reference a declaration spelled `name` in `namespace`
+    /// without any positioned reference to it. The gap has no lexical scope: it
+    /// lowers to one name-keyed reverse candidate gap at the universal root and
+    /// never to an enumeration gap, so only targets that can be spelled `name`
+    /// are affected. Its gap kind says which targets the name reaches
+    /// ([`ResolutionGapKind::is_convention_call`]).
+    ConventionCall {
+        name: ResolutionNameId,
+        namespace: ResolutionNamespace,
+    },
 }
 
 /// Binary ownership is supplied by the language producer, never inferred by
@@ -2348,6 +2397,10 @@ impl ResolutionGapFact {
             ResolutionGapKind::UnsupportedRoute,
             "route gaps require classified coordinates"
         );
+        assert!(
+            !kind.is_convention_call(),
+            "convention call gaps require a name and namespace"
+        );
         Self {
             site,
             kind,
@@ -2355,7 +2408,30 @@ impl ResolutionGapFact {
         }
     }
 
+    /// A name-keyed reverse boundary. `kind` must be one of the convention
+    /// call kinds; it is the persisted origin and says what the name reaches.
+    pub fn convention_call(
+        site: ResolutionSiteId,
+        kind: ResolutionGapKind,
+        name: ResolutionNameId,
+        namespace: ResolutionNamespace,
+    ) -> Self {
+        assert!(
+            kind.is_convention_call(),
+            "{kind:?} is not a convention call gap kind"
+        );
+        Self {
+            site,
+            kind,
+            route: Some(ResolutionRouteGap::ConventionCall { name, namespace }),
+        }
+    }
+
     pub fn unsupported_route(site: ResolutionSiteId, route: ResolutionRouteGap) -> Self {
+        assert!(
+            !matches!(route, ResolutionRouteGap::ConventionCall { .. }),
+            "a convention call gap names its own kind"
+        );
         Self {
             site,
             kind: ResolutionGapKind::UnsupportedRoute,
@@ -3049,6 +3125,20 @@ impl FileResolutionFacts {
         }
     }
 
+    /// Append one name-keyed reverse boundary unless this file already holds it.
+    pub fn add_convention_gap(
+        &mut self,
+        site: ResolutionSiteId,
+        kind: ResolutionGapKind,
+        name: ResolutionNameId,
+        namespace: ResolutionNamespace,
+    ) {
+        let gap = ResolutionGapFact::convention_call(site, kind, name, namespace);
+        if !self.gaps.contains(&gap) {
+            self.gaps.push(gap);
+        }
+    }
+
     /// Append a reference-enumeration gap unless it is already present.
     pub fn add_reference_enumeration_gap(
         &mut self,
@@ -3353,6 +3443,100 @@ impl FileResolutionFacts {
             && self.construction_requirements.is_empty()
             && self.reference_enumeration_gaps.is_empty()
             && self.gaps.is_empty()
+    }
+
+    /// Validate dense-table IDs, scope/site byte containment, and identifier
+    /// reference ranges. Failures panic: these are producer invariants checked
+    /// at construction, before language-specific validation. Only producers
+    /// that already ran these generic checks may call this.
+    pub fn validate_structure(&self) {
+        for (index, name) in self.names.iter().enumerate() {
+            assert_eq!(name.id.index(), index);
+            assert!(!name.spelling.is_empty());
+        }
+        for (index, scope) in self.scopes.iter().enumerate() {
+            assert_eq!(scope.id.index(), index);
+            assert!(scope.start_byte <= scope.end_byte);
+            if let Some(parent) = scope.parent {
+                assert!(parent.index() < index);
+                let parent = &self.scopes[parent.index()];
+                assert!(
+                    parent.start_byte <= scope.start_byte && scope.end_byte <= parent.end_byte,
+                    "scope {:?} {:?} range {}..{} escapes parent {:?} {:?} range {}..{}",
+                    scope.id,
+                    scope.kind,
+                    scope.start_byte,
+                    scope.end_byte,
+                    parent.id,
+                    parent.kind,
+                    parent.start_byte,
+                    parent.end_byte,
+                );
+            } else {
+                assert_eq!(index, 0, "only the compilation-unit scope is a root");
+            }
+        }
+        for (index, site) in self.sites.iter().enumerate() {
+            assert_eq!(site.id.index(), index);
+            assert!(site.scope.index() < self.scopes.len());
+            let scope = &self.scopes[site.scope.index()];
+            assert!(scope.start_byte <= site.start_byte && site.end_byte <= scope.end_byte);
+        }
+        for identifier in &self.identifiers {
+            assert!(identifier.site.index() < self.sites.len());
+            assert!(identifier.name.index() < self.names.len());
+            if let Some(qualifier) = identifier.qualifier {
+                assert!(qualifier.index() < self.type_slots.len());
+            }
+            // A convention reference resolves as a member reference: its
+            // identifier is a callable-namespace reference. Qualifier
+            // presence varies by form (an unqualified value application
+            // has none), so it is not asserted here.
+            if self.sites[identifier.site.index()].kind == ResolutionSiteKind::ConventionReference {
+                assert_eq!(
+                    identifier.role,
+                    ResolutionIdentifierRole::Reference,
+                    "convention reference identifier must be a reference: {identifier:?}"
+                );
+                assert_eq!(
+                    identifier.namespace,
+                    ResolutionNamespace::Callable,
+                    "convention reference identifier must be callable: {identifier:?}"
+                );
+            }
+        }
+        if self
+            .sites
+            .iter()
+            .any(|site| site.kind == ResolutionSiteKind::ConventionReference)
+        {
+            let mut call_counts = vec![0_usize; self.sites.len()];
+            for call in &self.calls {
+                assert!(call.callee.index() < self.sites.len());
+                call_counts[call.callee.index()] += 1;
+            }
+            for site in &self.sites {
+                if site.kind == ResolutionSiteKind::ConventionReference {
+                    assert_eq!(
+                        call_counts[site.id.index()],
+                        1,
+                        "convention reference must be callee of exactly one call: {site:?}"
+                    );
+                }
+            }
+        }
+        for fact in &self.callable_receiver_origins {
+            if let Some(site) = self.sites.get(fact.reference.index()) {
+                assert!(
+                    site.kind.permits_receiver_origin(Some(fact.origin)),
+                    "convention reference cannot have a super receiver: {fact:?}"
+                );
+            }
+        }
+        for (index, slot) in self.type_slots.iter().enumerate() {
+            assert_eq!(slot.id.index(), index);
+            assert!(slot.site.index() < self.sites.len());
+        }
     }
 
     /// Validate package attachment rows at producer and readback boundaries.
@@ -3824,6 +4008,264 @@ mod tests {
         assert_vocabulary_round_trip!(ALL_RESOLUTION_GAP_KINDS, ResolutionGapKind);
 
         assert!(ResolutionNamespace::from_label("not_a_namespace").is_none());
+    }
+
+    /// Persisted site-kind codes are positions in `ALL_RESOLUTION_SITE_KINDS`,
+    /// so the full order is pinned: an insert anywhere but the append point
+    /// must fail here loudly instead of renumbering stored rows.
+    #[test]
+    fn resolution_site_kind_ordinals_are_pinned_append_only() {
+        use crate::analyzer::structural::code::VocabularyCode;
+        assert_eq!(ALL_RESOLUTION_SITE_KINDS.len(), 32);
+        assert_eq!(
+            ResolutionSiteKind::LABELS,
+            [
+                "package_declaration",
+                "import_declaration",
+                "module_declaration",
+                "macro_declaration",
+                "type_alias_declaration",
+                "type_declaration",
+                "callable_declaration",
+                "constructor_declaration",
+                "value_declaration",
+                "initializer",
+                "type_reference",
+                "value_reference",
+                "callable_reference",
+                "constructor_reference",
+                "member_reference",
+                "module_reference",
+                "macro_reference",
+                "call",
+                "pattern",
+                "literal",
+                "unsupported_route",
+                "unsupported_declaration",
+                "unsupported_expression",
+                "synthetic_reference",
+                "unary_expression",
+                "composite_literal_key_reference",
+                "binary_expression",
+                "conditional_expression",
+                "import_qualifier_reference",
+                "alias_binding",
+                "binding_slot_declaration",
+                "convention_reference",
+            ]
+        );
+        for (index, &kind) in ALL_RESOLUTION_SITE_KINDS.iter().enumerate() {
+            assert_eq!(kind.code() as usize, index, "ordinal drift at {kind:?}");
+            assert_eq!(ResolutionSiteKind::from_code(index as u8), Some(kind));
+        }
+        let convention = ResolutionSiteKind::ConventionReference;
+        assert_eq!(convention.code(), 31);
+        assert_eq!(ALL_RESOLUTION_SITE_KINDS[31], convention);
+        assert_eq!(convention.label(), "convention_reference");
+        assert_eq!(
+            ResolutionSiteKind::from_label("convention_reference"),
+            Some(convention)
+        );
+        let json = serde_json::to_value(convention).expect("serialize convention kind");
+        assert_eq!(
+            json,
+            serde_json::Value::String("convention_reference".to_owned())
+        );
+        let back: ResolutionSiteKind =
+            serde_json::from_value(json).expect("deserialize convention kind");
+        assert_eq!(back, convention);
+    }
+
+    #[test]
+    fn receiver_origin_admission_changes_only_for_convention_super() {
+        for &kind in ALL_RESOLUTION_SITE_KINDS {
+            for &origin in ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS {
+                for &namespace in ALL_RESOLUTION_NAMESPACES {
+                    for unqualified in [false, true] {
+                        let old_terminal = match namespace {
+                            ResolutionNamespace::Callable => matches!(
+                                kind,
+                                ResolutionSiteKind::CallableReference
+                                    | ResolutionSiteKind::MemberReference
+                                    | ResolutionSiteKind::ConventionReference
+                            ),
+                            ResolutionNamespace::Value | ResolutionNamespace::TypeOrValue => {
+                                matches!(kind, ResolutionSiteKind::MemberReference)
+                            }
+                            _ => false,
+                        };
+                        let old =
+                            old_terminal && origin.is_reference_qualification_valid(unqualified);
+                        let new = origin.is_reference_valid(namespace, kind, unqualified);
+                        if kind == ResolutionSiteKind::ConventionReference
+                            && origin == ResolutionCallableReceiverOrigin::Super
+                        {
+                            assert!(!new, "{kind:?} {origin:?} {namespace:?} {unqualified}");
+                        } else {
+                            assert_eq!(new, old, "{kind:?} {origin:?} {namespace:?} {unqualified}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn convention_reference_receiver_origin_is_callable_only() {
+        use ResolutionCallableReceiverOrigin as Origin;
+        let convention = ResolutionSiteKind::ConventionReference;
+        assert!(Origin::ExplicitExpression.is_reference_valid(
+            ResolutionNamespace::Callable,
+            convention,
+            false
+        ));
+        assert!(Origin::Implicit.is_reference_valid(
+            ResolutionNamespace::Callable,
+            convention,
+            true
+        ));
+        assert!(Origin::CurrentInstance.is_reference_valid(
+            ResolutionNamespace::Callable,
+            convention,
+            false
+        ));
+        assert!(!Origin::Super.is_reference_valid(
+            ResolutionNamespace::Callable,
+            convention,
+            false
+        ));
+        // Qualification must still agree with the origin.
+        assert!(!Origin::Implicit.is_reference_valid(
+            ResolutionNamespace::Callable,
+            convention,
+            false
+        ));
+        assert!(!Origin::ExplicitExpression.is_reference_valid(
+            ResolutionNamespace::Callable,
+            convention,
+            true
+        ));
+        // The callable namespace is the only receiver-origin home.
+        assert!(!Origin::ExplicitExpression.is_reference_valid(
+            ResolutionNamespace::Value,
+            convention,
+            false
+        ));
+        assert!(!Origin::ExplicitExpression.is_reference_valid(
+            ResolutionNamespace::TypeOrValue,
+            convention,
+            false
+        ));
+        assert!(!Origin::ExplicitExpression.is_reference_valid(
+            ResolutionNamespace::Type,
+            convention,
+            false
+        ));
+    }
+
+    fn convention_facts(
+        role: ResolutionIdentifierRole,
+        namespace: ResolutionNamespace,
+    ) -> FileResolutionFacts {
+        FileResolutionFacts {
+            scopes: vec![ResolutionScopeFact {
+                id: ResolutionScopeId::new(0),
+                parent: None,
+                owner: None,
+                kind: ResolutionScopeKind::CompilationUnit,
+                inheritance: ResolutionScopeInheritance::Lexical,
+                start_byte: 0,
+                end_byte: 100,
+            }],
+            sites: vec![ResolutionSiteFact {
+                id: ResolutionSiteId::new(0),
+                scope: ResolutionScopeId::new(0),
+                kind: ResolutionSiteKind::ConventionReference,
+                start_byte: 10,
+                end_byte: 11,
+            }],
+            names: vec![ResolutionNameFact {
+                id: ResolutionNameId::new(0),
+                spelling: "plus".to_owned(),
+            }],
+            identifiers: vec![PositionedIdentifierFact {
+                site: ResolutionSiteId::new(0),
+                name: ResolutionNameId::new(0),
+                role,
+                namespace,
+                qualifier: None,
+            }],
+            calls: vec![ResolutionCallFact {
+                call: ResolutionSiteId::new(0),
+                callee: ResolutionSiteId::new(0),
+                receiver: None,
+                result: ResolutionTypeSlotId::new(0),
+                extra_result_slots: Vec::new(),
+                explicit_type_argument_count: 0,
+            }],
+            ..FileResolutionFacts::default()
+        }
+    }
+
+    #[test]
+    fn convention_reference_identifier_shape_is_validated() {
+        convention_facts(
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Callable,
+        )
+        .validate_structure();
+    }
+
+    #[test]
+    #[should_panic(expected = "convention reference cannot have a super receiver")]
+    fn convention_reference_rejects_super_receiver_in_structure() {
+        let mut facts = convention_facts(
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Callable,
+        );
+        facts
+            .callable_receiver_origins
+            .push(ResolutionCallableReceiverOriginFact {
+                reference: ResolutionSiteId::new(0),
+                origin: ResolutionCallableReceiverOrigin::Super,
+            });
+        facts.validate_structure();
+    }
+
+    #[test]
+    fn convention_reference_requires_exactly_one_call() {
+        let mut facts = convention_facts(
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Callable,
+        );
+        facts.calls.clear();
+        assert!(std::panic::catch_unwind(|| facts.validate_structure()).is_err());
+        let mut facts = convention_facts(
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Callable,
+        );
+        facts.calls.push(facts.calls[0].clone());
+        assert!(std::panic::catch_unwind(|| facts.validate_structure()).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "convention reference identifier must be callable")]
+    fn convention_reference_value_identifier_is_rejected() {
+        convention_facts(
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Value,
+        )
+        .validate_structure();
+    }
+
+    #[test]
+    #[should_panic(expected = "convention reference identifier must be a reference")]
+    fn convention_reference_declaration_identifier_is_rejected() {
+        convention_facts(
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Callable,
+        )
+        .validate_structure();
     }
 
     /// Pins the shared publisher to the Scala and Rust loops it replaced: the

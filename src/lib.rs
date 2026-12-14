@@ -247,8 +247,8 @@ pub mod analyzer {
     #[cfg(any(test, feature = "test-support"))]
     pub use brokk_bifrost_jvm_analysis::analyzer::{
         JavaNativeCallRelations, JavaNativeRenameProvider, JavaNativeSelectedInverseProvider,
-        JavaNativeSelectedReferenceIndex, JavaNativeUsageStrategy, JavaSelectedReverseOutcome,
-        java_native_incoming_calls, java_native_rename, java_selected_inverse_for,
+        JavaNativeUsageStrategy, JavaSelectedReverseOutcome, java_native_incoming_calls,
+        java_native_rename, java_selected_inverse_for,
     };
     pub use brokk_bifrost_jvm_analysis::analyzer::{java, jvm, kotlin, scala};
     pub use brokk_bifrost_rust_analysis::analyzer::rust;

@@ -2,11 +2,9 @@ use crate::analyzer::cpp::*;
 use brokk_bifrost_cpp::graph::resolver::{
     EffectiveUsingTarget, OrdinaryTypeImport, PreprocessorGuard,
 };
-use std::mem::size_of;
 
 #[allow(clippy::ptr_arg)]
 pub(crate) fn macro_composed_fields_bytes(value: &Vec<MacroComposedField>) -> usize {
-    use brokk_bifrost_core::allocation_size::allocation_size;
     let source_bytes = value.first().map_or(0, |first| {
         assert!(
             value
@@ -16,18 +14,13 @@ pub(crate) fn macro_composed_fields_bytes(value: &Vec<MacroComposedField>) -> us
         first.source.estimated_retained_bytes()
     });
     value.iter().fold(
-        allocation_size(
-            value
-                .capacity()
-                .saturating_mul(size_of::<MacroComposedField>()),
-        )
-        .saturating_add(source_bytes),
+        brokk_bifrost_core::hash::allocated_vec_slot_bytes(value).saturating_add(source_bytes),
         |bytes, field| {
             bytes
                 .saturating_add(field.unit.allocated_bytes())
                 .saturating_add(field.owner.allocated_bytes())
-                .saturating_add(allocation_size(
-                    field.ranges.capacity().saturating_mul(size_of::<Range>()),
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &field.ranges,
                 ))
         },
     )
@@ -36,15 +29,12 @@ pub(crate) fn macro_composed_fields_bytes(value: &Vec<MacroComposedField>) -> us
 pub(crate) fn overwritten_candidates_bytes(
     value: &brokk_bifrost_analysis::analyzer::assignment_facts::OverwrittenLocalCandidates,
 ) -> usize {
-    use brokk_bifrost_core::allocation_size::allocation_size;
     value.rows.iter().fold(
-        allocation_size(value.rows.capacity().saturating_mul(size_of::<
-            brokk_bifrost_analysis::analyzer::assignment_facts::OverwrittenLocalCandidate,
-        >())),
+        brokk_bifrost_core::hash::allocated_vec_slot_bytes(&value.rows),
         |size, row| {
-            size.saturating_add(allocation_size(row.points.capacity().saturating_mul(
-                size_of::<brokk_bifrost_analysis::analyzer::semantic::ProgramPointId>(),
-            )))
+            size.saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                &row.points,
+            ))
         },
     )
 }
@@ -53,7 +43,7 @@ pub(crate) fn overwritten_candidates_bytes(
 fn allocated_strings(values: &Vec<String>) -> usize {
     use brokk_bifrost_core::allocation_size::allocation_size;
     values.iter().fold(
-        allocation_size(values.capacity().saturating_mul(size_of::<String>())),
+        brokk_bifrost_core::hash::allocated_vec_slot_bytes(values),
         |bytes, value| bytes.saturating_add(allocation_size(value.capacity())),
     )
 }
@@ -71,7 +61,7 @@ fn allocated_guard_expression(
         | E::Opaque(s)
         | E::NegatedOpaque(s) => allocation_size(s.capacity()),
         E::All(values) | E::Any(values) => values.iter().fold(
-            allocation_size(values.capacity().saturating_mul(size_of::<E>())),
+            brokk_bifrost_core::hash::allocated_vec_slot_bytes(values),
             |bytes, value| bytes.saturating_add(allocated_guard_expression(value)),
         ),
         E::Constant(_) => 0,
@@ -92,11 +82,8 @@ fn allocated_import(binding: &OrdinaryTypeImport) -> usize {
         } => allocated_strings(namespace_components),
     };
     let guards = binding.required_guards.iter().fold(
-        allocation_size(
-            binding
-                .required_guards
-                .capacity()
-                .saturating_mul(2 * size_of::<PreprocessorGuard>() + 1),
+        brokk_bifrost_cpp::allocated_cpp_table_bytes::<PreprocessorGuard>(
+            binding.required_guards.capacity(),
         ),
         |bytes, guard| {
             let heap = match guard {
@@ -130,29 +117,20 @@ fn allocated_import(binding: &OrdinaryTypeImport) -> usize {
 
 pub(crate) fn source_using_index_bytes(value: &SourceUsingIndex) -> usize {
     use brokk_bifrost_core::allocation_size::allocation_size;
-    let mut bytes = allocation_size(
-        value
-            .ordinary_by_name
-            .capacity()
-            .saturating_mul(2 * size_of::<(String, Vec<OrdinaryTypeImport>)>() + 1),
-    )
-    .saturating_add(allocation_size(
-        value
-            .directives
-            .capacity()
-            .saturating_mul(size_of::<OrdinaryTypeImport>()),
-    ));
+    let mut bytes =
+        brokk_bifrost_cpp::allocated_cpp_table_bytes::<(String, Vec<OrdinaryTypeImport>)>(
+            value.ordinary_by_name.capacity(),
+        )
+        .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+            &value.directives,
+        ));
     for binding in &value.directives {
         bytes = bytes.saturating_add(allocated_import(binding));
     }
     for (name, bindings) in &value.ordinary_by_name {
         bytes = bytes
             .saturating_add(allocation_size(name.capacity()))
-            .saturating_add(allocation_size(
-                bindings
-                    .capacity()
-                    .saturating_mul(size_of::<OrdinaryTypeImport>()),
-            ));
+            .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(bindings));
         for binding in bindings {
             bytes = bytes.saturating_add(allocated_import(binding));
         }
@@ -169,11 +147,8 @@ fn template_term_bytes(term: &brokk_bifrost_core::analyzer::model::CppTemplateTe
             allocation_size(kind.capacity()).saturating_add(allocation_size(text.capacity()))
         }
         CppTemplateTerm::Node { kind, children } => children.iter().fold(
-            allocation_size(kind.capacity()).saturating_add(allocation_size(
-                children
-                    .capacity()
-                    .saturating_mul(size_of::<CppTemplateTerm>()),
-            )),
+            allocation_size(kind.capacity())
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(children)),
             |bytes, child| bytes.saturating_add(template_term_bytes(child)),
         ),
     }
@@ -182,13 +157,7 @@ fn template_term_bytes(term: &brokk_bifrost_core::analyzer::model::CppTemplateTe
 #[allow(clippy::ptr_arg)]
 pub(crate) fn object_macro_field_events_bytes(value: &Vec<ObjectMacroFieldEvent>) -> usize {
     use brokk_bifrost_core::allocation_size::allocation_size;
-    use brokk_bifrost_core::analyzer::model::CppTemplateExpression;
-    use brokk_bifrost_cpp::graph::syntax::MacroReplacementField;
-    let mut bytes = allocation_size(
-        value
-            .capacity()
-            .saturating_mul(size_of::<ObjectMacroFieldEvent>()),
-    );
+    let mut bytes = brokk_bifrost_core::hash::allocated_vec_slot_bytes(value);
     for event in value {
         match event {
             ObjectMacroFieldEvent::Undef { name, .. } => {
@@ -199,17 +168,11 @@ pub(crate) fn object_macro_field_events_bytes(value: &Vec<ObjectMacroFieldEvent>
             } => {
                 bytes = bytes
                     .saturating_add(allocation_size(name.capacity()))
-                    .saturating_add(allocation_size(
-                        replacement
-                            .fields
-                            .capacity()
-                            .saturating_mul(size_of::<MacroReplacementField>()),
+                    .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                        &replacement.fields,
                     ))
-                    .saturating_add(allocation_size(
-                        replacement
-                            .nested
-                            .capacity()
-                            .saturating_mul(size_of::<String>()),
+                    .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                        &replacement.nested,
                     ));
                 for name in &replacement.nested {
                     bytes = bytes.saturating_add(allocation_size(name.capacity()));
@@ -222,11 +185,9 @@ pub(crate) fn object_macro_field_events_bytes(value: &Vec<ObjectMacroFieldEvent>
                         bytes =
                             bytes.saturating_add(allocation_size(field_type.type_text.capacity()));
                         if let Some(arguments) = &field_type.template_arguments {
-                            bytes = bytes.saturating_add(allocation_size(
-                                arguments
-                                    .capacity()
-                                    .saturating_mul(size_of::<CppTemplateExpression>()),
-                            ));
+                            bytes = bytes.saturating_add(
+                                brokk_bifrost_core::hash::allocated_vec_slot_bytes(arguments),
+                            );
                             for argument in arguments {
                                 bytes = bytes
                                     .saturating_add(allocation_size(argument.text.capacity()))

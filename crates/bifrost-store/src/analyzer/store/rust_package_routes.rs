@@ -1,4 +1,5 @@
 //! Package-owned route evidence for targets that cannot publish a topology.
+use super::super::rust_unit_summaries::LiveSummarySlot;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -257,9 +258,12 @@ impl TargetMap {
         Ok((inputs, complete && !refused))
     }
 
+    /// `live` yields the scheduler's live summary selection at this boundary.
+    /// An unavailable or missing slot both withhold health; only an admitted
+    /// summary is admitted.
     pub(super) fn finish_inputs(
         &self,
-        schedule: &Connection,
+        live: impl IntoIterator<Item = Result<(CrateKey, LiveSummarySlot)>>,
         source: &Connection,
         snapshot: &WorkspaceSnapshotId,
         selected_sources: &[(String, String)],
@@ -270,24 +274,20 @@ impl TargetMap {
         // input. Withhold an input without an admitted summary so the
         // package receipt is written complete = 0, and never reinterpret the
         // missing summary as an intentionally unavailable target.
-        let mut live =
-            schedule.prepare_cached("SELECT crate_key, summary_id FROM temp.rust_schedule_live")?;
         let mut admitted = std::collections::BTreeSet::new();
-        for row in live.query_map([], |row| {
-            Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
-        })? {
-            let (key, summary) = row?;
-            if let Some(summary) = summary {
-                admitted.insert(key);
-                if self.owners.contains_key(&key) {
-                    units.insert(
-                        key,
-                        route_inputs::PreparedUnitInput {
-                            configuration: self.configurations[&key],
-                            value: route_inputs::PreparedUnitValue::Healthy { summary },
-                        },
-                    );
-                }
+        for entry in live {
+            let (key, LiveSummarySlot::Admitted(summary)) = entry? else {
+                continue;
+            };
+            admitted.insert(key);
+            if self.owners.contains_key(&key) {
+                units.insert(
+                    key,
+                    route_inputs::PreparedUnitInput {
+                        configuration: self.configurations[&key],
+                        value: route_inputs::PreparedUnitValue::Healthy { summary },
+                    },
+                );
             }
         }
         units.retain(|key, unit| {
@@ -660,8 +660,8 @@ const EXPECTED_SUMMARIES_SCHEMA: &str =
  crate_key BLOB PRIMARY KEY, summary_id INTEGER
 ) WITHOUT ROWID, STRICT";
 
-// The expected set is the exact admitted summary of
-// each live scheduler unit. A NULL slot never matches a visible summary.
+// The expected set is the exact admitted summary of each selected live unit.
+// A NULL slot never matches a visible summary.
 const SUMMARY_SET_DIFFERS_SQL: &str = concat!("WITH visible_summaries AS MATERIALIZED (
  SELECT version.unit_key AS crate_key,version.summary_id
  FROM resolution_unit_summary_versions AS version
@@ -695,44 +695,54 @@ SELECT EXISTS(SELECT crate_key,summary_id FROM visible_summaries
 pub(super) fn summary_set_matches(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
-    schedule: &Connection,
+    live: impl IntoIterator<Item = Result<(CrateKey, LiveSummarySlot)>>,
 ) -> Result<bool> {
     conn.prepare_cached(EXPECTED_SUMMARIES_SCHEMA)?
         .execute([])?;
-    let mut staged =
-        schedule.prepare_cached("SELECT crate_key, summary_id FROM temp.rust_schedule_live")?;
-    let mut rows = staged.query_map([], |row| {
-        Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
-    })?;
-    let cancellation = crate::CancellationToken::default();
-    loop {
-        let batch = rows
-            .by_ref()
-            .take(64)
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if batch.is_empty() {
-            break;
+    let result = (|| -> Result<bool> {
+        let cancellation = crate::CancellationToken::default();
+        let mut entries = live.into_iter();
+        loop {
+            let batch = entries.by_ref().take(64).collect::<Result<Vec<_>>>()?;
+            if batch.is_empty() {
+                break;
+            }
+            let rows: Vec<_> = batch
+                .into_iter()
+                .map(|(key, slot)| (key, slot.summary_id()))
+                .collect();
+            assert!(super::super::row_batch::insert_typed_rows(
+                conn,
+                "INSERT INTO temp.rust_route_expected_summaries VALUES",
+                "(?,?)",
+                &rows,
+                &cancellation,
+            )?);
         }
-        assert!(super::super::row_batch::insert_typed_rows(
-            conn,
-            "INSERT INTO temp.rust_route_expected_summaries VALUES",
-            "(?,?)",
-            &batch,
-            &cancellation,
-        )?);
+        let differs: bool = conn.prepare_cached(SUMMARY_SET_DIFFERS_SQL)?.query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.0,
+                snapshot.revision,
+                derivation_identity(),
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(!differs)
+    })();
+    // This request-local TEMP table is clean again on success and on failure.
+    // Attempt cleanup after every result, but never let a cleanup failure mask
+    // the root query or insert failure.
+    let cleanup = conn
+        .prepare_cached("DELETE FROM temp.rust_route_expected_summaries")
+        .and_then(|mut statement| statement.execute([]));
+    match result {
+        Err(error) => Err(error),
+        Ok(matches) => {
+            cleanup?;
+            Ok(matches)
+        }
     }
-    let differs: bool = conn.prepare_cached(SUMMARY_SET_DIFFERS_SQL)?.query_row(
-        params![
-            snapshot.workspace_id.as_str(),
-            snapshot.generation.0,
-            snapshot.revision,
-            derivation_identity(),
-        ],
-        |row| row.get(0),
-    )?;
-    conn.prepare_cached("DELETE FROM temp.rust_route_expected_summaries")?
-        .execute([])?;
-    Ok(!differs)
 }
 
 const PUBLISH_RECEIPT_SQL: &str =
@@ -827,12 +837,21 @@ pub(in crate::analyzer::store) fn current_publication_finished(
 /// one, so the first scoped pass over it reads exactly the rows a full pass
 /// wrote. Receipt completeness stays the P2b negative certificate, see
 /// `rust_package_route_publication_exists`.
+pub(in crate::analyzer::store) const BASE_REVISION_LIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM workspace_revisions WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3 AND retiring=0)";
+
 fn scoped_base_refusal(
     conn: &Connection,
     base: &WorkspaceSnapshotId,
     current: &WorkspaceSnapshotId,
 ) -> Result<Option<&'static str>> {
     let producer = derivation_identity();
+    let live: bool = conn.prepare_cached(BASE_REVISION_LIVE_SQL)?.query_row(
+        params![base.workspace_id.as_str(), base.generation.0, base.revision],
+        |row| row.get(0),
+    )?;
+    if !live {
+        return Ok(Some("base_revision_retired"));
+    }
     if base.generation != current.generation {
         return Ok(Some("generation_changed"));
     }
@@ -1177,6 +1196,7 @@ pub(super) fn prepare_expected_topologies_pin_context(conn: &Connection) -> Resu
 pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
     let mut pins = target_claims::sql_pins();
     pins.extend([
+        ("rust_route_base_revision_live", BASE_REVISION_LIVE_SQL, 3),
         ("rust_route_publication_base", PUBLICATION_BASE_SQL, 3),
         ("rust_route_publication_fence", PUBLICATION_FENCE_SQL, 6),
         ("rust_route_publication_advance", ADVANCE_PUBLICATION_SQL, 8),

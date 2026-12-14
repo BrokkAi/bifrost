@@ -145,8 +145,10 @@ fn clear_planner_statistics(conn: &rusqlite::Connection) {
 fn reverse_exports_summary_id_gap_is_incomplete() {
     let fixture = fixture();
     let mut analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&analyzer);
     // Python modules advance the shared summary allocator before Rust edits.
     analyzer = advance_summary_ids(&fixture, analyzer, 2);
+    crate::engine_tests::prepare_rust_resolution(&analyzer);
 
     {
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -223,6 +225,7 @@ fn reverse_exports_summary_id_sql_identity() {
     for natural_state in 0..2 {
         let fixture = fixture();
         let mut analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&analyzer);
         if natural_state == 0 {
             let barrel = fixture.file("barrel/src/lib.rs");
             barrel
@@ -232,6 +235,7 @@ fn reverse_exports_summary_id_sql_identity() {
         } else {
             analyzer = advance_summary_ids(&fixture, analyzer, 2);
         }
+        crate::engine_tests::prepare_rust_resolution(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );

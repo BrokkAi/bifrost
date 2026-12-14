@@ -1,3 +1,4 @@
+use crate::analyzer::scala::scala_hierarchy_relation;
 use crate::analyzer::scala::syntax::{enclosing_template, template_kind};
 use crate::analyzer::usages::get_definition::scala;
 use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
@@ -5620,8 +5621,19 @@ fn scala_focused_owner_boundary(
             &spelling,
         )
     });
+    if matches!(declared, Some(Err(_))) {
+        if let Some(session) = ctx.session {
+            session.mark_unavailable("provider_rows_incomplete");
+        }
+        let mut outcome = no_definition(
+            "provider_unavailable",
+            "JVM external provider is not prepared",
+        );
+        outcome.status = DefinitionLookupStatus::Incomplete;
+        return outcome;
+    }
     gated_boundary(
-        || !matches!(declared, Some(Some(_))),
+        || !matches!(declared, Some(Ok(Some(_)))),
         format!(
             "`{spelling}` appears to cross a Scala import boundary not indexed in this workspace"
         ),
@@ -7511,6 +7523,21 @@ struct ScalaLookupCtx<'a> {
 }
 
 impl ScalaLookupCtx<'_> {
+    fn external<T>(
+        self,
+        result: std::result::Result<Option<T>, brokk_bifrost_jvm::ExternalDataStop>,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => value,
+            Err(_) => {
+                if let Some(session) = self.session {
+                    session.mark_unavailable("provider_rows_incomplete");
+                }
+                None
+            }
+        }
+    }
+
     fn scope_step(self) -> bool {
         brokk_bifrost_analysis::analyzer::usages::get_definition::session_scope_step(self.session)
     }
@@ -9389,7 +9416,7 @@ fn scala_logical_owner_external_member_outcome(
         ctx.file,
         &spelling,
     );
-    let declared = declared?;
+    let declared = ctx.external(declared)?;
     let canonical = declared.fqn().to_string();
     // gated upstream: `resolve_member_name_with_external` answers only
     // jar-indexed and pack-declared owners, and this owner's workspace
@@ -9487,14 +9514,13 @@ fn scala_external_member_spelling(
         return None;
     }
     let spelling = format!("{}.{member}", segments.join("."));
-    ctx.scala
-        .resolve_member_name_with_external(
-            token,
-            crate::analyzer::jvm::external::ConsumedJvmModels::read(ctx.analyzer),
-            ctx.file,
-            &spelling,
-        )
-        .map(|_| spelling)
+    ctx.external(ctx.scala.resolve_member_name_with_external(
+        token,
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(ctx.analyzer),
+        ctx.file,
+        &spelling,
+    ))
+    .map(|_| spelling)
 }
 
 /// How many segments of a written receiver name path are read.
@@ -10572,25 +10598,6 @@ fn scala_stage_member_context(
         .cloned()
         .collect();
     trace::stage_member_context(staged);
-}
-
-/// The edge a Scala supertype declaration states, as far as the analyzer's own
-/// indexed facts distinguish it.
-///
-/// This applies the rule Scala's hierarchy layer already applies
-/// (`ScalaAnalyzer::relation_kind`): a supertype is a trait implementation when
-/// the trait is mixed into something that is not itself a trait; a trait
-/// extending a trait, or a class extending a class, is ordinary inheritance.
-pub(crate) fn scala_hierarchy_relation(
-    scala: &ScalaAnalyzer,
-    owner: &CodeUnit,
-    ancestor: &CodeUnit,
-) -> HierarchyRelation {
-    if !scala.is_scala_trait_declaration(owner) && scala.is_scala_trait_declaration(ancestor) {
-        HierarchyRelation::TraitImpl
-    } else {
-        HierarchyRelation::Extends
-    }
 }
 
 /// The single class declaration `owner_fqn` names, or `None` when it does not
@@ -12939,12 +12946,12 @@ fn scala_external_type_fqn(
     if !ctx.scope_step() {
         return None;
     }
-    ctx.scala.external_type_name(
+    ctx.external(ctx.scala.external_type_name(
         token,
         crate::analyzer::jvm::external::ConsumedJvmModels::read(ctx.analyzer),
         ctx.file,
         spelling,
-    )
+    ))
 }
 
 fn scala_resolve_visible_type_node(
@@ -14734,68 +14741,6 @@ fn scala_workspace_package_exists(support: &dyn BoundedDefinitionLookup, package
 
 fn scala_simple_name(name: &str) -> &str {
     brokk_bifrost_jvm::scala::scala_type_text_head(name, &['[', '(', '{', '.', ' ', '<']).trim()
-}
-
-use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::CallSignatureContext;
-
-use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::is_call_expression_node;
-
-use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::scala_constructor_type_node;
-
-use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::scala_terminal_callee_leaf;
-
-pub(crate) fn scala_call_reference_candidate(node: Node<'_>) -> bool {
-    let mut current = node;
-    while let Some(parent) = current.parent() {
-        if is_call_expression_node(parent, Language::Scala)
-            && scala_callee_node_for_call(parent).and_then(scala_terminal_callee_leaf) == Some(node)
-        {
-            return true;
-        }
-        current = parent;
-    }
-    false
-}
-
-pub(crate) fn scala_callee_node_for_call(node: Node<'_>) -> Option<Node<'_>> {
-    match node.kind() {
-        "call_expression" => node.child_by_field_name("function"),
-        "instance_expression" => scala_constructor_type_node(node),
-        "infix_expression" | "postfix_expression" => {
-            brokk_bifrost_jvm::scala::structural::scala_call_function_node(node)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn scala_call_signature_context_for_node(
-    node: Node<'_>,
-    byte_offset: usize,
-) -> Option<CallSignatureContext> {
-    match node.kind() {
-        "infix_expression" => {
-            let operator = node.child_by_field_name("operator")?;
-            let right = node.child_by_field_name("right")?;
-            if byte_offset < right.start_byte() || byte_offset > right.end_byte() {
-                return None;
-            }
-            Some(CallSignatureContext {
-                callee_range: node_range(operator),
-                active_parameter: 0,
-            })
-        }
-        "postfix_expression" => {
-            let method = scala_postfix_method_node(node)?;
-            if byte_offset < method.start_byte() || byte_offset > method.end_byte() {
-                return None;
-            }
-            Some(CallSignatureContext {
-                callee_range: node_range(method),
-                active_parameter: 0,
-            })
-        }
-        _ => None,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

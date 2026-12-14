@@ -71,6 +71,7 @@ fn every_reason_is_listed() {
 
 fn omission(path: &str, reason: Reason) -> WorkspaceFileOmission {
     WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from(path),
         reason,

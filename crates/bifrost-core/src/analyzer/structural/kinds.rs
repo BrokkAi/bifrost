@@ -594,8 +594,8 @@ impl Role {
         COVERAGE_ROLES.contains(&self)
     }
 
-    /// Element coverage is currently used by counts, not positive list matching.
-    pub fn list_match_checks_coverage(self) -> bool {
+    /// A language with no certified kinds for this role cannot answer it at all.
+    pub fn support_requires_certified_kinds(self) -> bool {
         matches!(self, Role::Parameters | Role::Members)
     }
 
@@ -665,7 +665,8 @@ impl Role {
             Role::Module => matches!(kind, Import | Declaration),
             Role::Decorator => matches!(
                 kind,
-                Function
+                Module
+                    | Function
                     | Method
                     | Constructor
                     | Lambda
@@ -806,6 +807,7 @@ mod tests {
         assert!(!Role::Left.valid_for(Call));
         assert!(Role::Decorator.valid_for(Function));
         assert!(Role::Decorator.valid_for(Class));
+        assert!(Role::Decorator.valid_for(Module));
         assert!(Role::Decorator.valid_for(Parameter));
         assert!(Role::Decorator.valid_for(Declaration));
         assert!(!Role::Decorator.valid_for(Call));

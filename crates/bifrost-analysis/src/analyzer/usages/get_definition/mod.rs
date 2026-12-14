@@ -1258,6 +1258,19 @@ fn native_reason_class<'a>(
     use brokk_bifrost_store_api::resolution::{
         FrozenLabel, ResolutionIncompleteReason as Native, SemanticLabel,
     };
+    if let Native::UnsupportedSemantic(semantic) = reason
+        && label(*semantic) == Some(SemanticLabel::Frozen(FrozenLabel::CandidateAccessDenied))
+    {
+        return (
+            ReasonClass::Content,
+            QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
+                    FrozenLabel::CandidateAccessDenied.label(),
+                ),
+                scope: QueryReadIncomplete::GLOBAL_STOP,
+            },
+        );
+    }
     let read = native_reason_evidence_read(reason, certificate);
     if read.execution_cause().is_none() {
         return (ReasonClass::Content, read);
@@ -3579,27 +3592,6 @@ pub trait DefinitionBatchResolver<'a> {
                 support.expand_imported_external_callee(analyzer, file, callee_text, site)
             })
     }
-    /// Refine the proof of resolved call targets with the operation this
-    /// resolver retains, so a language's hierarchy reads join its receipt
-    /// instead of opening another operation per call. The default is the
-    /// language's own hook.
-    ///
-    /// Only Python overrides this today. 2b.3 removes it together with
-    /// `python_receiver_method_dispatch_may_be_bypassed` if nothing else uses it.
-    fn refine_resolved_call_targets(
-        &mut self,
-        analyzer: &'a dyn IAnalyzer,
-        token: QueryToken<'_>,
-        file: &ProjectFile,
-        site: &crate::analyzer::languages::ExternalCalleeSite<'_>,
-        targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
-    ) {
-        if let Some(support) =
-            language_support_for_hook(file.language(), "refine_resolved_call_targets")
-        {
-            support.refine_resolved_call_targets(analyzer, token, file, site, targets);
-        }
-    }
     /// Extend this batch's existing operation to its enclosing dispatch file window.
     fn retain_file_operation(&mut self) {}
 
@@ -5249,13 +5241,6 @@ pub(crate) trait DefinitionDispatchSession:
         Option<crate::analyzer::languages::ImportedExternalCallee>,
         crate::analyzer::read_ledger::DerivationExecutionCause,
     >;
-    fn refine_resolved_call_targets(
-        &mut self,
-        token: QueryToken<'_>,
-        file: &ProjectFile,
-        site: &crate::analyzer::languages::ExternalCalleeSite<'_>,
-        targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
-    );
     fn release_before_store_read(&mut self);
     fn with_dependent_dispatch(
         &mut self,
@@ -5683,29 +5668,6 @@ impl<'a> ScalarCallTargetSession<'a> {
                 }),
         }
     }
-    /// Refine call-target proof through the retained operation when there is
-    /// one, as `expand_imported_external_callee` does.
-    pub(crate) fn refine_resolved_call_targets(
-        &mut self,
-        token: QueryToken<'_>,
-        file: &ProjectFile,
-        site: &crate::analyzer::languages::ExternalCalleeSite<'_>,
-        targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
-    ) {
-        self.ensure_resolver(file, None);
-        match self.resolver.as_deref_mut() {
-            Some(resolver) => {
-                resolver.refine_resolved_call_targets(self.analyzer, token, file, site, targets)
-            }
-            None => {
-                if let Some(support) =
-                    language_support_for_hook(file.language(), "refine_resolved_call_targets")
-                {
-                    support.refine_resolved_call_targets(self.analyzer, token, file, site, targets);
-                }
-            }
-        }
-    }
     pub(crate) fn new(analyzer: &'a dyn IAnalyzer) -> Self {
         Self {
             analyzer,
@@ -6097,16 +6059,6 @@ impl DefinitionDispatchSession for ScalarCallTargetSession<'_> {
         crate::analyzer::read_ledger::DerivationExecutionCause,
     > {
         ScalarCallTargetSession::expand_imported_external_callee(self, file, callee_text, site)
-    }
-
-    fn refine_resolved_call_targets(
-        &mut self,
-        token: QueryToken<'_>,
-        file: &ProjectFile,
-        site: &crate::analyzer::languages::ExternalCalleeSite<'_>,
-        targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
-    ) {
-        ScalarCallTargetSession::refine_resolved_call_targets(self, token, file, site, targets);
     }
 
     fn release_before_store_read(&mut self) {
@@ -8166,6 +8118,38 @@ fn diagnostic_outcome_with_claim(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#9853: deterministic access denial must retain a replayable content proof"
+    )]
+    fn native_access_denial_is_a_deterministic_proof_stop() {
+        use super::*;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+        use brokk_bifrost_store_api::resolution::{
+            FrozenLabel, ResolutionIncompleteReason, SemanticId, SemanticLabel,
+        };
+        let semantic = SemanticId::for_test("denied member");
+        let reason = ResolutionIncompleteReason::UnsupportedSemantic(semantic);
+        let (class, read) = native_reason_class(
+            &reason,
+            |_| None,
+            |id| {
+                (id == semantic)
+                    .then_some(SemanticLabel::Frozen(FrozenLabel::CandidateAccessDenied))
+            },
+        );
+        assert!(matches!(class, ReasonClass::Content));
+        assert!(matches!(
+            read,
+            QueryReadIncomplete::ProofStopped {
+                stop: ProofStop::Content("candidate-access-denied"),
+                ..
+            }
+        ));
+        assert_eq!(read.execution_cause(), None);
+        assert!(read.has_stable_replay_reason());
+    }
+
     /// Shared call relations skips the external-callee hook only for answers
     /// whose resolver owns external proofs. Incumbent answers -- every Rust,
     /// Kotlin, Python, Scala and C# call today -- must keep reaching the hook,

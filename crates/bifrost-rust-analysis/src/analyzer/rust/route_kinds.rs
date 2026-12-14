@@ -3586,6 +3586,83 @@ mod tests {
     use brokk_bifrost_store::analyzer::store::AnalyzerStore;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20900: unlisted path modules stay unproven with or without directory links")]
+    fn unlisted_path_module_is_unproven_with_and_without_symlink() {
+        use brokk_bifrost_analysis::analyzer::resolve_analyzer;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedMountInventoryOpenOutcome;
+        for linked in [false, true] {
+            let target = if linked {
+                "link/generated.inc"
+            } else {
+                "data/generated.inc"
+            };
+            let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname='route_fixture'\nversion='0.1.0'\nedition='2021'\n",
+                )
+                .file(
+                    "src/lib.rs",
+                    format!("#[path = \"{target}\"] mod generated;\npub fn marker() {{}}\n"),
+                )
+                .file("src/data/generated.inc", "pub fn hidden() {}\n")
+                .with_git()
+                .build();
+            if linked {
+                std::os::unix::fs::symlink("data", project.root().join("src/link")).unwrap();
+                project.commit("add link");
+                let live = project.certified_project_dyn();
+                assert!(
+                    live.all_files_with_omissions()
+                        .unwrap()
+                        .omissions()
+                        .iter()
+                        .any(|o| o.path == std::path::Path::new("src/link")
+                            && o.directory_entries.is_some())
+                );
+            }
+            let workspace = project.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+            let analyzer =
+                resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
+            let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+            let SelectedMountInventoryOpenOutcome::Ready(inventory) = analyzer
+                .open_selected_rust_inventory(&cancellation)
+                .unwrap()
+            else {
+                panic!("selection unavailable")
+            };
+            let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(10_000_000));
+            let unit =
+                match host.demand::<RustFileUnits>(analyzer, &*inventory, &"src/lib.rs".to_owned())
+                {
+                    Demanded::Available { value, .. } => {
+                        assert_eq!(value.len(), 1);
+                        value[0].clone()
+                    }
+                    Demanded::Unavailable(cause) => panic!("membership: {cause:?}"),
+                };
+            match host.demand::<RustUnitRoutes>(analyzer, &*inventory, &unit) {
+                Demanded::Available {
+                    value, complete, ..
+                } => {
+                    assert!(!complete, "linked={linked}");
+                    assert!(
+                        value
+                            .unproven_candidates()
+                            .iter()
+                            .any(|file| file.rel_path().ends_with(target)),
+                        "linked={linked}: {:?}",
+                        value.unproven_candidates()
+                    );
+                }
+                Demanded::Unavailable(cause) => panic!("routes: {cause:?}"),
+            }
+        }
+    }
+
     #[test]
     fn dependency_target_selection_requires_an_owned_workspace() {
         use brokk_bifrost_rust::cargo_config::{RustCargoConfigDocument, RustCargoConfiguration};
@@ -3667,6 +3744,7 @@ mod tests {
             .file("src/lib.rs", "pub struct Item;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -3846,6 +3924,7 @@ mod tests {
             .file("src/lib.rs", "pub struct Item;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
@@ -3978,6 +4057,7 @@ mod tests {
             .file("src/lib.rs", "pub struct Item;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -4038,6 +4118,7 @@ mod tests {
             .file("src/lib.rs", "pub struct Item;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -4095,12 +4176,14 @@ mod tests {
             .file("src/lib.rs", "pub struct Before;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
         let snapshots = analyzer.inner.selected_workspace_snapshots();
         let file = project.file("src/lib.rs");
         file.write("pub struct After;\n").unwrap();
         let current = workspace.update(&BTreeSet::from([file]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&current);
         let current_rust =
             resolve_analyzer::<super::super::RustAnalyzer>(current.analyzer()).unwrap();
         assert!(
@@ -4357,6 +4440,7 @@ mod tests {
             .file("src/lib.rs", "pub struct Item;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
             super::super::RustAnalyzer,
         >(workspace.analyzer())
@@ -4578,6 +4662,7 @@ mod tests {
         let workspace = project.certified_workspace_analyzer(
             brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
         );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
             super::super::RustAnalyzer,
         >(workspace.analyzer())

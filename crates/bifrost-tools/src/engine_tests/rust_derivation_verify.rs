@@ -60,6 +60,7 @@ fn native_derivation_reads_are_covered_by_the_input_spec() {
     use brokk_bifrost_store::analyzer::store::rust_crates::derivation::take_derive_events_for_test;
     let project = corpus();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let store_handle = workspace.store().unwrap();
     let store =
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_handle.as_ref());
@@ -84,6 +85,7 @@ fn native_derivation_reads_are_covered_by_the_input_spec() {
         })
         .collect();
     let updated = workspace.update(&files);
+    crate::engine_tests::prepare_rust_resolution(&updated);
     let updated_store_handle = updated.store().unwrap();
     let updated_store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         updated_store_handle.as_ref(),
@@ -173,6 +175,7 @@ fn a_verify_mismatch_serves_the_fresh_rows_or_refuses_the_stored_topology() {
     };
     let project = corpus();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let original = std::fs::read_to_string(project.root().join("app/src/util.rs")).unwrap();
     let (original_digest, original_exports) = live_crate(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -199,6 +202,7 @@ fn a_verify_mismatch_serves_the_fresh_rows_or_refuses_the_stored_topology() {
     };
     // A new content key: the fresh rows are published and served.
     let updated = edit(&workspace, &format!("{original}\n// content-only edit\n"));
+    crate::engine_tests::prepare_rust_resolution(&updated);
     let store_handle = updated.store().unwrap();
     let store =
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_handle.as_ref());
@@ -255,17 +259,13 @@ fn a_verify_mismatch_serves_the_fresh_rows_or_refuses_the_stored_topology() {
     let store_handle = reverted.store().unwrap();
     let store =
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_handle.as_ref());
-    let brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::Multi(multi) = &reverted
-    else {
-        panic!("the Rust workspace has a language delegate");
-    };
-    let rust = multi
-        .delegates()
-        .get(&brokk_bifrost_core::analyzer::Language::Rust)
-        .unwrap()
-        .analyzer();
-    let error = rust
-        .dependency_file_evidence()
+    let token = brokk_bifrost_core::CancellationToken::new();
+    let error = reverted
+        .ensure_resolution_for_languages(
+            &[brokk_bifrost_core::analyzer::Language::Rust],
+            &token,
+            &token,
+        )
         .expect_err("the suspect topology must not be served");
     assert_eq!(
         error.kind(),
@@ -310,6 +310,7 @@ fn scoped_fault_skips_a_relation_absent_from_the_attempt() {
         }),
     );
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let outcomes = take_outcomes_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -334,6 +335,7 @@ fn a_dependency_summary_published_between_attempts_reports_inputs_moved() {
     };
     let project = corpus();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let store_handle = workspace.store().unwrap().clone();
     let store =
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_handle.as_ref());
@@ -406,6 +408,7 @@ fn a_dependency_summary_published_between_attempts_reports_inputs_moved() {
     file.write(format!("{original}\n// change the candidate input\n"))
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
+    crate::engine_tests::prepare_rust_resolution(&updated);
     drop(scope);
     let outcomes = take_outcomes_for_test(store);
     assert!(
@@ -432,6 +435,7 @@ fn a_dependency_summary_published_between_attempts_reports_inputs_moved() {
         "app",
     );
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&fresh);
     let (_, fresh_exports) = live_crate(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             fresh.store().unwrap().as_ref(),
@@ -455,6 +459,7 @@ fn changed_foreign_read_set_with_stable_publications_is_a_mismatch() {
     };
     let project = corpus();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let scope = scope_for_test(
         project.root(),
         std::path::Path::new("app/Cargo.toml"),
@@ -471,6 +476,7 @@ fn changed_foreign_read_set_with_stable_publications_is_a_mismatch() {
     file.write(format!("{original}\n// force a new topology\n"))
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
+    crate::engine_tests::prepare_rust_resolution(&updated);
     drop(scope);
     let store_handle = updated.store().unwrap();
     let store =

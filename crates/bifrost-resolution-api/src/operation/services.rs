@@ -88,6 +88,28 @@ pub enum SelectedExternalBindingRead {
     Refused { code: &'static str, detail: String },
     Cancelled,
 }
+
+/// Selected JVM source identity. Unknown project or role cannot exclude a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SelectedJvmSourceSet {
+    pub context: i64,
+    pub project: Option<i64>,
+    pub role: Option<SelectedJvmSourceRole>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SelectedJvmSourceRole {
+    Main,
+    Test,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectedJvmAcquisitionRead {
+    Complete,
+    Gaps(Vec<brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGap>),
+    Open(brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen),
+    Stop,
+}
 impl SelectedExternalBindingRead {
     pub fn unavailable() -> Self {
         Self::Refused {
@@ -172,6 +194,12 @@ pub enum SelectedClassificationModels {
     /// analyzer's host-bound no-model digest when a nested language analyzer
     /// does not share the outer analyzer's host activation context.
     Absent(Option<brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest>),
+}
+
+/// A selected external provider list could not be established for this execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalInventoryStop {
+    NotPrepared,
 }
 
 pub trait SelectedAnalyzerServices:
@@ -294,7 +322,29 @@ pub trait SelectedAnalyzerServices:
     /// Inventory providers visible to this operation. `models` is the
     /// operation's own model authority set: it gates request-owned providers,
     /// so the services never consult their analyzer snapshot for it.
-    fn external_inventory_providers(&self, models: &ResolvedActiveSemanticModels) -> Vec<String>;
+    fn external_inventory_providers(
+        &self,
+        models: &ResolvedActiveSemanticModels,
+    ) -> std::result::Result<Vec<String>, ExternalInventoryStop>;
+    /// Read selected acquisition coverage. Missing authority never proves an
+    /// empty gap set.
+    fn jvm_acquisition(
+        &self,
+        _models: Option<&ResolvedActiveSemanticModels>,
+        _source: SelectedJvmSourceSet,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> SelectedJvmAcquisitionRead {
+        self.refuse_read_reuse();
+        if cancellation.is_cancelled() {
+            SelectedJvmAcquisitionRead::Stop
+        } else {
+            SelectedJvmAcquisitionRead::Open(
+                brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen::jvm(
+                    "JVM acquisition authority unavailable",
+                ),
+            )
+        }
+    }
     fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>>;
     fn model_authority(&self) -> Option<Arc<dyn SelectedModelAuthority + Send + Sync>>;
     fn record_model_family_open(

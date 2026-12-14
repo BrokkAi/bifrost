@@ -213,9 +213,22 @@ impl ContainedRoot {
     /// Open `root`, which the caller selected and therefore trusts, including
     /// any link in its own path.
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with(root, native::open_root)
+    }
+
+    /// Open a lookup-only root handle. The returned directory must not be listed.
+    pub(crate) fn open_for_lookup(root: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let opener = native::open_root_lookup;
+        #[cfg(not(unix))]
+        let opener = native::open_root;
+        Self::open_with(root, opener)
+    }
+
+    fn open_with(root: &Path, opener: fn(&Path) -> io::Result<Dir>) -> io::Result<Self> {
         #[cfg(all(test, unix))]
         OPENS.with(|count| count.set(count.get() + 1));
-        let dir = native::open_root(root)?;
+        let dir = opener(root)?;
         let canonical = std::fs::canonicalize(root).ok();
         // The path is looked up twice, so a path that was swapped between the
         // two lookups must not lend the held handle another directory's name:
@@ -244,8 +257,52 @@ impl ContainedRoot {
         })
     }
 
+    pub(crate) fn dir_file_identity(&self) -> io::Result<crate::content_digest::FileIdentity> {
+        #[cfg(not(windows))]
+        {
+            crate::content_digest::cap_metadata_identity(&self.dir.dir_metadata()?)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            crate::content_digest::open_handle_identity(self.dir.as_raw_handle())
+        }
+    }
+
+    pub(crate) fn child_link_identity(
+        &self,
+        name: &OsStr,
+    ) -> io::Result<crate::content_digest::FileIdentity> {
+        #[cfg(not(windows))]
+        {
+            crate::content_digest::cap_metadata_identity(&self.symlink_metadata_at_component(name)?)
+        }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            refuse_windows_reserved_path(Path::new(name))?;
+            validate_component(name)?;
+            let mut options = cap_std::fs::OpenOptions::new();
+            options
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+            let file = self.dir.open_with(name, &options)?;
+            crate::content_digest::open_handle_identity(file.as_raw_handle())
+        }
+    }
+
     pub fn directory_identity(&self) -> DirectoryIdentity {
         self.identity
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn raw_fd_for_test(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.dir.as_raw_fd()
     }
 
     /// Whether a fresh [`ContainedRoot::open`] of the path this root was opened
@@ -377,6 +434,15 @@ impl ContainedRoot {
     }
 
     pub fn probe_child_component(&self, name: &OsStr) -> ChildComponentProbe {
+        self.probe_child_component_inner(name, false)
+    }
+
+    /// Probe for lookup and metadata only. The returned directory must not be listed.
+    pub(crate) fn probe_child_component_for_lookup(&self, name: &OsStr) -> ChildComponentProbe {
+        self.probe_child_component_inner(name, true)
+    }
+
+    fn probe_child_component_inner(&self, name: &OsStr, lookup_only: bool) -> ChildComponentProbe {
         use ChildComponentProbe::*;
         #[cfg(windows)]
         if refuse_windows_reserved_path(Path::new(name)).is_err() {
@@ -385,7 +451,18 @@ impl ContainedRoot {
         if let Err(error) = validate_component(name) {
             return Indeterminate(error);
         }
-        match native::open_child(&self.dir, name, self.lookup_policy) {
+        #[cfg(unix)]
+        let opened = if lookup_only {
+            native::open_child_lookup(&self.dir, name, self.lookup_policy)
+        } else {
+            native::open_child(&self.dir, name, self.lookup_policy)
+        };
+        #[cfg(windows)]
+        let opened = {
+            let _ = lookup_only;
+            native::open_child(&self.dir, name, self.lookup_policy)
+        };
+        match opened {
             Ok(dir) => match Self::from_dir(
                 self.root.join(name),
                 self.canonical_root.as_ref().map(|root| root.join(name)),
@@ -400,8 +477,28 @@ impl ContainedRoot {
                 Ok(_) => Refused,
                 Err(error) => Indeterminate(error),
             },
-            Err(error) if refusal(&error).is_some() => Refused,
+            Err(error)
+                if refusal(&error).is_some_and(|detail| {
+                    detail.cause != ContainedReadRefusalCause::UnfollowedLink
+                }) =>
+            {
+                Refused
+            }
             Err(error) if crate::path_utils::is_absent_entry_error(&error) => Absent,
+            Err(error)
+                if refusal(&error).is_some_and(|detail| {
+                    detail.cause == ContainedReadRefusalCause::UnfollowedLink
+                }) =>
+            {
+                match self.symlink_metadata_at_component(name) {
+                    Ok(meta) if meta.file_type().is_symlink() => NonDirectory {
+                        is_symlink: true,
+                        is_regular: false,
+                    },
+                    Ok(_) => Refused,
+                    Err(error) => Indeterminate(error),
+                }
+            }
             Err(error)
                 if error.kind() == io::ErrorKind::NotADirectory
                     || native::is_nofollow_link(&error) =>
@@ -1341,14 +1438,59 @@ mod native {
         Ok(Dir::from_std_file(file))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn open_root_lookup(root: &Path) -> io::Result<Dir> {
+        let path = std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            )
+        })?;
+        // SAFETY: path is NUL-terminated and the returned descriptor is owned.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: open returned a new, owned descriptor.
+        Ok(Dir::from_std_file(unsafe { File::from_raw_fd(fd) }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn open_root_lookup(root: &Path) -> io::Result<Dir> {
+        // On non-Linux Unix, unreadable search-only roots fail closed (#21040).
+        open_root(root)
+    }
+
     pub(super) fn open_child(dir: &Dir, name: &OsStr, _: ParentLookupPolicy) -> io::Result<Dir> {
+        open_child_with_flags(dir, name, libc::O_RDONLY)
+    }
+
+    pub(super) fn open_child_lookup(
+        dir: &Dir,
+        name: &OsStr,
+        _: ParentLookupPolicy,
+    ) -> io::Result<Dir> {
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_PATH;
+        // On non-Linux Unix, unreadable search-only directories fail closed (#21040).
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::O_RDONLY;
+        open_child_with_flags(dir, name, flags)
+    }
+
+    fn open_child_with_flags(dir: &Dir, name: &OsStr, flags: libc::c_int) -> io::Result<Dir> {
         let name = std::ffi::CString::new(name.as_bytes()).expect("validated component");
         // SAFETY: The parent remains held and the name is a terminated single component.
         let fd = unsafe {
             libc::openat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                flags | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {

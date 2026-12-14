@@ -15,16 +15,11 @@ pub mod analyzer {
         pub mod get_definition {
             pub mod python;
         }
-        pub mod get_type {
-            pub mod python;
-        }
-        pub mod python_graph;
     }
 }
 
 pub use analyzer::python::*;
 
-pub use analyzer::usages::python_graph::PythonExportUsageGraphStrategy;
 pub use analyzer::{
     PythonArtifactPackProducer, PythonDependencyPackAdapter, python_packaging,
     python_runtime_artifact, resolve_python_semantic_pack_dependencies,

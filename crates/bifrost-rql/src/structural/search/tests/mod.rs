@@ -46,6 +46,26 @@ pub(crate) fn ensure_test_semantic_ir(workspace: &WorkspaceAnalyzer) {
         Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)) => {}
         other => panic!("fixture semantic IR was not ready: {other:?}"),
     }
+    // Semantic publication advances the writer epoch; low-level Rust readers
+    // in these fixtures need a current declaration-placement witness.
+    if languages.contains(&Language::Rust) {
+        prepare_rust_resolution_for_test(workspace);
+    }
+}
+
+/// Ensure lazy Rust resolution a direct low-level fixture reads.
+pub(crate) fn prepare_rust_resolution_for_test(workspace: &WorkspaceAnalyzer) {
+    let token = CancellationToken::new();
+    let outcome = workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
 }
 
 fn language_analyzer(language: Language, project: TestProject) -> Box<dyn IAnalyzer> {
@@ -145,4 +165,33 @@ fn semantic_diagnostic(diagnostic: DiagnosticRef<'_>) -> &CodeQueryDiagnostic {
             panic!("expected semantic diagnostic, received {refusal:?}")
         }
     }
+}
+
+#[test]
+fn rust_structural_query_refuses_unprepared_read_only_view() {
+    let project = InlineTestProject::new()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='readonly_rql'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("src/lib.rs", "pub struct Marker;\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let token = CancellationToken::new();
+    let pinned = workspace.pin_current_view(&token).unwrap();
+    let query = CodeQuery::from_source("(language rust (class))").unwrap();
+    let response = execute_workspace_request(
+        pinned.analyzer(),
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+    );
+    let result = response.result().unwrap();
+    assert!(result.results.is_empty());
+    assert!(
+        result.diagnostics.iter().any(|diagnostic| diagnostic.code()
+            == CodeQueryDiagnosticCode::SemanticProviderFailed
+            && diagnostic.message().contains("resolution is not prepared")),
+        "{:?}",
+        result.diagnostics
+    );
 }

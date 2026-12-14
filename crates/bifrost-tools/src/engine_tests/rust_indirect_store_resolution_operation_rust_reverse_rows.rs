@@ -37,6 +37,7 @@ mod rust_indirect_table_tests {
             .file("client/src/lib.rs", "api::exported!();\n")
             .build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -91,6 +92,7 @@ mod rust_indirect_table_tests {
 
     #[test]
     fn other_target_workspace_dependency_uses_live_summary_aliases() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let fixture = InlineTestProject::new()
             .file(
                 "Cargo.toml",
@@ -109,6 +111,7 @@ mod rust_indirect_table_tests {
             .file("app/tests/integration.rs", "#[test] fn test() {}\n")
             .build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );

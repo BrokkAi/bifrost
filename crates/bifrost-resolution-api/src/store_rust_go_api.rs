@@ -125,6 +125,10 @@ pub trait AnalyzerStoreRustGoApi: Send + Sync {
         listing: RustListingInput,
         acquired: RustCargoAcquiredConfigView,
     ) -> Result<WorkspaceSnapshotId>;
+    fn rust_resolution_context_ready(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool>;
+    #[doc(hidden)]
+    fn rust_selected_summaries_unpublished(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool>;
+    fn rust_non_rs_changes_need_reconcile(&self, changed_paths: &[String]) -> Result<bool>;
     fn reconcile_rust_crates_after_changes_with_probe(
         &self,
         previous: &WorkspaceSnapshotId,
@@ -132,12 +136,28 @@ pub trait AnalyzerStoreRustGoApi: Send + Sync {
         incarnation: WorkspaceProjectionIncarnation,
         changed_paths: &[String],
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation>;
     fn reconcile_rust_crates_unless_current_with_probe(
         &self,
         snapshot: &WorkspaceSnapshotId,
         incarnation: WorkspaceProjectionIncarnation,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &CancellationToken,
+    ) -> Result<UnitSummaryReconciliation>;
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bounded non-Rust change overflow requires conservative reconciliation"
+    )]
+    fn reconcile_rust_crates_unless_current_with_probe_and_changes(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        check_offline_non_rs_probes: bool,
+        extra_changed_paths: &[String],
+        non_rs_overflow: bool,
+        cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation>;
     fn rust_copy_absence_answer(
         &self,
@@ -212,10 +232,13 @@ const _: fn(&dyn crate::store_api::AnalyzerStoreApi) = |store| {
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::publish_go_package_context;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::reconcile_go_unit_summaries_in_projection;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::publish_rust_source_listing;
+    let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_resolution_context_ready;
+    let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_non_rs_changes_need_reconcile;
     let _ =
         <dyn crate::store_api::AnalyzerStoreApi>::reconcile_rust_crates_after_changes_with_probe;
     let _ =
         <dyn crate::store_api::AnalyzerStoreApi>::reconcile_rust_crates_unless_current_with_probe;
+    let _ = <dyn crate::store_api::AnalyzerStoreApi>::reconcile_rust_crates_unless_current_with_probe_and_changes;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_copy_absence_answer;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_drop_inventory_crate;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_impl_children;

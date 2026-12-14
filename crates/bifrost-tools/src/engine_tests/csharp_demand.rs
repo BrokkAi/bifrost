@@ -2669,6 +2669,148 @@ fn csharp_private_access_contexts_share_same_type_entries_and_preserve_request_o
 
 #[test]
 #[brokk_bifrost_test_macros::hardwon(
+    "#9853: cached access-denial evidence must attach to the current reference"
+)]
+fn csharp_denied_member_reused_hierarchy_matches_fresh_sites() {
+    if run_csharp_root_trial("csharp_denied_member_reused_hierarchy_matches_fresh_sites") {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::{
+        access_context_cross_site_reuses_for_test, reset_access_context_cross_site_reuses_for_test,
+    };
+    use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_references;
+    let caller_source = PRIVATE_ACCESS_CALLER.replace("Hidden", "Helper");
+    let fixture = private_access_project(PRIVATE_ACCESS_TARGETS)
+        .file("App/Caller.cs", &caller_source)
+        .build();
+    let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
+    let workspace_id = context.workspace_id.clone();
+    let store = std::sync::Arc::clone(&context.store);
+    let workspace = super::build_resolution_workspace_for_test(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        context,
+    )
+    .unwrap();
+    let caller_sites = caller_source
+        .match_indices("this.Helper")
+        .take(2) // The two real call sites in Use share one enclosing type.
+        .map(|(start, _)| start + 5)
+        .collect::<Vec<_>>();
+    assert_eq!(caller_sites.len(), 2);
+    let inside = PRIVATE_ACCESS_TARGETS.find("this.Helper").unwrap() + 5;
+    let locators = [
+        SelectedSemanticLocator::for_reference_range(
+            "csharp",
+            "App/Caller.cs",
+            caller_sites[0],
+            caller_sites[0] + 6,
+        ),
+        SelectedSemanticLocator::for_reference_range(
+            "csharp",
+            "App/Targets.cs",
+            inside,
+            inside + 6,
+        ),
+        SelectedSemanticLocator::for_reference_range(
+            "csharp",
+            "App/Caller.cs",
+            caller_sites[1],
+            caller_sites[1] + 6,
+        ),
+    ];
+    let context_reads =
+        std::sync::Arc::new(brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger::new());
+    let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_read_ledger(
+        workspace.analyzer(),
+        std::sync::Arc::clone(&context_reads),
+    );
+    let services =
+        brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
+            workspace.analyzer(),
+        );
+    let snapshots = store
+        .workspace_snapshots_for_current_languages(&workspace_id, &["csharp".to_owned()])
+        .unwrap();
+    let languages = [SelectedResolutionLanguage::with_epoch(
+        "csharp",
+        Language::CSharp,
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+    )];
+    let cancellation = CancellationToken::new();
+    let project = fixture.project_dyn();
+    let run = |locators: &[SelectedSemanticLocator]| {
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace_id,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_analyzer(&services),
+                    &cancellation,
+                )
+                .unwrap()
+        else {
+            panic!("normal selected context operation");
+        };
+        probe_references(&operation, &snapshots["csharp"], locators, &cancellation)
+            .unwrap()
+            .expect("real admitted source references")
+    };
+    reset_access_context_cross_site_reuses_for_test();
+    let forward = run(&locators);
+    let reuse = access_context_cross_site_reuses_for_test();
+    let reversed_locators = locators.iter().rev().cloned().collect::<Vec<_>>();
+    let mut reverse = run(&reversed_locators);
+    reverse.reverse();
+    let fresh = locators
+        .iter()
+        .map(|locator| run(std::slice::from_ref(locator)).remove(0))
+        .collect::<Vec<_>>();
+    println!(
+        "PRIVATE_CONTEXT_FORWARD {forward:#?}\nPRIVATE_CONTEXT_REVERSE {reverse:#?}\nPRIVATE_CONTEXT_FRESH {fresh:#?}\nSAME_TYPE_CROSS_SITE_ENTRY_REUSES {reuse}"
+    );
+    assert!(
+        reuse > 0,
+        "distinct references from the same nonpartial type must hit the same actual hierarchy entry"
+    );
+    for index in 0..locators.len() {
+        assert_eq!(forward[index].targets, fresh[index].targets);
+        assert_eq!(reverse[index].targets, fresh[index].targets);
+        assert_eq!(forward[index].named_reasons, fresh[index].named_reasons);
+        assert_eq!(reverse[index].named_reasons, fresh[index].named_reasons);
+    }
+    let reasons_for = |result: &brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::CSharpDemandProbe| {
+        result.service_reasons.iter().filter(|(kind, _)| kind == "candidate-access-denied").cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(reasons_for(&forward[0]), reasons_for(&forward[2]));
+    assert!(forward[0].targets.is_empty(), "{forward:#?}");
+    assert!(forward[2].targets.is_empty(), "{forward:#?}");
+    for index in [0, 2] {
+        for batch in [&forward, &fresh, &reverse] {
+            let access = batch[index]
+                .service_reasons
+                .iter()
+                .find(|(kind, _)| kind == "candidate-access-denied")
+                .expect("denied candidate must retain service reason");
+            assert!(!access.1.contains(&batch[index].reference), "{batch:#?}");
+        }
+    }
+    assert!(
+        forward[1]
+            .targets
+            .iter()
+            .any(|(_, name)| name == "Derived.Helper"),
+        "{forward:#?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
     "#7314: selected mount variant projection referenced a nonexistent TEMP column instead of the selected blob key"
 )]
 fn csharp_selected_access_source_round_trips_the_selected_blob_variant() {
@@ -4189,4 +4331,77 @@ fn csharp_global_using_fact_is_per_compilation() {
     assert_eq!(base.global_using_fact(), head.global_using_fact());
     let verdict = base.verify_on(&head);
     assert!(verdict.is_unchanged(), "{verdict:?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#9853: a public same-owner overload defeats a private overload in native binding"
+)]
+fn csharp_public_same_owner_overload_has_complete_native_binding() {
+    if run_csharp_root_trial("csharp_public_same_owner_overload_has_complete_native_binding") {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
+    use brokk_bifrost_store::analyzer::store::resolution_operation::csharp_demand::probe_references;
+    let source = "public class Target { public void Run() {} private void Run(int x) {} } public class Use : Target { public void Call() { this.Run(); } }";
+    let fixture = private_access_project(PRIVATE_ACCESS_TARGETS)
+        .file("App/Caller.cs", source)
+        .build();
+    let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
+    let workspace_id = context.workspace_id.clone();
+    let store = std::sync::Arc::clone(&context.store);
+    let workspace = super::build_resolution_workspace_for_test(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        context,
+    )
+    .unwrap();
+    let services =
+        brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
+            workspace.analyzer(),
+        );
+    let snapshots = store
+        .workspace_snapshots_for_current_languages(&workspace_id, &["csharp".to_owned()])
+        .unwrap();
+    let languages = [SelectedResolutionLanguage::with_epoch(
+        "csharp",
+        Language::CSharp,
+        brokk_bifrost_store::analyzer::store::resolution::csharp_trial_bundle_epoch(),
+    )];
+    let cancellation = CancellationToken::new();
+    let project = fixture.project_dyn();
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    project.as_ref(),
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
+            )
+            .unwrap()
+    else {
+        panic!("normal selected context operation")
+    };
+    let start = source.find("this.Run()").unwrap() + 5;
+    let locator =
+        SelectedSemanticLocator::for_reference_range("csharp", "App/Caller.cs", start, start + 3);
+    let answers = probe_references(&operation, &snapshots["csharp"], &[locator], &cancellation)
+        .unwrap()
+        .expect("admitted reference");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].completion,
+        ResolutionCompletion::Complete,
+        "{answers:#?}"
+    );
+    assert_eq!(
+        answers[0].targets,
+        [("App/Caller.cs".to_owned(), "Target.Run".to_owned())],
+        "{answers:#?}"
+    );
 }

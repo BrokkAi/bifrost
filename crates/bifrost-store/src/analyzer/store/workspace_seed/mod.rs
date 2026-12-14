@@ -85,6 +85,9 @@ impl AnalyzerStore {
         epochs: &[SeedWorkspaceEpochs],
         cancellation: &CancellationToken,
     ) -> Result<SeedWorkspaceOutcome> {
+        let _rust_write = source
+            .contains_key("rust")
+            .then(|| self.enter_rust_resolution_write_for_workspace(destination));
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("workspace seeding was cancelled"));
         }

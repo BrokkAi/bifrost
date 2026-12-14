@@ -751,6 +751,7 @@ mod tests {
             .file("app.py", SOURCE)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let artifact = workspace
@@ -793,6 +794,100 @@ mod tests {
             &cancellation,
         )
         .expect("field refinement completes within the default budget")
+    }
+
+    #[test]
+    #[hardwon("#21150: an unprepared hierarchy must not make an unmodeled field look complete")]
+    fn unprepared_hierarchy_keeps_field_access_incomplete() {
+        use crate::analyzer::AnalyzerQueryScope;
+        use crate::dataflow::SolverBudget;
+        use crate::type_flow::{ClassSetStatus, solve_type_flow_workspace};
+        use crate::value_flow::ClosureLimits;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop;
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", SOURCE)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("app.py"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("fixture materializes")
+            .available_value()
+            .cloned()
+            .expect("artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("read")
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .expect("read");
+        let adapter = type_flow_adapter(Language::Python).expect("Python adapter");
+        let slots = FieldSlotIndex::build(&workspace, adapter, &mut budget, &cancellation)
+            .expect("field slots");
+        let class = adapter
+            .enclosing_class(&workspace, &procedure)
+            .expect("class");
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+        let _refinements = derive(
+            &workspace,
+            adapter,
+            &procedure,
+            None,
+            &class,
+            &slots,
+            &mut budget,
+            &cancellation,
+        )
+        .expect("derive");
+        assert!(matches!(
+            scope.read_completion(),
+            Err(crate::analyzer::QueryReadIncomplete::ProofStopped {
+                stop: ProofStop::Provider(_),
+                ..
+            })
+        ));
+        drop(scope);
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", SOURCE)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+        let report = solve_type_flow_workspace(
+            &workspace,
+            ClosureLimits { max_procedures: 16 },
+            SolverBudget::default(),
+            &cancellation,
+        )
+        .expect("workspace type flow");
+        let site = report
+            .class_sets()
+            .iter()
+            .find(|set| set.site.member.as_ref() == "first")
+            .expect("the first member is visited");
+        assert_eq!(site.status, ClassSetStatus::Partial, "{site:#?}");
+        assert!(!site.unknown.is_empty(), "{site:#?}");
+        assert!(report.findings().is_empty(), "{:#?}", report.findings());
+        assert!(matches!(
+            scope.read_completion(),
+            Err(crate::analyzer::QueryReadIncomplete::ProofStopped {
+                stop: ProofStop::Provider(_),
+                ..
+            })
+        ));
     }
 
     #[test]

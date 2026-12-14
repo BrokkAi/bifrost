@@ -373,30 +373,10 @@ fn native_java_hierarchy_query_replays_reference_receipts() {
 }
 
 fn run_native_selector_test(selector: &str, test: &str) -> bool {
-    if std::env::var_os(selector).is_some() {
-        return false;
-    }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("engine_tests::jvm_analyzer_usages_member_family_tests::{test}"),
-            "--nocapture",
-        ])
-        .env(selector, "1")
-        .env("JAVA_HOME", "")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-        "{output:?}"
-    );
-    true
+    super::run_in_selector_child(
+        selector,
+        &format!("engine_tests::jvm_analyzer_usages_member_family_tests::{test}"),
+    )
 }
 
 #[test]

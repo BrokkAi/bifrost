@@ -29,6 +29,7 @@ pub struct BoundedProcessOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub stdin_broken_pipe: bool,
 }
 
 pub fn run_bounded_process(
@@ -67,6 +68,7 @@ pub fn run_bounded_process(
     let status = status?;
     let stdout = stdout?;
     let stderr = stderr?;
+    let stdin_broken_pipe = matches!(&stdin_result, Some(Err(error)) if error.is_broken_pipe());
     if let Some(Err(error)) = stdin_result
         && (status.success() || !error.is_broken_pipe())
     {
@@ -76,6 +78,7 @@ pub fn run_bounded_process(
         status,
         stdout,
         stderr,
+        stdin_broken_pipe,
     })
 }
 
@@ -831,52 +834,169 @@ impl Drop for WindowsHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const HELPER_ROLE: &str = "BIFROST_BOUNDED_PROCESS_HELPER_ROLE";
     const HELPER_MARKER: &str = "BIFROST_BOUNDED_PROCESS_HELPER_MARKER";
 
+    /// How long the helper's grandchild keeps writing heartbeats unless
+    /// cleanup kills it. An escaped descendant holds the inherited pipe ends,
+    /// so the pipe workers cannot finish until it exits; the bound keeps a
+    /// test that exposes such a descendant from waiting forever.
+    const HELPER_HEARTBEAT_LIFETIME: Duration = Duration::from_secs(10);
+    const HELPER_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
+    /// The slack a correctly cleaned-up descendant gets after the controller
+    /// observed cancellation or the deadline. Termination is asynchronous, and
+    /// a loaded runner can deschedule the controller between observing the
+    /// trigger and terminating the tree, so only later heartbeats prove
+    /// survival.
+    const CLEANUP_GRACE_MILLIS: u64 = 2_000;
+
+    fn unix_millis(time: SystemTime) -> u64 {
+        u64::try_from(
+            time.duration_since(UNIX_EPOCH)
+                .expect("test timestamps are after the Unix epoch")
+                .as_millis(),
+        )
+        .expect("Unix milliseconds fit in u64")
+    }
+
+    fn heartbeats_after(marker: &std::path::Path, threshold: u64) -> Vec<u64> {
+        let contents = match std::fs::read_to_string(marker) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => panic!(
+                "failed to read descendant heartbeats at {}: {error}",
+                marker.display()
+            ),
+        };
+        contents
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .filter(|timestamp| *timestamp > threshold)
+            .collect()
+    }
+
+    fn has_heartbeat(marker: &std::path::Path) -> bool {
+        !heartbeats_after(marker, 0).is_empty()
+    }
+
+    fn assert_no_heartbeats_after(
+        marker: &std::path::Path,
+        trigger: &str,
+        observed: u64,
+        error: &str,
+    ) {
+        let threshold = observed + CLEANUP_GRACE_MILLIS;
+        let late = heartbeats_after(marker, threshold);
+        assert!(
+            late.is_empty(),
+            "descendant survived {trigger} cleanup: heartbeats at {late:?} followed the \
+             trigger at {observed} by more than {CLEANUP_GRACE_MILLIS} ms; cleanup \
+             returned {error:?}"
+        );
+    }
+
     #[test]
     fn bounded_process_timeout_cleans_up_descendants() {
         let temporary = tempfile::tempdir().unwrap();
-        let marker = temporary.path().join("escaped-descendant");
+        let marker = temporary.path().join("descendant-heartbeats");
         let mut request = descendant_request(temporary.path(), &marker);
         request.timeout = Duration::from_millis(100);
+        // A lower bound for the deadline `run_bounded_process` enforces; it
+        // starts its own clock after spawning, so this is conservative.
+        let deadline = unix_millis(SystemTime::now())
+            + u64::try_from(request.timeout.as_millis()).expect("timeout fits in u64");
         let error = run_bounded_process(&request, || false).unwrap_err();
         assert!(error.contains("timed out"), "{error}");
-        thread::sleep(Duration::from_millis(700));
-        assert!(!marker.exists(), "descendant escaped timeout cleanup");
+        assert_no_heartbeats_after(&marker, "timeout", deadline, &error);
     }
 
     #[test]
     fn bounded_process_cancellation_cleans_up_descendants() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let temporary = tempfile::tempdir().unwrap();
-        let marker = temporary.path().join("escaped-descendant");
+        let marker = temporary.path().join("descendant-heartbeats");
         let ready = temporary.path().join("descendant-ready");
-        let mut request = descendant_request(temporary.path(), &marker);
-        request.env.push((
-            OsString::from("BIFROST_BOUNDED_PROCESS_HELPER_READY"),
-            ready.clone().into_os_string(),
-        ));
-        let cancelled = AtomicBool::new(false);
-        let error = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(50));
-                cancelled.store(true, Ordering::Relaxed);
-            });
-            run_bounded_process(&request, || {
-                cancelled.load(Ordering::Relaxed) && ready.exists()
-            })
-            .unwrap_err()
-        });
+        let request = cancellation_request(temporary.path(), &marker, &ready);
+        let (error, observed) = run_cancellation_after(&request, &ready, Duration::from_millis(50));
         assert!(error.contains("was cancelled"), "{error}");
         assert!(
             ready.exists(),
             "descendant must have started before cancellation"
         );
-        thread::sleep(Duration::from_millis(700));
-        assert!(!marker.exists(), "descendant escaped cancellation cleanup");
+        assert!(
+            has_heartbeat(&marker),
+            "the helper must record a heartbeat before readiness exists"
+        );
+        assert_no_heartbeats_after(&marker, "cancellation", observed, &error);
+    }
+
+    /// A loaded runner can deschedule the controller past the point where the
+    /// descendant would have written a timed marker. Cancellation observed that
+    /// late must not be mistaken for an escape: the descendant was still alive
+    /// before termination was requested, so heartbeats up to the observation
+    /// are expected.
+    #[test]
+    fn bounded_process_cancellation_observed_late_is_not_an_escape() {
+        let temporary = tempfile::tempdir().unwrap();
+        let marker = temporary.path().join("descendant-heartbeats");
+        let ready = temporary.path().join("descendant-ready");
+        let request = cancellation_request(temporary.path(), &marker, &ready);
+        let (error, observed) =
+            run_cancellation_after(&request, &ready, Duration::from_millis(700));
+        assert!(error.contains("was cancelled"), "{error}");
+        assert!(
+            ready.exists(),
+            "descendant must have started before cancellation"
+        );
+        assert!(
+            has_heartbeat(&marker),
+            "the helper must record a heartbeat before readiness exists"
+        );
+        assert_no_heartbeats_after(&marker, "cancellation", observed, &error);
+    }
+
+    fn cancellation_request(
+        directory: &std::path::Path,
+        marker: &std::path::Path,
+        ready: &std::path::Path,
+    ) -> BoundedProcessRequest {
+        let mut request = descendant_request(directory, marker);
+        request.env.push((
+            OsString::from("BIFROST_BOUNDED_PROCESS_HELPER_READY"),
+            ready.as_os_str().to_os_string(),
+        ));
+        request
+    }
+
+    /// Runs `request` until cancellation, which the test requests `delay`
+    /// after the helper starts, and reports when the controller observed it.
+    fn run_cancellation_after(
+        request: &BoundedProcessRequest,
+        ready: &std::path::Path,
+        delay: Duration,
+    ) -> (String, u64) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let cancelled = AtomicBool::new(false);
+        let observed_millis = AtomicU64::new(0);
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(delay);
+                cancelled.store(true, Ordering::Relaxed);
+            });
+            run_bounded_process(request, || {
+                let cancel_now = cancelled.load(Ordering::Relaxed) && ready.exists();
+                if cancel_now && observed_millis.load(Ordering::Relaxed) == 0 {
+                    observed_millis.store(unix_millis(SystemTime::now()), Ordering::Relaxed);
+                }
+                cancel_now
+            })
+            .unwrap_err()
+        });
+        let observed = observed_millis.load(Ordering::Relaxed);
+        assert!(observed > 0, "the cancellation must have been observed");
+        (error, observed)
     }
 
     fn descendant_request(
@@ -928,11 +1048,24 @@ mod tests {
                 }
             }
             Some("child") => {
+                let marker = std::env::var_os(HELPER_MARKER).unwrap();
+                let mut marker = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(marker)
+                    .unwrap();
+                let deadline = Instant::now() + HELPER_HEARTBEAT_LIFETIME;
+                // The first heartbeat precedes readiness, so a test that
+                // observed readiness is guaranteed to have a recorded
+                // heartbeat proving this channel worked.
+                writeln!(marker, "{}", unix_millis(SystemTime::now())).unwrap();
                 if let Some(ready) = std::env::var_os("BIFROST_BOUNDED_PROCESS_HELPER_READY") {
                     std::fs::write(ready, b"running").unwrap();
                 }
-                thread::sleep(Duration::from_millis(500));
-                std::fs::write(std::env::var_os(HELPER_MARKER).unwrap(), b"escaped").unwrap();
+                while Instant::now() < deadline {
+                    writeln!(marker, "{}", unix_millis(SystemTime::now())).unwrap();
+                    thread::sleep(HELPER_HEARTBEAT_INTERVAL);
+                }
             }
             _ => {}
         }

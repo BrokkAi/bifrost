@@ -1688,6 +1688,13 @@ fn retire_revision_steps(conn: &Connection) -> rusqlite::Result<Vec<Step>> {
         Step {
             consume_identity: false,
             table: "workspace_selection_epochs".to_owned(),
+            // workspace_revision_high_water is durable across candidate_isolation and
+            // delete_workspace_projection;
+            // open_workspace_revision allocates above it, so deleted revision keys cannot recur.
+            // workspace_seed::census and workspace_seed::destination_occupied make seed_workspace
+            // reject destinations with a high-water row. pin_revisions refuses missing or retiring
+            // revisions, and cache_gc_reclaim rescans leases before reclamation. The epoch column
+            // has CHECK(epoch > 0), keeping an absent epoch (0) distinct from a present one (>= 1).
             // Epochs deliberately have no revision FK. Summary-version pruning
             // can create them, so clean them after interval and revision deletion.
             sql: limited_delete(

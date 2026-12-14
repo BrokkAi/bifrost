@@ -1784,6 +1784,7 @@ mod tests {
         );
         std::fs::create_dir_all(project.root().join("settings")).unwrap();
         let mut warm = super::super::RustAnalyzer::new(Arc::new(project.clone()));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&warm);
         let receipt = |analyzer: &super::super::RustAnalyzer| {
             let store = analyzer.inner.analyzer_store();
             let conn =
@@ -1813,6 +1814,7 @@ mod tests {
             ),
         );
         warm = warm.update(&BTreeSet::from([included]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&warm);
         let snapshots = warm.inner.selected_workspace_snapshots();
         assert_eq!(
             warm.inner

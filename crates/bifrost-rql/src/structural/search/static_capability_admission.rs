@@ -4,6 +4,7 @@
 //! selected-root admission, embeddings and execution limits remain the caller's
 //! obligations. Unknown operators, pattern options and languages decline.
 
+use super::super::capabilities::QueryFeatures;
 use super::*;
 use crate::query::{CodeQueryPlan, CodeQueryPlanSource, ControlRelationFilter, Pattern, QueryStep};
 use crate::structural::planner::QueryPlan;
@@ -14,9 +15,42 @@ pub(crate) fn static_capability_diagnostics_absent(
     plan: &CodeQueryPlan,
 ) -> bool {
     let providers = analyzer.structural_fact_providers();
+    let providers_support = |languages: &[Language], features: &QueryFeatures| -> bool {
+        languages.iter().all(|language| {
+            if *language == Language::None {
+                return false;
+            }
+            let mut matching = providers
+                .iter()
+                .filter(|provider| provider.structural_language() == *language)
+                .peekable();
+            matching.peek().is_some()
+                && !matching.any(|provider| {
+                    !features
+                        .unsupported_by(|feature| {
+                            render::provider_supports_feature(*provider, feature)
+                        })
+                        .is_empty()
+                })
+        })
+    };
     let mut pending = vec![plan];
     while let Some(node) = pending.pop() {
-        if !node.steps.iter().all(step_has_no_static_diagnostics) {
+        let mut current_seed_languages = match &node.source {
+            CodeQueryPlanSource::Seed(seed)
+                if !seed.languages.is_empty() && !seed.languages.contains(&Language::None) =>
+            {
+                Some(seed.languages.as_slice())
+            }
+            _ => None,
+        };
+        if !node.steps.iter().all(|step| {
+            step_admitted_without_static_diagnostics(
+                step,
+                &mut current_seed_languages,
+                &providers_support,
+            )
+        }) {
             return false;
         }
         match &node.source {
@@ -35,23 +69,8 @@ pub(crate) fn static_capability_diagnostics_absent(
                     return false;
                 }
                 let query_plan = QueryPlan::for_query(seed);
-                for language in &seed.languages {
-                    let mut matching = providers
-                        .iter()
-                        .filter(|provider| provider.structural_language() == *language)
-                        .peekable();
-                    if matching.peek().is_none()
-                        || matching.any(|provider| {
-                            !query_plan
-                                .features()
-                                .unsupported_by(|feature| {
-                                    render::provider_supports_feature(*provider, feature)
-                                })
-                                .is_empty()
-                        })
-                    {
-                        return false;
-                    }
+                if !providers_support(&seed.languages, query_plan.features()) {
+                    return false;
                 }
             }
             CodeQueryPlanSource::Set { branches, .. } => {
@@ -172,33 +191,50 @@ fn pattern_options_known(pattern: &Pattern) -> bool {
         && qualifying_type.is_none()
 }
 
-// These steps do not publish query-wide static capability gaps on empty input.
-// All others decline, including relation preflight and parser-dependent steps.
-// The exhaustive match forces review when the executor gains an operator.
-fn step_has_no_static_diagnostics(step: &QueryStep) -> bool {
+// These steps do not publish query-wide static capability gaps on empty input,
+// or (for `OccurrencesIn`) have their required occurrence roles verified against
+// every matching provider for an explicit, still-seed-local source. All others
+// decline, including relation preflight and parser-dependent steps. The
+// exhaustive match forces review when the executor gains an operator.
+fn step_admitted_without_static_diagnostics(
+    step: &QueryStep,
+    current_seed_languages: &mut Option<&[Language]>,
+    providers_support: &impl Fn(&[Language], &QueryFeatures) -> bool,
+) -> bool {
     match step {
         QueryStep::Filter(..)
-        | QueryStep::Project(..)
-        | QueryStep::LeftOf
-        | QueryStep::RightOf
         | QueryStep::CallShape
         | QueryStep::CallBindings
-        | QueryStep::ResolvedCall(..)
         | QueryStep::CallArgument(..)
         | QueryStep::SiblingArgument { .. }
         | QueryStep::ProcedureOf
-        | QueryStep::EnclosingDecl
-        | QueryStep::ProcedureEffects => true,
+        | QueryStep::EnclosingDecl => true,
+        QueryStep::Project(..)
+        | QueryStep::LeftOf
+        | QueryStep::RightOf
+        | QueryStep::ResolvedCall(..)
+        | QueryStep::ProcedureEffects
+        | QueryStep::OccurrenceTarget => {
+            *current_seed_languages = None;
+            true
+        }
         QueryStep::ControlRelations(ControlRelationFilter {
             relations,
             exit_partitions,
-        }) => relations.as_slice() == [ControlRelationKind::Reaches] && exit_partitions.is_empty(),
+        }) => {
+            *current_seed_languages = None;
+            relations.as_slice() == [ControlRelationKind::Reaches] && exit_partitions.is_empty()
+        }
+        QueryStep::OccurrencesIn(filter) => current_seed_languages.is_some_and(|languages| {
+            providers_support(languages, &QueryFeatures::for_occurrence_filter(filter))
+        }),
         QueryStep::CaptureAnchor(..)
         | QueryStep::IdenticalCaptures { .. }
         | QueryStep::ConfigurationAbsence(..)
         | QueryStep::StatementFacts(..)
         | QueryStep::CppFacts(..)
         | QueryStep::ContractCases { .. }
+        | QueryStep::ValueTransfers { .. }
         | QueryStep::GuardedPaths { .. }
         | QueryStep::ProgramPointOf
         | QueryStep::ProgramPointById { .. }
@@ -307,8 +343,6 @@ fn step_has_no_static_diagnostics(step: &QueryStep) -> bool {
         | QueryStep::MemberFamily
         | QueryStep::FamilyEdges
         | QueryStep::OccurrencesOf(..)
-        | QueryStep::OccurrencesIn(..)
-        | QueryStep::OccurrenceTarget
         | QueryStep::ScopeOf
         | QueryStep::ScopeAncestors
         | QueryStep::BindingsIn(..)

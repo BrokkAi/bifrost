@@ -7,8 +7,9 @@ use brokk_bifrost_rql_api::structural::{
     CodeQueryAccessPathProfile, CodeQueryCompletion, CodeQueryDiagnostic, CodeQueryExplain,
     CodeQueryOperatorObservation, CodeQueryProfile, CodeQueryProfileCacheLayer,
     CodeQueryProfileRequestTimings, CodeQueryProfileScheduling, CodeQueryProfileTimings,
-    CodeQueryProfileWork, CodeQueryResponse, CodeQueryResultItem, DepthBoundStatus, DiagnosticRef,
-    DiagnosticSummaryGroup, diagnostic_presentation_key, summarize_query_diagnostics,
+    CodeQueryProfileWork, CodeQueryResponse, CodeQueryResult, CodeQueryResultItem,
+    DepthBoundStatus, DiagnosticRef, DiagnosticSummaryGroup, diagnostic_presentation_key,
+    summarize_query_diagnostics,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -434,7 +435,11 @@ pub(crate) fn present(
         unavailable_reason,
     };
     let mut text = if remaining == 0 {
-        response.render_text()
+        let mut text = result.render_text_with_compacted_diagnostics(result.diagnostics.iter());
+        if let CodeQueryResponse::Profile(profile) = response {
+            text.push_str(&profile.render_footer());
+        }
+        text
     } else {
         let mut text = String::new();
         if let Some(cursor) = &page.next_cursor {
@@ -497,14 +502,12 @@ pub(crate) fn present(
                 "  {omitted_groups} diagnostic groups omitted from the summary.\n"
             ));
         }
-        for record in &order[..first] {
-            let diagnostic = records[record.3];
-            text.push_str(&format!(
-                "{}: {}\n",
-                diagnostic.presentation_label(),
-                diagnostic.message()
-            ));
-        }
+        // Cluster over the diagnostics this page renders, in display order:
+        // later pages return their records as structured JSON, so no line
+        // here may depend on a diagnostic the page does not show.
+        text.push_str(&CodeQueryResult::render_compacted_diagnostics(
+            order[..first].iter().map(|record| records[record.3]),
+        ));
         text
     };
     if remaining != 0
@@ -595,7 +598,8 @@ mod tests {
     use brokk_bifrost_core::cancellation::CancellationToken;
     use brokk_bifrost_core::retention_budget::RetentionBudget;
     use brokk_bifrost_rql_api::structural::results::{
-        CodeQueryDiagnosticCode, CodeQueryResult, Incompleteness, incomplete_diagnostic,
+        CodeQueryDiagnostic, CodeQueryDiagnosticCode, CodeQueryResult, Incompleteness,
+        incomplete_diagnostic,
     };
     use brokk_bifrost_test_macros::hardwon;
     use tokio_util::sync::CancellationToken as McpCancellationToken;
@@ -1156,5 +1160,352 @@ mod tests {
             assert!(text.contains("branch 1.2 | step 1 call_sites_to"), "{text}");
             assert!(!text.contains("Some("), "{text}");
         }
+    }
+
+    const CLUSTER_LABEL: &str = "incomplete [semantic_analysis_partial]";
+
+    /// A diagnostic whose message is one large shared evidence block plus its
+    /// own site-naming middle, the shape a repeated incomplete call binding
+    /// produces.
+    fn clustered_message(site: usize) -> String {
+        format!(
+            "{}incomplete_binding: selected Rust binding is incomplete for site {site:02}; {}",
+            "evidence ".repeat(110),
+            "exhausted ".repeat(120),
+        )
+    }
+
+    fn clustered_diagnostic(site: usize) -> CodeQueryDiagnostic {
+        let message = clustered_message(site);
+        incomplete_diagnostic(
+            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            Incompleteness::Content,
+            "workspace",
+            brokk_bifrost_core::bounded_prose!("{message}"),
+            vec![],
+        )
+    }
+
+    fn clustered_result(sites: impl IntoIterator<Item = usize>) -> CodeQueryResult {
+        let mut result = CodeQueryResult::default();
+        for site in sites {
+            result.diagnostics.push(clustered_diagnostic(site));
+        }
+        result
+    }
+
+    fn paged_registry(page_size: usize) -> DiagnosticRegistry {
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let mut registry = DiagnosticRegistry::new(&budget);
+        registry.page_size = page_size;
+        registry
+    }
+
+    /// A rendered cluster parsed the way a reader has to parse it: from the
+    /// header, then each block by the byte count it declares, including the
+    /// separator newline. Looking for the next label would misread a block
+    /// that holds a line shaped like another member.
+    struct ParsedCluster {
+        prefix: String,
+        suffix: String,
+        middles: Vec<String>,
+    }
+
+    fn parse_cluster(text: &str) -> ParsedCluster {
+        let header_at = text.find("share a ").expect("a cluster header");
+        let start = text[..header_at].rfind('\n').map_or(0, |at| at + 1);
+        let mut rest = &text[start..];
+        rest = &rest[rest.find('\n').expect("a header line") + 1..];
+        let mut cluster = ParsedCluster {
+            prefix: String::new(),
+            suffix: String::new(),
+            middles: Vec::new(),
+        };
+        while let Some((kind, body)) = take_block(&mut rest) {
+            match kind.as_str() {
+                "shared prefix" => cluster.prefix = body,
+                "shared suffix" => cluster.suffix = body,
+                _ => cluster.middles.push(body),
+            }
+        }
+        cluster
+    }
+
+    /// Consume one framed block: "<kind> (<n> bytes): " then exactly n bytes
+    /// and the separator newline. A line that declares no byte count is not
+    /// part of a cluster.
+    fn take_block(rest: &mut &str) -> Option<(String, String)> {
+        let line_end = rest.find('\n')?;
+        let head = &rest[..line_end];
+        let count_at = head.find(" bytes): ")?;
+        let open = head[..count_at].rfind(" (")?;
+        let kind = head[..open].to_owned();
+        let count: usize = head[open + 2..count_at].parse().expect("a byte count");
+        let body_start = count_at + " bytes): ".len();
+        let body_end = body_start + count;
+        assert_eq!(
+            rest.as_bytes()[body_end],
+            b'\n',
+            "a block ends with its separator newline"
+        );
+        let body = rest[body_start..body_end].to_owned();
+        *rest = &rest[body_end + 1..];
+        Some((kind, body))
+    }
+
+    /// The message a member of a factored cluster states: shared prefix, the
+    /// member's own block text, then shared suffix.
+    fn rebuild(cluster: &ParsedCluster, member: usize) -> String {
+        format!(
+            "{}{}{}",
+            cluster.prefix, cluster.middles[member], cluster.suffix
+        )
+    }
+
+    #[test]
+    fn compacted_page_keeps_structured_content_byte_identical() {
+        let registry = paged_registry(15);
+        let response = CodeQueryResponse::Results(clustered_result(0..15));
+        let typed =
+            serde_json::to_value(response.result().unwrap().diagnostics.semantic()).unwrap();
+        let (page, text) = present(&response, &registry, 1, 7, None);
+        // The compaction ran on this page.
+        assert!(text.contains("share a "), "{text}");
+        // The structured page is the page a build without compaction wrote.
+        let expected: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/query-diagnostic-page-compaction.json"
+        ))
+        .unwrap();
+        assert_eq!(page, expected);
+        assert_eq!(page["diagnostics"], typed);
+        assert_eq!(page["diagnostic_inventory"]["status"], "complete");
+    }
+
+    #[test]
+    fn compacted_page_text_reconstructs_every_diagnostic_message() {
+        let registry = paged_registry(15);
+        let response = CodeQueryResponse::Results(clustered_result(0..15));
+        let (page, text) = present(&response, &registry, 1, 7, None);
+        let records = page["diagnostics"].as_array().unwrap();
+        assert_eq!(records.len(), 15);
+        let cluster = parse_cluster(&text);
+        assert!(!cluster.prefix.is_empty() && !cluster.suffix.is_empty());
+        // One framed block per structured record, each naming its own site.
+        assert_eq!(cluster.middles.len(), records.len());
+        assert_eq!(
+            text.matches(&format!("\n{CLUSTER_LABEL} (")).count(),
+            records.len()
+        );
+        for (member, record) in records.iter().enumerate() {
+            assert_eq!(
+                rebuild(&cluster, member),
+                record["message"].as_str().unwrap()
+            );
+        }
+        // Every record's own site-naming middle survives in its own block.
+        for (site, middle) in cluster.middles.iter().enumerate() {
+            assert!(middle.contains(&format!("{site:02}")), "{middle}");
+        }
+        assert!(text.len() < response.render_text().len());
+    }
+
+    #[test]
+    fn compacted_page_text_is_deterministic_across_producer_orders() {
+        let registry = paged_registry(15);
+        let forward = CodeQueryResponse::Results(clustered_result(0..16));
+        let reversed = CodeQueryResponse::Results(clustered_result((0..16).rev()));
+        let permuted = CodeQueryResponse::Results(clustered_result([
+            7, 2, 15, 0, 11, 4, 9, 1, 13, 6, 3, 14, 8, 5, 12, 10,
+        ]));
+        // The cursor line names a fresh registry answer, so it is not part of
+        // the rendered diagnostic page under test.
+        let page_text = |response: &CodeQueryResponse| {
+            let (_, text) = present(response, &registry, 1, 7, None);
+            text.split_once('\n').expect("a cursor line").1.to_owned()
+        };
+        let expected = page_text(&forward);
+        assert!(expected.contains("share a "), "{expected}");
+        assert_eq!(page_text(&forward), expected);
+        assert_eq!(page_text(&reversed), expected);
+        assert_eq!(page_text(&permuted), expected);
+    }
+
+    #[test]
+    fn a_page_never_factors_a_diagnostic_whose_partner_is_on_a_later_page() {
+        let registry = paged_registry(15);
+        let mut result = CodeQueryResult::default();
+        // Fourteen diagnostics of a group that sorts first and shares nothing,
+        // so page 1 is filled with them plus one member of the pair below.
+        for site in 0..14 {
+            let message = format!("unrelated diagnostic {site}");
+            result.diagnostics.push(incomplete_diagnostic(
+                CodeQueryDiagnosticCode::BroadQuery,
+                Incompleteness::Content,
+                "workspace",
+                brokk_bifrost_core::bounded_prose!("{message}"),
+                vec![],
+            ));
+        }
+        // The only two diagnostics that share evidence with each other.
+        result.diagnostics.push(clustered_diagnostic(0));
+        result.diagnostics.push(clustered_diagnostic(1));
+        let response = CodeQueryResponse::Results(result);
+        let (page, text) = present(&response, &registry, 1, 7, None);
+        assert_eq!(page["diagnostic_page"]["remaining"], 1);
+        assert!(page["diagnostic_page"]["next_cursor"].is_string());
+        let shown: Vec<&str> = page["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["message"].as_str().unwrap())
+            .collect();
+        let lone = shown
+            .iter()
+            .copied()
+            .filter(|message| message.contains("incomplete_binding"))
+            .collect::<Vec<_>>();
+        assert_eq!(lone.len(), 1, "page 1 carries one member of the pair");
+        // The lone member renders in full: nothing on the page is factored,
+        // and the page never describes diagnostics it does not show.
+        assert!(!text.contains("share a "), "{text}");
+        assert!(!text.contains("later pages"), "{text}");
+        assert!(!text.contains(&format!("{CLUSTER_LABEL} (")), "{text}");
+        assert!(
+            text.contains(&format!("{CLUSTER_LABEL}: {}\n", lone[0])),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn fifteen_sites_state_the_shared_evidence_once() {
+        let registry = paged_registry(15);
+        let five = CodeQueryResponse::Results(clustered_result(0..5));
+        let fifteen = CodeQueryResponse::Results(clustered_result(0..15));
+        let (_, text5) = present(&five, &registry, 1, 7, None);
+        let (_, text15) = present(&fifteen, &registry, 1, 7, None);
+        let plain15 = fifteen.render_text();
+        let cluster15 = parse_cluster(&text15);
+        let cluster5 = parse_cluster(&text5);
+        assert_eq!(cluster15.middles.len(), 15);
+        assert_eq!(cluster5.middles.len(), 5);
+        assert!(
+            cluster15
+                .middles
+                .iter()
+                .all(|middle| middle.len() == cluster15.middles[0].len())
+        );
+        let own = cluster15.middles[0].len();
+        let block_bytes =
+            CLUSTER_LABEL.len() + " (".len() + own.to_string().len() + " bytes): ".len() + own + 1;
+        assert_eq!(text15.matches(&format!("\n{CLUSTER_LABEL} (")).count(), 15);
+        assert_eq!(text5.matches(&format!("\n{CLUSTER_LABEL} (")).count(), 5);
+        // Ten more sites add ten more framed blocks; the header and the shared
+        // blocks move by at most the digits of the byte counts.
+        let growth = text15.len() - text5.len();
+        assert!(
+            (10 * block_bytes - 16..=10 * block_bytes + 16).contains(&growth),
+            "{growth} bytes for ten more sites, one block is {block_bytes}"
+        );
+        assert!(text15.len() < plain15.len() / 4, "{plain15} {text15}");
+        eprintln!(
+            "15-site text bytes: plain {} compacted {}; 5-site compacted {}; one site block {block_bytes}",
+            plain15.len(),
+            text15.len(),
+            text5.len()
+        );
+    }
+
+    #[test]
+    fn end_to_end_query_code_page_compacts_and_keeps_typed_records() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("sample.py"),
+            "def example():\n    return 1\n",
+        )
+        .unwrap();
+        let service =
+            crate::SearchToolsService::new_manual_ephemeral(workspace.path().to_path_buf())
+                .unwrap();
+        let mut response = service
+            .query_code_result(serde_json::json!({
+                "match": {"kind": "callable", "name": "example"}, "execution_mode": "results"
+            }))
+            .unwrap();
+        let result = response.result_mut().unwrap();
+        assert!(!result.results.is_empty());
+        for site in 0..15 {
+            result.diagnostics.push(clustered_diagnostic(site));
+        }
+        let typed = serde_json::to_value(result.diagnostics.semantic()).unwrap();
+        let registry = paged_registry(32);
+        let (page, text) = present(&response, &registry, 1, 7, None);
+        assert_eq!(page["diagnostic_inventory"]["status"], "complete");
+        assert_eq!(page["diagnostics"], typed);
+        let cluster = parse_cluster(&text);
+        assert_eq!(cluster.middles.len(), 15);
+        for (member, record) in typed.as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                rebuild(&cluster, member),
+                record["message"].as_str().unwrap()
+            );
+        }
+        assert!(text.len() < response.render_text().len());
+    }
+
+    #[test]
+    fn policy_tool_output_carries_no_rendered_diagnostic_text() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("app.ts"),
+            "export function target() {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(workspace.path().join("policies")).unwrap();
+        std::fs::write(
+            workspace.path().join("policies/reuse.rqlp"),
+            r#"(policy
+  :schema-version 1
+  :id "test.diagnostic-text-compaction"
+  :name "Diagnostic text compaction"
+  :message "Avoid target"
+  :severity warning
+  :analysis
+    (analysis
+      :type match
+      :selector
+        (rql :schema-version 1
+          (language typescript (function :name "target")))))"#,
+        )
+        .unwrap();
+        let service =
+            crate::SearchToolsService::new_manual_ephemeral(workspace.path().to_path_buf())
+                .unwrap();
+        let output = service
+            .call_tool_output(
+                "run_policy",
+                serde_json::json!({
+                    "policy_files": ["policies/reuse.rqlp"],
+                    "evaluation_date": "2026-12-11",
+                    "fail_on": "never"
+                }),
+                brokk_bifrost_tools::searchtools_render::RenderOptions::default(),
+            )
+            .unwrap();
+        let crate::ToolOutput::Structured {
+            structured,
+            rendered_text,
+        } = output
+        else {
+            panic!("run_policy returns a structured output");
+        };
+        // A policy run publishes no rendered diagnostic prose, so the
+        // compaction cannot reach its structured or text bytes.
+        assert_eq!(rendered_text, None);
+        assert!(!structured.to_string().contains("share a "));
+        assert!(
+            structured["report"]["schema_version"].is_u64(),
+            "{structured}"
+        );
+        assert_eq!(structured["status"], "clean", "{structured}");
     }
 }

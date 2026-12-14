@@ -83,6 +83,7 @@ pub fn step_workspace_discovery_domain(step: &QueryStep) -> Option<WorkspaceDisc
         | QueryStep::CppFacts(..)
         | QueryStep::EnclosingDecl
         | QueryStep::ContractCases { .. }
+        | QueryStep::ValueTransfers { .. }
         | QueryStep::ProcedureOf
         | QueryStep::ProgramPointOf
         | QueryStep::ProgramPointById { .. }

@@ -1337,6 +1337,7 @@ impl ControlRelationTraversalCache {
         analyzer: &dyn IAnalyzer,
         subject: &str,
         language: Language,
+        origin_paths: super::DiagnosticOriginPaths,
         relations: &ProcedureControlRelations,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
@@ -1358,7 +1359,14 @@ impl ControlRelationTraversalCache {
                     .collect(),
             ),
         };
-        self.report_reasons(analyzer, subject, language, &metadata, diagnostics);
+        self.report_reasons(
+            analyzer,
+            subject,
+            language,
+            origin_paths,
+            &metadata,
+            diagnostics,
+        );
     }
 
     pub(super) fn report_expansion_stop(
@@ -1373,7 +1381,14 @@ impl ControlRelationTraversalCache {
             generation: stop.metadata.generation,
             completeness: ControlRelationCompleteness::from_reasons(vec![stop.reason]),
         };
-        self.report_reasons(analyzer, subject, language, &metadata, diagnostics);
+        self.report_reasons(
+            analyzer,
+            subject,
+            language,
+            super::DiagnosticOriginPaths::Global,
+            &metadata,
+            diagnostics,
+        );
     }
 
     fn report_reasons(
@@ -1381,6 +1396,7 @@ impl ControlRelationTraversalCache {
         analyzer: &dyn IAnalyzer,
         subject: &str,
         language: Language,
+        origin_paths: super::DiagnosticOriginPaths,
         relations: &ControlRelationMetadata,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
@@ -1421,7 +1437,7 @@ impl ControlRelationTraversalCache {
             diagnostics.push(super::QueryExecutionState::diagnostic(
                 analyzer,
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                    origin_paths: super::DiagnosticOriginPaths::Global,
+                    origin_paths: origin_paths.clone(),
                     ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
@@ -1512,6 +1528,11 @@ impl ControlRelationCandidate {
             procedure,
             self.row.target,
             "a validated procedure owns the point its own relation names",
+        );
+        debug_assert_eq!(
+            procedure.handle.artifact().key().path().as_path(),
+            file.rel_path(),
+            "ControlRelation endpoint wire IDs must belong to the row file"
         );
         ControlRelationValue {
             public: project_control_relation(
@@ -1798,26 +1819,36 @@ mod tests {
                                 available_bytes: 1,
                             },
                         },
-                        ControlRelationIncompleteReason::NonExitingRegion { points: 2 },
+                        ControlRelationIncompleteReason::LoopWithoutEntry { regions: 2 },
                     ],
                 },
                 generation: 7,
             }),
         };
+        let file = crate::analyzer::ProjectFile::new(directory.path(), "one.js");
+        let origin = super::super::DiagnosticOriginPaths::single_file(&file);
         let mut diagnostics = Vec::new();
         cache.report_completeness(
             &analyzer,
             "procedure-1",
             Language::Java,
+            origin.clone(),
             &relations,
             &mut diagnostics,
         );
         crate::structural::search::test_support::assert_incomplete_diagnostics(&diagnostics, 2);
+        assert!(diagnostics.iter().any(|d| d.origin_paths == origin));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.origin_paths == super::super::DiagnosticOriginPaths::Global)
+        );
         // The second call adds nothing: one reason is reported once per subject.
         cache.report_completeness(
             &analyzer,
             "procedure-1",
             Language::Java,
+            origin.clone(),
             &relations,
             &mut diagnostics,
         );
@@ -2034,6 +2065,7 @@ mod tests {
                 analyzer,
                 &procedure.wire_id(),
                 Language::Rust,
+                super::super::DiagnosticOriginPaths::Global,
                 &derived,
                 &mut diagnostics,
             );
@@ -2172,6 +2204,7 @@ mod tests {
                         analyzer,
                         &procedure.wire_id(),
                         Language::Rust,
+                        super::super::DiagnosticOriginPaths::Global,
                         &derived,
                         &mut eager,
                     );

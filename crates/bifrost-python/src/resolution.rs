@@ -169,6 +169,7 @@ pub(super) fn produce<'source, 'unit>(
     collector: &mut PrimarySourceFactCollector<'source>,
     units: impl Iterator<Item = &'unit (SourceDeclarationId, CodeUnit)>,
     receiver_fields: &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
+    receiver_witnesses: &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
 ) -> (
     FileResolutionFacts,
     Vec<SourceOccurrenceId>,
@@ -1011,6 +1012,7 @@ pub(super) fn produce<'source, 'unit>(
         &formal_lists,
         &units,
         receiver_fields,
+        receiver_witnesses,
         &hazards,
     );
     imports::finish(&mut p);
@@ -1226,6 +1228,7 @@ mod hazard_tests {
                 source,
                 &mut collector,
                 std::iter::empty(),
+                &HashMap::default(),
                 &HashMap::default(),
             );
             let found = facts.gaps.iter().any(|gap| {

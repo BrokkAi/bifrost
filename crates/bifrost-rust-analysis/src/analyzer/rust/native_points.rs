@@ -152,6 +152,44 @@ pub(crate) fn classify_rust_incomplete_reason(
     }
 }
 
+// Return whether every real external reason is a declared boundary. The
+// impl-trait inventory exception is shared by status projection and tracing.
+fn rust_external_boundary_reasons(
+    completion: &ResolutionCompletion,
+    impl_trait_path: bool,
+    gap_origins: &[(SemanticId, crate::analyzer::resolution::LoweringGapOrigin)],
+) -> Option<bool> {
+    use crate::analyzer::resolution::ResolutionIncompleteReason as Reason;
+    use crate::analyzer::structural::BoundaryStatus;
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return None;
+    };
+    let mut declared = true;
+    let mut has_external = false;
+    for reason in reasons.iter() {
+        match classify_rust_incomplete_reason(reason, &[]) {
+            RustIncompleteReasonClass::ExternalBoundary(status) => {
+                has_external = true;
+                declared &= status == BoundaryStatus::ExternalDeclaredUnindexed;
+            }
+            _ if impl_trait_path
+                && match reason {
+                    Reason::UnsupportedSemantic(semantic) => {
+                        gap_origins.iter().any(|(id, origin)| {
+                            id == semantic && super::rust_impl_trait_inventory_gap(*origin)
+                        })
+                    }
+                    Reason::StoredGap { origin, .. } => {
+                        super::rust_impl_trait_inventory_gap(*origin)
+                    }
+                    _ => false,
+                } => {}
+            _ => return None,
+        }
+    }
+    has_external.then_some(declared)
+}
+
 /// Query-only native result and the call proof derived during its selection.
 pub(crate) type RustBoundaryCoordinates =
     Vec<Vec<brokk_bifrost_resolution::operation::rust::SelectedRustBoundaryImport>>;
@@ -2805,6 +2843,25 @@ fn focused_later_route_segment(query: &BoundedReceiverQuery<'_>) -> bool {
     })
 }
 
+// Follow only the trait path, never its generic arguments.
+fn focused_impl_trait_path(query: &BoundedReceiverQuery<'_>) -> bool {
+    let Some(mut node) = query.tree.and_then(|tree| {
+        tree.root_node()
+            .descendant_for_byte_range(query.site.focus_start_byte, query.site.focus_end_byte)
+    }) else {
+        return false;
+    };
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "scoped_identifier" | "scoped_type_identifier" => node = parent,
+            "generic_type" if parent.child_by_field_name("type") == Some(node) => node = parent,
+            "impl_item" => return parent.child_by_field_name("trait") == Some(node),
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn focused_qualified_type_route(query: &BoundedReceiverQuery<'_>) -> bool {
     if focused_route_head(query) {
         return true;
@@ -3501,7 +3558,7 @@ fn primitive_glob_is_visible(
 /// own module or an enclosing block, never a parent, child or sibling module
 /// or another function's body) can bind the path head, so only those globs
 /// are asked about. `None` is for a crate root other than the query's file:
-/// its module is not the query's module, and the walk below refuses every
+/// its module is not the query's module, and the proof below refuses every
 /// macro invocation but four standard ones, so no `include!` can place the
 /// query's file inside it.
 fn primitive_shadow_surface_is_closed(
@@ -3519,11 +3576,11 @@ fn primitive_shadow_surface_is_closed(
         ExportedMacroDefinitions, StandardMacroIdentity, parse_macro_operands,
         standard_macro_identity,
     };
-    use brokk_bifrost_rust::usage_walks::RustUsageWalks;
+    use brokk_bifrost_rust::owner_proof::RustOwnerProof;
     let root = tree.root_node();
     let scope = AnalyzerQueryScope::new(rust);
     let keep_going = || !cancellation.is_cancelled();
-    let walks = RustUsageWalks::new_certified_while(rust, scope.token(), &keep_going)
+    let proof = RustOwnerProof::new_while(rust, scope.token(), &keep_going, true)
         .map_err(|_| PrimitiveUniverseRefusal::Routes)?;
     let exported = ExportedMacroDefinitions::from_root(root, source);
     let file_imports = brokk_bifrost_rust::imports::rust_import_projection(root, source, "");
@@ -3624,7 +3681,7 @@ fn primitive_shadow_surface_is_closed(
                     // (#11527); this new negative proof requires closed routes.
                     // A cancelled route walk reports an incomplete route;
                     // keep the cancellation cause rather than a route gap.
-                    if !walks.file_routes(file).is_complete() {
+                    if !proof.file_routes(file).is_complete() {
                         return Err(if cancellation.is_cancelled() {
                             PrimitiveUniverseRefusal::Cancelled
                         } else {
@@ -3636,7 +3693,7 @@ fn primitive_shadow_surface_is_closed(
                         .ok_or(PrimitiveUniverseRefusal::Syntax)?;
                     let identity = standard_macro_identity(
                         rust,
-                        walks.token(),
+                        scope.token(),
                         &keep_going,
                         file,
                         node,
@@ -3646,7 +3703,7 @@ fn primitive_shadow_surface_is_closed(
                         lexical_context,
                         &fragments,
                     );
-                    if !walks.routes_are_complete() {
+                    if !proof.routes_are_complete() {
                         return Err(if cancellation.is_cancelled() {
                             PrimitiveUniverseRefusal::Cancelled
                         } else {
@@ -3737,24 +3794,63 @@ fn primitive_shadow_surface_is_closed(
 
 /// A live prepared tree must describe the selected blob whose imports we read.
 /// A concurrent edit cannot supply the negative half of an older selection.
-fn primitive_source_is_selected(
+pub(crate) fn primitive_source_is_selected(
     rust: &RustAnalyzer,
     operation: &dyn RustSelectedOperation<'_>,
     file: &brokk_bifrost_core::analyzer::model::ProjectFile,
     source: &str,
 ) -> bool {
+    primitive_source_selection(rust, operation, file, source) == SourceSelection::Selected
+}
+
+/// [`primitive_source_is_selected`] with its three answers kept apart: a
+/// mismatch is a content fact (the bytes differ from the selected blob), a
+/// failed mount-table read is an operational one.
+pub(crate) fn primitive_source_selection(
+    rust: &RustAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+    source: &str,
+) -> SourceSelection {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_SOURCE_SELECTION.with(std::cell::Cell::get) {
+        return forced;
+    }
     match operation
         .mount_table()
         .blob_oid_for_path("rust", &rel_path_string(file))
     {
-        Ok(selected) => {
-            selected.is_some_and(|oid| rust.inner.source_matches_blob_oid(file, source, oid))
+        Ok(Some(oid)) if rust.inner.source_matches_blob_oid(file, source, oid) => {
+            SourceSelection::Selected
         }
+        Ok(_) => SourceSelection::Mismatch,
+        // A resolution invalidated under the read is a snapshot fact.
+        Err(error) if error.is_stale_resolution() => SourceSelection::Mismatch,
+        Err(error) if error.is_cancelled() => SourceSelection::Cancelled,
         Err(error) => {
             rust.inner.record_store_error(error);
-            false
+            SourceSelection::Unavailable
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the answer every source-selection check gives on this thread.
+    pub(crate) static FORCED_SOURCE_SELECTION: std::cell::Cell<Option<SourceSelection>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a source is the blob an operation selected for its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceSelection {
+    Selected,
+    /// The bytes differ from the selected blob: a snapshot fact.
+    Mismatch,
+    /// The operation could not be opened or read: an operational failure.
+    Unavailable,
+    /// The request was cancelled before the operation answered.
+    Cancelled,
 }
 
 #[derive(Debug)]
@@ -4878,6 +4974,7 @@ fn adapt_definition_step(
                     focused_qualified_type_route(query),
                     !focused_later_route_segment(query),
                     rust_module_import_decides_route_head(query),
+                    focused_impl_trait_path(query),
                 );
                 match modeled {
                     Ok(definitions) if !definitions.is_empty() => {
@@ -5105,16 +5202,10 @@ fn record_selected_external_boundary(
     if !trace::recording() {
         return;
     }
-    if !matches!(
-        outcome.incomplete_evidence.as_ref().map(|evidence| &evidence.completion),
-        Some(ResolutionCompletion::Incomplete(reasons))
-            if !reasons.is_empty() && reasons.iter().all(|reason| matches!(
-                classify_rust_incomplete_reason(reason, &[]),
-                RustIncompleteReasonClass::ExternalBoundary(
-                    crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
-                )
-            ))
-    ) {
+    if outcome.incomplete_evidence.as_ref().and_then(|evidence| {
+        rust_external_boundary_reasons(&evidence.completion, focused_impl_trait_path(query), &[])
+    }) != Some(true)
+    {
         return;
     }
     // The native operation already retained the canonical import route. A
@@ -5699,6 +5790,7 @@ fn adapt_definition_answer(
     qualified_route_head: bool,
     route_head: bool,
     module_import_decides_route_head: bool,
+    impl_trait_path: bool,
 ) -> DefinitionLookupOutcome {
     let canonical_targets = answers
         .iter()
@@ -5989,17 +6081,20 @@ fn adapt_definition_answer(
         .iter()
         .flat_map(|answer| answer.named_reasons.iter())
         .any(|(name, _)| *name == "UnresolvedConsultedImport");
+    let mut gap_origins = answers
+        .iter()
+        .flat_map(|answer| answer.gap_origins.iter().copied())
+        .collect::<Vec<_>>();
+    gap_origins.sort_unstable();
+    gap_origins.dedup();
     let external_boundary = !prelude_value_member_reference
         && canonical_target_count == 0
         && lexical_definition.is_none()
         && (matches!(
             attribute_frontier_closure,
             Some(AttributeFrontierClosure::ExplicitExternalImport(_))
-        ) || matches!(&completion, ResolutionCompletion::Incomplete(reasons)
-        if reasons.iter().all(|reason| matches!(
-            classify_rust_incomplete_reason(reason, &[]),
-            RustIncompleteReasonClass::ExternalBoundary(_)
-        ))));
+        ) || rust_external_boundary_reasons(&completion, impl_trait_path, &gap_origins)
+            .is_some());
     // A selected source or lexical candidate can be only the authored side of
     // an unexpanded generated surface. When the completion contains no other
     // kind of gap and no displayable definition, preserve the partial local
@@ -6435,12 +6530,6 @@ fn adapt_definition_answer(
     // Every helper above reads the bare completion. The typed origin of a
     // stored gap is attached only to the evidence the lookup publishes, where
     // `incomplete_reads` certifies a gap by it.
-    let mut gap_origins = answers
-        .iter()
-        .flat_map(|answer| answer.gap_origins.iter().copied())
-        .collect::<Vec<_>>();
-    gap_origins.sort_unstable();
-    gap_origins.dedup();
     DefinitionLookupOutcome {
         selected_sites,
         inventory_evidence: None,

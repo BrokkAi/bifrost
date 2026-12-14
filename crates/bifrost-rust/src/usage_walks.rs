@@ -14,47 +14,29 @@
 //! retain and replay their typed causes; in-flight or aborted work is not kept.
 
 use brokk_bifrost_core::analyzer::internal_memo_partitions;
-use brokk_bifrost_core::analyzer::memo_attribution::{
-    CapturedMemoReads, ReplayingMemo, ReplayingMemoEntry,
-};
-use brokk_bifrost_core::analyzer::project::SelectedSourceMembership;
-use brokk_bifrost_core::analyzer::project_reads::{
-    ErasedCapturedReads, OpaqueReadReceipt, ReadCapability,
-};
+use brokk_bifrost_core::analyzer::memo_attribution::ReplayingMemoEntry;
 use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
 use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
-use brokk_bifrost_core::retention_budget::{
-    Accounted, BudgetRegion, BudgetedValue, RetainedBytes, RetentionBudget, SharedAllocation,
-};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Weak};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use brokk_bifrost_core::analyzer::capabilities::{
     ImportLookupDependency, ImportResolutionDependencies,
 };
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 
-use crate::graph_support::{
-    RustCargoRouteError, RustFactSource, RustRoutedAnswer, source_membership_with_completion,
-};
+use crate::graph_support::{RustCargoRouteError, RustFactSource, RustRoutedAnswer};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 
-use crate::cache::{
-    weight_alias_routes, weight_binding_edges, weight_forward_import_edges, weight_include_routes,
-    weight_macro_scope_edges, weight_macro_visible_ranges, weight_module_bindings,
-    weight_module_declarations, weight_module_domains, weight_module_probe, weight_origin_routes,
-    weight_project_file_list,
-};
 use crate::cargo_routes::{
-    RustCargoModuleDeclaration, RustCargoRouteKind, RustCargoTargetRelation, RustFileRoutes,
-    RustUnscopedLibraries,
+    RustCargoModuleDeclaration, RustCargoRouteKind, RustCargoTargetRelation,
 };
+use crate::declaration_rows::{RustImportBinding, RustUsageQueries};
 use crate::graph_support::{
     RustPackageFileIndex, is_rust_macro_export_declaration, rust_module_files_at,
     rust_relative_module_path, rust_relative_module_segments,
@@ -65,16 +47,19 @@ use crate::imports::{
     rust_external_module_segments, rust_target_kind_root_alternative_with,
 };
 use crate::lexical_scope::RustCfgCondition;
-use crate::usage::{
-    Domain, ModuleKey, RustBindingSeeds, RustImportEdge, RustImportEdgeKind, RustImportExtent,
-    RustMacroInvocationCandidate, RustMacroInvocationResolution, RustMacroInvocationRoute,
-    RustMacroScopeEdge, RustMacroScopeKey, RustMacroScopeRanges, RustModuleAliasRoute,
-    RustOriginRoute, RustReferenceNamespace, RustResolvedModuleRoute, RustRouteProvenance,
-    RustSymbolIdentity, RustSymbolNamespace, direct_import_scope_for_module_with_identity,
-    edge_target_matches_exact_module_with, imported_identity_domain, module_route_for_identity,
-    rust_mod_item_has_macro_use,
+use crate::owner_proof::{RustOwnerProof, WalkDependency};
+use crate::route_cache::*;
+use crate::rust_paths::{
+    Domain, ModuleKey, RustImportEdge, RustImportEdgeKind, RustImportExtent, RustMacroScopeEdge,
+    RustMacroScopeKey, RustMacroScopeRanges, RustModuleAliasRoute, RustOriginRoute,
+    RustReferenceNamespace, RustRouteProvenance, RustSymbolIdentity, RustSymbolNamespace,
+    direct_import_scope_for_module_with_identity,
 };
-use crate::usage_queries::{RustImportBinding, RustUsageQueries};
+use crate::usage::{
+    RustBindingSeeds, RustMacroInvocationCandidate, RustMacroInvocationResolution,
+    RustMacroInvocationRoute, RustResolvedModuleRoute, edge_target_matches_exact_module_with,
+    imported_identity_domain, module_route_for_identity, rust_mod_item_has_macro_use,
+};
 use brokk_bifrost_core::analyzer::rust_facts::{
     RUST_OCCURRENCE_CODE, RUST_OCCURRENCE_MACRO, RustMacroUseForm,
 };
@@ -83,63 +68,6 @@ fn is_include_macro_path(name: &str) -> bool {
     name == "include" || name.ends_with("::include")
 }
 
-/// Textual-scope escape classification of one Rust macro declaration (#14196).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MacroEscapeKind {
-    /// `#[macro_export]`, `#[cfg_attr(...)]`, non-inert/proc-macro attribute,
-    /// `#[proc_macro]`, Macro 2.0 `decl_macro`, or syntax unavailable: may be
-    /// visible cross-crate.
-    MayExportCrossCrate,
-    /// Non-`#[macro_export]` `macro_rules!` trapped inside an inline `mod` or
-    /// function/block/impl/trait in its declaring file with no escape path to
-    /// any other file. Provably unreachable from any `site_file != decl_file`
-    /// (even under `include!` or incomplete Cargo routes).
-    TrappedInDeclaringFile,
-    /// Non-`#[macro_export]` `macro_rules!` that can escape its declaring file
-    /// via textual `#[macro_use] mod` / child `mod` / `include!`, or same-crate
-    /// `use` re-export, but cannot cross a crate boundary (`rustc` E0364).
-    CrateLocal { may_reexport_via_use: bool },
-}
-
-impl MacroEscapeKind {
-    fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::MayExportCrossCrate, _) | (_, Self::MayExportCrossCrate) => {
-                Self::MayExportCrossCrate
-            }
-            (
-                Self::CrateLocal {
-                    may_reexport_via_use: left,
-                },
-                Self::CrateLocal {
-                    may_reexport_via_use: right,
-                },
-            ) => Self::CrateLocal {
-                may_reexport_via_use: left || right,
-            },
-            (local @ Self::CrateLocal { .. }, Self::TrappedInDeclaringFile)
-            | (Self::TrappedInDeclaringFile, local @ Self::CrateLocal { .. }) => local,
-            (Self::TrappedInDeclaringFile, Self::TrappedInDeclaringFile) => {
-                Self::TrappedInDeclaringFile
-            }
-        }
-    }
-}
-
-/// One file/module binding closure, optionally projected by exposed name and namespace.
-type RustModuleBindingKey = (ProjectFile, ModuleKey, Option<BindingName>);
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct BindingName {
-    name: String,
-    namespace: RustSymbolNamespace,
-}
-
-impl RetainedBytes for BindingName {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + crate::cache::string_bytes(&self.name)
-    }
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportEdgeSelection {
     All,
@@ -148,1225 +76,8 @@ enum ImportEdgeSelection {
     Glob,
 }
 
-type ModuleDeclarations = HashMap<String, Vec<ProjectFile>>;
-type OriginRouteMap = HashMap<String, Vec<RustOriginRoute>>;
-
-/// Immutable completion evidence captured by the concrete analyzer. It owns
-/// typed causes, not a query token or a borrowed reader. Named input reads are
-/// retained separately by the existing replaying walk entry.
-#[doc(hidden)]
-pub trait WalkCompletionReceipt: Send + Sync + std::any::Any {
-    fn matches_binding(&self, binding: &dyn std::any::Any) -> bool;
-    fn collect_causes(&self, into: &mut Vec<WalkCauseKey>);
-    fn witness(&self) -> Option<&WalkCauseKey>;
-    fn digest(&self) -> [u8; 32];
-    fn allocated_bytes(&self) -> usize;
-    /// Completion-only replay: the walk entry restores its read channels.
-    fn replay(&self);
-}
-
-/// A completed capture, possibly open. The receipt's owned typed reasons are
-/// the authority for completion; no independent route-completeness bit lives
-/// beside them. An operationally stopped capture produces no such handle.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct WalkCompletion(Arc<dyn WalkCompletionReceipt>);
-
-impl WalkCompletion {
-    pub fn captured(receipt: impl WalkCompletionReceipt) -> Self {
-        Self(Arc::new(receipt))
-    }
-
-    pub fn receipt(&self) -> &dyn WalkCompletionReceipt {
-        self.0.as_ref()
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.0.witness().is_some()
-    }
-
-    pub fn digest(&self) -> [u8; 32] {
-        self.0.digest()
-    }
-
-    pub fn replay(&self) {
-        self.0.replay();
-    }
-
-    fn allocated_bytes(&self) -> usize {
-        self.0.allocated_bytes()
-    }
-}
-
-/// The outcome of capturing one leaf route read.
-#[doc(hidden)]
-pub enum LeafCompletion {
-    /// An operational cause stopped the capture; nothing may be retained.
-    Aborted(Vec<QueryReadIncomplete>),
-    /// No typed cause was recorded. Closed reads are never observed.
-    Closed,
-    Open(WalkCompletion),
-}
-
-fn missing_route_failure_cause() -> QueryReadIncomplete {
-    QueryReadIncomplete::InternalInvariant("route_read: failed producer recorded no typed cause")
-}
-
-/// Full canonical typed-cause encoding, ordered by its bytes. This is not a
-/// rendered diagnostic or a lossy hash: the minimum has an unambiguous total
-/// order even when a non-witness cause changes.
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WalkCauseKey(Arc<[u8]>);
-impl WalkCauseKey {
-    pub fn from_canonical_bytes(bytes: Vec<u8>) -> Self {
-        Self(bytes.into())
-    }
-    /// Share an already interned canonical encoding without copying it.
-    pub fn from_shared(bytes: std::sync::Arc<[u8]>) -> Self {
-        Self(bytes)
-    }
-    pub fn allocated_bytes(&self) -> usize {
-        brokk_bifrost_core::allocation_size::allocation_size(
-            self.0.len() + 2 * std::mem::size_of::<usize>(),
-        )
-    }
-}
-
-/// Canonical identity covers the complete returned typed cause set, not only
-/// the minimum witness used to distinguish Open from Closed.
-#[doc(hidden)]
-pub fn walk_completion_digest(mut causes: Vec<WalkCauseKey>) -> [u8; 32] {
-    causes.sort_unstable();
-    causes.dedup();
-    sorted_walk_completion_digest(&causes)
-}
-
-/// The digest of an already sorted, deduplicated cause set: byte-identical to
-/// `walk_completion_digest` of the same causes, without copying or re-sorting.
-#[doc(hidden)]
-pub fn sorted_walk_completion_digest(causes: &[WalkCauseKey]) -> [u8; 32] {
-    debug_assert!(causes.windows(2).all(|pair| pair[0] < pair[1]));
-    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
-        b"rust-walk-completion:v1",
-    );
-    hash.field("complete", &[u8::from(causes.is_empty())]);
-    hash.sequence("causes", causes, |hash, cause| hash.value(&cause.0));
-    hash.finish()
-}
-
 fn import_module_path_key(module: &ModuleKey) -> String {
     format!("{}::{}", module.crate_root, module.components.join("::"))
-}
-
-impl RetainedBytes for ModuleKey {
-    fn retained_bytes(&self) -> usize {
-        self.weight_bytes()
-    }
-}
-
-impl RetainedBytes for RustSymbolIdentity {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + crate::cache::string_bytes(&self.name)
-            + self.module.weight_bytes()
-            - std::mem::size_of::<ModuleKey>()
-            + self.file.allocated_heap_bytes()
-    }
-}
-
-/// One cross-file walk cache kept in a region of the owner's budget.
-pub(crate) struct WalkCache<K, T> {
-    region: BudgetRegion<K, Option<SharedAllocation<Accounted<T>>>>,
-    budget: RetentionBudget,
-    weigh: fn(&K, &T) -> u32,
-    name: &'static str,
-    /// Reads answered from a kept entry, for the hit-path read parity test.
-    hits: AtomicU64,
-}
-
-impl<K, T> WalkCache<K, T>
-where
-    K: Eq + std::hash::Hash + Clone + Send + Sync + RetainedBytes + 'static,
-    T: Send + Sync + 'static,
-{
-    pub(crate) fn new(
-        budget: &RetentionBudget,
-        name: &'static str,
-        weigh: fn(&K, &T) -> u32,
-    ) -> Self {
-        Self::new_capped(budget, name, None, weigh)
-    }
-
-    pub(crate) fn new_capped(
-        budget: &RetentionBudget,
-        name: &'static str,
-        entry_cap: Option<usize>,
-        weigh: fn(&K, &T) -> u32,
-    ) -> Self {
-        Self {
-            region: budget.region(name, entry_cap),
-            budget: budget.clone(),
-            weigh,
-            name,
-            hits: AtomicU64::new(0),
-        }
-    }
-
-    /// The cache's name and its count of reads answered from a kept entry.
-    pub(crate) fn hit_count(&self) -> (&'static str, u64) {
-        (self.name, self.hits.load(AtomicOrdering::Relaxed))
-    }
-
-    pub(crate) fn get(&self, key: &K) -> Option<Arc<Accounted<T>>> {
-        self.get_optional(key).flatten()
-    }
-
-    pub(crate) fn keep(&self, key: K, value: T) -> Arc<Accounted<T>> {
-        self.keep_optional(key, Some(value)).expect("present value")
-    }
-
-    pub(crate) fn get_optional(&self, key: &K) -> Option<Option<Arc<Accounted<T>>>> {
-        let kept = self
-            .region
-            .get(key)
-            .map(|value| value.as_ref().as_ref().map(|shared| shared.arc().clone()));
-        if kept.is_some() {
-            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        kept
-    }
-
-    pub(crate) fn keep_optional(&self, key: K, value: Option<T>) -> Option<Arc<Accounted<T>>> {
-        let kept = value.map(|value| {
-            let bytes = (self.weigh)(&key, &value) as usize;
-            Arc::new(Accounted::charged_with_bytes(&self.budget, value, bytes))
-        });
-        drop(self.region.insert(
-            key,
-            kept.as_ref().map(|arc| SharedAllocation::new(arc.clone())),
-        ));
-        kept
-    }
-
-    pub(crate) fn invalidate_all(&self) {
-        self.region.invalidate_all();
-    }
-}
-
-/// The values one fill kept, the asked key's first, together with the reads
-/// the fill made. They are one allocation with one charge: the budget charges
-/// the receipt once however many keys the walk settled, and evicting the fill
-/// frees all of it at once.
-type WalkEntry<K, T> = ReplayingMemoEntry<WalkValues<K, T>, OpaqueReadReceipt>;
-
-struct WalkValues<K, T> {
-    values: Vec<(K, WalkState<T>)>,
-    // The graph is charged once by the fill. Alias projections borrow that
-    // backing through Arcs; caller-held `Walked` values keep the charged fill
-    // alive until they drop, while walker observations record only status.
-    graph: Option<Arc<CompletionGraph>>,
-}
-impl<K, T> std::ops::Deref for WalkValues<K, T> {
-    type Target = [(K, WalkState<T>)];
-    fn deref(&self) -> &Self::Target {
-        &self.values
-    }
-}
-
-type ReadPartition = Arc<ErasedCapturedReads>;
-
-fn clone_read_recipe(
-    reads: &CapturedMemoReads<OpaqueReadReceipt>,
-) -> CapturedMemoReads<OpaqueReadReceipt> {
-    reads.clone()
-}
-
-pub(crate) struct CycleCompletions<K> {
-    direct: HashMap<K, Option<Vec<WalkCompletion>>>,
-    reads: HashMap<K, Vec<ReadPartition>>,
-    dependencies: HashMap<K, Vec<K>>,
-}
-
-impl<K> CycleCompletions<K> {
-    fn partitions(&self) -> impl Iterator<Item = &ErasedCapturedReads> {
-        self.reads.values().flatten().map(Arc::as_ref)
-    }
-}
-
-struct CapturedCycleStep {
-    completion: Option<WalkCompletion>,
-    reads: Vec<ReadPartition>,
-}
-
-struct CompletionNode {
-    direct: Vec<WalkCompletion>,
-    reads: Vec<ReadPartition>,
-    dependencies: Vec<usize>,
-    // A node whose actual direct causes witness this projection's openness.
-    // None is the closed projection after reverse reachability completes.
-    witness: Option<WalkCauseKey>,
-    // The completion's canonical digest, computed once on first use and owned
-    // here: every alias hit reads it instead of re-collecting the cause set.
-    digest: std::sync::OnceLock<[u8; 32]>,
-}
-
-/// One immutable graph per fill, not one transitive receipt list per alias.
-/// Storage follows the captured work and dependency edges, including cycles.
-struct CompletionGraph {
-    currency: WalkCompletion,
-    common: ReadPartition,
-    nodes: Vec<CompletionNode>,
-}
-impl CompletionGraph {
-    fn new<K: Eq + std::hash::Hash>(
-        keys: &[K],
-        mut captured: CycleCompletions<K>,
-        currency: WalkCompletion,
-        common: ReadPartition,
-        current: &dyn Fn(&WalkCompletion) -> bool,
-    ) -> Option<Self> {
-        let indices: HashMap<_, _> = keys.iter().enumerate().map(|(at, key)| (key, at)).collect();
-        let mut nodes = Vec::with_capacity(keys.len());
-        for key in keys {
-            let direct = captured.direct.remove(key)??;
-            if direct.iter().any(|receipt| !current(receipt)) {
-                return None;
-            }
-            let mut unique = HashSet::default();
-            let direct = direct
-                .into_iter()
-                .filter(|receipt| receipt.is_open() && unique.insert(receipt.digest()))
-                .collect::<Vec<_>>();
-            let dependencies = captured
-                .dependencies
-                .remove(key)
-                .unwrap_or_default()
-                .iter()
-                .map(|key| indices.get(key).copied())
-                .collect::<Option<Vec<_>>>()?;
-            nodes.push(CompletionNode {
-                witness: None,
-                digest: std::sync::OnceLock::new(),
-                direct,
-                reads: captured.reads.remove(key).unwrap_or_default(),
-                dependencies,
-            });
-        }
-        let mut dependents = vec![Vec::new(); nodes.len()];
-        let mut pending = std::collections::BinaryHeap::new();
-        for (at, node) in nodes.iter().enumerate() {
-            if let Some(witness) = node
-                .direct
-                .iter()
-                .filter_map(|receipt| receipt.receipt().witness())
-                .min()
-            {
-                pending.push(std::cmp::Reverse((witness.clone(), at)));
-            }
-            for dependency in &node.dependencies {
-                dependents[*dependency].push(at);
-            }
-        }
-        // Multi-source minimum propagation finalizes each node once. Witness
-        // choice uses the total order of full typed causes, never traversal or
-        // HashMap order. This does not change the value walk's work queue.
-        while let Some(std::cmp::Reverse((witness, at))) = pending.pop() {
-            if nodes[at].witness.is_some() {
-                continue;
-            }
-            nodes[at].witness = Some(witness.clone());
-            for parent in &dependents[at] {
-                if nodes[*parent].witness.is_none() {
-                    pending.push(std::cmp::Reverse((witness.clone(), *parent)));
-                }
-            }
-        }
-        Some(Self {
-            currency,
-            common,
-            nodes,
-        })
-    }
-
-    fn visit(&self, root: usize, mut visit: impl FnMut(&WalkCompletion)) {
-        let mut pending = vec![root];
-        let mut seen = HashSet::default();
-        while let Some(at) = pending.pop() {
-            if !seen.insert(at) {
-                continue;
-            }
-            let node = &self.nodes[at];
-            // Settlement already proved that this node reaches no Open cause.
-            // Closed alias hits must not re-walk an empty completion closure.
-            if node.witness.is_none() {
-                continue;
-            }
-            for receipt in &node.direct {
-                visit(receipt);
-            }
-            pending.extend(node.dependencies.iter().rev().copied());
-        }
-    }
-
-    fn recipe(&self, root: usize) -> CapturedMemoReads<OpaqueReadReceipt> {
-        let mut pending = vec![root];
-        let mut seen = HashSet::default();
-        let mut parts = vec![self.common.as_ref()];
-        while let Some(at) = pending.pop() {
-            if !seen.insert(at) {
-                continue;
-            }
-            let node = &self.nodes[at];
-            // Closed completion does not mean no input reads. Every reachable
-            // node contributes its own leaves, including Closed dependencies.
-            parts.extend(node.reads.iter().map(Arc::as_ref));
-            pending.extend(node.dependencies.iter().rev().copied());
-        }
-        internal_memo_partitions::recipe(parts)
-    }
-
-    fn allocated_bytes(&self) -> usize {
-        use brokk_bifrost_core::allocation_size::allocation_size;
-        let read_bytes = internal_memo_partitions::retained_bytes(
-            std::iter::once(&self.common)
-                .chain(self.nodes.iter().flat_map(|node| node.reads.iter())),
-        );
-        let mut seen = HashSet::default();
-        seen.insert(Arc::as_ptr(&self.currency.0) as *const () as usize);
-        self.nodes.iter().fold(
-            allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
-                + crate::cache::vec_buffer_bytes(&self.nodes)
-                + read_bytes,
-            |bytes, node| {
-                bytes
-                    + crate::cache::vec_buffer_bytes(&node.direct)
-                    + crate::cache::vec_buffer_bytes(&node.reads)
-                    + crate::cache::vec_buffer_bytes(&node.dependencies)
-                    + node
-                        .direct
-                        .iter()
-                        .filter(|receipt| {
-                            seen.insert(Arc::as_ptr(&receipt.0) as *const () as usize)
-                        })
-                        .map(WalkCompletion::allocated_bytes)
-                        .sum::<usize>()
-            },
-        )
-    }
-}
-
-struct ProjectedCompletion {
-    graph: Arc<CompletionGraph>,
-    root: usize,
-}
-impl WalkCompletionReceipt for ProjectedCompletion {
-    fn matches_binding(&self, binding: &dyn std::any::Any) -> bool {
-        self.graph.currency.receipt().matches_binding(binding)
-    }
-    fn witness(&self) -> Option<&WalkCauseKey> {
-        self.graph.nodes[self.root].witness.as_ref()
-    }
-    fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
-        self.graph
-            .visit(self.root, |receipt| receipt.receipt().collect_causes(into));
-    }
-    fn digest(&self) -> [u8; 32] {
-        *self.graph.nodes[self.root].digest.get_or_init(|| {
-            let mut causes = Vec::new();
-            self.collect_causes(&mut causes);
-            walk_completion_digest(causes)
-        })
-    }
-    fn allocated_bytes(&self) -> usize {
-        brokk_bifrost_core::allocation_size::allocation_size(
-            std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>(),
-        )
-    }
-    fn replay(&self) {
-        self.graph.visit(self.root, WalkCompletion::replay);
-    }
-}
-
-/// A region slot for one key. The asked key's slot owns its fill. Each other
-/// key the walk settled holds the fill weakly, so evicting the owner's slot
-/// frees the fill, and those keys then miss. Each slot is charged on its own:
-/// a settled key's slot is charged for its slot and for the fill's inline
-/// block, which its weak reference keeps allocated.
-enum WalkSlot<K, T> {
-    Owner(SharedAllocation<WalkEntry<K, T>>),
-    Settled {
-        fill: Weak<WalkEntry<K, T>>,
-        index: usize,
-    },
-}
-
-impl<K, T> RetainedBytes for WalkSlot<K, T> {
-    fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Owner(fill) => fill.retained_bytes(),
-            Self::Settled { .. } => {
-                std::mem::size_of::<Self>().saturating_add(std::mem::size_of::<WalkEntry<K, T>>())
-            }
-        }
-    }
-    fn eviction_bytes(&self) -> usize {
-        match self {
-            Self::Owner(fill) => fill.eviction_bytes(),
-            Self::Settled { .. } => self.retained_bytes(),
-        }
-    }
-    fn reclaimable_bytes_as_resident(
-        &self,
-        entry_charge: u64,
-        backing: u64,
-        already_selected_shared: usize,
-        owner_accounted: &Arc<std::sync::atomic::AtomicU64>,
-    ) -> Option<(u64, bool)> {
-        match self {
-            Self::Owner(fill) => fill.reclaimable_bytes_as_resident(
-                entry_charge,
-                backing,
-                already_selected_shared,
-                owner_accounted,
-            ),
-            Self::Settled { .. } => None,
-        }
-    }
-    fn residency_charge(&self) -> Option<&brokk_bifrost_core::retention_budget::AllocationCharge> {
-        match self {
-            Self::Owner(fill) => fill.residency_charge(),
-            Self::Settled { .. } => None,
-        }
-    }
-}
-
-/// The one semantic state of a walk value. An unfinished fixed point is
-/// provisional; persistent incompleteness is a settled answer with causes.
-enum WalkState<T> {
-    Provisional(T),
-    SettledClosed {
-        value: T,
-        completion: WalkCompletion,
-    },
-    SettledOpen {
-        value: T,
-        completion: WalkCompletion,
-    },
-}
-
-impl<T> WalkState<T> {
-    fn settled(value: T, completion: WalkCompletion) -> Self {
-        if completion.is_open() {
-            Self::SettledOpen { value, completion }
-        } else {
-            Self::SettledClosed { value, completion }
-        }
-    }
-
-    fn value(&self) -> &T {
-        match self {
-            Self::Provisional(value)
-            | Self::SettledClosed { value, .. }
-            | Self::SettledOpen { value, .. } => value,
-        }
-    }
-
-    fn completion(&self) -> Option<&WalkCompletion> {
-        match self {
-            Self::Provisional(_) => None,
-            Self::SettledClosed { completion, .. } | Self::SettledOpen { completion, .. } => {
-                Some(completion)
-            }
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        matches!(self, Self::SettledClosed { .. })
-    }
-}
-
-trait FillValue<T>: Send + Sync {
-    fn completion_at(&self, index: usize) -> Option<&WalkCompletion>;
-    fn closed_at(&self, index: usize) -> bool;
-    fn value_at(&self, index: usize) -> &T;
-}
-impl<K: Send + Sync, T: Send + Sync> FillValue<T> for WalkEntry<K, T> {
-    fn completion_at(&self, index: usize) -> Option<&WalkCompletion> {
-        self.value()[index].1.completion()
-    }
-    fn closed_at(&self, index: usize) -> bool {
-        self.value()[index].1.is_closed()
-    }
-    fn value_at(&self, index: usize) -> &T {
-        self.value()[index].1.value()
-    }
-}
-impl<T: Send + Sync> FillValue<T> for WalkState<T> {
-    fn completion_at(&self, _: usize) -> Option<&WalkCompletion> {
-        self.completion()
-    }
-    fn closed_at(&self, _: usize) -> bool {
-        self.is_closed()
-    }
-    fn value_at(&self, _: usize) -> &T {
-        self.value()
-    }
-}
-
-/// Aborted computations have no settled state and no region slot.
-struct UncapturedWalkValue<T>(T);
-impl<T: Send + Sync> FillValue<T> for UncapturedWalkValue<T> {
-    fn completion_at(&self, _: usize) -> Option<&WalkCompletion> {
-        None
-    }
-    fn closed_at(&self, _: usize) -> bool {
-        false
-    }
-    fn value_at(&self, _: usize) -> &T {
-        &self.0
-    }
-}
-
-/// Monotone summary of typed completions observed by one `RustUsageWalks`.
-///
-/// Updated only from `LeafCompletion` and `Walked`'s immutable `WalkState`
-/// (`SettledClosed` or `SettledOpen` is fixed at construction; provisional
-/// cycle values have no completion and are never observed). Recording only
-/// this status lets `BudgetRegion` evict and reclaim observed open fills
-/// immediately instead of pinning their payloads for the walker's lifetime
-/// (#14196).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum ObservedCompletion {
-    #[default]
-    Closed,
-    Open,
-    Aborted,
-}
-
-impl ObservedCompletion {
-    fn observe_open(self) -> Self {
-        match self {
-            Self::Closed => Self::Open,
-            Self::Open | Self::Aborted => self,
-        }
-    }
-
-    fn observe_aborted(self) -> Self {
-        Self::Aborted
-    }
-
-    fn observe_walk<T>(self, walked: &Walked<T>) -> Self {
-        if walked.completion().is_some_and(WalkCompletion::is_open) {
-            self.observe_open()
-        } else {
-            self
-        }
-    }
-
-    fn observe_leaf(self, completion: LeafCompletion) -> (Self, Vec<QueryReadIncomplete>) {
-        match completion {
-            LeafCompletion::Open(_) => (self.observe_open(), Vec::new()),
-            LeafCompletion::Aborted(reasons) => (self.observe_aborted(), reasons),
-            LeafCompletion::Closed => (self, Vec::new()),
-        }
-    }
-
-    fn is_closed(self) -> bool {
-        matches!(self, Self::Closed)
-    }
-
-    fn is_aborted(self) -> bool {
-        matches!(self, Self::Aborted)
-    }
-}
-
-/// A caller-held value. Retained fills remain charged through their last
-/// holder; in-flight and aborted results never have a region slot.
-pub struct Walked<T> {
-    fill: Arc<dyn FillValue<T>>,
-    index: usize,
-}
-
-impl<T: Send + Sync + 'static> Walked<T> {
-    pub(crate) fn request_only(value: T) -> Self {
-        Self {
-            fill: Arc::new(UncapturedWalkValue(value)),
-            index: 0,
-        }
-    }
-
-    fn request_state(value: WalkState<T>) -> Self {
-        Self {
-            fill: Arc::new(value),
-            index: 0,
-        }
-    }
-}
-
-impl<T> Walked<T> {
-    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
-        Arc::ptr_eq(&this.fill, &other.fill) && this.index == other.index
-    }
-
-    /// Closed-only projections use this after the lookup has observed its
-    /// completion. An empty open value does not establish absence.
-    pub fn is_closed(&self) -> bool {
-        self.fill.closed_at(self.index)
-    }
-
-    fn completion(&self) -> Option<&WalkCompletion> {
-        self.fill.completion_at(self.index)
-    }
-}
-
-impl<T: std::fmt::Debug> std::fmt::Debug for Walked<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        (**self).fmt(f)
-    }
-}
-impl<T> Clone for Walked<T> {
-    fn clone(&self) -> Self {
-        Self {
-            fill: Arc::clone(&self.fill),
-            index: self.index,
-        }
-    }
-}
-impl<T> std::ops::Deref for Walked<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        self.fill.value_at(self.index)
-    }
-}
-
-/// The answer of one walk cache fill: the value to hand back, and whether the
-/// walk settled it (and any further keys it settled on the way) or only
-/// produced a provisional value inside a cycle that is still open.
-pub(crate) enum WalkFill<K, T> {
-    Provisional(T),
-    Settled(T),
-    Group {
-        value: T,
-        also: Vec<(K, T)>,
-        completions: CycleCompletions<K>,
-    },
-}
-impl<K, T> WalkFill<K, T> {
-    pub(crate) fn settled(value: T) -> Self {
-        Self::Settled(value)
-    }
-}
-
-/// A [`WalkCache`] whose entries keep the reads their fill made and replay them
-/// into every consumer that hits, through the shared [`ReplayingMemo`]. The
-/// caches are generation-lived and shared by every unit that runs on the
-/// generation, so a hit that recorded nothing would leave a consumer holding
-/// fewer read keys than the unit whose fill computed the value: the consumer
-/// could then be reused after a change to a key only the fill recorded.
-pub(crate) struct ReplayingWalkCache<K, T> {
-    memo: ReplayingMemo<BudgetRegion<K, WalkSlot<K, T>>>,
-    budget: RetentionBudget,
-    weigh: fn(&K, &T) -> u32,
-    name: &'static str,
-    /// Reads answered from a kept fill, for the hit-path read parity test.
-    hits: AtomicU64,
-}
-
-impl<K, T> ReplayingWalkCache<K, T>
-where
-    K: Eq + std::hash::Hash + Clone + Send + Sync + RetainedBytes + 'static,
-    T: Send + Sync + 'static,
-{
-    pub(crate) fn new(
-        budget: &RetentionBudget,
-        name: &'static str,
-        weigh: fn(&K, &T) -> u32,
-    ) -> Self {
-        Self {
-            memo: ReplayingMemo::new(budget.region(name, None)),
-            budget: budget.clone(),
-            weigh,
-            name,
-            hits: AtomicU64::new(0),
-        }
-    }
-
-    /// The kept value for `key`, replaying its fill's reads, or the result of
-    /// `compute`, whose reads are captured, forwarded to the active capture and
-    /// kept with the value. `compute` does its own cancellation checks and
-    /// fails before anything is kept.
-    pub(crate) fn get_or_try_fill<E>(
-        &self,
-        reads: &ReadCapability,
-        key: &K,
-        current: &dyn Fn(&WalkCompletion) -> bool,
-        compute: impl FnOnce() -> Result<(WalkFill<K, T>, Option<WalkCompletion>), E>,
-    ) -> Result<Walked<T>, E> {
-        let mut uncached = None;
-        let built_here = Cell::new(false);
-        let result = self
-            .memo
-            .read(&reads.memo_attribution(), |region, capture| {
-                if let Some(slot) = region.get(key) {
-                    let candidate = match &*slot {
-                        WalkSlot::Owner(fill) => Some((Arc::clone(fill.arc()), 0)),
-                        WalkSlot::Settled { fill, index } => {
-                            fill.upgrade().map(|fill| (fill, *index))
-                        }
-                    };
-                    if let Some((fill, at)) = candidate
-                        && fill.value()[at].1.completion().is_some_and(current)
-                    {
-                        self.hits.fetch_add(1, AtomicOrdering::Relaxed);
-                        let recipe = if let Some(graph) = &fill.value().graph {
-                            graph.recipe(at)
-                        } else {
-                            clone_read_recipe(fill.captured_reads())
-                        };
-                        // Only this transient selection entry is presented to
-                        // automatic replay. It drops before the accessor returns.
-                        return Ok(Arc::new(ReplayingMemoEntry::from_parts(
-                            Walked { fill, index: at },
-                            recipe,
-                        )));
-                    }
-                }
-                built_here.set(true);
-                let (((fill, completion), common, retained_recipe), cold_recipe) = capture
-                    .try_build(|| {
-                        // The common partition contains only work outside the direct
-                        // queue steps. Those steps carry their own backend leaves.
-                        let (result, common) = internal_memo_partitions::capture(reads, compute);
-                        let common = Arc::new(common);
-                        let mut parts = vec![common.as_ref()];
-                        if let Ok((WalkFill::Group { completions, .. }, _)) = &result {
-                            parts.extend(completions.partitions());
-                        }
-                        let recipe = internal_memo_partitions::recipe(parts);
-                        ReplayingMemoEntry::from_parts((), clone_read_recipe(&recipe))
-                            .replay(&reads.memo_attribution());
-                        // This ordinary outer capture forwards the executed recipe
-                        // once even on error. Its cold selection is recognized by
-                        // MemoReadCapture, so it is not forwarded a second time.
-                        result.map(|result| (result, common, recipe))
-                    })
-                    .map_err(Some)?
-                    .into_parts();
-                let (value, also, captured) = match fill {
-                    WalkFill::Provisional(value) => {
-                        uncached = Some(Walked::request_state(WalkState::Provisional(value)));
-                        return Err(None);
-                    }
-                    WalkFill::Settled(value) => (value, Vec::new(), None),
-                    WalkFill::Group {
-                        value,
-                        also,
-                        completions,
-                    } => (value, also, Some(completions)),
-                };
-                let Some(completion) = completion else {
-                    uncached = Some(Walked::request_only(value));
-                    return Err(None);
-                };
-                let content = cold_recipe.channels.execution_dependences == 0
-                    && !cold_recipe.channels.reuse_refused
-                    && !cold_recipe.channels.store_failed
-                    && !cold_recipe.channels.has_noncontent_verdict()
-                    && cold_recipe.first_execution_refusal.is_none();
-                if !content || !current(&completion) {
-                    uncached = Some(Walked::request_state(WalkState::settled(value, completion)));
-                    return Err(None);
-                }
-                let graph = if let Some(captured) = captured {
-                    let mut keys = Vec::with_capacity(1 + also.len());
-                    keys.push(key.clone());
-                    keys.extend(also.iter().map(|(key, _)| key.clone()));
-                    let Some(graph) =
-                        CompletionGraph::new(&keys, captured, completion.clone(), common, current)
-                    else {
-                        uncached =
-                            Some(Walked::request_state(WalkState::settled(value, completion)));
-                        return Err(None);
-                    };
-                    Some(Arc::new(graph))
-                } else {
-                    None
-                };
-                let root = WalkState::settled(value, completion);
-                let mut values = Vec::with_capacity(1 + also.len());
-                values.push((key.clone(), root));
-                for (at, (key, value)) in also.into_iter().enumerate() {
-                    let graph =
-                        Arc::clone(graph.as_ref().expect("only a settled group has aliases"));
-                    let completion = WalkCompletion::captured(ProjectedCompletion {
-                        graph,
-                        root: at + 1,
-                    });
-                    values.push((key, WalkState::settled(value, completion)));
-                }
-                let bytes = values.iter().fold(
-                    std::mem::size_of::<WalkValues<K, T>>()
-                        + crate::cache::vec_buffer_bytes(&values)
-                        + graph.as_ref().map_or(0, |graph| graph.allocated_bytes()),
-                    |bytes, (key, state)| {
-                        bytes
-                            .saturating_add((self.weigh)(key, state.value()) as usize)
-                            .saturating_add(key.retained_bytes())
-                            .saturating_sub(std::mem::size_of::<(K, T)>())
-                            .saturating_add(
-                                state
-                                    .completion()
-                                    .map_or(0, WalkCompletion::allocated_bytes),
-                            )
-                    },
-                );
-                let mut fill = ReplayingMemoEntry::from_parts_weighted(
-                    WalkValues { values, graph },
-                    retained_recipe,
-                    bytes,
-                );
-                if fill.value().graph.is_some() {
-                    // All opaque leaf payloads are already counted by the shared
-                    // graph. The entry accounts for its recipe's own array only.
-                    fill.charge_allocated(&self.budget, |_| 0);
-                } else {
-                    fill.charge_allocated(&self.budget, OpaqueReadReceipt::retained_bytes);
-                }
-                let fill = Arc::new(fill);
-                if let BudgetedValue::Retained(_) = region.insert(
-                    key.clone(),
-                    WalkSlot::Owner(SharedAllocation::new(Arc::clone(&fill))),
-                ) {
-                    for (at, (other, _)) in fill.value().iter().enumerate().skip(1) {
-                        drop(region.insert(
-                            other.clone(),
-                            WalkSlot::Settled {
-                                fill: Arc::downgrade(&fill),
-                                index: at,
-                            },
-                        ));
-                    }
-                }
-                Ok(Arc::new(ReplayingMemoEntry::from_parts(
-                    Walked { fill, index: 0 },
-                    cold_recipe,
-                )))
-            });
-        match result {
-            Ok(selected) => {
-                let value = (*selected).clone();
-                if !built_here.get()
-                    && let Some(completion) = value.completion()
-                {
-                    completion.replay();
-                }
-                Ok(value)
-            }
-            Err(Some(error)) => Err(error),
-            Err(None) => Ok(uncached.expect("an unretained fill returned its own value")),
-        }
-    }
-}
-
-/// The bounded caches the walks memoize into.
-///
-/// The plan names three: `module_resolution`, `export_chain` and `resolve`.
-/// Those are three concerns, not three fields -- the cache is typed, so
-/// each value shape needs its own. The grouping is:
-///
-/// * `module_resolution`: `module_files`, `owner_roots`, `module_domains`.
-/// * `resolve`: `alias_routes` and the `forward_import_edges` they feed.
-/// * `export_chain`: `module_bindings` and `origin_routes`, plus the macro
-///   scope chain, which is the same walk over `mod` items rather than `use`
-///   items.
-///
-/// Every key is the query alone. The analyzer instance is the generation:
-/// `update` / `update_all` build a fresh analyzer with a fresh `RustWalkCaches`,
-/// which is the correct invalidation for analyzer-derived state and the same
-/// argument the Milestone 2b Decision Log records for `declaration_facts`.
-pub struct RustWalkCaches {
-    module_files: ReplayingWalkCache<String, Vec<ProjectFile>>,
-    /// Module declarations of one short name, grouped by the module package
-    /// each names. The store lookup is keyed on this short name.
-    module_declarations: ReplayingWalkCache<String, ModuleDeclarations>,
-    /// Store lookups performed by the grouped module-declaration cache.
-    module_declaration_lookups: AtomicU64,
-    /// The four-candidate filesystem probe, per candidate module path. Not a
-    /// fourth concern: it is the leaf of `module_resolution`, split out only
-    /// because its key is a path rather than a package name.
-    module_probes: ReplayingWalkCache<PathBuf, Vec<ProjectFile>>,
-    /// Probe executions, for the memo's pin. On the analyzer's own hot path the
-    /// increment happens once per miss, not once per lookup.
-    module_probe_computations: AtomicU64,
-    /// Alias-aware module-route resolutions, for the usage-walk regression pin.
-    route_resolutions: AtomicU64,
-    route_memo_hits: AtomicU64,
-    owner_roots: ReplayingWalkCache<ProjectFile, Vec<ProjectFile>>,
-    /// The transitive Cargo dependency closure of one target root, including
-    /// the root. Empty is unknown: a known closure always holds its own root.
-    dependency_closures: ReplayingWalkCache<ProjectFile, Vec<ProjectFile>>,
-    /// Whether any crate in a target root's dependency closure contains a
-    /// non-literal, qualified, or macro-nested `include!` (or could not be
-    /// proven free of one). `true` disables macro-root pruning for sites in
-    /// that target.
-    closure_dynamic_includes: ReplayingWalkCache<ProjectFile, bool>,
-    /// Whether any file in a site target root's crate (including literal
-    /// `include!` targets) has an unmodeled macro expansion boundary (an
-    /// item-level macro invocation, an expandable attribute/derive macro, or a
-    /// macro body/invocation containing a `mod` or `include` token), or could
-    /// not be proven free of one. `true` disables Tier 2 crate-local macro
-    /// pruning for that target.
-    site_crate_unmodeled_macro_expansions: ReplayingWalkCache<ProjectFile, bool>,
-    /// Textual-scope escape classification of one macro declaration.
-    macro_escape_kind: ReplayingWalkCache<CodeUnit, MacroEscapeKind>,
-    /// Files with an `include!` whose literal ends in one file name.
-    include_named: ReplayingWalkCache<String, Vec<ProjectFile>>,
-    module_domains: ReplayingWalkCache<ModuleKey, Option<Vec<Domain>>>,
-    alias_routes: ReplayingWalkCache<ModuleKey, Vec<RustModuleAliasRoute>>,
-    forward_import_edges: ReplayingWalkCache<ProjectFile, Vec<RustImportEdge>>,
-    binding_edges: ReplayingWalkCache<RustSymbolIdentity, Vec<RustImportEdge>>,
-    module_bindings: ReplayingWalkCache<RustModuleBindingKey, Vec<RustModuleBinding>>,
-    origin_routes: ReplayingWalkCache<ProjectFile, OriginRouteMap>,
-    macro_scope_edges: ReplayingWalkCache<ProjectFile, Vec<RustMacroScopeEdge>>,
-    macro_visible_ranges: ReplayingWalkCache<CodeUnit, RustMacroScopeRanges>,
-    /// Composed include-expansion routes, per included file. The backward walk
-    /// that fills it is in `usage_includes.rs`; the cache lives here with every
-    /// other cross-file walk's, so it retires with the analyzer generation.
-    pub(crate) include_routes:
-        ReplayingWalkCache<ProjectFile, Vec<crate::usage_includes::RustIncludeRoute>>,
-}
-
-fn inline_payload_weight<K, T>(_: &K, _: &T) -> u32 {
-    std::mem::size_of::<T>() as u32
-}
-
-impl RustWalkCaches {
-    pub fn new(budget: &RetentionBudget) -> Self {
-        Self {
-            module_files: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.module_files",
-                weight_project_file_list,
-            ),
-            module_declarations: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.module_declarations",
-                weight_module_declarations,
-            ),
-            module_declaration_lookups: AtomicU64::new(0),
-            owner_roots: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.owner_roots",
-                weight_project_file_list,
-            ),
-            dependency_closures: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.dependency_closures",
-                weight_project_file_list,
-            ),
-            closure_dynamic_includes: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.closure_dynamic_includes",
-                inline_payload_weight,
-            ),
-            site_crate_unmodeled_macro_expansions: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.site_crate_unmodeled_macro_expansions",
-                inline_payload_weight,
-            ),
-            macro_escape_kind: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.macro_escape_kind",
-                inline_payload_weight,
-            ),
-            include_named: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.include_named",
-                weight_project_file_list,
-            ),
-            module_domains: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.module_domains",
-                weight_module_domains,
-            ),
-            alias_routes: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.alias_routes",
-                weight_alias_routes,
-            ),
-            forward_import_edges: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.forward_import_edges",
-                weight_forward_import_edges,
-            ),
-            binding_edges: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.binding_edges",
-                weight_binding_edges,
-            ),
-            module_bindings: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.module_bindings",
-                weight_module_bindings,
-            ),
-            origin_routes: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.origin_routes",
-                weight_origin_routes,
-            ),
-            macro_scope_edges: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.macro_scope_edges",
-                weight_macro_scope_edges,
-            ),
-            macro_visible_ranges: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.macro_visible_ranges",
-                weight_macro_visible_ranges,
-            ),
-            module_probes: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.module_probes",
-                weight_module_probe,
-            ),
-            include_routes: ReplayingWalkCache::new(
-                budget,
-                "rust.walk.include_routes",
-                weight_include_routes,
-            ),
-            module_probe_computations: AtomicU64::new(0),
-            route_resolutions: AtomicU64::new(0),
-            route_memo_hits: AtomicU64::new(0),
-        }
-    }
-
-    /// How many times the four-candidate filesystem probe actually ran, for the
-    /// memo's regression pin.
-    pub fn module_probe_computations(&self) -> u64 {
-        self.module_probe_computations.load(AtomicOrdering::Relaxed)
-    }
-
-    pub fn module_declaration_lookups(&self) -> u64 {
-        self.module_declaration_lookups
-            .load(AtomicOrdering::Relaxed)
-    }
-
-    pub fn route_resolutions(&self) -> u64 {
-        self.route_resolutions.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The request memo of the Cargo route and package-file indexes answered a
-    /// read from a kept entry.
-    pub fn note_route_memo_hit(&self) {
-        self.route_memo_hits.fetch_add(1, AtomicOrdering::Relaxed);
-    }
-
-    /// Request-memo hits of the route and package-file indexes.
-    pub fn route_memo_hits(&self) -> u64 {
-        self.route_memo_hits.load(AtomicOrdering::Relaxed)
-    }
-
-    /// Each replaying walk cache's name and its count of reads answered from a
-    /// kept fill, for the hit-path read parity test.
-    pub fn hit_counts(&self) -> [(&'static str, u64); 18] {
-        macro_rules! hits {
-            ($($cache:ident),*) => {
-                [$((self.$cache.name, self.$cache.hits.load(AtomicOrdering::Relaxed))),*]
-            };
-        }
-        hits!(
-            module_files,
-            module_declarations,
-            module_probes,
-            owner_roots,
-            dependency_closures,
-            closure_dynamic_includes,
-            site_crate_unmodeled_macro_expansions,
-            macro_escape_kind,
-            include_named,
-            module_domains,
-            alias_routes,
-            forward_import_edges,
-            binding_edges,
-            module_bindings,
-            origin_routes,
-            macro_scope_edges,
-            macro_visible_ranges,
-            include_routes
-        )
-    }
-}
-
-/// Provisional dependencies are request-local cycle keys, never a retained
-/// authority or a second memo. A completed group discharges its own keys.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum WalkDependency {
-    Alias(ModuleKey),
-    Binding(RustModuleBindingKey),
-}
-
-type DependencyStack = RefCell<Vec<HashSet<WalkDependency>>>;
-struct DependencyCapture<'a>(Option<&'a DependencyStack>);
-impl<'a> DependencyCapture<'a> {
-    fn new(stack: &'a DependencyStack) -> Self {
-        stack.borrow_mut().push(HashSet::default());
-        Self(Some(stack))
-    }
-    fn finish(mut self) -> HashSet<WalkDependency> {
-        self.0
-            .take()
-            .expect("active dependency scope")
-            .borrow_mut()
-            .pop()
-            .expect("dependency scope")
-    }
-}
-impl Drop for DependencyCapture<'_> {
-    fn drop(&mut self) {
-        if let Some(stack) = self.0.take() {
-            stack.borrow_mut().pop().expect("dependency scope");
-        }
-    }
-}
-
-/// A view that answers the cross-file usage questions by walking, borrowing the
-/// analyzer for its store handle, its Cargo routes, and its bounded caches.
-///
-/// Cheap to construct: everything expensive is behind a cache on the analyzer,
-/// and the only per-walker state is the cycle bookkeeping the alias recursion
-/// needs.
-///
-/// Owner evidence and its replaying request state, shared by native consumers
-/// and the legacy walker.
-pub struct RustOwnerProof<'a> {
-    analyzer: &'a dyn RustFactSource,
-    /// Proof that the request scope this walker serves is open. The walker is
-    /// a per-query object whose lifetime is inside the scope's, so it carries
-    /// the proof for the syntax reads its walks make (issue #2414 step 3).
-    token: QueryToken<'a>,
-    queries: RustUsageQueries<'a>,
-    /// Monotone status of typed open/aborted route reads observed by this
-    /// request. Closed reads leave the state unchanged, and observed open
-    /// fills are not retained. This derives negative-proof coverage and abort
-    /// suppression, not cache admission; each memo value carries its own
-    /// completion.
-    observed: Cell<ObservedCompletion>,
-    /// Request-local suppression of failed file-route demands. Each later
-    /// consumer replays the original failure into its own completion owner.
-    /// These causes never enter the generation cache.
-    failed_routes: RefCell<HashMap<ProjectFile, Vec<QueryReadIncomplete>>>,
-    dependencies: DependencyStack,
-    files: RustPackageFileIndex<'a>,
-    pub caches: Arc<RustWalkCaches>,
-    /// Replays a kept walk value's fill reads into this walker's consumer.
-    reads: ReadCapability,
-    /// The request's cooperative-cancellation predicate, when the caller
-    /// supplied one. Every unbounded loop below polls it, and no cache is
-    /// written after it trips: a scan whose budget expired must stop doing
-    /// work, and the truncated answer it was holding must not be memoized for
-    /// the rest of the generation.
-    keep_going: Option<&'a dyn Fn() -> bool>,
 }
 
 pub struct RustUsageWalks<'a> {
@@ -1711,25 +422,6 @@ where
     }
 }
 
-/// One name bound in one module, with the declaration it really names.
-///
-/// This is the per-module slice of what the v1 build derived globally: the
-/// worklist in `build_origin_routes` seeded every declaration identity in the
-/// workspace and pushed propagated aliases onto the same queue. Asking one
-/// module what it binds is the same relation read from the other end.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RustModuleBinding {
-    pub name: String,
-    pub namespace: RustSymbolNamespace,
-    /// The declaration this name ultimately refers to, unchanged along a
-    /// re-export chain.
-    pub origin: RustSymbolIdentity,
-    pub domain: Domain,
-    /// Files that carried this binding from its declaration to this module.
-    /// Sorted and deduplicated so cyclic propagation reaches a fixed point.
-    pub route_files: Vec<ProjectFile>,
-}
-
 fn declared_value_for_identity<T: Clone>(
     values: &[(RustSymbolIdentity, T)],
     identity: &RustSymbolIdentity,
@@ -1738,393 +430,6 @@ fn declared_value_for_identity<T: Clone>(
         .iter()
         .find(|(candidate, _)| candidate == identity)
         .map(|(_, value)| value.clone())
-}
-
-/// The crates every Rust 2018+ crate sees in its extern prelude without a
-/// manifest dependency: the standard-library crates the compiler ships.
-pub fn rust_sysroot_extern_prelude_name(name: &str) -> bool {
-    matches!(name, "std" | "core" | "alloc" | "proc_macro" | "test")
-}
-
-impl<'a> RustOwnerProof<'a> {
-    pub fn new_while(
-        analyzer: &'a dyn RustFactSource,
-        token: QueryToken<'a>,
-        keep_going: &'a dyn Fn() -> bool,
-        certified: bool,
-    ) -> Result<Self, RustCargoRouteError> {
-        Ok(Self::with_progress(
-            analyzer,
-            token,
-            Some(keep_going),
-            certified,
-        ))
-    }
-    fn with_progress(
-        analyzer: &'a dyn RustFactSource,
-        token: QueryToken<'a>,
-        keep_going: Option<&'a dyn Fn() -> bool>,
-        certified: bool,
-    ) -> Self {
-        let files = if certified {
-            RustPackageFileIndex::certified(analyzer, token, keep_going)
-        } else {
-            RustPackageFileIndex::new(analyzer, token, keep_going)
-        };
-        Self {
-            analyzer,
-            token,
-            queries: RustUsageQueries::new(analyzer),
-            observed: Cell::new(ObservedCompletion::default()),
-            failed_routes: RefCell::new(HashMap::default()),
-            dependencies: RefCell::new(Vec::new()),
-            files,
-            caches: Arc::clone(analyzer.walk_caches()),
-            reads: analyzer.read_capability(),
-            keep_going,
-        }
-    }
-    fn observe(&self, completion: LeafCompletion) -> Vec<QueryReadIncomplete> {
-        let (next, reasons) = self.observed.get().observe_leaf(completion);
-        self.observed.set(next);
-        reasons
-    }
-
-    fn observe_walk<T>(&self, walked: &Walked<T>) {
-        self.observed.set(self.observed.get().observe_walk(walked));
-    }
-
-    fn route_read_with_leaf_status<T>(
-        &self,
-        read: impl FnOnce() -> Result<T, RustCargoRouteError>,
-    ) -> Result<(T, bool), (RustCargoRouteError, Vec<QueryReadIncomplete>)> {
-        let mut read = Some(read);
-        let mut result = None;
-        let completion = self.analyzer.capture_leaf_completion(&mut || {
-            result = Some(read.take().expect("one route read")());
-        });
-        let result = result.expect("the completion capture ran its builder");
-        let leaf_closed = matches!(completion, LeafCompletion::Closed);
-        let mut reasons = self.observe(completion);
-        match result {
-            Ok(value) => Ok((value, leaf_closed)),
-            Err(error) => {
-                debug_assert!(
-                    !reasons.is_empty(),
-                    "a failed route read records its typed cause"
-                );
-                if reasons.is_empty() {
-                    reasons.push(missing_route_failure_cause());
-                    self.analyzer.replay_route_failure(&reasons);
-                    self.observed.set(self.observed.get().observe_aborted());
-                }
-                Err((error, reasons))
-            }
-        }
-    }
-
-    fn route_read<T>(
-        &self,
-        read: impl FnOnce() -> Result<T, RustCargoRouteError>,
-    ) -> Result<T, (RustCargoRouteError, Vec<QueryReadIncomplete>)> {
-        self.route_read_with_leaf_status(read)
-            .map(|(value, _)| value)
-    }
-
-    /// The request asked this walk to stop.
-    ///
-    /// Every loop that can visit an unbounded number of candidates polls this,
-    /// and every cache write is gated on it. Fallible walks report `Cancelled`
-    /// instead of publishing a truncated answer for the rest of the generation.
-    pub fn cancelled(&self) -> bool {
-        self.keep_going.is_some_and(|keep_going| !keep_going())
-    }
-
-    /// The routes of the units that hold `file`.
-    ///
-    /// Every successful question asks the analyzer. Its request memo answers a repeated
-    /// question and replays the answer's reads into the consumer asking now,
-    /// so a walk-cache fill that asks what another fill already asked still
-    /// records the routes it depends on. A walker-local copy would give that
-    /// second fill the answer without its reads, and a later request that hits
-    /// the fill would not see the routes change.
-    ///
-    /// A route error leaves the answer empty and incomplete: the producer has
-    /// recorded the structured failure on the query scope, which rejects the
-    /// enclosing result, and a cancelled walk is stopped by its own polling.
-    /// An unavailable question is not asked again. Its original typed causes
-    /// are replayed into each later consumer, and the aborted observation
-    /// keeps later values of this walker out of the shared caches.
-    /// Cancellation is retried so each consumer observes its typed cause and
-    /// a progress predicate that resumes can ask the producer again.
-    pub fn file_routes(&self, file: &ProjectFile) -> RustFileRoutes {
-        if let Some(reasons) = self.failed_routes.borrow().get(file) {
-            self.analyzer.replay_route_failure(reasons);
-            return RustFileRoutes::with_completeness(Vec::new(), false);
-        }
-        match self.route_read(|| self.analyzer.file_routes(file, self.keep_going)) {
-            Ok(routes) => routes,
-            Err((RustCargoRouteError::Unavailable, reasons)) => {
-                self.failed_routes
-                    .borrow_mut()
-                    .insert(file.clone(), reasons);
-                RustFileRoutes::with_completeness(Vec::new(), false)
-            }
-            Err((RustCargoRouteError::Cancelled, _)) => {
-                RustFileRoutes::with_completeness(Vec::new(), false)
-            }
-        }
-    }
-
-    pub(crate) fn cached_walk<K, T, E>(
-        &self,
-        cache: impl FnOnce(&RustWalkCaches) -> &ReplayingWalkCache<K, T>,
-        key: &K,
-        compute: impl FnOnce() -> Result<WalkFill<K, T>, E>,
-    ) -> Result<Walked<T>, E>
-    where
-        K: Eq + std::hash::Hash + Clone + Send + Sync + RetainedBytes + 'static,
-        T: Send + Sync + 'static,
-    {
-        let result = cache(&self.caches).get_or_try_fill(
-            &self.reads,
-            key,
-            &|completion| self.analyzer.walk_completion_is_current(completion),
-            || {
-                let capture = DependencyCapture::new(&self.dependencies);
-                let mut compute = Some(compute);
-                let mut result = None;
-                let completion = self.analyzer.capture_walk_completion(&mut || {
-                    result = Some(compute.take().expect("one walk build")());
-                });
-                let fill = result.expect("the completion capture ran its builder")?;
-                let pending = capture.finish();
-                let fill = match fill {
-                    WalkFill::Group {
-                        value, completions, ..
-                    } if !pending.is_empty() => {
-                        ReplayingMemoEntry::from_parts(
-                            (),
-                            internal_memo_partitions::recipe(completions.partitions()),
-                        )
-                        .replay(&self.reads.memo_attribution());
-                        WalkFill::Provisional(value)
-                    }
-                    WalkFill::Settled(value) if !pending.is_empty() => WalkFill::Provisional(value),
-                    other => other,
-                };
-                let completion = if self.observed.get().is_aborted() {
-                    None
-                } else {
-                    completion
-                };
-                Ok((fill, completion))
-            },
-        )?;
-        self.observe_walk(&result);
-        Ok(result)
-    }
-
-    fn cached_walk_value<K, T>(
-        &self,
-        cache: impl FnOnce(&RustWalkCaches) -> &ReplayingWalkCache<K, T>,
-        key: &K,
-        compute: impl FnOnce() -> T,
-    ) -> Walked<T>
-    where
-        K: Eq + std::hash::Hash + Clone + Send + Sync + RetainedBytes + 'static,
-        T: Send + Sync + 'static,
-    {
-        self.cached_walk(cache, key, || {
-            Ok::<_, std::convert::Infallible>(WalkFill::settled(compute()))
-        })
-        .unwrap_or_else(|never| match never {})
-    }
-
-    /// Membership in the analyzed-file set, from the package listing of the
-    /// units that name `file`. A positive answer keeps its meaning. A negative
-    /// from an incomplete answer is unknown and reads as a member: the callers
-    /// use this to drop candidates, and dropping one on missing evidence would
-    /// close a scope. A route error reads the same way; the source has recorded
-    /// it on the query scope (which rejects the enclosing result) unless the
-    /// request was cancelled, which the walk's own polling reports.
-    pub fn is_analyzed(&self, file: &ProjectFile) -> bool {
-        self.analyzed_candidate(file).value
-    }
-
-    fn analyzed_candidate(&self, file: &ProjectFile) -> RustRoutedAnswer<bool> {
-        match source_membership_with_completion(self.analyzer, file) {
-            SelectedSourceMembership::Selected(_) => self
-                .route_read(|| self.files.contains(file))
-                .map(|answer| RustRoutedAnswer {
-                    value: answer.value || !answer.complete,
-                    complete: answer.complete,
-                })
-                .unwrap_or_else(|_| RustRoutedAnswer::incomplete(true)),
-            SelectedSourceMembership::Absent => RustRoutedAnswer::complete(false),
-            SelectedSourceMembership::Unavailable => {
-                self.observed.set(self.observed.get().observe_open());
-                RustRoutedAnswer::incomplete(false)
-            }
-        }
-    }
-
-    /// The files that back the module named `package`.
-    ///
-    /// Two sources, matching the two maps `RustModuleFiles` built: the files
-    /// whose path-derived package IS this module, and the files that declare a
-    /// module of this fq name. The second lookup goes through the store's
-    /// short-name index rather than `definitions(fq_name)`, because
-    /// `definitions` keeps one declaration per fq name and two files can
-    /// legitimately declare the same module path (see Surprises).
-    pub fn files_in_module_package(&self, package: &str) -> Walked<Vec<ProjectFile>> {
-        self.cached_walk(
-            |c| &c.module_files,
-            &package.to_string(),
-            || {
-                let mut files = self
-                    .route_read(|| self.files.files_in_package(package))
-                    .map(|answer| answer.value)
-                    .unwrap_or_default();
-                if let Some(short_name) = package.rsplit('.').next().filter(|name| !name.is_empty())
-                {
-                    files.extend(
-                        self.module_declarations_named(short_name)
-                            .get(package)
-                            .into_iter()
-                            .flatten()
-                            .cloned(),
-                    );
-                }
-                files.sort();
-                files.dedup();
-                Ok::<_, std::convert::Infallible>(WalkFill::settled(files))
-            },
-        )
-        .unwrap_or_else(|never| match never {})
-    }
-
-    fn module_declarations_named(&self, short_name: &str) -> Walked<ModuleDeclarations> {
-        self.cached_walk_value(
-            |c| &c.module_declarations,
-            &short_name.to_string(),
-            || {
-                self.caches
-                    .module_declaration_lookups
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                let mut by_package: HashMap<String, Vec<ProjectFile>> = HashMap::default();
-                for declaration in self.analyzer.lookup_candidates_by_identifier(short_name) {
-                    if !declaration.is_module() || !self.is_analyzed(declaration.source()) {
-                        continue;
-                    }
-                    by_package
-                        .entry(declaration.fq_name())
-                        .or_default()
-                        .push(declaration.source().clone());
-                }
-                by_package
-            },
-        )
-    }
-
-    pub fn files_for_module(&self, module: &ModuleKey) -> Walked<Vec<ProjectFile>> {
-        self.files_in_module_package(&module.package())
-    }
-
-    /// Possible declaring files, from the indexed parent module and the
-    /// physical path. Check their source availability for coverage. A candidate
-    /// does not witness any owner root.
-    fn parent_candidates_of(&self, file: &ProjectFile) -> RustRoutedAnswer<Vec<ProjectFile>> {
-        let identity = self.queries.path_identity_of(file);
-        let module = self.queries.module_key_of(file, &identity.package);
-        let mut candidates = path_parent_candidates(file);
-        let mut complete = true;
-        if let Some(parent) = module.parent() {
-            let indexed = self.files_for_module(&parent);
-            complete = indexed.is_closed();
-            candidates.extend(indexed.iter().cloned());
-        }
-        candidates.retain(|candidate| candidate != file);
-        candidates.sort();
-        candidates.dedup();
-        RustRoutedAnswer {
-            value: candidates,
-            complete,
-        }
-    }
-
-    /// The crate roots that own `file`, through any chain of `mod name;` edges.
-    pub fn owner_roots_of(
-        &self,
-        file: &ProjectFile,
-    ) -> Result<Walked<Vec<ProjectFile>>, RustCargoRouteError> {
-        self.cached_walk(
-            |c| &c.owner_roots,
-            file,
-            || {
-                let admission = self.analyzed_candidate(file);
-                let mut ownership_open = !admission.complete;
-                let mut roots = Vec::new();
-                if admission.value {
-                    let routes = self.file_routes(file);
-                    let (mut witnessed, complete) = routes.owner_roots(file);
-                    ownership_open |= !complete;
-                    let identity = self.queries.path_identity_of(file);
-                    if complete && identity.package == identity.crate_root_package {
-                        roots.push(file.clone());
-                    }
-                    let (detached, detached_complete) = routes.detached_owners();
-                    ownership_open |= !detached_complete;
-                    for (root, active) in detached {
-                        let identity = self.queries.path_identity_of(root);
-                        if *active && identity.package == identity.crate_root_package {
-                            witnessed.push(root.clone());
-                        } else {
-                            ownership_open = true;
-                        }
-                    }
-                    for root in witnessed {
-                        if matches!(
-                            source_membership_with_completion(self.analyzer, &root),
-                            SelectedSourceMembership::Selected(_)
-                        ) {
-                            roots.push(root);
-                        } else {
-                            ownership_open = true;
-                        }
-                    }
-
-                    let parents = self.parent_candidates_of(file);
-                    ownership_open |= !parents.complete;
-                    for parent in parents.value {
-                        if self.cancelled() {
-                            return Err(RustCargoRouteError::Cancelled);
-                        }
-                        ownership_open |= !self.analyzed_candidate(&parent).complete;
-                    }
-                }
-                if self.cancelled() {
-                    return Err(RustCargoRouteError::Cancelled);
-                }
-                roots.sort();
-                roots.dedup();
-                // A found root does not close ownership: another target that
-                // owns this module may sit outside the selection.
-                if ownership_open {
-                    self.analyzer
-                        .replay_route_failure(&[QueryReadIncomplete::SemanticEvidenceGap(
-                        format!(
-                            "Rust module ownership is incomplete in the selected sources for {:?}",
-                            workspace_relative_slash_path(file.rel_path())
-                        )
-                        .into_boxed_str()
-                        .into(),
-                    )]);
-                }
-                Ok(WalkFill::settled(roots))
-            },
-        )
-    }
 }
 
 impl<'a> std::ops::Deref for RustUsageWalks<'a> {
@@ -2247,12 +552,6 @@ impl<'a> RustUsageWalks<'a> {
     // positive keeps its meaning, and a negative or universal claim drawn from
     // a partial answer does not close a scope or reject a candidate.
 
-    /// Coverage is derived from the typed route products this walker observed.
-    /// A hit observes its own completion before returning its value.
-    pub fn routes_are_complete(&self) -> bool {
-        self.observed.get().is_closed()
-    }
-
     pub(crate) fn walk_caches(&self) -> &RustWalkCaches {
         &self.caches
     }
@@ -2371,18 +670,6 @@ impl<'a> RustUsageWalks<'a> {
         }
     }
 
-    /// Whether one of the file's units declares a dependency under this name
-    /// that its targets can use. `None` is unknown: a negative needs a
-    /// complete answer.
-    pub fn has_available_declared_dependency(
-        &self,
-        file: &ProjectFile,
-        route_name: &str,
-    ) -> Option<bool> {
-        self.file_routes(file)
-            .has_available_declared_dependency(file, route_name)
-    }
-
     /// The `mod` declarations written in `file`. The flag is false when a unit
     /// may be missing, and a caller must then keep its scope open.
     pub fn module_declarations_declared_in(
@@ -2400,23 +687,6 @@ impl<'a> RustUsageWalks<'a> {
     ) -> (Vec<RustCargoModuleDeclaration>, bool) {
         let declarations = self.file_routes(file).module_declarations_targeting(file);
         (declarations.declarations, declarations.complete)
-    }
-
-    /// The crate-name question for a file that no unit's target holds: the
-    /// library roots under a normalized name.
-    fn unscoped_libraries(&self, normalized: &str) -> RustUnscopedLibraries {
-        self.route_read(|| {
-            self.analyzer
-                .unscoped_libraries(normalized, self.keep_going)
-        })
-        .unwrap_or_else(|_| RustUnscopedLibraries::incomplete(Vec::new()))
-    }
-
-    fn resolve_crate_root_file(&self, file: &ProjectFile, specifier: &str) -> Option<ProjectFile> {
-        self.file_routes(file)
-            .resolve_crate_root_file_or_unscoped(file, specifier, &|name| {
-                self.unscoped_libraries(name)
-            })
     }
 
     fn resolve_module_package(&self, file: &ProjectFile, specifier: &str) -> Option<String> {
@@ -2868,54 +1138,6 @@ impl<'a> RustUsageWalks<'a> {
             }
         }
         Ok(routes)
-    }
-
-    /// Whether `first` belongs to `file`'s Rust 2018+ extern prelude: a
-    /// standard-library extern crate, a declared available Cargo dependency, or
-    /// a crate root reachable from `file` (which already scopes a package's own
-    /// library name to non-library targets).
-    pub fn is_in_extern_prelude(&self, file: &ProjectFile, first: &str) -> bool {
-        rust_sysroot_extern_prelude_name(first)
-            || self.has_available_declared_dependency(file, first) == Some(true)
-            || self.resolve_crate_root_file(file, first).is_some()
-    }
-
-    /// Whether any crate root owning `file` declares `extern crate X as <first>;`
-    /// (binding `<first>` at crate root to a different crate or `self`), or
-    /// whether crate-root bindings cannot be read (failing closed to `true`).
-    pub fn crate_root_has_extern_crate_alias_for(
-        &self,
-        file: &ProjectFile,
-        first: &str,
-    ) -> Result<bool, RustCargoRouteError> {
-        let roots = self.file_routes(file).target_roots(file);
-        if roots.is_empty() {
-            return Ok(true);
-        }
-        for root in &roots {
-            if !self.is_analyzed(root) || self.queries.facts_of(root)?.is_none() {
-                return Ok(true);
-            }
-            let root_package = &self.queries.path_identity_of(root).package;
-            let root_module = self.queries.module_key_of(root, root_package);
-            let bindings = self.queries.import_bindings_of(root)?;
-            let shadowed = bindings.iter().any(|binding| {
-                binding.is_extern_crate
-                    && !binding.extent.is_local_only()
-                    && binding.importer_module == root_module
-                    && binding.local_name.named().is_some_and(|local| {
-                        crate::imports::rust_binding_name_matches(local, first)
-                    })
-                    && !matches!(
-                        binding.path.as_slice(),
-                        [original] if crate::imports::rust_binding_name_matches(original, first)
-                    )
-            });
-            if shadowed {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// `RustModuleAliasRoutes::resolve_segments`: alias-aware module resolution.
@@ -3924,7 +2146,7 @@ impl<'a> RustUsageWalks<'a> {
                     for depth in (0..=binding.importer_module.components.len()).rev() {
                         let mut components = binding.importer_module.components[..depth].to_vec();
                         components.extend(prefix.iter().cloned());
-                        candidate_modules.push(crate::usage::ModuleKey {
+                        candidate_modules.push(crate::rust_paths::ModuleKey {
                             crate_root: binding.importer_module.crate_root.clone(),
                             components,
                         });
@@ -3934,7 +2156,7 @@ impl<'a> RustUsageWalks<'a> {
                     &path_identity.crate_root_package,
                     prefix,
                 ) {
-                    candidate_modules.push(crate::usage::ModuleKey::with_crate_root(
+                    candidate_modules.push(crate::rust_paths::ModuleKey::with_crate_root(
                         &path_identity.crate_root_package,
                         &package,
                     ));
@@ -3942,7 +2164,7 @@ impl<'a> RustUsageWalks<'a> {
                 if let Some(module) = self.external_candidate_module(file, prefix) {
                     candidate_modules.push(module);
                 }
-                candidate_modules.sort_by_key(crate::usage::ModuleKey::package);
+                candidate_modules.sort_by_key(crate::rust_paths::ModuleKey::package);
                 candidate_modules.dedup();
 
                 let mut candidate_files = HashSet::default();
@@ -5606,47 +3828,6 @@ impl<'a> RustUsageWalks<'a> {
         self.implicit_prelude_contains_type(file, "String")
     }
 
-    /// Read the selected crate roots' prelude controls and any controls in the
-    /// current module file. No workspace-wide prelude index is retained.
-    pub fn implicit_prelude_contains_type(
-        &self,
-        file: &ProjectFile,
-        name: &str,
-    ) -> Result<bool, RustCargoRouteError> {
-        let routes = self.file_routes(file);
-        let mut roots = routes.target_roots(file);
-        if roots.is_empty()
-            && !crate::usage::rust_file_is_actual_crate_root_with(self.analyzer, file)?
-        {
-            // As in standard_macro_prelude_enabled: a partial answer cannot
-            // say that no target holds the file.
-            return if routes.is_complete() {
-                Ok(false)
-            } else {
-                Err(RustCargoRouteError::Unavailable)
-            };
-        }
-        roots.push(file.clone());
-        roots.sort_unstable();
-        roots.dedup();
-        for root_file in roots {
-            if self.cancelled() {
-                return Err(RustCargoRouteError::Cancelled);
-            }
-            let Some(prepared) = self.analyzer.prepared_syntax(self.token, &root_file) else {
-                return Err(RustCargoRouteError::Unavailable);
-            };
-            if !crate::syntax::rust_implicit_prelude_contains_type(
-                prepared.tree().root_node(),
-                prepared.source(),
-                name,
-            ) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// Structured candidates from selected synthetic-std roots and exact
     /// `#[macro_use]` routes.
     pub fn selected_macro_invocation_candidates_named(
@@ -6704,48 +4885,6 @@ fn sort_routes(routes: &mut [RustResolvedModuleRoute]) {
     });
 }
 
-/// Declaring-file candidates derived from `file`'s own path.
-///
-/// `probed_module_files_from_segments` builds a child path as
-/// `module_root / segments`, where `module_root` is the declaring file's
-/// directory when its stem is `lib`, `main` or `mod` and its directory plus
-/// stem otherwise, optionally under a `src` prefix. Inverting that for one
-/// child means trying every prefix of the child's own module path as the
-/// declaring file's `module_root`, which is four candidate files per level.
-fn path_parent_candidates(file: &ProjectFile) -> Vec<ProjectFile> {
-    let relative = file.rel_path();
-    let Some(stem) = relative.file_stem().and_then(OsStr::to_str) else {
-        return Vec::new();
-    };
-    let directory = relative.parent().unwrap_or(Path::new(""));
-    let module_path: PathBuf = if stem == "mod" {
-        directory.to_path_buf()
-    } else {
-        directory.join(stem)
-    };
-    let components: Vec<&OsStr> = module_path.iter().collect();
-    let mut roots: Vec<&[&OsStr]> = vec![components.as_slice()];
-    if components.first() == Some(&OsStr::new("src")) {
-        roots.push(&components[1..]);
-    }
-    let mut candidates = Vec::new();
-    for base in roots {
-        for length in 0..base.len() {
-            let mut prefix = PathBuf::new();
-            for component in &base[..length] {
-                prefix.push(component);
-            }
-            for declaring_stem in ["lib", "main", "mod"] {
-                candidates.push(file.with_rel_path(prefix.join(format!("{declaring_stem}.rs"))));
-            }
-            if length > 0 {
-                candidates.push(file.with_rel_path(prefix.with_extension("rs")));
-            }
-        }
-    }
-    candidates
-}
-
 fn classify_macro_range_escape_kind(
     declaration: &CodeUnit,
     root: tree_sitter::Node<'_>,
@@ -7450,630 +5589,9 @@ fn node_token_trees_contain_mod_or_include(root: tree_sitter::Node<'_>, source: 
 }
 
 #[cfg(test)]
-mod completion_graph_tests {
-    use super::*;
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#13024: missing producer evidence must remain incomplete outside debug assertions"
-    )]
-    fn missing_route_failure_is_a_nonreusable_internal_invariant() {
-        let cause = missing_route_failure_cause();
-        assert!(
-            matches!(cause, QueryReadIncomplete::InternalInvariant(detail) if detail.contains("route_read"))
-        );
-        assert_eq!(cause.label(), "internal_invariant");
-        assert!(cause.invalidates_positive_evidence());
-        assert!(cause.is_execution_dependent());
-        assert!(cause.canonical_replay_key().is_none());
-        assert!(cause.stable_replay_reason().is_none());
-    }
-
-    struct Causes(Vec<WalkCauseKey>);
-    impl WalkCompletionReceipt for Causes {
-        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
-            true
-        }
-        fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
-            into.extend_from_slice(&self.0);
-        }
-        fn witness(&self) -> Option<&WalkCauseKey> {
-            self.0.iter().min()
-        }
-        fn digest(&self) -> [u8; 32] {
-            walk_completion_digest(self.0.clone())
-        }
-        fn allocated_bytes(&self) -> usize {
-            0
-        }
-        fn replay(&self) {}
-    }
-    fn cause(bytes: &[u8]) -> WalkCauseKey {
-        WalkCauseKey::from_canonical_bytes(bytes.to_vec())
-    }
-    fn projection(order: &[u8], second: &[u8], reverse_edges: bool) -> ProjectedCompletion {
-        let mut dependencies = HashMap::default();
-        dependencies.insert(
-            0,
-            if reverse_edges {
-                vec![2, 1]
-            } else {
-                vec![1, 2]
-            },
-        );
-        dependencies.insert(1, vec![2]);
-        dependencies.insert(2, vec![1]);
-        let direct = order
-            .iter()
-            .map(|key| {
-                let causes = match key {
-                    1 => vec![cause(b"typed-A")],
-                    2 => vec![cause(second)],
-                    3 => vec![cause(b"unreachable")],
-                    _ => vec![],
-                };
-                (*key, Some(vec![WalkCompletion::captured(Causes(causes))]))
-            })
-            .collect();
-        let currency = WalkCompletion::captured(Causes(vec![]));
-        let graph = Arc::new(
-            CompletionGraph::new(
-                order,
-                CycleCompletions {
-                    direct,
-                    reads: HashMap::default(),
-                    dependencies,
-                },
-                currency,
-                Arc::new(ErasedCapturedReads {
-                    receipt: OpaqueReadReceipt::new(Arc::new(()), 0),
-                    channels: Default::default(),
-                    first_refusal: None,
-                    first_execution_refusal: None,
-                    forwarded_to: None,
-                }),
-                &|_| true,
-            )
-            .unwrap(),
-        );
-        ProjectedCompletion {
-            graph,
-            root: order.iter().position(|key| *key == 0).unwrap(),
-        }
-    }
-
-    struct OrderedCauses {
-        causes: Vec<WalkCauseKey>,
-        replayed: Arc<std::sync::Mutex<Vec<WalkCauseKey>>>,
-    }
-    impl WalkCompletionReceipt for OrderedCauses {
-        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
-            true
-        }
-        fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
-            into.extend_from_slice(&self.causes);
-        }
-        fn witness(&self) -> Option<&WalkCauseKey> {
-            self.causes.iter().min()
-        }
-        fn digest(&self) -> [u8; 32] {
-            walk_completion_digest(self.causes.clone())
-        }
-        fn allocated_bytes(&self) -> usize {
-            0
-        }
-        fn replay(&self) {
-            self.replayed
-                .lock()
-                .unwrap()
-                .extend_from_slice(&self.causes);
-        }
-    }
-
-    // Execute the actual queue, recording a stable cause when each producer
-    // computes. One variant discovers D only after B's value becomes available.
-    fn ordered_queue_trace(
-        root: u8,
-        delayed_dependency: bool,
-        replayed: &Arc<std::sync::Mutex<Vec<WalkCauseKey>>>,
-    ) -> (Vec<u8>, CycleCompletions<u8>, Vec<WalkCauseKey>) {
-        let walk = RefCell::new(CycleWalk::<u8, Arc<Vec<u8>>>::default());
-        let observed = RefCell::new(Vec::<WalkCauseKey>::new());
-        let capture = |build: &mut dyn FnMut()| {
-            let start = observed.borrow().len();
-            build();
-            CapturedCycleStep {
-                completion: Some(WalkCompletion::captured(OrderedCauses {
-                    causes: observed.borrow()[start..].to_vec(),
-                    replayed: Arc::clone(replayed),
-                })),
-                reads: Vec::new(),
-            }
-        };
-        let seed = |_: &u8| Ok::<_, std::convert::Infallible>(Vec::<u8>::new());
-        let compute = |key: &u8| {
-            let mut values = vec![*key];
-            if [1, 2, 3].contains(key) {
-                observed.borrow_mut().push(cause(&[b'A' + *key]));
-            }
-            let mut dependencies = match key {
-                7 => vec![0],
-                0 => vec![1, 2],
-                2 if delayed_dependency => vec![1],
-                _ => Vec::new(),
-            };
-            while let Some(dependency) = dependencies.first().copied() {
-                dependencies.remove(0);
-                let answer = resolve_with_cycles_captured(
-                    &walk,
-                    &dependency,
-                    &|| false,
-                    &seed,
-                    &|_| Ok(Vec::new()),
-                    &capture,
-                    &|_| {},
-                )
-                .unwrap();
-                let CycleAnswer::Provisional(value) = answer else {
-                    panic!("a running queue returns its partial value")
-                };
-                if *key == 2 && delayed_dependency && dependency == 1 && value.contains(&1) {
-                    dependencies.push(3);
-                }
-                for value in value.iter() {
-                    if !values.contains(value) {
-                        values.push(*value);
-                    }
-                }
-            }
-            Ok(values)
-        };
-        let answer = resolve_with_cycles_captured(
-            &walk,
-            &root,
-            &|| false,
-            &seed,
-            &compute,
-            &capture,
-            &|_| {},
-        )
-        .unwrap();
-        let CycleAnswer::Settled {
-            settled,
-            completions,
-            ..
-        } = answer
-        else {
-            panic!("the queue must settle")
-        };
-        let keys = std::iter::once(root)
-            .chain(
-                settled
-                    .into_iter()
-                    .map(|(key, _)| key)
-                    .filter(|key| *key != root),
-            )
-            .collect();
-        let mut seen = HashSet::default();
-        let cold = observed
-            .into_inner()
-            .into_iter()
-            .filter(|cause| seen.insert(cause.clone()))
-            .collect();
-        (keys, completions, cold)
-    }
-
-    fn ordered_alias_projection_matches_cold(delayed_dependency: bool) {
-        let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (keys, captured, _) = ordered_queue_trace(7, delayed_dependency, &replayed);
-        let graph = Arc::new(
-            CompletionGraph::new(
-                &keys,
-                captured,
-                WalkCompletion::captured(Causes(vec![])),
-                Arc::new(ErasedCapturedReads {
-                    receipt: OpaqueReadReceipt::new(Arc::new(()), 0),
-                    channels: Default::default(),
-                    first_refusal: None,
-                    first_execution_refusal: None,
-                    forwarded_to: None,
-                }),
-                &|_| true,
-            )
-            .unwrap(),
-        );
-        ProjectedCompletion {
-            root: keys.iter().position(|key| *key == 0).unwrap(),
-            graph,
-        }
-        .replay();
-        let (_, _, mut cold) = ordered_queue_trace(
-            0,
-            delayed_dependency,
-            &Arc::new(std::sync::Mutex::new(Vec::new())),
-        );
-        let mut seen = HashSet::default();
-        let mut warm = replayed
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|cause| seen.insert((*cause).clone()))
-            .cloned()
-            .collect::<Vec<_>>();
-        // Completion presentation canonicalizes these same typed cause sets;
-        // replay does not reproduce the queue's scheduling history.
-        assert_ne!(
-            warm, cold,
-            "pin the observed cold/warm scheduling difference"
-        );
-        warm.sort();
-        cold.sort();
-        assert_eq!(warm, cold, "the queue and alias must carry the same causes");
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#13024: alias DFS and cold queue discover Open causes in different orders"
-    )]
-    fn alias_cause_set_matches_cold_branch_queue() {
-        ordered_alias_projection_matches_cold(false);
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#13024: late dependency discovery cannot be reproduced by reversing alias DFS"
-    )]
-    fn alias_cause_set_matches_cold_late_discovery_queue() {
-        ordered_alias_projection_matches_cold(true);
-    }
-
-    #[test]
-    fn open_cycle_digest_covers_non_witness_causes_and_witness_is_order_independent() {
-        let baseline = projection(&[0, 1, 2, 3], b"typed-B", false);
-        assert_eq!(baseline.witness(), Some(&cause(b"typed-A")));
-        let changed = projection(&[0, 1, 2, 3], b"typed-C", false);
-        assert_eq!(baseline.witness(), changed.witness());
-        assert_ne!(baseline.digest(), changed.digest());
-        let mut full = vec![];
-        baseline.collect_causes(&mut full);
-        full.sort_unstable();
-        full.dedup();
-        assert_eq!(full, vec![cause(b"typed-A"), cause(b"typed-B")]);
-        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
-            for reverse in [false, true] {
-                for _ in 0..3 {
-                    let repeated = projection(&order, b"typed-B", reverse);
-                    assert_eq!(repeated.witness(), baseline.witness());
-                    assert_eq!(repeated.digest(), baseline.digest());
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod replaying_walk_cache_budget {
-    use super::*;
-    use brokk_bifrost_core::analyzer::memo_attribution::{CaptureIdentity, ReadChannels};
-    use brokk_bifrost_core::analyzer::project::Project;
-    use brokk_bifrost_core::analyzer::project_reads::{
-        ErasedCapturedReads, ErasedReadAttribution, ProjectRead, ProjectReadReceipt,
-    };
-    use brokk_bifrost_core::retention_budget::AllocationCharge;
-
-    const CAPACITY: u64 = 100_000;
-    const RECEIPT_BYTES: usize = 80_000;
-
-    /// Every fill reads one receipt of `RECEIPT_BYTES`.
-    struct LargeReceipt;
-    impl brokk_bifrost_core::analyzer::internal_memo_partitions::DeferredMemoAttribution
-        for LargeReceipt
-    {
-        fn capture_deferred(&self, build: &mut dyn FnMut()) -> ErasedCapturedReads {
-            self.capture(build)
-        }
-    }
-    impl ErasedReadAttribution for LargeReceipt {
-        fn is_live(&self) -> bool {
-            true
-        }
-        fn is_capturing(&self) -> bool {
-            false
-        }
-        fn record(&self, _: &dyn Project, _: ProjectRead<'_>, _: ProjectReadReceipt) {
-            unimplemented!()
-        }
-        fn record_inventory(
-            &self,
-            _: &brokk_bifrost_core::analyzer::project_reads::InventoryReadReceipt,
-        ) {
-            unimplemented!()
-        }
-        fn capture_identity(&self) -> Option<CaptureIdentity> {
-            None
-        }
-        fn record_unattributed(&self) {
-            unimplemented!()
-        }
-        fn capture(&self, build: &mut dyn FnMut()) -> ErasedCapturedReads {
-            build();
-            ErasedCapturedReads {
-                receipt: OpaqueReadReceipt::new(Arc::new(()), RECEIPT_BYTES),
-                channels: ReadChannels::default(),
-                first_refusal: None,
-                first_execution_refusal: None,
-                forwarded_to: None,
-            }
-        }
-        fn capture_authority(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
-            unimplemented!()
-        }
-        fn replay(&self, _: &[OpaqueReadReceipt], _: ReadChannels) {}
-    }
-
-    struct ClosedCompletion;
-    impl WalkCompletionReceipt for ClosedCompletion {
-        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
-            true
-        }
-        fn collect_causes(&self, _: &mut Vec<WalkCauseKey>) {}
-        fn witness(&self) -> Option<&WalkCauseKey> {
-            None
-        }
-        fn digest(&self) -> [u8; 32] {
-            [0; 32]
-        }
-        fn allocated_bytes(&self) -> usize {
-            32
-        }
-        fn replay(&self) {}
-    }
-
-    struct OpenCompletion(WalkCauseKey);
-    impl OpenCompletion {
-        fn new(label: &[u8]) -> Self {
-            Self(WalkCauseKey::from_canonical_bytes(label.to_vec()))
-        }
-    }
-    impl WalkCompletionReceipt for OpenCompletion {
-        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
-            true
-        }
-        fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
-            into.push(self.0.clone());
-        }
-        fn witness(&self) -> Option<&WalkCauseKey> {
-            Some(&self.0)
-        }
-        fn digest(&self) -> [u8; 32] {
-            walk_completion_digest(vec![self.0.clone()])
-        }
-        fn allocated_bytes(&self) -> usize {
-            32 + self.0.allocated_bytes()
-        }
-        fn replay(&self) {}
-    }
-
-    #[test]
-    fn evicting_a_cycle_fill_frees_its_shared_receipt() {
-        let budget = RetentionBudget::for_test_capacity(CAPACITY);
-        let cache = ReplayingWalkCache::<u8, Vec<u8>>::new(&budget, "test.walk", |_, value| {
-            value.len() as u32
-        });
-        let reads = ReadCapability::new(LargeReceipt);
-        let root = cache
-            .get_or_try_fill(&reads, &0, &|_| true, || {
-                Ok::<_, std::convert::Infallible>((
-                    WalkFill::Group {
-                        value: vec![0; 50],
-                        also: (1..6).map(|key| (key, vec![key; 50])).collect(),
-                        completions: CycleCompletions {
-                            reads: HashMap::default(),
-                            direct: (0..6)
-                                .map(|key| {
-                                    (
-                                        key,
-                                        Some(vec![WalkCompletion::captured(OpenCompletion::new(
-                                            &[key],
-                                        ))]),
-                                    )
-                                })
-                                .collect(),
-                            dependencies: HashMap::default(),
-                        },
-                    },
-                    Some(WalkCompletion::captured(OpenCompletion::new(b"root"))),
-                ))
-            })
-            .unwrap();
-        let settled = cache
-            .get_or_try_fill(
-                &reads,
-                &3,
-                &|_| true,
-                || -> Result<_, std::convert::Infallible> {
-                    panic!("a key the walk settled hits its fill")
-                },
-            )
-            .unwrap();
-        assert_eq!(*settled, vec![3; 50]);
-        let accounted = budget.accounted_bytes();
-        assert!(
-            (RECEIPT_BYTES as u64..2 * RECEIPT_BYTES as u64).contains(&accounted),
-            "the fill's receipt is charged once: {accounted}"
-        );
-        for _ in 0..16 {
-            let selected = cache
-                .get_or_try_fill(
-                    &reads,
-                    &3,
-                    &|_| true,
-                    || -> Result<_, std::convert::Infallible> {
-                        panic!("the selected alias remains a hit")
-                    },
-                )
-                .unwrap();
-            assert_eq!(*selected, vec![3; 50]);
-            assert_eq!(
-                budget.accounted_bytes(),
-                accounted,
-                "transient selection adds no retained charge"
-            );
-        }
-        // A caller holding `Walked` still keeps the charged fill pinned
-        // against eviction until `Walked` drops.
-        let refused = AllocationCharge::acquire(&budget, 60_000);
-        assert!(
-            !refused.is_charged(),
-            "caller-held Walked still owns the charged backing"
-        );
-        drop(refused);
-        // Recording an observation keeps only status, never the charged fill,
-        // so once `Walked` drops eviction frees the fill and its receipt even
-        // while the open observation remains live (#14196).
-        let observation = ObservedCompletion::default().observe_walk(&root);
-        assert!(!observation.is_closed());
-        assert!(!observation.is_aborted());
-        drop((root, settled));
-        let fresh = AllocationCharge::acquire(&budget, 60_000);
-        assert!(
-            fresh.is_charged(),
-            "evicting the fill frees its receipt while observed; accounted {}",
-            budget.accounted_bytes()
-        );
-        assert!(!observation.is_closed());
-        assert!(!observation.is_aborted());
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#14196: observing many open fills pinned evicted payloads and exhausted the retention budget"
-    )]
-    fn observing_many_open_fills_does_not_pin_evicted_payloads() {
-        let budget = RetentionBudget::for_test_capacity(CAPACITY);
-        let cache = ReplayingWalkCache::<u16, Vec<u8>>::new(&budget, "test.walk.open", |_, v| {
-            v.len() as u32
-        });
-        let reads = ReadCapability::new(LargeReceipt);
-        let mut observed = ObservedCompletion::default();
-        for key in 0u16..32 {
-            let walked = cache
-                .get_or_try_fill(&reads, &key, &|_| true, || {
-                    let cause = format!("open-{key}");
-                    let completion =
-                        WalkCompletion::captured(OpenCompletion::new(cause.as_bytes()));
-                    if key % 2 == 0 {
-                        Ok::<_, std::convert::Infallible>((
-                            WalkFill::Settled(vec![key as u8; 50]),
-                            Some(completion),
-                        ))
-                    } else {
-                        let alias = 1000 + key;
-                        let mut direct = HashMap::default();
-                        direct.insert(key, Some(vec![completion.clone()]));
-                        direct.insert(alias, Some(vec![completion.clone()]));
-                        Ok((
-                            WalkFill::Group {
-                                value: vec![key as u8; 50],
-                                also: vec![(alias, vec![key as u8; 50])],
-                                completions: CycleCompletions {
-                                    reads: HashMap::default(),
-                                    direct,
-                                    dependencies: HashMap::default(),
-                                },
-                            },
-                            Some(completion),
-                        ))
-                    }
-                })
-                .unwrap();
-            assert!(!walked.is_closed());
-            observed = observed.observe_walk(&walked);
-            drop(walked);
-            assert!(
-                budget.accounted_bytes() <= CAPACITY,
-                "key {key}: evicted open fills must release their charge; accounted {}",
-                budget.accounted_bytes()
-            );
-        }
-        assert!(!observed.is_closed());
-        assert!(!observed.is_aborted());
-        let fresh = AllocationCharge::acquire(&budget, 60_000);
-        assert!(
-            fresh.is_charged(),
-            "observing 32 open fills must not pin any payload; accounted {}",
-            budget.accounted_bytes()
-        );
-    }
-
-    #[test]
-    fn observed_completion_lattice_transitions_and_abort_dominance() {
-        let closed_walk = Walked::request_state(WalkState::settled(
-            (),
-            WalkCompletion::captured(ClosedCompletion),
-        ));
-        let open_walk = Walked::request_state(WalkState::settled(
-            (),
-            WalkCompletion::captured(OpenCompletion::new(b"open")),
-        ));
-        let provisional_walk = Walked::request_state(WalkState::Provisional(()));
-        let uncaptured_walk = Walked::request_only(());
-
-        // Closed stays Closed across Closed, Provisional, and Uncaptured walks.
-        let mut state = ObservedCompletion::default();
-        assert!(state.is_closed());
-        assert!(!state.is_aborted());
-        state = state.observe_walk(&closed_walk);
-        state = state.observe_walk(&provisional_walk);
-        state = state.observe_walk(&uncaptured_walk);
-        let (next, reasons) = state.observe_leaf(LeafCompletion::Closed);
-        assert!(reasons.is_empty());
-        assert!(next.is_closed());
-        assert!(!next.is_aborted());
-
-        // Open transitions Closed -> Open, and Aborted dominates Open.
-        let open_from_walk = ObservedCompletion::default().observe_walk(&open_walk);
-        assert!(!open_from_walk.is_closed());
-        assert!(!open_from_walk.is_aborted());
-
-        let (open_from_leaf, reasons) = ObservedCompletion::default().observe_leaf(
-            LeafCompletion::Open(WalkCompletion::captured(OpenCompletion::new(b"leaf"))),
-        );
-        assert!(reasons.is_empty());
-        assert_eq!(open_from_leaf, ObservedCompletion::Open);
-
-        let (aborted_after_open, reasons) = open_from_walk
-            .observe_leaf(LeafCompletion::Aborted(vec![missing_route_failure_cause()]));
-        assert_eq!(reasons.len(), 1);
-        assert!(!aborted_after_open.is_closed());
-        assert!(aborted_after_open.is_aborted());
-
-        // Aborted stays Aborted across subsequent Open and Closed observations.
-        let aborted = ObservedCompletion::default().observe_aborted();
-        assert!(!aborted.is_closed());
-        assert!(aborted.is_aborted());
-        assert_eq!(
-            aborted.observe_walk(&open_walk),
-            ObservedCompletion::Aborted
-        );
-        assert_eq!(
-            aborted.observe_walk(&closed_walk),
-            ObservedCompletion::Aborted
-        );
-        let (still_aborted, reasons) = aborted.observe_leaf(LeafCompletion::Open(
-            WalkCompletion::captured(OpenCompletion::new(b"after-abort")),
-        ));
-        assert!(reasons.is_empty());
-        assert_eq!(still_aborted, ObservedCompletion::Aborted);
-        let (still_aborted, reasons) = aborted.observe_leaf(LeafCompletion::Closed);
-        assert!(reasons.is_empty());
-        assert_eq!(still_aborted, ObservedCompletion::Aborted);
-    }
-}
-
-#[cfg(test)]
 mod cycle_walk_properties {
     use super::*;
+    use brokk_bifrost_core::analyzer::project_reads::{ErasedCapturedReads, OpaqueReadReceipt};
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
@@ -8402,6 +5920,9 @@ mod reachable_labels_properties {
 
     #[test]
     fn walk_slot_owner_forwards_reclaim_hooks() {
+        use crate::route_cache::{WalkEntry, WalkSlot, WalkState, WalkValues};
+        use brokk_bifrost_core::analyzer::memo_attribution::ReplayingMemoEntry;
+        use brokk_bifrost_core::analyzer::project_reads::OpaqueReadReceipt;
         use brokk_bifrost_core::retention_budget::{
             RetentionBudget, SharedAllocation, assert_wrapper_reclaim_forwarding,
         };
@@ -8428,8 +5949,636 @@ mod reachable_labels_properties {
 }
 
 #[cfg(test)]
+mod completion_graph_tests {
+    use super::*;
+    use crate::route_cache::{CompletionGraph, ProjectedCompletion, missing_route_failure_cause};
+    use brokk_bifrost_core::analyzer::project_reads::{ErasedCapturedReads, OpaqueReadReceipt};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13024: missing producer evidence must remain incomplete outside debug assertions"
+    )]
+    fn missing_route_failure_is_a_nonreusable_internal_invariant() {
+        let cause = missing_route_failure_cause();
+        assert!(
+            matches!(cause, QueryReadIncomplete::InternalInvariant(detail) if detail.contains("route_read"))
+        );
+        assert_eq!(cause.label(), "internal_invariant");
+        assert!(cause.invalidates_positive_evidence());
+        assert!(cause.is_execution_dependent());
+        assert!(cause.canonical_replay_key().is_none());
+        assert!(cause.stable_replay_reason().is_none());
+    }
+
+    struct Causes(Vec<WalkCauseKey>);
+    impl WalkCompletionReceipt for Causes {
+        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
+            true
+        }
+        fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
+            into.extend_from_slice(&self.0);
+        }
+        fn witness(&self) -> Option<&WalkCauseKey> {
+            self.0.iter().min()
+        }
+        fn digest(&self) -> [u8; 32] {
+            walk_completion_digest(self.0.clone())
+        }
+        fn allocated_bytes(&self) -> usize {
+            0
+        }
+        fn replay(&self) {}
+    }
+    fn cause(bytes: &[u8]) -> WalkCauseKey {
+        WalkCauseKey::from_canonical_bytes(bytes.to_vec())
+    }
+    fn projection(order: &[u8], second: &[u8], reverse_edges: bool) -> ProjectedCompletion {
+        let mut dependencies = HashMap::default();
+        dependencies.insert(
+            0,
+            if reverse_edges {
+                vec![2, 1]
+            } else {
+                vec![1, 2]
+            },
+        );
+        dependencies.insert(1, vec![2]);
+        dependencies.insert(2, vec![1]);
+        let direct = order
+            .iter()
+            .map(|key| {
+                let causes = match key {
+                    1 => vec![cause(b"typed-A")],
+                    2 => vec![cause(second)],
+                    3 => vec![cause(b"unreachable")],
+                    _ => vec![],
+                };
+                (*key, Some(vec![WalkCompletion::captured(Causes(causes))]))
+            })
+            .collect();
+        let currency = WalkCompletion::captured(Causes(vec![]));
+        let graph = Arc::new(
+            CompletionGraph::new(
+                order,
+                CycleCompletions {
+                    direct,
+                    reads: HashMap::default(),
+                    dependencies,
+                },
+                currency,
+                Arc::new(ErasedCapturedReads {
+                    receipt: OpaqueReadReceipt::new(Arc::new(()), 0),
+                    channels: Default::default(),
+                    first_refusal: None,
+                    first_execution_refusal: None,
+                    forwarded_to: None,
+                }),
+                &|_| true,
+            )
+            .unwrap(),
+        );
+        ProjectedCompletion {
+            graph,
+            root: order.iter().position(|key| *key == 0).unwrap(),
+        }
+    }
+
+    struct OrderedCauses {
+        causes: Vec<WalkCauseKey>,
+        replayed: Arc<std::sync::Mutex<Vec<WalkCauseKey>>>,
+    }
+    impl WalkCompletionReceipt for OrderedCauses {
+        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
+            true
+        }
+        fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
+            into.extend_from_slice(&self.causes);
+        }
+        fn witness(&self) -> Option<&WalkCauseKey> {
+            self.causes.iter().min()
+        }
+        fn digest(&self) -> [u8; 32] {
+            walk_completion_digest(self.causes.clone())
+        }
+        fn allocated_bytes(&self) -> usize {
+            0
+        }
+        fn replay(&self) {
+            self.replayed
+                .lock()
+                .unwrap()
+                .extend_from_slice(&self.causes);
+        }
+    }
+
+    // Execute the actual queue, recording a stable cause when each producer
+    // computes. One variant discovers D only after B's value becomes available.
+    fn ordered_queue_trace(
+        root: u8,
+        delayed_dependency: bool,
+        replayed: &Arc<std::sync::Mutex<Vec<WalkCauseKey>>>,
+    ) -> (Vec<u8>, CycleCompletions<u8>, Vec<WalkCauseKey>) {
+        let walk = RefCell::new(CycleWalk::<u8, Arc<Vec<u8>>>::default());
+        let observed = RefCell::new(Vec::<WalkCauseKey>::new());
+        let capture = |build: &mut dyn FnMut()| {
+            let start = observed.borrow().len();
+            build();
+            CapturedCycleStep {
+                completion: Some(WalkCompletion::captured(OrderedCauses {
+                    causes: observed.borrow()[start..].to_vec(),
+                    replayed: Arc::clone(replayed),
+                })),
+                reads: Vec::new(),
+            }
+        };
+        let seed = |_: &u8| Ok::<_, std::convert::Infallible>(Vec::<u8>::new());
+        let compute = |key: &u8| {
+            let mut values = vec![*key];
+            if [1, 2, 3].contains(key) {
+                observed.borrow_mut().push(cause(&[b'A' + *key]));
+            }
+            let mut dependencies = match key {
+                7 => vec![0],
+                0 => vec![1, 2],
+                2 if delayed_dependency => vec![1],
+                _ => Vec::new(),
+            };
+            while let Some(dependency) = dependencies.first().copied() {
+                dependencies.remove(0);
+                let answer = resolve_with_cycles_captured(
+                    &walk,
+                    &dependency,
+                    &|| false,
+                    &seed,
+                    &|_| Ok(Vec::new()),
+                    &capture,
+                    &|_| {},
+                )
+                .unwrap();
+                let CycleAnswer::Provisional(value) = answer else {
+                    panic!("a running queue returns its partial value")
+                };
+                if *key == 2 && delayed_dependency && dependency == 1 && value.contains(&1) {
+                    dependencies.push(3);
+                }
+                for value in value.iter() {
+                    if !values.contains(value) {
+                        values.push(*value);
+                    }
+                }
+            }
+            Ok(values)
+        };
+        let answer = resolve_with_cycles_captured(
+            &walk,
+            &root,
+            &|| false,
+            &seed,
+            &compute,
+            &capture,
+            &|_| {},
+        )
+        .unwrap();
+        let CycleAnswer::Settled {
+            settled,
+            completions,
+            ..
+        } = answer
+        else {
+            panic!("the queue must settle")
+        };
+        let keys = std::iter::once(root)
+            .chain(
+                settled
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| *key != root),
+            )
+            .collect();
+        let mut seen = HashSet::default();
+        let cold = observed
+            .into_inner()
+            .into_iter()
+            .filter(|cause| seen.insert(cause.clone()))
+            .collect();
+        (keys, completions, cold)
+    }
+
+    fn ordered_alias_projection_matches_cold(delayed_dependency: bool) {
+        let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (keys, captured, _) = ordered_queue_trace(7, delayed_dependency, &replayed);
+        let graph = Arc::new(
+            CompletionGraph::new(
+                &keys,
+                captured,
+                WalkCompletion::captured(Causes(vec![])),
+                Arc::new(ErasedCapturedReads {
+                    receipt: OpaqueReadReceipt::new(Arc::new(()), 0),
+                    channels: Default::default(),
+                    first_refusal: None,
+                    first_execution_refusal: None,
+                    forwarded_to: None,
+                }),
+                &|_| true,
+            )
+            .unwrap(),
+        );
+        ProjectedCompletion {
+            root: keys.iter().position(|key| *key == 0).unwrap(),
+            graph,
+        }
+        .replay();
+        let (_, _, mut cold) = ordered_queue_trace(
+            0,
+            delayed_dependency,
+            &Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut seen = HashSet::default();
+        let mut warm = replayed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cause| seen.insert((*cause).clone()))
+            .cloned()
+            .collect::<Vec<_>>();
+        // Completion presentation canonicalizes these same typed cause sets;
+        // replay does not reproduce the queue's scheduling history.
+        assert_ne!(
+            warm, cold,
+            "pin the observed cold/warm scheduling difference"
+        );
+        warm.sort();
+        cold.sort();
+        assert_eq!(warm, cold, "the queue and alias must carry the same causes");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13024: alias DFS and cold queue discover Open causes in different orders"
+    )]
+    fn alias_cause_set_matches_cold_branch_queue() {
+        ordered_alias_projection_matches_cold(false);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13024: late dependency discovery cannot be reproduced by reversing alias DFS"
+    )]
+    fn alias_cause_set_matches_cold_late_discovery_queue() {
+        ordered_alias_projection_matches_cold(true);
+    }
+
+    #[test]
+    fn open_cycle_digest_covers_non_witness_causes_and_witness_is_order_independent() {
+        let baseline = projection(&[0, 1, 2, 3], b"typed-B", false);
+        assert_eq!(baseline.witness(), Some(&cause(b"typed-A")));
+        let changed = projection(&[0, 1, 2, 3], b"typed-C", false);
+        assert_eq!(baseline.witness(), changed.witness());
+        assert_ne!(baseline.digest(), changed.digest());
+        let mut full = vec![];
+        baseline.collect_causes(&mut full);
+        full.sort_unstable();
+        full.dedup();
+        assert_eq!(full, vec![cause(b"typed-A"), cause(b"typed-B")]);
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+            for reverse in [false, true] {
+                for _ in 0..3 {
+                    let repeated = projection(&order, b"typed-B", reverse);
+                    assert_eq!(repeated.witness(), baseline.witness());
+                    assert_eq!(repeated.digest(), baseline.digest());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod replaying_walk_cache_budget {
+    use super::*;
+    use crate::owner_proof::ObservedCompletion;
+    use crate::route_cache::{ReplayingWalkCache, WalkState, missing_route_failure_cause};
+    use brokk_bifrost_core::analyzer::memo_attribution::{CaptureIdentity, ReadChannels};
+    use brokk_bifrost_core::analyzer::project::Project;
+    use brokk_bifrost_core::analyzer::project_reads::{
+        ErasedCapturedReads, ErasedReadAttribution, OpaqueReadReceipt, ProjectRead,
+        ProjectReadReceipt, ReadCapability,
+    };
+    use brokk_bifrost_core::retention_budget::{AllocationCharge, RetentionBudget};
+
+    const CAPACITY: u64 = 100_000;
+    const RECEIPT_BYTES: usize = 80_000;
+
+    /// Every fill reads one receipt of `RECEIPT_BYTES`.
+    struct LargeReceipt;
+    impl brokk_bifrost_core::analyzer::internal_memo_partitions::DeferredMemoAttribution
+        for LargeReceipt
+    {
+        fn capture_deferred(&self, build: &mut dyn FnMut()) -> ErasedCapturedReads {
+            self.capture(build)
+        }
+    }
+    impl ErasedReadAttribution for LargeReceipt {
+        fn is_live(&self) -> bool {
+            true
+        }
+        fn is_capturing(&self) -> bool {
+            false
+        }
+        fn record(&self, _: &dyn Project, _: ProjectRead<'_>, _: ProjectReadReceipt) {
+            unimplemented!()
+        }
+        fn record_inventory(
+            &self,
+            _: &brokk_bifrost_core::analyzer::project_reads::InventoryReadReceipt,
+        ) {
+            unimplemented!()
+        }
+        fn capture_identity(&self) -> Option<CaptureIdentity> {
+            None
+        }
+        fn record_unattributed(&self) {
+            unimplemented!()
+        }
+        fn capture(&self, build: &mut dyn FnMut()) -> ErasedCapturedReads {
+            build();
+            ErasedCapturedReads {
+                receipt: OpaqueReadReceipt::new(Arc::new(()), RECEIPT_BYTES),
+                channels: ReadChannels::default(),
+                first_refusal: None,
+                first_execution_refusal: None,
+                forwarded_to: None,
+            }
+        }
+        fn capture_authority(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
+            unimplemented!()
+        }
+        fn replay(&self, _: &[OpaqueReadReceipt], _: ReadChannels) {}
+    }
+
+    struct ClosedCompletion;
+    impl WalkCompletionReceipt for ClosedCompletion {
+        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
+            true
+        }
+        fn collect_causes(&self, _: &mut Vec<WalkCauseKey>) {}
+        fn witness(&self) -> Option<&WalkCauseKey> {
+            None
+        }
+        fn digest(&self) -> [u8; 32] {
+            [0; 32]
+        }
+        fn allocated_bytes(&self) -> usize {
+            32
+        }
+        fn replay(&self) {}
+    }
+
+    struct OpenCompletion(WalkCauseKey);
+    impl OpenCompletion {
+        fn new(label: &[u8]) -> Self {
+            Self(WalkCauseKey::from_canonical_bytes(label.to_vec()))
+        }
+    }
+    impl WalkCompletionReceipt for OpenCompletion {
+        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
+            true
+        }
+        fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
+            into.push(self.0.clone());
+        }
+        fn witness(&self) -> Option<&WalkCauseKey> {
+            Some(&self.0)
+        }
+        fn digest(&self) -> [u8; 32] {
+            walk_completion_digest(vec![self.0.clone()])
+        }
+        fn allocated_bytes(&self) -> usize {
+            32 + self.0.allocated_bytes()
+        }
+        fn replay(&self) {}
+    }
+
+    #[test]
+    fn evicting_a_cycle_fill_frees_its_shared_receipt() {
+        let budget = RetentionBudget::for_test_capacity(CAPACITY);
+        let cache = ReplayingWalkCache::<u8, Vec<u8>>::new(&budget, "test.walk", |_, value| {
+            value.len() as u32
+        });
+        let reads = ReadCapability::new(LargeReceipt);
+        let root = cache
+            .get_or_try_fill(&reads, &0, &|_| true, || {
+                Ok::<_, std::convert::Infallible>((
+                    WalkFill::Group {
+                        value: vec![0; 50],
+                        also: (1..6).map(|key| (key, vec![key; 50])).collect(),
+                        completions: CycleCompletions {
+                            reads: HashMap::default(),
+                            direct: (0..6)
+                                .map(|key| {
+                                    (
+                                        key,
+                                        Some(vec![WalkCompletion::captured(OpenCompletion::new(
+                                            &[key],
+                                        ))]),
+                                    )
+                                })
+                                .collect(),
+                            dependencies: HashMap::default(),
+                        },
+                    },
+                    Some(WalkCompletion::captured(OpenCompletion::new(b"root"))),
+                ))
+            })
+            .unwrap();
+        let settled = cache
+            .get_or_try_fill(
+                &reads,
+                &3,
+                &|_| true,
+                || -> Result<_, std::convert::Infallible> {
+                    panic!("a key the walk settled hits its fill")
+                },
+            )
+            .unwrap();
+        assert_eq!(*settled, vec![3; 50]);
+        let accounted = budget.accounted_bytes();
+        assert!(
+            (RECEIPT_BYTES as u64..2 * RECEIPT_BYTES as u64).contains(&accounted),
+            "the fill's receipt is charged once: {accounted}"
+        );
+        for _ in 0..16 {
+            let selected = cache
+                .get_or_try_fill(
+                    &reads,
+                    &3,
+                    &|_| true,
+                    || -> Result<_, std::convert::Infallible> {
+                        panic!("the selected alias remains a hit")
+                    },
+                )
+                .unwrap();
+            assert_eq!(*selected, vec![3; 50]);
+            assert_eq!(
+                budget.accounted_bytes(),
+                accounted,
+                "transient selection adds no retained charge"
+            );
+        }
+        // A caller holding `Walked` still keeps the charged fill pinned
+        // against eviction until `Walked` drops.
+        let refused = AllocationCharge::acquire(&budget, 60_000);
+        assert!(
+            !refused.is_charged(),
+            "caller-held Walked still owns the charged backing"
+        );
+        drop(refused);
+        // Recording an observation keeps only status, never the charged fill,
+        // so once `Walked` drops eviction frees the fill and its receipt even
+        // while the open observation remains live (#14196).
+        let observation = ObservedCompletion::default().observe_walk(&root);
+        assert!(!observation.is_closed());
+        assert!(!observation.is_aborted());
+        drop((root, settled));
+        let fresh = AllocationCharge::acquire(&budget, 60_000);
+        assert!(
+            fresh.is_charged(),
+            "evicting the fill frees its receipt while observed; accounted {}",
+            budget.accounted_bytes()
+        );
+        assert!(!observation.is_closed());
+        assert!(!observation.is_aborted());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14196: observing many open fills pinned evicted payloads and exhausted the retention budget"
+    )]
+    fn observing_many_open_fills_does_not_pin_evicted_payloads() {
+        let budget = RetentionBudget::for_test_capacity(CAPACITY);
+        let cache = ReplayingWalkCache::<u16, Vec<u8>>::new(&budget, "test.walk.open", |_, v| {
+            v.len() as u32
+        });
+        let reads = ReadCapability::new(LargeReceipt);
+        let mut observed = ObservedCompletion::default();
+        for key in 0u16..32 {
+            let walked = cache
+                .get_or_try_fill(&reads, &key, &|_| true, || {
+                    let cause = format!("open-{key}");
+                    let completion =
+                        WalkCompletion::captured(OpenCompletion::new(cause.as_bytes()));
+                    if key % 2 == 0 {
+                        Ok::<_, std::convert::Infallible>((
+                            WalkFill::Settled(vec![key as u8; 50]),
+                            Some(completion),
+                        ))
+                    } else {
+                        let alias = 1000 + key;
+                        let mut direct = HashMap::default();
+                        direct.insert(key, Some(vec![completion.clone()]));
+                        direct.insert(alias, Some(vec![completion.clone()]));
+                        Ok((
+                            WalkFill::Group {
+                                value: vec![key as u8; 50],
+                                also: vec![(alias, vec![key as u8; 50])],
+                                completions: CycleCompletions {
+                                    reads: HashMap::default(),
+                                    direct,
+                                    dependencies: HashMap::default(),
+                                },
+                            },
+                            Some(completion),
+                        ))
+                    }
+                })
+                .unwrap();
+            assert!(!walked.is_closed());
+            observed = observed.observe_walk(&walked);
+            drop(walked);
+            assert!(
+                budget.accounted_bytes() <= CAPACITY,
+                "key {key}: evicted open fills must release their charge; accounted {}",
+                budget.accounted_bytes()
+            );
+        }
+        assert!(!observed.is_closed());
+        assert!(!observed.is_aborted());
+        let fresh = AllocationCharge::acquire(&budget, 60_000);
+        assert!(
+            fresh.is_charged(),
+            "observing 32 open fills must not pin any payload; accounted {}",
+            budget.accounted_bytes()
+        );
+    }
+
+    #[test]
+    fn observed_completion_lattice_transitions_and_abort_dominance() {
+        let closed_walk = Walked::request_state(WalkState::settled(
+            (),
+            WalkCompletion::captured(ClosedCompletion),
+        ));
+        let open_walk = Walked::request_state(WalkState::settled(
+            (),
+            WalkCompletion::captured(OpenCompletion::new(b"open")),
+        ));
+        let provisional_walk = Walked::request_state(WalkState::Provisional(()));
+        let uncaptured_walk = Walked::request_only(());
+
+        // Closed stays Closed across Closed, Provisional, and Uncaptured walks.
+        let mut state = ObservedCompletion::default();
+        assert!(state.is_closed());
+        assert!(!state.is_aborted());
+        state = state.observe_walk(&closed_walk);
+        state = state.observe_walk(&provisional_walk);
+        state = state.observe_walk(&uncaptured_walk);
+        let (next, reasons) = state.observe_leaf(LeafCompletion::Closed);
+        assert!(reasons.is_empty());
+        assert!(next.is_closed());
+        assert!(!next.is_aborted());
+
+        // Open transitions Closed -> Open, and Aborted dominates Open.
+        let open_from_walk = ObservedCompletion::default().observe_walk(&open_walk);
+        assert!(!open_from_walk.is_closed());
+        assert!(!open_from_walk.is_aborted());
+
+        let (open_from_leaf, reasons) = ObservedCompletion::default().observe_leaf(
+            LeafCompletion::Open(WalkCompletion::captured(OpenCompletion::new(b"leaf"))),
+        );
+        assert!(reasons.is_empty());
+        assert_eq!(open_from_leaf, ObservedCompletion::Open);
+
+        let (aborted_after_open, reasons) = open_from_walk
+            .observe_leaf(LeafCompletion::Aborted(vec![missing_route_failure_cause()]));
+        assert_eq!(reasons.len(), 1);
+        assert!(!aborted_after_open.is_closed());
+        assert!(aborted_after_open.is_aborted());
+
+        // Aborted stays Aborted across subsequent Open and Closed observations.
+        let aborted = ObservedCompletion::default().observe_aborted();
+        assert!(!aborted.is_closed());
+        assert!(aborted.is_aborted());
+        assert_eq!(
+            aborted.observe_walk(&open_walk),
+            ObservedCompletion::Aborted
+        );
+        assert_eq!(
+            aborted.observe_walk(&closed_walk),
+            ObservedCompletion::Aborted
+        );
+        let (still_aborted, reasons) = aborted.observe_leaf(LeafCompletion::Open(
+            WalkCompletion::captured(OpenCompletion::new(b"after-abort")),
+        ));
+        assert!(reasons.is_empty());
+        assert_eq!(still_aborted, ObservedCompletion::Aborted);
+        let (still_aborted, reasons) = aborted.observe_leaf(LeafCompletion::Closed);
+        assert!(reasons.is_empty());
+        assert_eq!(still_aborted, ObservedCompletion::Aborted);
+    }
+}
+
+#[cfg(test)]
 mod inline_payload_tests {
     use super::*;
+    use crate::route_cache::inline_payload_weight;
 
     #[test]
     fn scalar_walks_charge_their_payload() {

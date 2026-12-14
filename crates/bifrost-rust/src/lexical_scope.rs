@@ -1,6 +1,6 @@
 mod index;
 
-use crate::usage_walks::WalkCache;
+use crate::route_cache::WalkCache;
 use brokk_bifrost_core::allocation_size::allocation_size;
 use brokk_bifrost_core::analyzer::common::{
     parse_source_range_with_cancellation, parse_source_region,

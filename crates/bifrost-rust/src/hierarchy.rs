@@ -1,9 +1,12 @@
 use crate::graph_support::{
-    RustCargoRouteError, RustFactSource, RustItemMacroDecided, RustPlacedDeclaration,
+    HierarchyReadContext, RustCargoRouteError, RustFactSource, RustImplHeaderOpen,
+    RustImplTraitHeader, RustItemMacroDecided, RustPlacedDeclaration, RustProofCompletion,
     RustRoutedAnswer, is_rust_enum_declaration, is_rust_struct_declaration,
-    is_rust_trait_declaration, is_rust_type_alias_declaration, join_rust_fqn, live_file_at,
-    resolve_imported_export_from_binder, resolve_module_files,
+    is_rust_trait_declaration, is_rust_type_alias_declaration, is_rust_union_declaration,
+    join_rust_fqn, live_file_at, resolve_imported_export_from_binder, resolve_module_files,
 };
+pub use crate::header_evidence::{CensusCompleteness, CensusGap, SpellingGap, SpellingSet};
+use crate::header_evidence::{Implements, WhichTrait};
 use crate::hierarchy_source_context::RustSourceContextIndex;
 use crate::imports::{
     resolve_rust_module_path_with_crate, resolve_rust_module_segments_with_crate,
@@ -53,6 +56,11 @@ pub struct RustHierarchySourceFacts {
     /// Exact impl syntax coordinates, used only to inspect cfg and
     /// attribute admission at query time. Identity remains the declaration id.
     pub impl_spans: HashMap<SourceDeclarationId, (usize, usize)>,
+    /// The blob these facts were read for. A reader that parses the file's
+    /// current bytes must compare it with those bytes before applying
+    /// `impl_spans` or any other coordinate to the tree; facts built without
+    /// a blob (parsed fixtures) never match.
+    pub blob_oid: Option<git2::Oid>,
 }
 
 impl RustHierarchySourceFacts {
@@ -354,7 +362,10 @@ mod placement_projection_tests {
 
     #[test]
     fn hierarchy_named_candidates_require_unique_physical_placement() {
-        let file = ProjectFile::new("/workspace", "src/lib.rs");
+        let file = ProjectFile::new(
+            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
+            "src/lib.rs",
+        );
         let physical = CodeUnit::new(file.clone(), CodeUnitType::Class, "a", "Item");
         let unrelated = CodeUnit::new(file, CodeUnitType::Class, "b", "Item");
         let placed = |key| {
@@ -443,8 +454,8 @@ pub fn rust_direct_ancestors(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<Vec<CodeUnit>, RustCargoRouteError> {
     let answer = rust_direct_ancestors_answer(rust, token, unit, keep_going)?;
-    if answer.complete {
-        Ok(answer.value)
+    if answer.value.complete && matches!(answer.completion, RustProofCompletion::Complete) {
+        Ok(answer.value.value)
     } else {
         Err(RustCargoRouteError::Unavailable)
     }
@@ -456,13 +467,38 @@ pub fn rust_direct_ancestors_answer(
     token: QueryToken<'_>,
     unit: &CodeUnit,
     keep_going: &dyn Fn() -> bool,
-) -> Result<RustRoutedAnswer<Vec<CodeUnit>>, RustCargoRouteError> {
+) -> Result<
+    crate::graph_support::RustProofAnswer<RustRoutedAnswer<Vec<CodeUnit>>>,
+    RustCargoRouteError,
+> {
+    use crate::graph_support::{RustProofAnswer, RustProofCause, RustProofCompletion};
+    let reasons = generated_surface_reasons(rust, unit, keep_going)?;
+    check_census(keep_going)?;
+    let union_root = is_rust_union_declaration(rust, unit)?;
+    check_census(keep_going)?;
+    let mut causes = reasons.into_iter().map(RustProofCause::GeneratedSurface);
+    let mut completion = if union_root {
+        RustProofCompletion::Open {
+            first: RustProofCause::UnsupportedUnionRoot,
+            rest: causes.collect(),
+        }
+    } else if let Some(first) = causes.next() {
+        RustProofCompletion::Open {
+            first,
+            rest: causes.collect(),
+        }
+    } else {
+        RustProofCompletion::Complete
+    };
     // The hierarchy is keyed by the type, not by a name for it. An alias is a
     // name, so it has no ancestors of its own: `impl Trait for WorkerAlias`
     // makes `Worker` implement the trait, and asking the alias must say
     // nothing rather than answer for the type it denotes.
     if canonical_rust_hierarchy_type(rust, token, unit.clone())?.as_ref() != Some(unit) {
-        return Ok(RustRoutedAnswer::complete(Vec::new()));
+        return Ok(RustProofAnswer {
+            value: RustRoutedAnswer::complete(Vec::new()),
+            completion,
+        });
     }
 
     // The rows name whichever spelling the `impl` wrote, so a type reached
@@ -492,8 +528,13 @@ pub fn rust_direct_ancestors_answer(
             Err(error) => return Err(error),
         };
         for declaration in sites {
-            match rust.rust_traits_implemented_by(&declaration) {
-                Ok(rows) => counterparts.extend(rows),
+            match rust.rust_traits_implemented_by_proof(&declaration) {
+                Ok(answer) => {
+                    if !matches!(answer.completion, RustProofCompletion::Complete) {
+                        completion.merge(answer.completion);
+                    }
+                    counterparts.extend(answer.value);
+                }
                 Err(RustCargoRouteError::Unavailable) => complete = false,
                 Err(error) => return Err(error),
             }
@@ -515,10 +556,37 @@ pub fn rust_direct_ancestors_answer(
     }
     ancestors.sort();
     ancestors.dedup();
-    Ok(RustRoutedAnswer {
-        value: ancestors,
-        complete,
+    Ok(RustProofAnswer {
+        value: RustRoutedAnswer {
+            value: ancestors,
+            complete,
+        },
+        completion,
     })
+}
+
+/// The recorded generated-surface facts for a declaration in the selected world.
+pub fn generated_surface_reasons(
+    rust: &dyn RustFactSource,
+    unit: &CodeUnit,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<Vec<crate::graph_support::RustGeneratedSurfaceReason>, RustCargoRouteError> {
+    use crate::graph_support::RustGeneratedSurfaceReason;
+    let properties = rust.declaration_source_properties(unit.source(), keep_going)?;
+    let Some(rows) = properties.get(&unit.physical_declaration_key()) else {
+        return Ok(vec![RustGeneratedSurfaceReason::MissingProperty]);
+    };
+    if rows.is_empty() {
+        return Ok(vec![RustGeneratedSurfaceReason::MissingProperty]);
+    }
+    let mut reasons = Vec::new();
+    if rows.iter().any(|property| property.generated_surface) {
+        reasons.push(RustGeneratedSurfaceReason::GeneratedSurface);
+    }
+    if rows.iter().any(|property| property.kind != rows[0].kind) {
+        reasons.push(RustGeneratedSurfaceReason::AmbiguousDeclarationKind);
+    }
+    Ok(reasons)
 }
 
 /// The type aliases that denote one type.
@@ -606,16 +674,22 @@ pub fn rust_direct_descendants(
     token: QueryToken<'_>,
     unit: &CodeUnit,
     keep_going: &dyn Fn() -> bool,
-) -> Result<HashSet<CodeUnit>, RustCargoRouteError> {
+) -> Result<crate::graph_support::RustProofAnswer<HashSet<CodeUnit>>, RustCargoRouteError> {
     let mut counterparts = Vec::new();
+    let mut completion = RustProofCompletion::Complete;
     for declaration in declaration_sites_of(rust, unit)? {
-        counterparts.extend(rust.rust_types_implementing(&declaration)?);
+        let answer = rust.rust_types_implementing_proof(&declaration)?;
+        completion.merge(answer.completion);
+        counterparts.extend(answer.value);
     }
-    canonical_units(
-        rust,
-        token,
-        units_at_declarations(rust, &counterparts, keep_going)?,
-    )
+    Ok(crate::graph_support::RustProofAnswer {
+        value: canonical_units(
+            rust,
+            token,
+            units_at_declarations(rust, &counterparts, keep_going)?,
+        )?,
+        completion,
+    })
 }
 
 /// One Rust member's family: the trait member it answers, or the impl members
@@ -629,42 +703,67 @@ pub fn rust_direct_descendants(
 /// The one fact that bound set cannot carry is the workspace-wide one: an
 /// `impl Trait for Type` whose trait reference never bound has no row in the
 /// relation to be found by, and it still means the trait's implementations are
-/// not exhaustively known. `rust_crate_unresolved_trait_impls` records exactly
-/// those by spelling, which is why the check below is asked by identifier.
+/// not exhaustively known. The unresolved inventory also covers structural
+/// subjects without nominal rows, so it is queried for every visible spelling.
+/// Enumerate trait spellings, stopping when the census is cancelled.
+pub type TraitSpellings<'a> =
+    dyn Fn(&CodeUnit, &dyn Fn() -> bool) -> Result<SpellingSet, RustCargoRouteError> + 'a;
+
 pub fn rust_member_family_of(
     rust: &dyn RustFactSource,
     token: QueryToken<'_>,
     member: &CodeUnit,
+    trait_spellings: &TraitSpellings<'_>,
 ) -> Result<RustMemberFamily, RustCargoRouteError> {
-    rust_member_family_of_while(rust, token, member, &|| true)
+    rust_member_family_of_while(rust, token, member, trait_spellings, &|| true)
 }
 
 pub fn rust_member_family_of_while(
     rust: &dyn RustFactSource,
     token: QueryToken<'_>,
     member: &CodeUnit,
+    trait_spellings: &TraitSpellings<'_>,
     keep_going: &dyn Fn() -> bool,
 ) -> Result<RustMemberFamily, RustCargoRouteError> {
-    Ok(rust_member_family_and_setup_of_while(rust, token, member, keep_going)?.0)
+    let mut headers = rust.hierarchy_read_context(keep_going);
+    Ok(
+        rust_member_family_and_setup_of_while(rust, &mut *headers, token, member, trait_spellings)?
+            .0,
+    )
 }
 
 /// [`rust_member_family_of_while`], and whether an unavailable setup read (the
 /// bound-impl or macro inventory) left the census open. The caller reports that
 /// as the operational stop the read itself is (#17938).
-pub fn rust_member_family_and_setup_of_while(
+///
+/// `headers` is the request's context: the owning-trait read and every
+/// residual impl header of the family walk share its single operation and its
+/// cancellation, and the caller reads `headers.operational_gap()` afterwards to
+/// render the request's reason.
+pub fn rust_member_family_and_setup_of_while<'a>(
     rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
     token: QueryToken<'_>,
     member: &CodeUnit,
-    keep_going: &dyn Fn() -> bool,
+    trait_spellings: &TraitSpellings<'_>,
 ) -> Result<(RustMemberFamily, bool), RustCargoRouteError> {
+    let keep_going = headers.keep_going();
     check_census(keep_going)?;
     // A member whose own declaration properties cannot be read tells us nothing
     // about an owning trait, but that is not a failed question: the walk over
     // its own file is exactly what the workspace pass did with it, and it
-    // answers. Only a genuine read failure propagates.
-    let owning_trait = match owning_trait_of_member_while(rust, token, member, keep_going) {
-        Ok(found) => found,
-        Err(RustCargoRouteError::Unavailable) => None,
+    // answers. Only a genuine read failure propagates. An unproved header is
+    // the same: the member's own impl is walked below and reports itself open.
+    let (owning_trait, owner_completion) = match owning_trait_of_member_while(rust, headers, member)
+    {
+        Ok(answer) => (
+            match answer.value {
+                RustImplMemberTrait::Workspace(unit) => Some(unit),
+                _ => None,
+            },
+            answer.completion,
+        ),
+        Err(RustCargoRouteError::Unavailable) => (None, RustProofCompletion::Complete),
         Err(error) => return Err(error),
     };
     check_census(keep_going)?;
@@ -674,10 +773,14 @@ pub fn rust_member_family_and_setup_of_while(
         // file the rows that did read name, can still establish edges.
         // Cancellation propagates, and store failures were recorded where
         // they occurred (#17938).
-        let (plan, mut inventory_complete) =
-            TraitImplPlan::read_partial(rust, &owning_trait, keep_going)?;
+        let plan_answer =
+            TraitImplPlan::read_partial(rust, &owning_trait, trait_spellings, keep_going)?;
+        let (plan, mut inventory_complete) = plan_answer.value;
         let (namings, macros_complete) = macro_namings(rust, &plan.spellings, keep_going)?;
         inventory_complete &= macros_complete;
+        let setup_unavailable = !inventory_complete;
+        inventory_complete &= matches!(plan_answer.completion, RustProofCompletion::Complete)
+            && matches!(owner_completion, RustProofCompletion::Complete);
         check_census(keep_going)?;
         // Read the member and trait files first, then every remaining file:
         // an open inventory can still contain established later edges.
@@ -694,15 +797,15 @@ pub fn rust_member_family_and_setup_of_while(
         return RustHierarchyIndex::trait_member_family(
             rust,
             token,
+            headers,
             &owning_trait,
             member,
             &files,
             &plan,
             &namings,
             inventory_complete,
-            keep_going,
         )
-        .map(|family| (family, !inventory_complete));
+        .map(|family| (family, setup_unavailable));
     }
 
     // No owning trait resolved. Either the member joins no trait family at all,
@@ -719,24 +822,63 @@ pub fn rust_member_family_and_setup_of_while(
         return Ok((RustMemberFamily::NotTracked, false));
     }
     let files = [member.source().clone()];
-    let index = RustHierarchyIndex::read_over_while(rust, token, &files, keep_going)?;
-    Ok((index.member_family(member), false))
+    let index = RustHierarchyIndex::read_over_while(rust, token, headers, &files)?;
+    let family = index.member_family(member);
+    let family = if matches!(owner_completion, RustProofCompletion::Complete) {
+        family
+    } else {
+        let (implements, implemented_by) = match family {
+            RustMemberFamily::Proven {
+                implements,
+                implemented_by,
+            }
+            | RustMemberFamily::NotEnumerable {
+                implements,
+                implemented_by,
+                ..
+            } => (implements, implemented_by),
+            RustMemberFamily::NotTracked => (Vec::new(), Vec::new()),
+        };
+        RustMemberFamily::NotEnumerable { implements, implemented_by, reason: brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::CoverageIncomplete }
+    };
+    Ok((family, false))
 }
 
 /// Resolve only the declaration implemented by an authored impl member.
+///
+/// This is an inspection entry point without a request: it cannot be
+/// cancelled. A request uses [`rust_member_implements_of_while`].
 pub fn rust_member_implements_of(
     rust: &dyn RustFactSource,
-    token: QueryToken<'_>,
     member: &CodeUnit,
 ) -> Result<RustMemberImplements, RustCargoRouteError> {
-    if member_is_declared_in_a_trait(rust, member)? || !member_is_declared_in_an_impl(rust, member)?
+    let keep_going: &dyn Fn() -> bool = &|| true;
+    let mut headers = rust.hierarchy_read_context(keep_going);
+    rust_member_implements_of_while(rust, &mut *headers, member)
+}
+
+/// [`rust_member_implements_of`] for the request whose context is `headers`;
+/// the caller reads `headers.operational_gap()` afterwards to render the
+/// request's reason.
+pub fn rust_member_implements_of_while<'a>(
+    rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
+    member: &CodeUnit,
+) -> Result<RustMemberImplements, RustCargoRouteError> {
+    let keep_going = headers.keep_going();
+    if member_is_declared_in_a_trait_while(rust, member, keep_going)?
+        || !member_is_declared_in_an_impl_while(rust, member, keep_going)?
     {
         return Ok(RustMemberImplements::NotTracked);
     }
-    // The tracked forward header resolver records module and re-export reads;
-    // the persisted impl-row lookup does not record those dependencies.
-    let Some(owning_trait) = rust_trait_for_impl_member(rust, token, member)? else {
-        let facts = rust.canonical_rust_hierarchy_source_facts(member.source(), &|| true)?;
+    // The persisted impl-row lookup records no module or re-export dependency,
+    // so the header is read natively instead of taking a row.
+    let RustImplMemberTrait::Workspace(owning_trait) =
+        rust_impl_member_trait_while(rust, headers, member)?
+    else {
+        // An external, unowned or unproved header all leave the family not
+        // enumerable; an unproved one is open rather than external.
+        let facts = rust.canonical_rust_hierarchy_source_facts(member.source(), keep_going)?;
         let declarations = member_declarations(&facts, member);
         return Ok(
             if facts.items.impls.iter().any(|implementation| {
@@ -750,23 +892,28 @@ pub fn rust_member_implements_of(
         );
     };
     let mut builder = RustHierarchyBuilder {
+        census_keep_going: Some(keep_going),
         enumeration_complete: true,
         ..RustHierarchyBuilder::default()
     };
     let trait_facts =
-        rust.canonical_rust_hierarchy_source_facts(owning_trait.source(), &|| true)?;
-    let mut trait_index =
-        RustHierarchyFileIndex::new(rust, owning_trait.source(), trait_facts.as_ref(), &|| true)?;
+        rust.canonical_rust_hierarchy_source_facts(owning_trait.source(), keep_going)?;
+    let mut trait_index = RustHierarchyFileIndex::new(
+        rust,
+        owning_trait.source(),
+        trait_facts.as_ref(),
+        keep_going,
+    )?;
     retain_rust_placement(&mut trait_index, &owning_trait);
     builder.record_trait_methods(&trait_index)?;
 
     let member_facts = if member.source() == owning_trait.source() {
         trait_facts
     } else {
-        rust.canonical_rust_hierarchy_source_facts(member.source(), &|| true)?
+        rust.canonical_rust_hierarchy_source_facts(member.source(), keep_going)?
     };
     let mut member_index =
-        RustHierarchyFileIndex::new(rust, member.source(), member_facts.as_ref(), &|| true)?;
+        RustHierarchyFileIndex::new(rust, member.source(), member_facts.as_ref(), keep_going)?;
     retain_rust_placement(&mut member_index, member);
     let declarations = member_declarations(&member_facts, member);
     for implementation in &member_facts.items.impls {
@@ -780,13 +927,15 @@ pub fn rust_member_implements_of(
     }
     // The owning trait is established, so a missing pairing for this impl
     // member is incomplete rather than an untracked inherent item.
-    Ok(match builder.finish().member_family(member) {
-        RustMemberFamily::Proven { implements, .. } => RustMemberImplements::Proven(implements),
-        RustMemberFamily::NotEnumerable { implements, .. } => {
-            RustMemberImplements::NotEnumerable(implements)
-        }
-        RustMemberFamily::NotTracked => RustMemberImplements::NotEnumerable(Vec::new()),
-    })
+    Ok(
+        match builder.finish_while(keep_going)?.member_family(member) {
+            RustMemberFamily::Proven { implements, .. } => RustMemberImplements::Proven(implements),
+            RustMemberFamily::NotEnumerable { implements, .. } => {
+                RustMemberImplements::NotEnumerable(implements)
+            }
+            RustMemberFamily::NotTracked => RustMemberImplements::NotEnumerable(Vec::new()),
+        },
+    )
 }
 
 /// One trait's impls as its crate rows state them, grouped by the live file
@@ -808,8 +957,10 @@ struct TraitImplPlan {
     /// Every other file the rows place an impl of the trait, or of its
     /// spelling, in.
     other_files: HashSet<ProjectFile>,
-    /// The names the trait's impl rows spelled it with.
+    /// All visible trait spellings plus those recorded in bound impl rows.
     spellings: HashSet<String>,
+    /// The request's placement memo, shared by every consumer of the plan.
+    mounts: std::cell::RefCell<crate::graph_support::MountMemo>,
 }
 
 impl TraitImplPlan {
@@ -817,15 +968,30 @@ impl TraitImplPlan {
     fn read_partial(
         rust: &dyn RustFactSource,
         trait_unit: &CodeUnit,
+        trait_spellings: &TraitSpellings<'_>,
         keep_going: &dyn Fn() -> bool,
-    ) -> Result<(Self, bool), RustCargoRouteError> {
+    ) -> Result<crate::graph_support::RustProofAnswer<(Self, bool)>, RustCargoRouteError> {
         check_census(keep_going)?;
         let mut complete = true;
+        let mut completion = RustProofCompletion::Complete;
         let mut plan = Self {
             bound: HashMap::default(),
             other_files: HashSet::default(),
             spellings: std::iter::once(trait_unit.identifier().to_string()).collect(),
+            mounts: Default::default(),
         };
+        // A partial census keeps the names it read and opens the census.
+        match trait_spellings(trait_unit, keep_going) {
+            Ok(set) => {
+                if set.census != CensusCompleteness::Complete {
+                    complete = false;
+                }
+                plan.spellings.extend(set.names);
+            }
+            Err(RustCargoRouteError::Cancelled) => return Err(RustCargoRouteError::Cancelled),
+            Err(RustCargoRouteError::Unavailable) => complete = false,
+        }
+        check_census(keep_going)?;
         let declarations = census_read(
             &mut complete,
             declaration_sites_of_while(rust, trait_unit, keep_going),
@@ -840,11 +1006,15 @@ impl TraitImplPlan {
             {
                 plan.spellings.extend(spellings);
             }
-            let Some(rows) = census_read(&mut complete, rust.rust_trait_impl_rows(&declaration))?
+            // TraitImplPlan is a proof consumer: the impls it binds and the
+            // files it nominates are what the selected build proves.
+            let Some(rows) =
+                census_read(&mut complete, rust.rust_trait_impl_rows_proof(&declaration))?
             else {
                 continue;
             };
-            for row in rows {
+            completion.merge(rows.completion);
+            for row in rows.value {
                 check_census(keep_going)?;
                 let Some(file) = live_file_at(rust, row.impl_blob, &row.impl_rel_path) else {
                     continue;
@@ -865,18 +1035,26 @@ impl TraitImplPlan {
                 }
             }
         }
-        if let Some(unresolved) = census_read(
-            &mut complete,
-            rust.rust_unresolved_trait_impl_files(trait_unit.identifier()),
-        )? {
-            for row in unresolved {
-                check_census(keep_going)?;
-                plan.other_files
-                    .extend(live_file_at(rust, row.impl_blob, &row.impl_rel_path));
+        let mut spellings: Vec<_> = plan.spellings.iter().collect();
+        spellings.sort_unstable();
+        for spelling in spellings {
+            check_census(keep_going)?;
+            if let Some(unresolved) = census_read(
+                &mut complete,
+                rust.rust_unresolved_trait_impl_files(spelling),
+            )? {
+                for row in unresolved {
+                    check_census(keep_going)?;
+                    plan.other_files
+                        .extend(live_file_at(rust, row.impl_blob, &row.impl_rel_path));
+                }
             }
         }
         check_census(keep_going)?;
-        Ok((plan, complete))
+        Ok(crate::graph_support::RustProofAnswer {
+            value: (plan, complete),
+            completion,
+        })
     }
 
     fn files(&self) -> impl Iterator<Item = ProjectFile> + '_ {
@@ -941,13 +1119,6 @@ fn macro_namings(
 ///
 /// Read from the member's own source facts, which the reader has already
 /// loaded: no resolution, no walk, no other file.
-fn member_is_declared_in_an_impl(
-    rust: &dyn RustFactSource,
-    member: &CodeUnit,
-) -> Result<bool, RustCargoRouteError> {
-    member_is_declared_in_an_impl_while(rust, member, &|| true)
-}
-
 fn member_is_declared_in_an_impl_while(
     rust: &dyn RustFactSource,
     member: &CodeUnit,
@@ -967,15 +1138,8 @@ fn member_is_declared_in_an_impl_while(
 }
 
 /// Whether a declaration is a direct member of some `trait` body in its own
-/// file. The same read as [`member_is_declared_in_an_impl`], for the other
+/// file. The same read as [`member_is_declared_in_an_impl_while`], for the other
 /// item that owns members.
-fn member_is_declared_in_a_trait(
-    rust: &dyn RustFactSource,
-    member: &CodeUnit,
-) -> Result<bool, RustCargoRouteError> {
-    member_is_declared_in_a_trait_while(rust, member, &|| true)
-}
-
 fn member_is_declared_in_a_trait_while(
     rust: &dyn RustFactSource,
     member: &CodeUnit,
@@ -1041,40 +1205,48 @@ fn declares_any(
 /// member's file alone, never read the trait's method table, and withheld a
 /// family the workspace pass proved. Only a trait body child's parent is
 /// asked, and that parent is the trait, declared in the same file.
-fn owning_trait_of_member_while(
+fn owning_trait_of_member_while<'a>(
     rust: &dyn RustFactSource,
-    token: QueryToken<'_>,
+    headers: &mut dyn HierarchyReadContext<'a>,
     member: &CodeUnit,
-    keep_going: &dyn Fn() -> bool,
-) -> Result<Option<CodeUnit>, RustCargoRouteError> {
+) -> Result<crate::graph_support::RustProofAnswer<RustImplMemberTrait>, RustCargoRouteError> {
+    let keep_going = headers.keep_going();
     check_census(keep_going)?;
     if member_is_declared_in_a_trait_while(rust, member, keep_going)?
         && let Some(parent) = rust.parent_of(member)
         && is_rust_trait_declaration(rust, &parent)?
     {
-        return Ok(Some(parent));
+        return Ok(crate::graph_support::RustProofAnswer::complete(
+            RustImplMemberTrait::Workspace(parent),
+        ));
     }
     check_census(keep_going)?;
-    if let Some(trait_unit) = row_trait_of_impl_member(rust, member, keep_going)? {
-        return Ok(Some(trait_unit));
-    }
-    rust_trait_for_impl_member_while(rust, token, member, keep_going)
+    let answer = row_trait_of_impl_member(rust, headers, member)?;
+    let value = match answer.value {
+        Some(trait_unit) => RustImplMemberTrait::Workspace(trait_unit),
+        None => rust_impl_member_trait_while(rust, headers, member)?,
+    };
+    Ok(crate::graph_support::RustProofAnswer {
+        value,
+        completion: answer.completion,
+    })
 }
 
 /// The trait the crate rows say a member's impl states, when they say exactly
 /// one. The member's own source facts name its impl item, and the row is
 /// sought by that item; an impl the rows could not bind answers `None`, and
 /// the caller resolves its header instead.
-fn row_trait_of_impl_member(
+fn row_trait_of_impl_member<'a>(
     rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
     member: &CodeUnit,
-    keep_going: &dyn Fn() -> bool,
-) -> Result<Option<CodeUnit>, RustCargoRouteError> {
+) -> Result<crate::graph_support::RustProofAnswer<Option<CodeUnit>>, RustCargoRouteError> {
+    let keep_going = headers.keep_going();
     check_census(keep_going)?;
     // Persisted impl coordinates cannot distinguish mounts of one file;
     // resolve the header in the member's own placement instead.
     if member.has_multiple_rust_placements() {
-        return Ok(None);
+        return Ok(crate::graph_support::RustProofAnswer::complete(None));
     }
     let facts = rust.canonical_rust_hierarchy_source_facts(member.source(), keep_going)?;
     let declarations = member_declarations(&facts, member);
@@ -1084,10 +1256,17 @@ fn row_trait_of_impl_member(
         .iter()
         .filter(|impl_fact| declares_any(&impl_fact.body_children, &declarations));
     let (Some(impl_fact), None) = (impls.next(), impls.next()) else {
-        return Ok(None);
+        return Ok(crate::graph_support::RustProofAnswer::complete(None));
     };
+    // A cfg-conditional impl's row cannot say which world binds it.
+    if !headers
+        .cfg_conditional(member.source(), &facts, &[impl_fact.declaration])?
+        .is_empty()
+    {
+        return Ok(crate::graph_support::RustProofAnswer::complete(None));
+    }
     let Some(blob) = rust.live_blobs().oid_for_path(member.source()) else {
-        return Ok(None);
+        return Ok(crate::graph_support::RustProofAnswer::complete(None));
     };
     let impl_item = RustPlacedDeclaration {
         rel_path: rel_path_string(member.source()),
@@ -1095,18 +1274,31 @@ fn row_trait_of_impl_member(
         declaration: impl_fact.declaration.get(),
     };
     check_census(keep_going)?;
-    let traits = rust.rust_traits_of_impl(&impl_item)?;
+    let answer = rust.rust_traits_of_impl_proof(&impl_item)?;
+    let traits = answer.value;
     check_census(keep_going)?;
     let mut units = match units_at_declarations(rust, &traits, keep_going) {
         Ok(units) => units,
-        Err(RustCargoRouteError::Unavailable) => return Ok(None),
+        Err(RustCargoRouteError::Unavailable) => {
+            return Ok(crate::graph_support::RustProofAnswer {
+                value: None,
+                completion: answer.completion,
+            });
+        }
         Err(error) => return Err(error),
     };
     units.sort();
     units.dedup();
-    Ok(match units.as_slice() {
-        [unit] => Some(unit.clone()),
-        _ => None,
+    // A row names one placement of the trait: when the trait's file is mounted
+    // more than once the header is read in the member's own placement.
+    Ok(crate::graph_support::RustProofAnswer {
+        value: match units.as_slice() {
+            [unit] if !crate::graph_support::rust_file_is_multi_mounted(rust, unit.source()) => {
+                Some(unit.clone())
+            }
+            _ => None,
+        },
+        completion: answer.completion,
     })
 }
 
@@ -1116,52 +1308,72 @@ pub struct RustImplicitImplCallers {
     pub method: CodeUnit,
     pub trait_name: String,
     pub self_type: Option<CodeUnit>,
+    /// Why the impl's trait header is not proved, when it is not. An external
+    /// trait is proved and carries no cause: it is an ordinary implicit
+    /// caller, where an unproved header is only the same fallback made without
+    /// the proof.
+    pub trait_header_open: Option<RustImplHeaderOpen>,
+    /// The byte span of the impl item whose header this is.
+    pub impl_span: (usize, usize),
 }
 
 /// Impl methods with their workspace trait member or implicit-caller fallback.
-/// Reads canonical source facts and uses the hierarchy resolver for both header types.
-/// The returned vector belongs to one graph query.
-pub fn rust_implicit_impl_callers_for_file(
+/// Reads canonical source facts and the native header answer for every trait
+/// header, and the hierarchy resolver for the Self type.
+/// The returned vector belongs to one graph query. `headers` is the request's
+/// own reader, shared by every file so the whole request reads one selected
+/// operation.
+pub fn rust_implicit_impl_callers_for_file<'a>(
     rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
     token: QueryToken<'_>,
     file: &ProjectFile,
 ) -> Result<Vec<RustImplicitImplCallers>, RustCargoRouteError> {
-    let facts = rust.canonical_rust_hierarchy_source_facts(file, &|| true)?;
-    let file_index = RustHierarchyFileIndex::new(rust, file, facts.as_ref(), &|| true)?;
+    let keep_going = headers.keep_going();
+    check_census(keep_going)?;
+    let facts = rust.canonical_rust_hierarchy_source_facts(file, keep_going)?;
+    let file_index = RustHierarchyFileIndex::new(rust, file, facts.as_ref(), keep_going)?;
     let contexts = &file_index.contexts;
     let types = &file_index.types;
+    let wanted: Vec<_> = facts
+        .items
+        .impls
+        .iter()
+        .filter(|implementation| {
+            implementation.trait_type.is_some() && implementation.negation.is_none()
+        })
+        .map(|implementation| implementation.declaration)
+        .collect();
+    let answers = headers.read(file, facts.as_ref(), &wanted)?;
+    assert_eq!(answers.len(), wanted.len(), "one header answer per impl");
+    let answers: HashMap<_, _> = wanted.into_iter().zip(answers).collect();
     let mut result = Vec::new();
     for implementation in &facts.items.impls {
+        check_census(keep_going)?;
         let Some(trait_occurrence) = implementation.trait_type else {
             continue;
         };
         if implementation.negation.is_some() {
             continue;
         }
+        let header = &answers[&implementation.declaration];
+        if matches!(header.which_trait(), WhichTrait::Inactive) {
+            continue;
+        }
         let trait_type = types[&trait_occurrence];
-        let binder =
-            contexts.primary_import_binder(facts.as_ref(), implementation.context, &|| true)?;
-        let workspace_trait = resolve_rust_hierarchy_source_ref_in_placement(
-            rust,
-            token,
-            file,
-            file_index.unique_placement_anchor(),
-            contexts,
-            facts.as_ref(),
-            implementation.context,
-            &binder,
-            trait_type,
-            |candidate| is_rust_trait_declaration(rust, candidate),
-        )?;
+        let workspace_trait = match header.which_trait() {
+            WhichTrait::Proved(unit) => Some(unit),
+            WhichTrait::External | WhichTrait::Inactive | WhichTrait::Gap(_) => None,
+        };
         let mut trait_methods = Vec::new();
-        if let Some(trait_unit) = &workspace_trait {
+        if let Some(trait_unit) = workspace_trait {
             let trait_facts =
-                rust.canonical_rust_hierarchy_source_facts(trait_unit.source(), &|| true)?;
+                rust.canonical_rust_hierarchy_source_facts(trait_unit.source(), keep_going)?;
             let trait_index = RustHierarchyFileIndex::new(
                 rust,
                 trait_unit.source(),
                 trait_facts.as_ref(),
-                &|| true,
+                keep_going,
             )?;
             for trait_fact in &trait_facts.items.traits {
                 if trait_index
@@ -1199,6 +1411,11 @@ pub fn rust_implicit_impl_callers_for_file(
             if generic_impl_target_is_dependent(generic_parameters, target) {
                 None
             } else {
+                let binder = contexts.primary_import_binder(
+                    facts.as_ref(),
+                    implementation.context,
+                    keep_going,
+                )?;
                 resolve_rust_hierarchy_source_ref_in_placement(
                     rust,
                     token,
@@ -1255,6 +1472,13 @@ pub fn rust_implicit_impl_callers_for_file(
                         method: unit.clone(),
                         trait_name: trait_name.clone(),
                         self_type: unique_placement.then(|| self_type.clone()).flatten(),
+                        trait_header_open: match header.which_trait() {
+                            WhichTrait::Gap(gap) => Some(gap.cause),
+                            WhichTrait::Proved(_) | WhichTrait::External | WhichTrait::Inactive => {
+                                None
+                            }
+                        },
+                        impl_span: facts.declaration_spans[implementation.declaration.index()],
                     });
                 }
             }
@@ -1263,23 +1487,41 @@ pub fn rust_implicit_impl_callers_for_file(
     Ok(result)
 }
 
-pub fn rust_trait_for_impl_member(
-    rust: &dyn RustFactSource,
-    token: QueryToken<'_>,
-    member: &CodeUnit,
-) -> Result<Option<CodeUnit>, RustCargoRouteError> {
-    rust_trait_for_impl_member_while(rust, token, member, &|| true)
+/// What the impl an authored member sits in states as its trait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustImplMemberTrait {
+    /// Every source alternative of the member sits in an impl of this one
+    /// workspace trait.
+    Workspace(CodeUnit),
+    /// The member is in no trait impl, or its alternatives sit in impls that
+    /// state no common trait. A structural answer, not an unproved one.
+    Unowned,
+    /// The impl states a trait outside the workspace.
+    External,
+    /// The impl's header is not proved (or its alternatives disagree).
+    Open(RustImplHeaderOpen),
 }
 
-fn rust_trait_for_impl_member_while(
+/// An inspection entry point without a request: it cannot be cancelled. A
+/// request uses [`rust_impl_member_trait_while`] with its own context.
+pub fn rust_impl_member_trait(
     rust: &dyn RustFactSource,
-    token: QueryToken<'_>,
     member: &CodeUnit,
-    keep_going: &dyn Fn() -> bool,
-) -> Result<Option<CodeUnit>, RustCargoRouteError> {
+) -> Result<RustImplMemberTrait, RustCargoRouteError> {
+    let keep_going: &dyn Fn() -> bool = &|| true;
+    let mut headers = rust.hierarchy_read_context(keep_going);
+    rust_impl_member_trait_while(rust, &mut *headers, member)
+}
+
+/// [`rust_impl_member_trait`] over a request's own read context.
+pub fn rust_impl_member_trait_while<'a>(
+    rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
+    member: &CodeUnit,
+) -> Result<RustImplMemberTrait, RustCargoRouteError> {
+    let keep_going = headers.keep_going();
     check_census(keep_going)?;
     let facts = rust.canonical_rust_hierarchy_source_facts(member.source(), keep_going)?;
-    let contexts = RustSourceContextIndex::new(facts.as_ref(), keep_going)?;
 
     // The publication bridge has unique (declaration, unit) pairs. Retain
     // canonical source order, including the order of fallible resolution.
@@ -1307,57 +1549,57 @@ fn rust_trait_for_impl_member_while(
         }
     }
 
-    let mut types = HashMap::default();
-    for ty in &facts.types {
-        check_census(keep_going)?;
-        assert!(
-            types.insert(ty.occurrence, ty).is_none(),
-            "one source occurrence cannot own two Rust type facts"
-        );
-    }
-
-    let mut resolved = None;
+    // Every source alternative must describe the same structural owner. All
+    // alternatives inherent or otherwise unowned is `Unowned`; a mix of trait
+    // and non-trait alternatives is ambiguous and must never select either.
+    let mut impls = Vec::new();
+    let mut seen_impls = HashSet::default();
+    let mut unowned_alternatives = 0usize;
+    let mut total_alternatives = 0usize;
     for declaration in declaration_ids {
         check_census(keep_going)?;
-        let Some(impl_fact) = impl_by_child.get(&declaration).copied() else {
-            // Every source alternative must describe the same structural
-            // owner. An inherent or otherwise unowned alternative therefore
-            // makes the result ambiguous rather than selecting a trait one.
-            return Ok(None);
-        };
-        let Some(trait_type) = impl_fact.trait_type else {
-            return Ok(None);
-        };
-        let trait_type = types
-            .get(&trait_type)
-            .expect("published impl trait type has a type source fact");
-        let binder =
-            contexts.primary_import_binder(facts.as_ref(), impl_fact.context, keep_going)?;
-        let Some(candidate) = resolve_rust_hierarchy_source_ref_in_placement(
-            rust,
-            token,
-            member.source(),
-            Some(member),
-            &contexts,
-            facts.as_ref(),
-            impl_fact.context,
-            &binder,
-            trait_type,
-            |candidate| is_rust_trait_declaration(rust, candidate),
-        )?
-        else {
-            return Ok(None);
-        };
-        check_census(keep_going)?;
-        if resolved
-            .as_ref()
-            .is_some_and(|previous| previous != &candidate)
-        {
-            return Ok(None);
+        total_alternatives += 1;
+        match impl_by_child.get(&declaration).copied() {
+            Some(impl_fact) if impl_fact.trait_type.is_some() => {
+                if seen_impls.insert(impl_fact.declaration) {
+                    impls.push(impl_fact.declaration);
+                }
+            }
+            _ => unowned_alternatives += 1,
         }
-        resolved = Some(candidate);
     }
-    Ok(resolved)
+    if unowned_alternatives == total_alternatives {
+        return Ok(RustImplMemberTrait::Unowned);
+    }
+    if unowned_alternatives != 0 {
+        return Ok(RustImplMemberTrait::Open(RustImplHeaderOpen::Ambiguous));
+    }
+    let answers = headers.read(member.source(), facts.as_ref(), &impls)?;
+    assert_eq!(answers.len(), impls.len(), "one header answer per impl");
+    check_census(keep_going)?;
+    let mut resolved: Option<RustImplTraitHeader> = None;
+    for answer in answers {
+        if matches!(answer.which_trait(), WhichTrait::Inactive) {
+            continue;
+        }
+        if let WhichTrait::Gap(gap) = answer.which_trait() {
+            return Ok(RustImplMemberTrait::Open(gap.cause));
+        }
+        match &resolved {
+            Some(previous) if previous != &answer => {
+                return Ok(RustImplMemberTrait::Open(RustImplHeaderOpen::Ambiguous));
+            }
+            _ => resolved = Some(answer),
+        }
+    }
+    Ok(match resolved {
+        Some(RustImplTraitHeader::Workspace(unit)) => RustImplMemberTrait::Workspace(unit),
+        Some(RustImplTraitHeader::External) => RustImplMemberTrait::External,
+        Some(RustImplTraitHeader::ProvedInactive(_)) | None => RustImplMemberTrait::Unowned,
+        Some(RustImplTraitHeader::Open(_)) => {
+            unreachable!("every alternative had a trait header and none was open")
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2182,15 +2424,18 @@ impl RustHierarchyIndex {
         token: QueryToken<'_>,
         files: &[ProjectFile],
     ) -> Result<Self, RustCargoRouteError> {
-        Self::read_over_while(rust, token, files, &|| true)
+        let keep_going: &dyn Fn() -> bool = &|| true;
+        let mut headers = rust.hierarchy_read_context(keep_going);
+        Self::read_over_while(rust, token, &mut *headers, files)
     }
 
-    fn read_over_while(
+    fn read_over_while<'a>(
         rust: &dyn RustFactSource,
         token: QueryToken<'_>,
+        headers: &mut dyn HierarchyReadContext<'a>,
         files: &[ProjectFile],
-        keep_going: &dyn Fn() -> bool,
     ) -> Result<Self, RustCargoRouteError> {
+        let keep_going = headers.keep_going();
         check_census(keep_going)?;
         let mut builder = RustHierarchyBuilder {
             census_keep_going: Some(keep_going),
@@ -2204,15 +2449,30 @@ impl RustHierarchyIndex {
             let source_index =
                 RustHierarchyFileIndex::new(rust, file, source_facts.as_ref(), keep_going)?;
             builder.record_common_file_facts(rust, token, file, &source_index)?;
+            let mut primary = Vec::new();
             for impl_fact in &source_index.facts.items.impls {
                 check_census(keep_going)?;
-                if !source_index
-                    .contexts
-                    .is_primary(source_index.facts, impl_fact.context)?
+                if impl_fact.trait_type.is_some()
+                    && source_index
+                        .contexts
+                        .is_primary(source_index.facts, impl_fact.context)?
                 {
-                    continue;
+                    primary.push(impl_fact);
                 }
-                builder.record_primary_impl(rust, token, file, &source_index, impl_fact)?;
+            }
+            let declarations: Vec<_> = primary.iter().map(|fact| fact.declaration).collect();
+            let answers = read_impl_headers(headers, file, source_index.facts, &declarations)?;
+            for impl_fact in primary {
+                check_census(keep_going)?;
+                builder.record_primary_impl(
+                    rust,
+                    token,
+                    file,
+                    &source_index,
+                    impl_fact,
+                    &answers[&impl_fact.declaration],
+                    None,
+                )?;
                 if builder.pair_cap_refused {
                     break 'files;
                 }
@@ -2238,17 +2498,18 @@ impl RustHierarchyIndex {
     /// Continue through all files even when the family is open: later files
     /// can still establish edges.
     #[allow(clippy::too_many_arguments)]
-    fn trait_member_family(
+    fn trait_member_family<'a>(
         rust: &dyn RustFactSource,
         token: QueryToken<'_>,
+        headers: &mut dyn HierarchyReadContext<'a>,
         trait_unit: &CodeUnit,
         member: &CodeUnit,
         files: &[ProjectFile],
         plan: &TraitImplPlan,
         namings: &HashMap<ProjectFile, Vec<MacroNaming>>,
         inventory_complete: bool,
-        keep_going: &dyn Fn() -> bool,
     ) -> Result<RustMemberFamily, RustCargoRouteError> {
+        let keep_going = headers.keep_going();
         assert_eq!(
             files.first(),
             Some(member.source()),
@@ -2259,6 +2520,10 @@ impl RustHierarchyIndex {
             enumeration_complete: inventory_complete,
             ..RustHierarchyBuilder::default()
         };
+        let trait_file_is_multi_mounted = plan
+            .mounts
+            .borrow_mut()
+            .is_multi_mounted(rust, trait_unit.source());
         'files: for file in files {
             check_census(keep_going)?;
             let facts_result = rust.canonical_rust_hierarchy_source_facts(file, keep_going);
@@ -2284,8 +2549,100 @@ impl RustHierarchyIndex {
                 builder.census_unit(result)?;
             }
             let bound = plan.bound.get(file);
+            // A row cannot be trusted for an impl of a multi-mounted file (it
+            // carries one placement's unit) or for a cfg-conditional impl (it
+            // cannot say which cfg world binds it): those are read natively.
+            let bound_ids: Vec<_> = source_index
+                .facts
+                .items
+                .impls
+                .iter()
+                .filter(|fact| bound.is_some_and(|rows| rows.contains_key(&fact.declaration.get())))
+                .map(|fact| fact.declaration)
+                .collect();
+            // Every declaration file a row trusts must have one placement: the
+            // impl's file, the trait's file, and the file of the self type
+            // the row bound (an unplaced subject is resolved structurally).
+            let rows_untrusted_by_placement = trait_file_is_multi_mounted
+                || plan.mounts.borrow_mut().is_multi_mounted(rust, file);
+            let subject_is_multi_mounted = |declaration: SourceDeclarationId| {
+                bound
+                    .and_then(|rows| rows.get(&declaration.get()))
+                    .and_then(|subject| subject.as_ref())
+                    .and_then(|placed| live_file_at(rust, placed.blob, &placed.rel_path))
+                    .is_some_and(|subject_file| {
+                        plan.mounts
+                            .borrow_mut()
+                            .is_multi_mounted(rust, &subject_file)
+                    })
+            };
+            let mut untrusted: HashSet<SourceDeclarationId> = if rows_untrusted_by_placement {
+                bound_ids.iter().copied().collect()
+            } else {
+                let read = headers.cfg_conditional(file, source_index.facts, &bound_ids);
+                builder
+                    .census_read(read)?
+                    .unwrap_or_else(|| bound_ids.iter().copied().collect())
+            };
+            // Each bound impl is visited once, by the id the rows keyed it with.
+            for &declaration in &bound_ids {
+                check_census(keep_going)?;
+                if !untrusted.contains(&declaration) && subject_is_multi_mounted(declaration) {
+                    untrusted.insert(declaration);
+                }
+            }
+            let row_of = |impl_fact: &RustImplSourceFact| {
+                bound
+                    .and_then(|rows| rows.get(&impl_fact.declaration.get()))
+                    .filter(|_| !untrusted.contains(&impl_fact.declaration))
+            };
             let member_declarations =
                 (file == member.source()).then(|| member_declarations(source_index.facts, member));
+            // An impl the rows do not bind is read natively only when it could
+            // still name the trait: no nominal name to compare, a spelling the
+            // trait's rows use, or the impl that declares `member`. Its
+            // header spelling decides membership; an unproved header whose
+            // spelling is not the trait's cannot open this family.
+            let residual = |impl_fact: &RustImplSourceFact| {
+                let trait_occurrence = impl_fact.trait_type?;
+                if row_of(impl_fact).is_some() {
+                    return None;
+                }
+                match source_type_identifier(source_index.types[&trait_occurrence]) {
+                    None => Some(impl_fact.declaration),
+                    Some(name) => (plan.spellings.contains(name)
+                        || member_declarations.as_ref().is_some_and(|declarations| {
+                            declares_any(&impl_fact.body_children, declarations)
+                        }))
+                    .then_some(impl_fact.declaration),
+                }
+            };
+            let mut wanted = Vec::new();
+            for impl_fact in &source_index.facts.items.impls {
+                check_census(keep_going)?;
+                let Some(declaration) = residual(impl_fact) else {
+                    continue;
+                };
+                let primary = source_index
+                    .contexts
+                    .is_primary(source_index.facts, impl_fact.context);
+                if builder.census_read(primary)? == Some(true) {
+                    wanted.push(declaration);
+                }
+            }
+            let read = headers.read(file, source_index.facts, &wanted);
+            let answers: HashMap<_, _> = match builder.census_read(read)? {
+                Some(answers) => wanted.iter().copied().zip(answers).collect(),
+                None => wanted
+                    .iter()
+                    .map(|declaration| {
+                        (
+                            *declaration,
+                            RustImplTraitHeader::Open(RustImplHeaderOpen::Unavailable),
+                        )
+                    })
+                    .collect(),
+            };
             for impl_fact in &source_index.facts.items.impls {
                 check_census(keep_going)?;
                 let primary = source_index
@@ -2297,11 +2654,10 @@ impl RustHierarchyIndex {
                 if !primary {
                     continue;
                 }
-                let Some(trait_occurrence) = impl_fact.trait_type else {
+                if impl_fact.trait_type.is_none() {
                     continue;
-                };
-                let declaration = impl_fact.declaration.get();
-                if let Some(subject) = bound.and_then(|bound| bound.get(&declaration)) {
+                }
+                if let Some(subject) = row_of(impl_fact) {
                     let binder;
                     let subject = match subject {
                         Some(subject) => ImplSubject::Row(subject),
@@ -2333,18 +2689,21 @@ impl RustHierarchyIndex {
                     }
                     continue;
                 }
-                let resolves = match source_type_identifier(source_index.types[&trait_occurrence]) {
-                    None => true,
-                    Some(name) => {
-                        plan.spellings.contains(name)
-                            || member_declarations.as_ref().is_some_and(|declarations| {
-                                declares_any(&impl_fact.body_children, declarations)
-                            })
-                    }
-                };
-                if resolves {
-                    let result =
-                        builder.record_primary_impl(rust, token, file, &source_index, impl_fact);
+                if let Some(header) = answers.get(&impl_fact.declaration) {
+                    let result = builder.record_primary_impl(
+                        rust,
+                        token,
+                        file,
+                        &source_index,
+                        impl_fact,
+                        header,
+                        Some(HeaderQuestion {
+                            asked: trait_unit,
+                            declares_queried_member: member_declarations.as_ref().is_some_and(
+                                |declarations| declares_any(&impl_fact.body_children, declarations),
+                            ),
+                        }),
+                    );
                     builder.census_unit(result)?;
                     if builder.pair_cap_refused {
                         break 'files;
@@ -2354,10 +2713,37 @@ impl RustHierarchyIndex {
         }
 
         builder.census_check()?;
+        if plan
+            .spellings
+            .iter()
+            .any(|spelling| builder.unresolved_trait_identifiers.contains(spelling))
+        {
+            builder.unenumerable_traits.insert(trait_unit.clone());
+        }
         let index = builder.finish_while(keep_going)?;
         check_census(keep_going)?;
         Ok(index.member_family(member))
     }
+}
+
+/// The trait a family census asks about when it reads a residual header.
+#[derive(Clone, Copy)]
+struct HeaderQuestion<'a> {
+    asked: &'a CodeUnit,
+    /// Whether this impl declares the member the family is asked for.
+    declares_queried_member: bool,
+}
+
+/// The native trait-header answers of one file's impls, by source declaration.
+fn read_impl_headers<'a>(
+    headers: &mut dyn HierarchyReadContext<'a>,
+    file: &ProjectFile,
+    facts: &RustHierarchySourceFacts,
+    impls: &[SourceDeclarationId],
+) -> Result<HashMap<SourceDeclarationId, RustImplTraitHeader>, RustCargoRouteError> {
+    let answers = headers.read(file, facts, impls)?;
+    assert_eq!(answers.len(), impls.len(), "one header answer per impl");
+    Ok(impls.iter().copied().zip(answers).collect())
 }
 
 fn census_read<T>(
@@ -2463,6 +2849,7 @@ impl RustHierarchyBuilder<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_primary_impl(
         &mut self,
         rust: &dyn RustFactSource,
@@ -2470,6 +2857,8 @@ impl RustHierarchyBuilder<'_> {
         file: &ProjectFile,
         source_index: &RustHierarchyFileIndex<'_>,
         impl_fact: &RustImplSourceFact,
+        header: &RustImplTraitHeader,
+        question: Option<HeaderQuestion<'_>>,
     ) -> Result<(), RustCargoRouteError> {
         let Some(trait_occurrence) = impl_fact.trait_type else {
             return Ok(());
@@ -2484,31 +2873,40 @@ impl RustHierarchyBuilder<'_> {
             impl_fact.context,
             self.census_keep_going.unwrap_or(&|| true),
         )?;
-        let Some(trait_unit) = resolve_rust_hierarchy_source_ref_in_placement(
-            rust,
-            token,
-            file,
-            source_index.unique_placement_anchor(),
-            &source_index.contexts,
-            source_index.facts,
-            impl_fact.context,
-            &binder,
-            trait_type,
-            |candidate| is_rust_trait_declaration(rust, candidate),
-        )?
-        else {
-            if let Some(identifier) = source_type_identifier(trait_type) {
-                note_disqualified(
-                    "unresolved_trait_ref",
-                    &format!("ident={identifier} file={file:?}"),
-                );
-                self.unresolved_trait_identifiers
-                    .insert(identifier.to_string());
-            } else {
-                self.enumeration_complete = false;
+        // An unproved header leaves the impl unattributed: its spelling opens
+        // the family of any trait written that way, and no other trait's. A
+        // proved external trait is an exclusion when a trait's census asks
+        // (no edge, no gap); only the impl that declares the queried member
+        // leaves that member's own family not enumerable.
+        let trait_unit = match header.which_trait() {
+            WhichTrait::Proved(unit)
+                if question.is_none_or(|question| {
+                    header.implements(question.asked) == Implements::Proved
+                }) =>
+            {
+                unit
             }
-            self.mark_source_impl_members_unenumerable(source_index, impl_fact);
-            return Ok(());
+            WhichTrait::Inactive => return Ok(()),
+            WhichTrait::Proved(_) | WhichTrait::External if question.is_some() => {
+                if question.is_some_and(|question| question.declares_queried_member) {
+                    self.mark_source_impl_members_unenumerable(source_index, impl_fact);
+                }
+                return Ok(());
+            }
+            WhichTrait::Proved(_) | WhichTrait::External | WhichTrait::Gap(_) => {
+                if let Some(identifier) = source_type_identifier(trait_type) {
+                    note_disqualified(
+                        "unresolved_trait_ref",
+                        &format!("ident={identifier} file={file:?}"),
+                    );
+                    self.unresolved_trait_identifiers
+                        .insert(identifier.to_string());
+                } else {
+                    self.enumeration_complete = false;
+                }
+                self.mark_source_impl_members_unenumerable(source_index, impl_fact);
+                return Ok(());
+            }
         };
         self.record_impl_of(
             rust,
@@ -2516,7 +2914,7 @@ impl RustHierarchyBuilder<'_> {
             file,
             source_index,
             impl_fact,
-            &trait_unit,
+            trait_unit,
             ImplSubject::Resolve(&binder),
         )
     }
@@ -3111,10 +3509,6 @@ impl RustHierarchyBuilder<'_> {
 
     /// Join every pending impl member to the trait method it answers, then
     /// index the resulting pairs in both directions from the one vector.
-    fn finish(self) -> RustHierarchyIndex {
-        self.finish_while(&|| true).expect("uncancelled census")
-    }
-
     fn finish_while(
         mut self,
         keep_going: &dyn Fn() -> bool,

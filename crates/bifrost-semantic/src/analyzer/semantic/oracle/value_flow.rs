@@ -2055,6 +2055,17 @@ impl ValueFlowSnapshotBacking {
         }
         for event in &projection.replacements {
             bytes = bytes.saturating_add(alloc(std::mem::size_of_val(event.relations.as_ref())));
+            bytes = bytes.saturating_add(alloc(std::mem::size_of_val(
+                event.absent_variant_outputs.as_ref(),
+            )));
+            if let Some(receipt) = &event.exclusive_variant_output {
+                bytes = bytes.saturating_add(alloc(receipt.constructed().len()));
+                bytes =
+                    bytes.saturating_add(alloc(std::mem::size_of_val(receipt.absent_siblings())));
+                for sibling in receipt.absent_siblings() {
+                    bytes = bytes.saturating_add(alloc(sibling.len()));
+                }
+            }
             if let Some(path) = &event.constructor_path {
                 bytes = bytes.saturating_add(alloc(std::mem::size_of_val(path.as_ref())));
                 for step in path.iter() {
@@ -2138,6 +2149,15 @@ impl ValueFlowSnapshotBacking {
         }
         for event in &projection.replacements {
             bytes = bytes.saturating_add(std::mem::size_of_val(event.relations.as_ref()));
+            bytes =
+                bytes.saturating_add(std::mem::size_of_val(event.absent_variant_outputs.as_ref()));
+            if let Some(receipt) = &event.exclusive_variant_output {
+                bytes = bytes.saturating_add(receipt.constructed().len());
+                bytes = bytes.saturating_add(std::mem::size_of_val(receipt.absent_siblings()));
+                for sibling in receipt.absent_siblings() {
+                    bytes = bytes.saturating_add(sibling.len());
+                }
+            }
             if let Some(path) = &event.constructor_path {
                 bytes = bytes.saturating_add(std::mem::size_of_val(path.as_ref()));
                 for step in path.iter() {
@@ -2252,6 +2272,9 @@ impl ValueFlowSnapshot {
             }
         }
         for event in &self.backing.payload_projection.replacements {
+            for endpoint in &event.absent_variant_outputs {
+                roots.push(RetainedNode::ValueFlowEndpoint(endpoint));
+            }
             for relation in &event.relations {
                 roots.push(RetainedNode::ValueFlowEndpoint(&relation.source));
                 roots.push(RetainedNode::ValueFlowEndpoint(&relation.target));
@@ -2762,6 +2785,9 @@ impl ValueFlowSnapshot {
             relation.retained_artifacts(census);
         }
         for event in &self.backing.payload_projection.replacements {
+            for endpoint in &event.absent_variant_outputs {
+                endpoint.retained_artifacts(census);
+            }
             for relation in &event.relations {
                 relation.source.retained_artifacts(census);
                 relation.target.retained_artifacts(census);
@@ -2953,6 +2979,8 @@ impl ValueFlowSnapshot {
                 }]
                 .into_boxed_slice(),
                 constructor_path: None,
+                exclusive_variant_output: None,
+                absent_variant_outputs: Box::default(),
             }]
             .into_boxed_slice(),
             limitations: vec!["payload limitation".into()].into_boxed_slice(),

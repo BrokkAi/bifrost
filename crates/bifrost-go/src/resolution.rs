@@ -40,12 +40,11 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionRootImportAnchor, ResolutionRootImportFact, ResolutionRootImportKind,
     ResolutionRootImportKindFact, ResolutionRootImportSegmentFact, ResolutionRootReferenceFact,
     ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance,
-    ResolutionScopeKind, ResolutionSiteFact, ResolutionSiteId, ResolutionSiteKind,
-    ResolutionSupertypeFact, ResolutionSupertypeKind, ResolutionTypeComponentFact,
-    ResolutionTypeComponentKind, ResolutionTypeConstructorKind, ResolutionTypeRelationId,
-    ResolutionTypeSlotFact, ResolutionTypeSlotId, ResolutionTypeSlotRole,
-    ResolutionTypeTransferFact, ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
-    dense_ordinal,
+    ResolutionScopeKind, ResolutionSiteId, ResolutionSiteKind, ResolutionSupertypeFact,
+    ResolutionSupertypeKind, ResolutionTypeComponentFact, ResolutionTypeComponentKind,
+    ResolutionTypeConstructorKind, ResolutionTypeRelationId, ResolutionTypeSlotFact,
+    ResolutionTypeSlotId, ResolutionTypeSlotRole, ResolutionTypeTransferFact,
+    ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform, dense_ordinal,
 };
 use brokk_bifrost_core::analyzer::source_facts::{
     PrimarySourceFactCollector, SourceDeclarationId, SourceFactRows, SourceOccurrenceId,
@@ -513,17 +512,14 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         let root = self.facts.scopes[ResolutionScopeId::new(0).get() as usize];
         assert_eq!(root.kind, ResolutionScopeKind::CompilationUnit);
         assert!(root.parent.is_none());
-        let placement = ResolutionSiteId::try_from_index(self.facts.sites.len())
-            .expect("resolution site count exceeds u32");
         let placement_range = self.source_collector.occurrence(self.root_occurrence).range;
         self.site_occurrences.push(self.root_occurrence);
-        self.facts.sites.push(ResolutionSiteFact {
-            id: placement,
-            scope: root.id,
-            kind: ResolutionSiteKind::UnsupportedRoute,
-            start_byte: placement_range.start_byte,
-            end_byte: placement_range.end_byte,
-        });
+        let placement = self.facts.add_site(
+            root.id,
+            ResolutionSiteKind::UnsupportedRoute,
+            placement_range.start_byte,
+            placement_range.end_byte,
+        );
         self.facts.gaps.push(ResolutionGapFact::new(
             placement,
             ResolutionGapKind::UnsupportedPlacementBoundary,
@@ -808,6 +804,39 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                         ResolutionGapKind::MalformedSyntax,
                     )
                 }
+            }
+            "break_statement"
+            | "continue_statement"
+            | "empty_statement"
+            | "fallthrough_statement"
+            | "goto_statement"
+            | "labeled_statement" => TreeWalkAction::Descend,
+            _ if crate::syntax::go_is_statement(node) => {
+                // An unmodeled statement may bind names and may use names the
+                // generic descent does not lower. At file level a declaration
+                // binds in the package scope and may be exported, so other
+                // files' lookups must see the gap too.
+                let site = self.add_site(node, ResolutionSiteKind::UnsupportedDeclaration);
+                let binder_scope = self.declaration_scope();
+                let may_publish = self.scope(binder_scope).kind == ResolutionScopeKind::Package;
+                self.add_route_gap(
+                    site,
+                    ResolutionRouteGap::UnknownBinder {
+                        scope: binder_scope,
+                        name: None,
+                        namespace: None,
+                        may_publish,
+                    },
+                );
+                self.add_route_gap(
+                    site,
+                    ResolutionRouteGap::OmittedReference {
+                        scope: self.current_scope(),
+                        terminal: None,
+                        namespace: None,
+                    },
+                );
+                TreeWalkAction::Descend
             }
             _ => TreeWalkAction::Descend,
         }
@@ -1794,6 +1823,9 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             ResolutionNamespace::Type,
             None,
         )?;
+        if self.scope(binding_scope).kind != ResolutionScopeKind::Package {
+            self.mark_lexical_declaration(declaration, DeclarationKind::BlockLocalItem);
+        }
         self.add_type_binder(declaration, name);
         let output = self.add_slot(declaration, ResolutionTypeSlotRole::TargetTypeIdentity);
         self.facts
@@ -1870,7 +1902,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.lowered_type_parameter_lists.insert(parameters.id()),
             "a Go type-parameter list is lowered once"
         );
-        let declarations = named_children(parameters);
+        let declarations = type_parameter_list_children(parameters);
         if declarations.is_empty() {
             self.add_gap(owner, ResolutionGapKind::MalformedSyntax);
             return 0;
@@ -2186,13 +2218,16 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             ResolutionNamespace::Callable,
             None,
         )?;
-        let reference_owner = if node.kind() == "method_elem"
+        let anonymous_method = node.kind() == "method_elem"
             && self.parser_interface_method != Some(node.id())
             && self
                 .type_contexts
                 .last()
-                .is_some_and(|context| context.anonymous_interface)
-        {
+                .is_some_and(|context| context.anonymous_interface);
+        if anonymous_method {
+            self.mark_lexical_declaration(declaration, DeclarationKind::Field);
+        }
+        let reference_owner = if anonymous_method {
             self.declaration_owners.last().copied().flatten()
         } else {
             Some(declaration)
@@ -2276,13 +2311,10 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         self.scope_stack.push(callable_scope);
         if let Some(parameters) = type_parameters {
             if node.kind() == "function_declaration" {
-                let lowered =
+                // Malformed names are skipped while lowering, so the bound
+                // count is authoritative over the syntactic one.
+                self.facts.callable_signatures[signature_index].type_parameter_count =
                     self.lower_go_type_parameters(parameters, declaration, callable_scope);
-                assert_eq!(
-                    lowered,
-                    callable_type_parameter_count(node),
-                    "Go callable signature count matches its bound type parameters"
-                );
             } else {
                 self.add_gap(declaration, ResolutionGapKind::UnsupportedScopeOrBinder);
             }
@@ -6884,19 +6916,26 @@ fn type_instantiation_argument_nodes(node: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 
+/// The children of a type-parameter list other than comments. Comments are
+/// extras that may appear between any two declarations; anything else that is
+/// not a `type_parameter_declaration` is a syntax error that callers must
+/// report as a gap.
+fn type_parameter_list_children(parameters: Node<'_>) -> Vec<Node<'_>> {
+    named_children(parameters)
+        .into_iter()
+        .filter(|child| child.kind() != "comment")
+        .collect()
+}
+
+/// The number of type parameter names the callable header declares. Malformed
+/// entries declare none; `lower_go_type_parameters` reports them as gaps.
 fn callable_type_parameter_count(node: Node<'_>) -> u32 {
     node.child_by_field_name("type_parameters")
         .map_or(0, |parameters| {
-            let declarations = named_children(parameters);
-            assert!(
-                declarations
-                    .iter()
-                    .all(|declaration| declaration.kind() == "type_parameter_declaration"),
-                "Go callable type parameter list contains only declarations"
-            );
             dense_ordinal(
-                declarations
+                type_parameter_list_children(parameters)
                     .into_iter()
+                    .filter(|declaration| declaration.kind() == "type_parameter_declaration")
                     .map(|declaration| children_by_field(declaration, "name").len())
                     .sum(),
                 "Go callable type parameter",
@@ -6920,46 +6959,10 @@ fn go_dot_import_namespaces(namespace: ResolutionNamespace) -> &'static [Resolut
 
 fn validate_facts(facts: &FileResolutionFacts) {
     facts.validate_package_relations();
-    for (index, name) in facts.names.iter().enumerate() {
-        assert_eq!(name.id.index(), index);
-        assert!(!name.spelling.is_empty());
-    }
-    for (index, scope) in facts.scopes.iter().enumerate() {
-        assert_eq!(scope.id.index(), index);
-        assert!(scope.start_byte <= scope.end_byte);
-        if let Some(parent) = scope.parent {
-            assert!(parent.index() < index);
-            let parent = &facts.scopes[parent.index()];
-            assert!(
-                parent.start_byte <= scope.start_byte && scope.end_byte <= parent.end_byte,
-                "scope {:?} {:?} range {}..{} escapes parent {:?} {:?} range {}..{}",
-                scope.id,
-                scope.kind,
-                scope.start_byte,
-                scope.end_byte,
-                parent.id,
-                parent.kind,
-                parent.start_byte,
-                parent.end_byte,
-            );
-        } else {
-            assert_eq!(index, 0, "only the compilation-unit scope is a root");
-        }
+    facts.validate_structure();
+    for scope in &facts.scopes {
         if let Some(owner) = scope.owner {
             assert!(owner.index() < facts.sites.len());
-        }
-    }
-    for (index, site) in facts.sites.iter().enumerate() {
-        assert_eq!(site.id.index(), index);
-        assert!(site.scope.index() < facts.scopes.len());
-        let scope = &facts.scopes[site.scope.index()];
-        assert!(scope.start_byte <= site.start_byte && site.end_byte <= scope.end_byte);
-    }
-    for identifier in &facts.identifiers {
-        assert!(identifier.site.index() < facts.sites.len());
-        assert!(identifier.name.index() < facts.names.len());
-        if let Some(qualifier) = identifier.qualifier {
-            assert!(qualifier.index() < facts.type_slots.len());
         }
     }
     let reference_sites = facts
@@ -6991,10 +6994,6 @@ fn validate_facts(facts: &FileResolutionFacts) {
         owned_references, reference_sites,
         "each Go positioned reference publishes its declaration owner"
     );
-    for (index, slot) in facts.type_slots.iter().enumerate() {
-        assert_eq!(slot.id.index(), index);
-        assert!(slot.site.index() < facts.sites.len());
-    }
     for binder in &facts.binders {
         assert!(binder.declaration.index() < facts.sites.len());
         assert!(binder.scope.index() < facts.scopes.len());
@@ -7369,6 +7368,105 @@ mod tests {
     fn facts(source: &str) -> FileResolutionFacts {
         let tree = crate::parse::parse_go(source).expect("Go tree");
         extract_go_resolution_facts(tree.root_node(), source)
+    }
+
+    #[test]
+    #[hardwon(
+        "#20478: unclassified local aliases and anonymous interface methods made the whole file unprojectable"
+    )]
+    fn local_alias_and_anonymous_interface_method_are_lexical() {
+        let source = r#"package p
+type Original struct{}
+type PackageAlias = Original
+type Named interface { NamedMethod() }
+func run(x any) {
+    type LocalAlias = Original
+    _ = x.(interface { AnonymousMethod() })
+}
+"#;
+        let tree = crate::parse::parse_go(source).unwrap();
+        let output = output_from_tree(&tree, source);
+        let lexical = output.source_facts.lexical_declarations();
+        for (name, kind) in [
+            ("LocalAlias", DeclarationKind::BlockLocalItem),
+            ("AnonymousMethod", DeclarationKind::Field),
+        ] {
+            assert!(
+                lexical
+                    .iter()
+                    .any(|fact| fact.identifier == name && fact.kind == kind),
+                "{lexical:?}"
+            );
+        }
+        assert!(
+            !lexical
+                .iter()
+                .any(|fact| matches!(fact.identifier.as_str(), "PackageAlias" | "NamedMethod")),
+            "{lexical:?}"
+        );
+    }
+
+    #[test]
+    fn statement_grammar_boundary() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let nodes: Vec<serde_json::Value> =
+            serde_json::from_str(tree_sitter_go::NODE_TYPES).unwrap();
+        let by_name: BTreeMap<_, _> = nodes
+            .iter()
+            .filter(|n| n["named"] == true)
+            .map(|n| (n["type"].as_str().unwrap(), n))
+            .collect();
+        let mut pending = vec!["_statement"];
+        let mut leaves = BTreeSet::new();
+        while let Some(kind) = pending.pop() {
+            let node = by_name[kind];
+            if let Some(subtypes) = node.get("subtypes").and_then(|v| v.as_array()) {
+                pending.extend(subtypes.iter().map(|n| n["type"].as_str().unwrap()));
+            } else {
+                assert!(leaves.insert(kind));
+            }
+        }
+        // Each leaf is either handled by the producer's match or is an
+        // explicitly binder-free transparent statement.
+        let modeled = [
+            "assignment_statement",
+            "block",
+            "const_declaration",
+            "dec_statement",
+            "defer_statement",
+            "expression_statement",
+            "expression_switch_statement",
+            "for_statement",
+            "go_statement",
+            "if_statement",
+            "inc_statement",
+            "return_statement",
+            "select_statement",
+            "send_statement",
+            "short_var_declaration",
+            "type_declaration",
+            "type_switch_statement",
+            "var_declaration",
+        ];
+        let binder_free = [
+            "break_statement",
+            "continue_statement",
+            "empty_statement",
+            "fallthrough_statement",
+            "goto_statement",
+            "labeled_statement",
+        ];
+        let expected: BTreeSet<_> = modeled.into_iter().chain(binder_free).collect();
+        assert_eq!(leaves, expected);
+        // Pin full field/child metadata for compound forms, including clause
+        // nodes that are not themselves statement subtypes.
+        let expected: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("statement_grammar.json")).unwrap();
+        let actual: Vec<_> = expected
+            .iter()
+            .map(|n| by_name[n["type"].as_str().unwrap()].clone())
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -12656,5 +12754,96 @@ func use() { var value string; _ = value }
             );
         }
         assert!(saw_missing, "recovery inserts a MISSING node in this table");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20469: a comment or syntax error inside a Go type parameter list panicked the resolution producer"
+    )]
+    fn malformed_or_commented_type_parameter_lists_fail_closed() {
+        // (source, whether the producer must record a malformed-list gap). Shapes are taken from the Go
+        // 1.26 toolchain testdata: internal/types/testdata/check/builtins1.go
+        // (line comments between declarations),
+        // types2/testdata/local/issue47996.go (comment after an incomplete list)
+        // and syntax/testdata/tparams.go (comments plus ERROR nodes).
+        let cases: [(&str, bool); 6] = [
+            (
+                "package p\nfunc _[\n\tC3 chan int | myChan,     // single\n\tC4 chan int | chan<- int, // channels\n\tC5 <-chan int | chan<- int,\n]() {}\n",
+                false,
+            ),
+            (
+                "package p\nfunc T /* ERROR \"missing\" */ [P] /* ERROR \"missing\" */ m /* ERROR \"unexpected\" */ () /* ERROR \")\" */ { /* ERROR \"{\" */ } /* ERROR \"}\" */\n",
+                true,
+            ),
+            (
+                "package p\nfunc f[a, b /* ERROR missing type constraint */ ]()\nfunc f[a t, b t, c /* ERROR missing type constraint */ ]()\n",
+                true,
+            ),
+            (
+                "package p\nfunc f[a b,  /* ERROR expected ] */ 0] ()\n",
+                true,
+            ),
+            (
+                "package p\ntype t[a, b /* ERROR missing type constraint */ ] struct{}\ntype t [/* ERROR missing type parameter name */ t[t], t t[t]]struct{}\n",
+                true,
+            ),
+            (
+                "package p\ntype t [t t[t], /* ERROR missing type parameter name */ t[t]]struct{}\n",
+                true,
+            ),
+        ];
+        for (source, expect_gap) in cases {
+            let tree = crate::parse::parse_go(source).expect("Go tree");
+            let facts = extract_go_resolution_facts(tree.root_node(), source);
+            let mut pending = vec![tree.root_node()];
+            let mut has_comment_in_list = false;
+            while let Some(node) = pending.pop() {
+                if let Some(list) = node.child_by_field_name("type_parameters") {
+                    has_comment_in_list |= named_children(list)
+                        .iter()
+                        .any(|child| child.kind() == "comment");
+                }
+                pending.extend(named_children(node));
+            }
+            assert!(
+                has_comment_in_list,
+                "case exercises a commented list: {source}"
+            );
+            let gapped = facts.gaps.iter().any(|gap| {
+                matches!(
+                    gap.kind,
+                    ResolutionGapKind::MalformedSyntax
+                        | ResolutionGapKind::UnsupportedScopeOrBinder
+                )
+            });
+            assert_eq!(gapped, expect_gap, "{source}\n{:?}", facts.gaps);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20469: comments between Go type parameter declarations must not change the lowered type parameters"
+    )]
+    fn comments_between_type_parameters_do_not_change_facts() {
+        let plain = "package p\nfunc f[A any, B any](a A, b B) {}\n";
+        let commented =
+            "package p\nfunc f[ // first\n\tA any, /* mid */ B any, // last\n](a A, b B) {}\n";
+        let signature_counts = |source: &str| {
+            facts(source)
+                .callable_signatures
+                .iter()
+                .map(|signature| signature.type_parameter_count)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(signature_counts(plain), vec![2]);
+        assert_eq!(signature_counts(commented), vec![2]);
+        let gap_kinds = |source: &str| {
+            facts(source)
+                .gaps
+                .iter()
+                .map(|gap| gap.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(gap_kinds(plain), gap_kinds(commented));
     }
 }

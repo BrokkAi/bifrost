@@ -491,7 +491,7 @@ WHERE mounted.mount_ordinal=?1 AND mounted.storage_language='go'
 // select the expression's own value slot, even for repeated literals of one type.
 // An independent construction value takes precedence over a call-result slot:
 // constructor applicability may be open while the created type is already known.
-const POINT_EXPRESSION_VALUE_SLOT_AT: &str = r#"
+pub(crate) const POINT_EXPRESSION_VALUE_SLOT_AT: &str = r#"
 WITH anchors AS (
   SELECT mounted.blob_id, semantic.semantic_key
   FROM temp.selected_resolution_mounts mounted
@@ -501,6 +501,7 @@ WITH anchors AS (
     ON semantic.blob_id=site.blob_id AND semantic.source_site=site.site
    AND semantic.semantic_role='reference'
   WHERE mounted.mount_ordinal=?1 AND mounted.storage_language=?4
+    AND site.site_kind IS NOT ?5
 ), expression_values AS (
   SELECT transfer.target_slot AS slot
   FROM anchors
@@ -523,7 +524,7 @@ JOIN main.resolution_call_obligations obligation
 WHERE NOT EXISTS (SELECT 1 FROM expression_values)
 "#;
 
-const POINT_CALL_ARGUMENT_SLOT_AT: &str = r#"
+pub(crate) const POINT_CALL_ARGUMENT_SLOT_AT: &str = r#"
 SELECT argument.value->>2
 FROM temp.selected_resolution_mounts mounted
 JOIN main.resolution_sites site
@@ -536,6 +537,7 @@ JOIN main.resolution_call_obligations obligation
 JOIN json_each(obligation.argument_slots, '$[0]') argument
   ON argument.value->>0=0 AND argument.value->>1=?5
 WHERE mounted.mount_ordinal=?1 AND mounted.storage_language=?4
+  AND site.site_kind IS NOT ?6
 "#;
 
 const GO_POINT_CALLABLE_RESULT_SLOT: &str = r#"
@@ -764,7 +766,10 @@ impl SelectedResolutionOperation<'_, '_> {
             caller.ordinal().get(),
             i64::try_from(start_byte).expect("source offsets fit SQLite integers"),
             i64::try_from(end_byte).expect("source offsets fit SQLite integers"),
-            storage_language
+            storage_language,
+            crate::analyzer::resolution::vocabulary_codes::site_kind_code(
+                brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ConventionReference,
+            ),
         ])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -808,7 +813,10 @@ impl SelectedResolutionOperation<'_, '_> {
             i64::try_from(start_byte).expect("source offsets fit SQLite integers"),
             i64::try_from(end_byte).expect("source offsets fit SQLite integers"),
             storage_language,
-            ordinal
+            ordinal,
+            crate::analyzer::resolution::vocabulary_codes::site_kind_code(
+                brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ConventionReference,
+            ),
         ])?;
         let Some(row) = rows.next()? else {
             return Ok(None);

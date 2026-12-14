@@ -385,9 +385,19 @@ mod jvm_extraction_tests {
                             }
                             let plans = plan_rows(connection, &query).unwrap();
                             let stage_index = format!("selected_resolution_stage_{table}_identity");
-                            assert!(
-                                plans.iter().any(|line| line.contains("SEARCH staged")
-                                    && line.contains(&stage_index)),
+                            // One min and one max seek per extreme and class
+                            // (semantics: local and shared), never a per-owner join.
+                            let seeks = plans
+                                .iter()
+                                .filter(|line| {
+                                    line.starts_with("SEARCH staged USING COVERING INDEX")
+                                        && line.contains(&stage_index)
+                                        && line.contains("host_ordinal=? AND identity_digest=?")
+                                })
+                                .count();
+                            assert_eq!(
+                                seeks,
+                                if table == "semantic" { 4 } else { 2 },
                                 "{statistics}: {}: {plans:?}",
                                 query.name
                             );
@@ -413,8 +423,14 @@ mod jvm_extraction_tests {
                                     Ok((
                                         row.get::<_, usize>(0)?,
                                         row.get::<_, Option<i64>>(1)?,
-                                        row.get::<_, Option<i64>>(2)?,
-                                        row.get::<_, Option<i64>>(3)?,
+                                        [
+                                            row.get::<_, Option<i64>>(2)?,
+                                            row.get::<_, Option<i64>>(3)?,
+                                        ],
+                                        [
+                                            row.get::<_, Option<i64>>(4)?,
+                                            row.get::<_, Option<i64>>(5)?,
+                                        ],
                                     ))
                                 })
                                 .unwrap()
@@ -422,6 +438,10 @@ mod jvm_extraction_tests {
                                 .unwrap();
                             assert_eq!(rows.len(), arity, "{statistics}: {}", query.name);
                             for (index, ordinary, runtime, name) in rows {
+                                // Both extremes of one authority are equal or absent.
+                                assert_eq!(runtime[0], runtime[1]);
+                                assert_eq!(name[0], name[1]);
+                                let (runtime, name) = (runtime[0], name[0]);
                                 let local = (1_i64 << 32) + 100000 + index as i64;
                                 assert_eq!(
                                     ordinary,
@@ -448,9 +468,11 @@ mod jvm_extraction_tests {
                                 "{statistics}: {}",
                                 query.name
                             );
+                            // A constant per input (four seeks, about 100 steps), not
+                            // per owner row: the owners here number thousands.
                             assert!(
                                 statement.get_status(StatementStatus::VmStep)
-                                    < 100 * arity as i32 + 100,
+                                    < 128 * arity as i32 + 128,
                                 "{statistics}: {}: {plans:?}",
                                 query.name
                             );
@@ -458,6 +480,136 @@ mod jvm_extraction_tests {
                     }
                 }
             }
+            // The stage path digest-by-runtime reader must stay a seek on its
+            // runtime index although the identity index also covers its columns.
+            let plans = plan_rows(connection, &pinned("stage_path_identity_by_runtime")).unwrap();
+            assert!(
+                plans.iter().any(|line| line.contains(
+                    "USING INDEX selected_resolution_stage_path_runtime (host_ordinal=? AND runtime_key=?)"
+                )),
+                "{statistics}: {plans:?}"
+            );
+            assert!(
+                !plans.iter().any(|line| line.contains("SCAN")
+                    || line.contains("AUTOMATIC")
+                    || line.contains("TEMP B-TREE")),
+                "{statistics}: {plans:?}"
+            );
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20265: stage allocation lookup returned one row per producer sharing an identity (quadratic include-glob fan-out)"
+    )]
+    fn many_producers_sharing_host_identities_do_not_multiply_lookup_rows() {
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+        use rusqlite::StatementStatus;
+        use rusqlite::types::Value;
+        const PRODUCERS: u8 = 40;
+        for statistics in PlannerStatisticsState::BOTH {
+            let fixture = crate::selection_fixture_support::JvmSelectionFixture::shared_blob(1);
+            {
+                let writer = fixture.store.conn.lock().unwrap();
+                statistics.install(&writer);
+            }
+            let selection = fixture.open_ready(&[]);
+            let host = SelectedResolutionMountOrdinal::new(0);
+            let dense = catalog();
+            let cancellation = CancellationToken::new();
+            selection
+            .with_owned_temp_transaction(|connection| {
+                // The production path: every producer allocates through
+                // `assign_catalog`, then stages the same host identities again.
+                let mut first = None;
+                let mut first_producer = None;
+                for marker in 1..=PRODUCERS {
+                    let assigned =
+                        assign_catalog(&selection, connection, host, &dense, &cancellation)?
+                            .unwrap();
+                    let runtime = dense.clone().retargeted(&assigned);
+                    let first = first.get_or_insert_with(|| runtime.clone());
+                    assert_eq!(runtime.semantics(), first.semantics());
+                    assert_eq!(runtime.nodes(), first.nodes());
+                    assert_eq!(runtime.paths(), first.paths());
+                    let producer = producer(connection, host.get(), marker)?;
+                    first_producer.get_or_insert(producer);
+                    PreparedStageCoordinates::new(&runtime, &[], &cancellation)
+                        .unwrap()
+                        .insert(connection, producer, host)?;
+                }
+                for (family, table, class_flags, class_filter) in [
+                    ("semantics", "semantic", 0, "AND shared_id IS NULL"),
+                    ("semantics", "semantic", 1, "AND shared_id IS NOT NULL"),
+                    ("nodes", "node", 0, ""),
+                    ("paths", "path", 0, ""),
+                ] {
+                    let digests: Vec<String> = connection
+                        .prepare(&format!(
+                            "SELECT DISTINCT hex(identity_digest) FROM temp.selected_resolution_stage_{table}_coordinates WHERE host_ordinal=0 {class_filter}"
+                        ))?
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let owners: i64 = connection.query_row(
+                        &format!(
+                            "SELECT count(*) FROM temp.selected_resolution_stage_{table}_coordinates WHERE host_ordinal=0 {class_filter}"
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    // The fan-out exists: every identity has one owner row per producer.
+                    assert_eq!(
+                        owners,
+                        digests.len() as i64 * i64::from(PRODUCERS),
+                        "{family}/{table}"
+                    );
+                    let request = digests
+                        .iter()
+                        .map(|digest| json!([0, digest, class_flags]))
+                        .collect::<Vec<_>>();
+                    let mut query = pinned(&format!("stage_allocation_{family}_{class_flags}_1"));
+                    query.params = vec![Value::Text(serde_json::to_string(&request).unwrap())];
+                    let mut statement = connection.prepare(&query.sql)?;
+                    let rows = statement
+                        .query_map(rusqlite::params_from_iter(query.params.iter()), |row| {
+                            row.get::<_, usize>(0)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let forty_producer_steps = statement.get_status(StatementStatus::VmStep);
+                    assert!(!digests.is_empty(), "{family}/{table}");
+                    assert!(
+                        rows.len() <= digests.len(),
+                        "{family}/{table}: {} rows for {} identities held by {PRODUCERS} producers",
+                        rows.len(),
+                        digests.len()
+                    );
+                    connection.execute_batch("SAVEPOINT owner_step_probe")?;
+                    connection.execute(
+                        &format!("DELETE FROM temp.selected_resolution_stage_{table}_coordinates WHERE producer_id <> ?1"),
+                        [first_producer.expect("at least one producer")],
+                    )?;
+                    let mut statement = connection.prepare(&query.sql)?;
+                    let one_owner_rows = statement
+                        .query_map(rusqlite::params_from_iter(query.params.iter()), |row| {
+                            row.get::<_, usize>(0)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let one_producer_steps = statement.get_status(StatementStatus::VmStep);
+                    assert_eq!(
+                        one_owner_rows.len(),
+                        rows.len(),
+                        "{statistics}: {family}/{table} one-producer result count"
+                    );
+                    assert!(
+                        forty_producer_steps <= one_producer_steps + 8 * digests.len() as i32 + 64,
+                        "{statistics}: {family}/{table} VM steps grew with owners: 1 producer={one_producer_steps}, {PRODUCERS} producers={forty_producer_steps}, identities={}",
+                        digests.len()
+                    );
+                    connection.execute_batch("ROLLBACK TO owner_step_probe; RELEASE owner_step_probe")?;
+                }
+                Ok(SelectedResolutionTempTransaction::Rollback(()))
+            })
+            .unwrap();
         }
     }
     #[test]

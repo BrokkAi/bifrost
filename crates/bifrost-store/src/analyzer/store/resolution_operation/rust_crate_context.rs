@@ -540,7 +540,7 @@ pub(super) use named_import_token_join;
 // sibling named import's external path; a glob (`'star'`) token is shared
 // across every unresolved demand in the scope and must never steal sibling
 // named imports (#15447).
-pub(super) const BOUNDARY_IMPORT_NAMES: &str = concat!(
+pub(crate) const BOUNDARY_IMPORT_NAMES: &str = concat!(
     r#"
 SELECT DISTINCT json((SELECT json_group_array(segment ORDER BY ordinal) FROM source_rust_import_module_segments
   WHERE blob_id=import.blob_id AND import_ordinal=import.ordinal)), import.imported_name, import.local_start IS NOT NULL,
@@ -2733,19 +2733,60 @@ pub(in crate::analyzer::store) const PLACEMENT_TERMINAL_NODE: &str =
        ON node.blob_id=requested.value->>2 AND node.identity_digest=unhex(requested.value->>3)
      ORDER BY requested.key";
 
-pub(in crate::analyzer::store) const DERIVE_HELPER_CONDITIONS: &str = "WITH mount_ctx(mount_ordinal, summary_id, cfg_atoms) AS MATERIALIZED (
- -- The selected memberships of each whole-mount (NULL reason) pair and their
- -- cfg atoms, computed once per statement. The macro-input arm below tests
- -- them for every input row of the mount; a correlated subquery per input row
- -- re-scanned every selected summary (#16147). Keep the
- -- selected.summary_id + 0 seek into the member path index (#15437). Only
- -- mounts with a qualifying input row build memberships, as the correlated
- -- form did, so a batch of many mounts pays for the few that need them. A NULL
- -- cfg_atoms is a membership without a context.
- SELECT DISTINCT mount.mount_ordinal, selected.summary_id, json(context.cfg_atoms)
+pub(in crate::analyzer::store) const DERIVE_HELPER_CONDITIONS: &str = "WITH cfg_candidates(mount_ordinal, reason, cfg_condition) AS MATERIALIZED (
+ -- Materialize all four conditional frontier discovery arms once (#21368).
+ -- Each placement candidate requires declaration_kind=5; each macro candidate
+ -- requires a non-always condition and a non-NULL native gap site.
+ SELECT mount.mount_ordinal, gap.reason, input.cfg_condition
  FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount ON mount.mount_ordinal=reached.value->>0
+ CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
+  ON gap.blob_id=mount.blob_id AND gap.reason=reached.value->>1
+ CROSS JOIN main.source_rust_macro_inputs AS input INDEXED BY source_rust_macro_inputs_conditional_frontier
+  ON input.blob_id=gap.blob_id AND input.native_gap_site=gap.site
+  AND input.cfg_condition<>'always' AND input.native_gap_site IS NOT NULL
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL
+ UNION ALL
+ SELECT mount.mount_ordinal, gap.reason, input.cfg_condition
+ FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount ON mount.mount_ordinal=reached.value->>0
+ CROSS JOIN main.source_rust_macro_inputs AS input INDEXED BY source_rust_macro_inputs_conditional_frontier
+  ON input.blob_id=mount.blob_id AND input.cfg_condition<>'always' AND input.native_gap_site IS NOT NULL
+ CROSS JOIN main.resolution_gap_reasons AS gap INDEXED BY resolution_gap_reasons_site
+  ON gap.blob_id=input.blob_id AND gap.site=input.native_gap_site
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL
+ UNION ALL
+ SELECT mount.mount_ordinal, gap.reason, property.cfg_condition
+ FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount ON mount.mount_ordinal=reached.value->>0
+ CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
+  ON gap.blob_id=mount.blob_id AND gap.origin=?4 AND gap.reason=reached.value->>1
+ CROSS JOIN main.source_native_declaration_bridges AS bridge
+  ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
+ CROSS JOIN main.source_rust_declaration_properties AS property
+  ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL AND property.declaration_kind=5
+ UNION ALL
+ SELECT mount.mount_ordinal, gap.reason, property.cfg_condition
+ FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount ON mount.mount_ordinal=reached.value->>0
+ CROSS JOIN main.resolution_gap_reasons AS gap INDEXED BY sqlite_autoindex_resolution_gap_reasons_1
+  ON gap.blob_id=mount.blob_id AND gap.origin=?4
+ CROSS JOIN main.source_native_declaration_bridges AS bridge
+  ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
+ CROSS JOIN main.source_rust_declaration_properties AS property
+  ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL AND property.declaration_kind=5
+), cfg_mounts(mount_ordinal) AS (
+ SELECT DISTINCT mount_ordinal FROM cfg_candidates
+), mount_ctx(mount_ordinal, summary_id, cfg_atoms) AS MATERIALIZED (
+ -- Compute memberships and cfg atoms once per qualifying mount (#16147).
+ -- Keep the selected.summary_id + 0 member path seek (#15437). NULL cfg_atoms
+ -- represents a selected membership without a context.
+ SELECT DISTINCT mount.mount_ordinal, selected.summary_id, json(context.cfg_atoms)
+ FROM cfg_mounts
  CROSS JOIN temp.selected_resolution_mounts AS mount
-  ON mount.mount_ordinal=reached.value->>0
+  ON mount.mount_ordinal=cfg_mounts.mount_ordinal
  CROSS JOIN selected_workspace_file_versions AS file
   ON file.lang='rust' AND file.rel_path=mount.persisted_relative_path
  CROSS JOIN main.blobs AS blob
@@ -2761,15 +2802,7 @@ pub(in crate::analyzer::store) const DERIVE_HELPER_CONDITIONS: &str = "WITH moun
   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
  LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
   ON context.summary_id=selected.summary_id
- WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL
-  AND EXISTS (
-   SELECT 1 FROM main.source_rust_macro_inputs AS input
-    INDEXED BY source_rust_macro_inputs_conditional_frontier
-   CROSS JOIN main.resolution_gap_reasons AS gap
-    INDEXED BY resolution_gap_reasons_site
-    ON gap.blob_id=input.blob_id AND gap.site=input.native_gap_site
-   WHERE input.blob_id=mount.blob_id AND input.cfg_condition<>'always'
-    AND input.native_gap_site IS NOT NULL))
+ WHERE mount.storage_language='rust')
 SELECT mount.mount_ordinal, gap.reason,
  helper.value, placement.summary_id, placement.container_path
  FROM json_each(?2) AS reached
@@ -2810,165 +2843,12 @@ SELECT mount.mount_ordinal, gap.reason,
  CROSS JOIN json_each(property.derive_helper_attributes) AS helper
  WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL AND property.nearest_declaration_boundary=0
  UNION ALL
- -- A macro input in a proven-inactive source placement cannot add names or
- -- members. A NULL helper denotes this direct cfg proof, not a helper lookup.
- SELECT mount.mount_ordinal, gap.reason, NULL, 0, ''
- FROM json_each(?2) AS reached
- CROSS JOIN temp.selected_resolution_mounts AS mount
-  ON mount.mount_ordinal=reached.value->>0
- CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
-  ON gap.blob_id=mount.blob_id AND gap.reason=reached.value->>1
- CROSS JOIN main.source_rust_macro_inputs AS input
-  INDEXED BY source_rust_macro_inputs_conditional_frontier
-  ON input.blob_id=gap.blob_id AND input.native_gap_site=gap.site
- AND input.cfg_condition<>'always' AND input.native_gap_site IS NOT NULL
- WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL
-  AND CASE WHEN gap.reason=reached.value->>1 THEN EXISTS (
-   SELECT 1 FROM selected_workspace_file_versions AS file
-   CROSS JOIN main.blobs AS blob
-    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
-   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
-   CROSS JOIN selected_rust_unit_summaries AS selected
-   CROSS JOIN main.resolution_unit_summary_members AS member
-    INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
-   CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=+selected.summary_id
-   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=input.blob_id)
-  AND NOT EXISTS (
-   SELECT 1 FROM selected_workspace_file_versions AS file
-   CROSS JOIN main.blobs AS blob
-    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
-   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
-   CROSS JOIN selected_rust_unit_summaries AS selected
-   CROSS JOIN main.resolution_unit_summary_members AS member
-    INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
-   CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=+selected.summary_id
-   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
-    ON context.summary_id=selected.summary_id
-   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=input.blob_id
-    AND CASE WHEN context.summary_id IS NULL THEN -1
-             ELSE cr_cfg(input.cfg_condition,json(context.cfg_atoms)) END<>0) END
- UNION ALL
- SELECT mount.mount_ordinal, gap.reason, NULL, 0, ''
- FROM json_each(?2) AS reached
- CROSS JOIN temp.selected_resolution_mounts AS mount
-  ON mount.mount_ordinal=reached.value->>0
- CROSS JOIN main.source_rust_macro_inputs AS input
-  INDEXED BY source_rust_macro_inputs_conditional_frontier
-  ON input.blob_id=mount.blob_id AND input.cfg_condition<>'always'
-  AND input.native_gap_site IS NOT NULL
- CROSS JOIN main.resolution_gap_reasons AS gap
-  INDEXED BY resolution_gap_reasons_site
-  ON gap.blob_id=input.blob_id AND gap.site=input.native_gap_site
- WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL
-  AND EXISTS (SELECT 1 FROM mount_ctx AS x WHERE x.mount_ordinal=mount.mount_ordinal)
-  AND NOT EXISTS (
-   SELECT 1 FROM mount_ctx AS x WHERE x.mount_ordinal=mount.mount_ordinal
-    AND CASE WHEN x.cfg_atoms IS NULL THEN -1
-             ELSE cr_cfg(input.cfg_condition,x.cfg_atoms) END<>0)
- UNION ALL
- -- A file-backed module with an inactive cfg cannot place another file.
- -- Only the declaration's placement reason is eligible: malformed modules
- -- have a separate synthetic site with no declaration bridge. Require a
- -- selected membership and a false predicate in every membership; a missing
- -- context is unknown and must retain the boundary.
- -- The summary records configuration OIDs and the summary digest as UnitRead
- -- inputs (rust_unit_summaries::read_rows and context_publication). Selection
- -- fingerprints bind the revision and blob/producer identities. Inventory Drop
- -- clears request stage producers through CLEAR_REQUEST_SQL, including their
- -- closed reasons; retained macro frontiers also check selection/routing/scope
- -- digests before reuse. This proof never survives a changed selection.
- SELECT mount.mount_ordinal, gap.reason, NULL, 0, ''
- FROM json_each(?2) AS reached
- CROSS JOIN temp.selected_resolution_mounts AS mount
-  ON mount.mount_ordinal=reached.value->>0
- CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
-  ON gap.blob_id=mount.blob_id AND gap.origin=?4
-  AND gap.reason=reached.value->>1
- CROSS JOIN main.source_native_declaration_bridges AS bridge
-  ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
- CROSS JOIN main.source_rust_declaration_properties AS property
-  ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
- WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL
-  AND CASE WHEN property.declaration_kind=5 THEN EXISTS (
-   SELECT 1 FROM selected_workspace_file_versions AS file
-   CROSS JOIN main.blobs AS blob
-    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
-   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
-   CROSS JOIN selected_rust_unit_summaries AS selected
-   CROSS JOIN main.resolution_unit_summary_members AS member
-    INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
-   CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=+selected.summary_id
-   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id)
-  AND NOT EXISTS (
-   SELECT 1 FROM selected_workspace_file_versions AS file
-   CROSS JOIN main.blobs AS blob
-    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
-   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
-   CROSS JOIN selected_rust_unit_summaries AS selected
-   CROSS JOIN main.resolution_unit_summary_members AS member
-    INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
-   CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=+selected.summary_id
-   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
-    ON context.summary_id=selected.summary_id
-   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id
-    AND CASE WHEN context.summary_id IS NULL THEN -1
-             ELSE cr_cfg(property.cfg_condition,json(context.cfg_atoms)) END<>0) END
- UNION ALL
- SELECT mount.mount_ordinal, gap.reason, NULL, 0, ''
- FROM json_each(?2) AS reached
- CROSS JOIN temp.selected_resolution_mounts AS mount
-  ON mount.mount_ordinal=reached.value->>0
- -- NOT INDEXED still permits a covering index on a WITHOUT ROWID table.
- CROSS JOIN main.resolution_gap_reasons AS gap
-  INDEXED BY sqlite_autoindex_resolution_gap_reasons_1
-  ON gap.blob_id=mount.blob_id AND gap.origin=?4
- CROSS JOIN main.source_native_declaration_bridges AS bridge
-  ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
- CROSS JOIN main.source_rust_declaration_properties AS property
-  ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
- WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL
-  AND CASE WHEN property.declaration_kind=5 THEN EXISTS (
-   SELECT 1 FROM selected_workspace_file_versions AS file
-   CROSS JOIN main.blobs AS blob
-    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
-   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
-   CROSS JOIN selected_rust_unit_summaries AS selected
-   CROSS JOIN main.resolution_unit_summary_members AS member
-    INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
-   CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=+selected.summary_id
-   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id)
-  AND NOT EXISTS (
-   SELECT 1 FROM selected_workspace_file_versions AS file
-   CROSS JOIN main.blobs AS blob
-    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
-   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
-   CROSS JOIN selected_rust_unit_summaries AS selected
-   CROSS JOIN main.resolution_unit_summary_members AS member
-    INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
-   CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=+selected.summary_id
-   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
-    ON context.summary_id=selected.summary_id
-   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id
-    AND CASE WHEN context.summary_id IS NULL THEN -1
-             ELSE cr_cfg(property.cfg_condition,json(context.cfg_atoms)) END<>0) END
+ SELECT candidate.mount_ordinal, candidate.reason, NULL, 0, ''
+ FROM cfg_candidates AS candidate
+ WHERE EXISTS (SELECT 1 FROM mount_ctx AS x WHERE x.mount_ordinal=candidate.mount_ordinal)
+  AND NOT EXISTS (SELECT 1 FROM mount_ctx AS x WHERE x.mount_ordinal=candidate.mount_ordinal
+   AND CASE WHEN x.cfg_atoms IS NULL THEN -1
+            ELSE cr_cfg(candidate.cfg_condition,x.cfg_atoms) END<>0)
  UNION ALL
  -- A declaration whose only generated surface is built-in derives keeps that
  -- surface gap (origin ?3) on its declaration site. Each derive name closes

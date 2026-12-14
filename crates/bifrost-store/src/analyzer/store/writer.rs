@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, LazyLock, LockResult, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, LockResult, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
 
 use brokk_bifrost_core::cache_gc::{ForegroundStoreWork, analyzer_cache_registry_key};
@@ -14,7 +14,7 @@ use rusqlite::Connection;
 
 use super::{
     BlobKey, GenerationId, PersistBatchTargets, PreparedParsedBlobRows, PreparedWriteCounters,
-    StoreError, reader_source_path,
+    StoreError, WorkspaceId, reader_source_path,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 64;
@@ -106,6 +106,22 @@ pub enum StoreWriter {
 }
 
 /// Odd while this writer can publish, even when its connection is idle.
+#[derive(Default)]
+struct WriteEpochState {
+    value: AtomicU64,
+    changed: Condvar,
+    mutex: Mutex<u64>,
+    #[cfg(any(test, feature = "test-support"))]
+    readiness_writer_entries: AtomicUsize,
+}
+
+thread_local! {
+    static HELD_RUST_EPOCHS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WRITE_EPOCH_STACK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PublicationWriteEpoch<'a>(&'a WriteEpochState);
+
 pub(super) struct WriteEpoch<'a>(&'a AtomicU64);
 
 impl<'a> WriteEpoch<'a> {
@@ -119,6 +135,445 @@ impl<'a> WriteEpoch<'a> {
 impl Drop for WriteEpoch<'_> {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl<'a> PublicationWriteEpoch<'a> {
+    fn begin(epoch: &'a WriteEpochState) -> Self {
+        let previous = epoch.value.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(previous % 2, 0, "store writer must be exclusive");
+        WRITE_EPOCH_STACK.with(|stack| stack.borrow_mut().push(epoch as *const _ as usize));
+        Self(epoch)
+    }
+}
+
+impl Drop for PublicationWriteEpoch<'_> {
+    fn drop(&mut self) {
+        WRITE_EPOCH_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let position = stack
+                .iter()
+                .rposition(|epoch| *epoch == self.0 as *const _ as usize)
+                .expect("writer epoch must be owned by this thread");
+            stack.remove(position);
+        });
+        let mut generation = self.0.mutex.lock().expect("writer epoch poisoned");
+        self.0.value.fetch_add(1, Ordering::Release);
+        *generation = generation.wrapping_add(1);
+        self.0.changed.notify_all();
+    }
+}
+
+impl WriteEpochState {
+    fn notify_rust_change(&self) {
+        let mut generation = self.mutex.lock().expect("writer epoch poisoned");
+        *generation = generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    fn wait_idle(
+        self: &Arc<Self>,
+        epochs: &RustResolutionEpochs,
+        workspace: &WorkspaceId,
+        expected: u64,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> bool {
+        if WRITE_EPOCH_STACK.with(|stack| stack.borrow().contains(&(Arc::as_ptr(self) as usize))) {
+            return false;
+        }
+        let state = Arc::clone(self);
+        let _wake = cancellation.register_cancel_wake(move || state.notify_rust_change());
+        loop {
+            if cancellation.is_cancelled() {
+                return false;
+            }
+            // Never hold the wait mutex while reading the workspace map: Rust
+            // writers acquire the map before notifying this condition. The
+            // generation bridges the unlocked predicate read without a lost wake.
+            let observed = *self.mutex.lock().expect("writer epoch poisoned");
+            if epochs.current_for_workspace(workspace) != Some(expected) {
+                return false;
+            }
+            let guard = self.mutex.lock().expect("writer epoch poisoned");
+            if *guard != observed {
+                drop(guard);
+                continue;
+            }
+            if cancellation.cancellation_observed() {
+                drop(guard);
+                continue;
+            }
+            if self.value.load(Ordering::Acquire).is_multiple_of(2) {
+                drop(guard);
+                return true;
+            }
+            if let Some(duration) = cancellation.remaining_stopping_time() {
+                drop(
+                    self.changed
+                        .wait_timeout(guard, duration)
+                        .expect("writer epoch poisoned"),
+                );
+            } else {
+                drop(self.changed.wait(guard).expect("writer epoch poisoned"));
+            }
+        }
+    }
+}
+
+/// Shared by every handle for a writer. The high bits count overlapping Rust
+/// writers; the low bits advance after the last overlapping writer exits.
+#[derive(Default)]
+pub(super) struct RustResolutionEpoch(AtomicU64);
+
+pub(super) struct OwnedRustResolutionWrite(Arc<RustResolutionEpoch>);
+
+#[derive(Default)]
+pub(super) struct RustResolutionEpochs {
+    any: Arc<RustResolutionEpoch>,
+    global: Arc<RustResolutionEpoch>,
+    workspaces: RwLock<HashMap<WorkspaceId, Arc<RustResolutionEpoch>>>,
+    wait_state: Weak<WriteEpochState>,
+}
+
+pub(super) struct RustResolutionWriteGuard(Vec<OwnedRustResolutionWrite>, Weak<WriteEpochState>);
+
+impl Drop for RustResolutionWriteGuard {
+    fn drop(&mut self) {
+        HELD_RUST_EPOCHS.with(|held| {
+            let mut held = held.borrow_mut();
+            for guard in &self.0 {
+                let id = Arc::as_ptr(&guard.0) as usize;
+                let index = held
+                    .iter()
+                    .rposition(|entry| *entry == id)
+                    .expect("Rust guard belongs to this thread");
+                held.remove(index);
+            }
+        });
+        self.0.clear();
+        if let Some(state) = self.1.upgrade() {
+            state.notify_rust_change();
+        }
+    }
+}
+
+pub(super) const RUST_BLOB_HAS_CARRIED_CONSUMERS_SQL: &str = "SELECT EXISTS(
+ SELECT 1 FROM blobs AS blob CROSS JOIN resolution_unit_summary_members AS members
+ INDEXED BY resolution_unit_summary_members_blob ON members.blob_id=blob.id
+ WHERE blob.blob_oid=?1 AND blob.lang='rust'
+) OR EXISTS(
+ SELECT 1 FROM blobs AS blob CROSS JOIN rust_placement_root_route_seals AS seals
+ INDEXED BY rust_placement_root_route_seals_blob ON seals.blob_id=blob.id
+ WHERE blob.blob_oid=?1 AND blob.lang='rust'
+)";
+pub(super) const RUST_BLOB_WORKSPACES_SQL: &str =
+    "SELECT DISTINCT workspace_id FROM workspace_file_versions WHERE lang='rust' AND blob_oid=?1";
+pub(super) const RUST_BLOB_EXISTS_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_oid=?1 AND lang='rust')";
+
+pub(super) enum UnreferencedRustBlobGuard {
+    Global,
+    AnyOnly,
+}
+
+pub(super) fn rust_blob_has_carried_consumers(
+    conn: &Connection,
+    oid: &str,
+) -> rusqlite::Result<bool> {
+    // Both consumer tables reference blobs by id with ON DELETE CASCADE. If
+    // no Rust variant exists, there can be no carried consumers to inspect.
+    let exists: bool = conn
+        .prepare_cached(RUST_BLOB_EXISTS_SQL)?
+        .query_row([oid], |row| row.get(0))?;
+    if !exists {
+        return Ok(false);
+    }
+    conn.prepare_cached(RUST_BLOB_HAS_CARRIED_CONSUMERS_SQL)?
+        .query_row([oid], |row| row.get(0))
+}
+
+pub(super) fn rust_blob_mounted_workspaces(
+    conn: &Connection,
+    oid: &str,
+) -> rusqlite::Result<Vec<WorkspaceId>> {
+    let mut statement = conn.prepare_cached(RUST_BLOB_WORKSPACES_SQL)?;
+    let rows = statement.query_map([oid], |row| Ok(WorkspaceId(row.get(0)?)))?;
+    rows.collect()
+}
+
+pub(super) fn enter_rust_blob_write_guard(
+    conn: &Connection,
+    epochs: &RustResolutionEpochs,
+    oids: &[String],
+    extra_owner: Option<&WorkspaceId>,
+    unreferenced: UnreferencedRustBlobGuard,
+) -> rusqlite::Result<RustResolutionWriteGuard> {
+    let unique = oids.iter().collect::<std::collections::HashSet<_>>();
+    let mut ids = extra_owner.cloned().into_iter().collect::<Vec<_>>();
+    for oid in unique {
+        if rust_blob_has_carried_consumers(conn, oid)? {
+            return Ok(epochs.enter_global());
+        }
+        ids.extend(rust_blob_mounted_workspaces(conn, oid)?);
+    }
+    if ids.is_empty() {
+        Ok(match unreferenced {
+            UnreferencedRustBlobGuard::Global => epochs.enter_global(),
+            UnreferencedRustBlobGuard::AnyOnly => epochs.enter_any_only(),
+        })
+    } else {
+        Ok(epochs.enter_workspaces(&ids))
+    }
+}
+
+impl RustResolutionEpochs {
+    fn with_wait_state(state: &Arc<WriteEpochState>) -> Self {
+        Self {
+            wait_state: Arc::downgrade(state),
+            ..Self::default()
+        }
+    }
+    fn guard(&self, guards: Vec<OwnedRustResolutionWrite>) -> RustResolutionWriteGuard {
+        HELD_RUST_EPOCHS.with(|held| {
+            held.borrow_mut()
+                .extend(guards.iter().map(|guard| Arc::as_ptr(&guard.0) as usize))
+        });
+        if let Some(state) = self.wait_state.upgrade() {
+            state.notify_rust_change();
+        }
+        RustResolutionWriteGuard(guards, self.wait_state.clone())
+    }
+    pub(super) fn current(&self) -> Option<u64> {
+        self.any.current()
+    }
+    pub(super) fn enter(&self) -> RustResolutionWriteGuard {
+        self.enter_global()
+    }
+    pub(super) fn enter_any_only(&self) -> RustResolutionWriteGuard {
+        self.guard(vec![self.any.enter_owned()])
+    }
+    pub(super) fn enter_global(&self) -> RustResolutionWriteGuard {
+        self.guard(vec![self.any.enter_owned(), self.global.enter_owned()])
+    }
+    pub(super) fn enter_workspace(&self, id: &WorkspaceId) -> RustResolutionWriteGuard {
+        self.enter_workspaces(std::slice::from_ref(id))
+    }
+    pub(super) fn enter_workspaces(&self, ids: &[WorkspaceId]) -> RustResolutionWriteGuard {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        ids.dedup();
+        if ids.is_empty() || ids.len() > 256 {
+            return self.enter_global();
+        }
+        let any = self.any.enter_owned();
+        let read = self
+            .workspaces
+            .read()
+            .expect("Rust workspace epochs poisoned");
+        if ids.iter().all(|id| read.contains_key(id)) {
+            let mut guards = vec![any];
+            guards.extend(ids.iter().map(|id| read[id].enter_owned()));
+            drop(read);
+            return self.guard(guards);
+        }
+        drop(read);
+        let mut map = self
+            .workspaces
+            .write()
+            .expect("Rust workspace epochs poisoned");
+        let missing = ids.iter().filter(|id| !map.contains_key(*id)).count();
+        if map.len() + missing > 256 {
+            let global = self.global.enter_owned();
+            map.retain(|_, ep| ep.is_active());
+            drop(global);
+        }
+        let missing = ids.iter().filter(|id| !map.contains_key(*id)).count();
+        if map.len() + missing > 256 {
+            let global = self.global.enter_owned();
+            drop(map);
+            return self.guard(vec![any, global]);
+        }
+        let mut guards = vec![any];
+        for id in ids {
+            let epoch = map.entry(id).or_default();
+            guards.push(epoch.enter_owned());
+        }
+        drop(map);
+        self.guard(guards)
+    }
+    pub(super) fn current_for_workspace(&self, id: &WorkspaceId) -> Option<u64> {
+        let global = self.global.current()?;
+        let map = self
+            .workspaces
+            .read()
+            .expect("Rust workspace epochs poisoned");
+        let local = match map.get(id) {
+            Some(epoch) => epoch.current()?,
+            None => 0,
+        };
+        drop(map);
+        (self.global.current() == Some(global)).then_some((global << 32) | local)
+    }
+    pub(super) fn try_current_for_workspace(&self, id: &WorkspaceId) -> Option<u64> {
+        let global = self.global.current()?;
+        let map = self.workspaces.try_read().ok()?;
+        let local = match map.get(id) {
+            Some(epoch) => epoch.current()?,
+            None => 0,
+        };
+        drop(map);
+        (self.global.current() == Some(global)).then_some((global << 32) | local)
+    }
+}
+
+static RUST_RESOLUTION_EPOCHS: LazyLock<Mutex<HashMap<usize, Weak<RustResolutionEpochs>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn register_rust_resolution_epoch(conn_key: usize, epoch: &Arc<RustResolutionEpochs>) {
+    let mut epochs = RUST_RESOLUTION_EPOCHS
+        .lock()
+        .expect("Rust epoch registry poisoned");
+    epochs.retain(|_, epoch| epoch.strong_count() > 0);
+    epochs.insert(conn_key, Arc::downgrade(epoch));
+}
+
+pub(super) fn rust_resolution_epoch_for_connection(
+    conn: &Connection,
+) -> Option<Arc<RustResolutionEpochs>> {
+    RUST_RESOLUTION_EPOCHS
+        .lock()
+        .expect("Rust epoch registry poisoned")
+        .get(&super::candidate_isolation::conn_key(conn))
+        .and_then(Weak::upgrade)
+}
+
+impl super::AnalyzerStore {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_rust_resolution_guard_for_test<T>(
+        &self,
+        workspace: &WorkspaceId,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        let _guard = self.conn.rust_resolution_epoch().enter_workspace(workspace);
+        action()
+    }
+
+    /// Wait for this workspace's Rust publication guards, independent of other languages.
+    #[doc(hidden)]
+    pub fn wait_for_rust_resolution_idle(
+        &self,
+        workspace: &WorkspaceId,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<u64> {
+        let epochs = self.conn.rust_resolution_epoch();
+        let global_id = Arc::as_ptr(&epochs.global) as usize;
+        let local_id = epochs
+            .workspaces
+            .read()
+            .expect("Rust workspace epochs poisoned")
+            .get(workspace)
+            .map(|epoch| Arc::as_ptr(epoch) as usize);
+        assert!(
+            !HELD_RUST_EPOCHS.with(|held| {
+                let held = held.borrow();
+                held.contains(&global_id) || local_id.is_some_and(|id| held.contains(&id))
+            }),
+            "Rust readiness proof cannot hold a Rust guard on this thread"
+        );
+        // This is a per-thread assertion. A guard held by another thread of the
+        // flight is bounded by the caller's cancellation or deadline.
+        let state = Arc::clone(self.conn.write_epoch_state());
+        // A Rust guard holder may be waiting for this actor. Never block the
+        // actor on that guard, even when the current job is unrelated to Rust.
+        if WRITE_EPOCH_STACK.with(|stack| stack.borrow().contains(&(Arc::as_ptr(&state) as usize)))
+        {
+            return None;
+        }
+        let wake_state = Arc::clone(&state);
+        let _wake = cancellation.register_cancel_wake(move || wake_state.notify_rust_change());
+        let started = std::time::Instant::now();
+        let mut next_note = std::time::Duration::from_secs(5);
+        loop {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            let observed = *state.mutex.lock().expect("writer epoch poisoned");
+            if let Some(epoch) = epochs.current_for_workspace(workspace) {
+                return Some(epoch);
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= next_note {
+                let global = epochs.global.0.load(Ordering::Acquire) >> 32;
+                let local = epochs
+                    .workspaces
+                    .read()
+                    .expect("Rust workspace epochs poisoned")
+                    .get(workspace)
+                    .map_or(0, |epoch| epoch.0.load(Ordering::Acquire) >> 32);
+                crate::profiling::note_with(|| {
+                    format!(
+                        "Rust readiness waiting for workspace {workspace:?}, active guards {}, elapsed {elapsed:?}",
+                        global + local
+                    )
+                });
+                next_note = elapsed + std::time::Duration::from_secs(30);
+            }
+            let guard = state.mutex.lock().expect("writer epoch poisoned");
+            if *guard != observed || cancellation.cancellation_observed() {
+                continue;
+            }
+            let timeout = next_note.saturating_sub(elapsed);
+            let timeout = cancellation
+                .remaining_stopping_time()
+                .map_or(timeout, |remaining| remaining.min(timeout));
+            drop(
+                state
+                    .changed
+                    .wait_timeout(guard, timeout)
+                    .expect("writer epoch poisoned"),
+            );
+        }
+    }
+}
+
+impl RustResolutionEpoch {
+    const ACTIVE: u64 = 1 << 32;
+
+    fn enter_owned(self: &Arc<Self>) -> OwnedRustResolutionWrite {
+        let previous = self.0.fetch_add(Self::ACTIVE, Ordering::AcqRel);
+        assert!(previous >> 32 < u32::MAX as u64, "too many Rust writers");
+        OwnedRustResolutionWrite(Arc::clone(self))
+    }
+
+    fn is_active(&self) -> bool {
+        self.0.load(Ordering::Acquire) >> 32 != 0
+    }
+
+    fn current(&self) -> Option<u64> {
+        let value = self.0.load(Ordering::Acquire);
+        (value >> 32 == 0).then_some(value & u32::MAX as u64)
+    }
+}
+
+impl Drop for OwnedRustResolutionWrite {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                let active = value >> 32;
+                assert!(active > 0, "Rust writer count underflow");
+                if active == 1 {
+                    let sequence = (value & u32::MAX as u64)
+                        .checked_add(2)
+                        .filter(|sequence| *sequence <= u32::MAX as u64)
+                        .expect("Rust writer sequence exhausted");
+                    Some(sequence)
+                } else {
+                    Some(value - RustResolutionEpoch::ACTIVE)
+                }
+            })
+            .expect("Rust writer epoch update");
     }
 }
 
@@ -157,9 +612,11 @@ impl ReconciledResolutionEpochs {
 #[doc(hidden)]
 pub struct LocalWriter {
     reconciled_resolution_epochs: Arc<ReconciledResolutionEpochs>,
+    conn_key: usize,
     conn: Mutex<Connection>,
-    epoch: AtomicU64,
+    epoch: Arc<WriteEpochState>,
     withdrawal_epoch: Arc<AtomicU64>,
+    rust_resolution_epoch: Arc<RustResolutionEpochs>,
 }
 
 impl LocalWriter {
@@ -172,7 +629,7 @@ impl LocalWriter {
 
     fn lock_for_execute(&self) -> LockResult<LocalWriterGuard<'_>> {
         let wrap = |conn| LocalWriterGuard {
-            _epoch: WriteEpoch::begin(&self.epoch),
+            _epoch: PublicationWriteEpoch::begin(&self.epoch),
             conn,
         };
         self.conn
@@ -185,7 +642,7 @@ impl LocalWriter {
 #[doc(hidden)]
 pub struct LocalWriterGuard<'a> {
     // Finish the publication interval before releasing the write lock.
-    _epoch: WriteEpoch<'a>,
+    _epoch: PublicationWriteEpoch<'a>,
     conn: MutexGuard<'a, Connection>,
 }
 
@@ -226,12 +683,46 @@ pub(super) enum MaintenanceDecline {
 impl StoreWriter {
     pub(super) fn local(conn: Connection) -> Self {
         super::sealed_families::install(&conn);
+        let conn_key = super::candidate_isolation::conn_key(&conn);
+        let epoch = Arc::new(WriteEpochState::default());
+        let rust_resolution_epoch = Arc::new(RustResolutionEpochs::with_wait_state(&epoch));
+        register_rust_resolution_epoch(conn_key, &rust_resolution_epoch);
         Self::Local(Box::new(LocalWriter {
             reconciled_resolution_epochs: Arc::default(),
+            conn_key,
             conn: Mutex::new(conn),
-            epoch: AtomicU64::new(0),
+            epoch,
             withdrawal_epoch: Arc::new(AtomicU64::new(0)),
+            rust_resolution_epoch,
         }))
+    }
+
+    pub(super) fn enter_rust_resolution_write(&self) -> RustResolutionWriteGuard {
+        match self {
+            Self::Local(writer) => writer.rust_resolution_epoch.enter(),
+            Self::Persistent(writer) => writer.rust_resolution_epoch.enter(),
+        }
+    }
+
+    pub(super) fn rust_resolution_epoch(&self) -> Arc<RustResolutionEpochs> {
+        match self {
+            Self::Local(writer) => Arc::clone(&writer.rust_resolution_epoch),
+            Self::Persistent(writer) => Arc::clone(&writer.rust_resolution_epoch),
+        }
+    }
+
+    pub(super) fn rust_resolution_write_epoch(&self) -> Option<u64> {
+        match self {
+            Self::Local(writer) => writer.rust_resolution_epoch.current(),
+            Self::Persistent(writer) => writer.rust_resolution_epoch.current(),
+        }
+    }
+
+    pub(super) fn conn_key(&self) -> usize {
+        match self {
+            Self::Local(writer) => writer.conn_key,
+            Self::Persistent(writer) => writer.conn_key,
+        }
     }
 
     pub(super) fn reconciled_resolution_epochs(&self) -> Arc<ReconciledResolutionEpochs> {
@@ -336,17 +827,40 @@ impl StoreWriter {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn readiness_writer_entries_for_test(&self) -> usize {
+        self.write_epoch_state()
+            .readiness_writer_entries
+            .load(Ordering::Relaxed)
+    }
+
     pub(crate) fn write_epoch(&self) -> u64 {
-        self.write_epoch_counter().load(Ordering::Acquire)
+        self.write_epoch_state().value.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wait_for_idle_writer(
+        &self,
+        workspace: &WorkspaceId,
+        expected: u64,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> bool {
+        self.write_epoch_state().wait_idle(
+            &self.rust_resolution_epoch(),
+            workspace,
+            expected,
+            cancellation,
+        )
     }
 
     /// Retire memo stamps when a publication witness is replaced. Advancing by
     /// two preserves the writer's odd/even state even during a write.
     pub(super) fn retire_write_epoch(&self) {
-        self.write_epoch_counter().fetch_add(2, Ordering::AcqRel);
+        self.write_epoch_state()
+            .value
+            .fetch_add(2, Ordering::AcqRel);
     }
 
-    fn write_epoch_counter(&self) -> &AtomicU64 {
+    fn write_epoch_state(&self) -> &Arc<WriteEpochState> {
         match self {
             Self::Local(writer) => &writer.epoch,
             Self::Persistent(writer) => &writer.write_epoch,
@@ -411,6 +925,10 @@ impl StoreWriter {
         );
         match self {
             Self::Local(conn) => {
+                #[cfg(any(test, feature = "test-support"))]
+                conn.epoch
+                    .readiness_writer_entries
+                    .fetch_add(1, Ordering::Relaxed);
                 let mut conn = conn
                     .lock_for_execute()
                     .expect("analyzer store mutex poisoned");
@@ -586,8 +1104,10 @@ fn repair_planner_statistics_on_open(conn: &Connection) -> bool {
 #[doc(hidden)]
 pub struct PersistentWriter {
     reconciled_resolution_epochs: Arc<ReconciledResolutionEpochs>,
+    conn_key: usize,
     withdrawal_epoch: Arc<AtomicU64>,
-    write_epoch: Arc<AtomicU64>,
+    write_epoch: Arc<WriteEpochState>,
+    rust_resolution_epoch: Arc<RustResolutionEpochs>,
     summary_pass_gate: Arc<super::unit_summaries::SummaryPassGate>,
     registry_key: PathBuf,
     reader_source: PathBuf,
@@ -666,13 +1186,14 @@ impl PersistentWriter {
         mut conn: Connection,
         initial_statistics: super::planner_statistics::LoadedPlannerStatistics,
     ) -> Result<Self, StoreError> {
+        let conn_key = super::candidate_isolation::conn_key(&conn);
         let (sender, receiver) = sync_channel::<WriterMessage>(WRITER_QUEUE_CAPACITY);
         let thread_path = registry_key.clone();
         let foreground = ForegroundStoreWork::for_store(registry_key.clone());
         let thread_foreground = Arc::clone(&foreground);
         let planner_statistics = Arc::new(Mutex::new(initial_statistics));
         let thread_planner_statistics = Arc::clone(&planner_statistics);
-        let write_epoch = Arc::new(AtomicU64::new(0));
+        let write_epoch = Arc::new(WriteEpochState::default());
         let repair_write_epoch = Arc::clone(&write_epoch);
         #[cfg(test)]
         let idle_wait = Arc::new(IdleWaitSignal::default());
@@ -770,10 +1291,14 @@ impl PersistentWriter {
                     thread_path.display()
                 ))
             })?;
+        let rust_resolution_epoch = Arc::new(RustResolutionEpochs::with_wait_state(&write_epoch));
+        register_rust_resolution_epoch(conn_key, &rust_resolution_epoch);
         Ok(Self {
             reconciled_resolution_epochs: Arc::default(),
+            conn_key,
             withdrawal_epoch: Arc::new(AtomicU64::new(0)),
             write_epoch,
+            rust_resolution_epoch,
             summary_pass_gate: Arc::new(super::unit_summaries::SummaryPassGate::persistent(
                 &reader_source,
             )),
@@ -803,6 +1328,10 @@ impl PersistentWriter {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> T + Send + 'static,
     {
+        #[cfg(any(test, feature = "test-support"))]
+        self.write_epoch
+            .readiness_writer_entries
+            .fetch_add(1, Ordering::Relaxed);
         let _foreground = self.foreground.register();
         self.submit(job)
     }
@@ -825,7 +1354,7 @@ impl PersistentWriter {
             let outcome = {
                 let _candidate = candidate
                     .map(brokk_bifrost_core::analyzer::carried_context::push_candidate_publication);
-                let _write = WriteEpoch::begin(&write_epoch);
+                let _write = PublicationWriteEpoch::begin(&write_epoch);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(conn)))
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1054,7 +1583,7 @@ impl RepairBatch {
         Ok(())
     }
 
-    fn persist(self, conn: &mut Connection, write_epoch: &AtomicU64) -> usize {
+    fn persist(self, conn: &mut Connection, write_epoch: &WriteEpochState) -> usize {
         let mut prepared = Vec::with_capacity(self.groups.len());
         let mut grouped_replies = Vec::with_capacity(self.groups.len());
         for group in self.groups {
@@ -1071,7 +1600,7 @@ impl RepairBatch {
             return 0;
         }
         let (outcomes, stats) = {
-            let _write = WriteEpoch::begin(write_epoch);
+            let _write = PublicationWriteEpoch::begin(write_epoch);
             super::source_publication::repair_prepared_blobs_on_connection(
                 conn,
                 prepared,
@@ -1170,12 +1699,86 @@ fn prepare_writer_cache_path(db_path: &Path) -> Result<PathBuf, StoreError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn independent_writer_guards_can_drop_out_of_order() {
+        let first = super::WriteEpochState::default();
+        let second = super::WriteEpochState::default();
+        let first_guard = super::PublicationWriteEpoch::begin(&first);
+        let second_guard = super::PublicationWriteEpoch::begin(&second);
+        drop(first_guard);
+        drop(second_guard);
+    }
     use std::sync::mpsc::{TryRecvError, sync_channel};
 
     use brokk_bifrost_test_macros::hardwon;
     use rusqlite::Connection;
 
     use super::StoreWriter;
+
+    #[test]
+    fn rust_resolution_epoch_is_shared_and_overlapping_writes_stay_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.sqlite");
+        let (first, _) = StoreWriter::persistent(&path).unwrap();
+        let (second, _) = StoreWriter::persistent(&path).unwrap();
+        assert_eq!(first.rust_resolution_write_epoch(), Some(0));
+        let one = first.enter_rust_resolution_write();
+        assert_eq!(second.rust_resolution_write_epoch(), None);
+        let two = second.enter_rust_resolution_write();
+        drop(one);
+        assert_eq!(first.rust_resolution_write_epoch(), None);
+        drop(two);
+        assert_eq!(first.rust_resolution_write_epoch(), Some(2));
+        assert_eq!(second.rust_resolution_write_epoch(), Some(2));
+        drop(second.enter_rust_resolution_write());
+        assert_eq!(first.rust_resolution_write_epoch(), Some(4));
+    }
+
+    #[test]
+    #[hardwon(
+        "#3737: workspace-scoped Rust write epochs must isolate sibling workspaces while honoring global mutations and bounded pruning"
+    )]
+    fn rust_workspace_epochs_isolate_and_prune_safely() {
+        let epochs = super::RustResolutionEpochs::default();
+        let a = super::WorkspaceId("a".into());
+        let b = super::WorkspaceId("b".into());
+        {
+            let _locked = epochs.workspaces.write().unwrap();
+            assert_eq!(epochs.try_current_for_workspace(&a), None);
+        }
+        let before_a = epochs.current_for_workspace(&a);
+        let before_b = epochs.current_for_workspace(&b);
+        let any = epochs.current();
+        drop(epochs.enter_workspace(&b));
+        assert_ne!(epochs.current(), any);
+        assert_eq!(epochs.current_for_workspace(&a), before_a);
+        assert_ne!(epochs.current_for_workspace(&b), before_b);
+        let a_epoch = epochs.current_for_workspace(&a);
+        let b_epoch = epochs.current_for_workspace(&b);
+        let global = epochs.enter_global();
+        assert_eq!(epochs.current_for_workspace(&a), None);
+        assert_eq!(epochs.current_for_workspace(&b), None);
+        drop(global);
+        assert_ne!(epochs.current_for_workspace(&a), a_epoch);
+        assert_ne!(epochs.current_for_workspace(&b), b_epoch);
+        let mut index = 0;
+        while epochs.workspaces.read().unwrap().len() < 256 {
+            drop(epochs.enter_workspace(&super::WorkspaceId(format!("idle-{index}"))));
+            index += 1;
+        }
+        let before = epochs.current_for_workspace(&a);
+        drop(epochs.enter_workspace(&super::WorkspaceId("new".into())));
+        assert_ne!(epochs.current_for_workspace(&a), before);
+        assert!(epochs.workspaces.read().unwrap().len() <= 256);
+        let active = (0..256)
+            .map(|index| epochs.enter_workspace(&super::WorkspaceId(format!("active-{index}"))))
+            .collect::<Vec<_>>();
+        let overflow = epochs.enter_workspace(&super::WorkspaceId("overflow".into()));
+        assert_eq!(epochs.current_for_workspace(&a), None);
+        assert_eq!(epochs.workspaces.read().unwrap().len(), 256);
+        drop(overflow);
+        drop(active);
+    }
 
     #[cfg(unix)]
     #[test]

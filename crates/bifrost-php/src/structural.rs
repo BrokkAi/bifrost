@@ -1,5 +1,7 @@
 //! PHP structural spec for `query_code`.
 
+use brokk_bifrost_core::analyzer::tree_walk::{has_recovery_ancestor, has_recovery_descendant};
+
 use crate::graph_support::php_is_constructor_name;
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
@@ -55,8 +57,8 @@ pub static PHP_STRUCTURAL_SPEC: PhpStructuralSpec = PhpStructuralSpec;
 pub fn php_call_result_use(call: Node<'_>) -> CallResultUseSite {
     let default = if call.kind() != "function_call_expression"
         || call.has_error()
-        || has_result_use_recovery_ancestor(call)
-        || has_result_use_recovery_descendant(call)
+        || has_recovery_ancestor(call)
+        || has_recovery_descendant(call)
     {
         CallResultUse::Open(CallResultUseOpenReason::RecoveredSyntax)
     } else {
@@ -92,29 +94,6 @@ pub fn php_call_result_use(call: Node<'_>) -> CallResultUseSite {
     CallResultUseSite::new(call.start_byte(), call.end_byte(), default)
 }
 
-fn has_result_use_recovery_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.is_error() || parent.is_missing() {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
-fn has_result_use_recovery_descendant(root: Node<'_>) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.id() != root.id() && (node.is_error() || node.is_missing()) {
-            return true;
-        }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("named child exists"));
-        }
-    }
-    false
-}
-
 /// One source-snapshot index of exact PHP function-call spans.
 #[derive(Debug, Clone)]
 pub struct PhpCallResultUseIndex {
@@ -123,18 +102,10 @@ pub struct PhpCallResultUseIndex {
 
 impl PhpCallResultUseIndex {
     pub fn new(root: Node<'_>) -> Self {
-        let mut sites = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "function_call_expression" {
-                sites.push(php_call_result_use(node));
-            }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
-        }
         Self {
-            inner: CallResultUseIndex::new(sites),
+            inner: CallResultUseIndex::from_tree(root, |node| {
+                (node.kind() == "function_call_expression").then(|| php_call_result_use(node))
+            }),
         }
     }
 
@@ -199,6 +170,8 @@ pub const PHP_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("variable_name", NormalizedKind::Identifier),
     ("string", NormalizedKind::StringLiteral),
     ("encapsed_string", NormalizedKind::StringLiteral),
+    ("heredoc", NormalizedKind::StringLiteral),
+    ("nowdoc", NormalizedKind::StringLiteral),
     ("unary_op_expression", NormalizedKind::UnaryExpression),
     ("update_expression", NormalizedKind::UnaryExpression),
     (
@@ -369,71 +342,364 @@ fn is_numeric_literal_node(node: Node<'_>) -> bool {
     matches!(node.kind(), "integer" | "float")
 }
 
-fn php_escape_value(escape: &str, quote: char) -> Option<Option<char>> {
+fn php_escape_value(escape: &str, heredoc: bool, value: &mut Vec<u8>) -> Option<()> {
     let escaped = escape.strip_prefix('\\')?;
-    if quote == '\'' {
-        return match escaped {
-            "\\" => Some(Some('\\')),
-            "'" => Some(Some('\'')),
-            _ => None,
-        };
-    }
-    let character = match escaped {
-        "n" => '\n',
-        "r" => '\r',
-        "t" => '\t',
-        "v" => '\u{000b}',
-        "e" => '\u{001b}',
-        "f" => '\u{000c}',
-        "\\" => '\\',
-        "$" => '$',
-        "\"" => '\"',
-        _ if escaped.starts_with('x') => {
-            let digits = escaped.get(1..)?;
+    match escaped {
+        "n" => value.push(b'\n'),
+        "r" => value.push(b'\r'),
+        "t" => value.push(b'\t'),
+        "v" => value.push(0x0b),
+        "e" => value.push(0x1b),
+        "f" => value.push(0x0c),
+        "\\" => value.push(b'\\'),
+        "$" => value.push(b'$'),
+        "\"" if !heredoc => value.push(b'"'),
+        "\"" | "`" => value.extend_from_slice(escape.as_bytes()),
+        _ if escaped.starts_with(['x', 'X']) => {
+            let digits = escaped.strip_prefix(['x', 'X'])?;
             if digits.is_empty()
                 || digits.len() > 2
-                || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !digits.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 return None;
             }
-            char::from_u32(u32::from_str_radix(digits, 16).ok()?)?
+            value.push(u8::from_str_radix(digits, 16).ok()?);
+        }
+        _ if escaped.starts_with("u{") && escaped.ends_with('}') => {
+            let digits = &escaped[2..escaped.len() - 1];
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let digits = digits.trim_start_matches('0');
+            let digits = if digits.is_empty() { "0" } else { digits };
+            if digits.len() > 6 {
+                return None;
+            }
+            let c = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+            value.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
         _ if !escaped.is_empty()
             && escaped.len() <= 3
-            && escaped.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) =>
+            && escaped.bytes().all(|b| (b'0'..=b'7').contains(&b)) =>
         {
-            char::from_u32(u32::from_str_radix(escaped, 8).ok()?)?
+            value.push((u32::from_str_radix(escaped, 8).ok()? & 0xff) as u8);
         }
-        // PHP preserves an unrecognized backslash escape. Returning it as an
-        // open value is safer than silently claiming a different scalar.
         _ => return None,
-    };
-    Some(Some(character))
+    }
+    Some(())
+}
+
+fn php_content_value(
+    content: &[u8],
+    next: Option<u8>,
+    heredoc: bool,
+    value: &mut Vec<u8>,
+) -> Option<()> {
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == b'\\' {
+            if heredoc && content.get(i + 1) == Some(&b'\\') {
+                value.push(b'\\');
+                i += 2;
+                continue;
+            }
+            if content.get(i + 1) == Some(&b'X') {
+                let first = content.get(i + 2).copied();
+                if first.is_some_and(|b| b.is_ascii_hexdigit()) {
+                    let mut end = i + 3;
+                    if content.get(end).is_some_and(|b| b.is_ascii_hexdigit()) {
+                        end += 1;
+                    } else if end == content.len() && next.is_some_and(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let digits = std::str::from_utf8(&content[i + 2..end]).ok()?;
+                    value.push(u8::from_str_radix(digits, 16).ok()?);
+                    i = end;
+                    continue;
+                }
+                if i + 2 == content.len() && next.is_some_and(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+            }
+            if content.get(i + 1..i + 3) == Some(b"u{")
+                || (content.get(i + 1..) == Some(b"u") && next == Some(b'{'))
+            {
+                return None;
+            }
+        }
+        value.push(content[i]);
+        i += 1;
+    }
+    Some(())
+}
+
+fn split_php_lines_inclusive(mut text: &str) -> impl Iterator<Item = (&str, bool)> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let Some(index) = text.find(['\r', '\n']) else {
+            let rest = text;
+            text = "";
+            return Some((rest, false));
+        };
+        let end = index
+            + if text.as_bytes()[index] == b'\r' && text.as_bytes().get(index + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+        let (line, rest) = text.split_at(end);
+        text = rest;
+        Some((line, true))
+    })
+}
+
+fn push_heredoc_whitespace_gap(
+    gap: &str,
+    start: usize,
+    indent_len: usize,
+    line_start: &mut usize,
+    value: &mut Vec<u8>,
+) -> Option<()> {
+    if !gap
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    let mut position = start;
+    for (segment, ends_line) in split_php_lines_inclusive(gap) {
+        let end = position + segment.len();
+        let skip = (*line_start + indent_len)
+            .saturating_sub(position)
+            .min(segment.trim_end_matches(['\r', '\n']).len());
+        value.extend_from_slice(&segment.as_bytes()[skip..]);
+        if ends_line {
+            *line_start = end;
+        }
+        position = end;
+    }
+    Some(())
 }
 
 fn php_string_literal_value(node: Node<'_>, source: &str) -> Option<String> {
-    if node.kind() != "string" {
+    if node.has_error() {
         return None;
     }
-    let spelling = node_text(node, source)?;
-    let quote = spelling.chars().next()?;
-    if !matches!(quote, '\'' | '"') {
-        return None;
-    }
-    let mut value = String::with_capacity(node.end_byte() - node.start_byte());
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        match child.kind() {
-            "string_content" => value.push_str(node_text(child, source)?),
-            "escape_sequence" => {
-                if let Some(character) = php_escape_value(node_text(child, source)?, quote)? {
-                    value.push(character);
+    let kind = node.kind();
+    if matches!(kind, "string" | "encapsed_string") {
+        let spelling = node_text(node, source)?;
+        let prefix = usize::from(spelling.starts_with(['b', 'B']));
+        let quote = if kind == "string" { b'\'' } else { b'"' };
+        let bytes = spelling.as_bytes();
+        if bytes.get(prefix) != Some(&quote)
+            || bytes.last() != Some(&quote)
+            || bytes.len() < prefix + 2
+        {
+            return None;
+        }
+        let inner_start = node.start_byte() + prefix + 1;
+        let inner_end = node.end_byte() - 1;
+        let mut cursor = node.walk();
+        let mut pos = inner_start;
+        for child in node.named_children(&mut cursor) {
+            if !matches!(child.kind(), "string_content" | "escape_sequence")
+                || child.start_byte() != pos
+            {
+                return None;
+            }
+            pos = child.end_byte();
+        }
+        if pos != inner_end {
+            return None;
+        }
+        let mut value = Vec::with_capacity(inner_end - inner_start);
+        for child in node.named_children(&mut cursor) {
+            let text = node_text(child, source)?;
+            if kind == "string" {
+                match child.kind() {
+                    "string_content" => value.extend_from_slice(text.as_bytes()),
+                    "escape_sequence" => value.push(match text {
+                        "\\\\" => b'\\',
+                        "\\'" => b'\'',
+                        _ => return None,
+                    }),
+                    _ => unreachable!(),
+                }
+            } else {
+                match child.kind() {
+                    "string_content" => php_content_value(
+                        text.as_bytes(),
+                        source.as_bytes().get(child.end_byte()).copied(),
+                        false,
+                        &mut value,
+                    )?,
+                    "escape_sequence" => php_escape_value(text, false, &mut value)?,
+                    _ => unreachable!(),
                 }
             }
-            _ => return None,
+        }
+        return String::from_utf8(value).ok();
+    }
+    if !matches!(kind, "heredoc" | "nowdoc") {
+        return None;
+    }
+    let identifier = node.child_by_field_name("identifier")?;
+    let end = node.child_by_field_name("end_tag")?;
+    let before_id = source.get(node.start_byte()..identifier.start_byte())?;
+    let opener = before_id.strip_prefix("<<<")?;
+    // The external scanner includes skipped whitespace in the identifier node.
+    // It is allowed only before an unquoted label, never inside quotes.
+    let label = node_text(identifier, source)?;
+    let label = if kind == "heredoc" && !opener.ends_with('"') {
+        label.trim_start_matches([' ', '\t'])
+    } else {
+        label
+    };
+    if label
+        .as_bytes()
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80))
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80)
+    {
+        return None;
+    }
+    let between = source.get(identifier.end_byte()..end.start_byte())?;
+    let between = if kind == "nowdoc" {
+        let ws = opener.strip_suffix('\'')?;
+        if !ws.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            return None;
+        }
+        between.strip_prefix('\'')?
+    } else if let Some(ws) = opener.strip_suffix('"') {
+        if !ws.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            return None;
+        }
+        between.strip_prefix('"')?
+    } else {
+        if !opener.bytes().all(|b| matches!(b, b' ' | b'\t')) || between.starts_with(['\'', '"']) {
+            return None;
+        }
+        between
+    };
+    let body_source = between
+        .strip_prefix("\r\n")
+        .or_else(|| between.strip_prefix('\n'))
+        .or_else(|| between.strip_prefix('\r'))?;
+    let (raw, indent) = match body_source.rfind(['\n', '\r']) {
+        Some(index) => {
+            let end = if body_source.as_bytes()[index] == b'\n'
+                && index > 0
+                && body_source.as_bytes()[index - 1] == b'\r'
+            {
+                index - 1
+            } else {
+                index
+            };
+            (&body_source[..end], &body_source[index + 1..])
+        }
+        None => ("", body_source),
+    };
+    let indent_byte = indent.as_bytes().first().copied().unwrap_or(b' ');
+    if !matches!(indent_byte, b' ' | b'\t') || !indent.bytes().all(|b| b == indent_byte) {
+        return None;
+    }
+    // Validate indentation in source, before interpreting escapes.
+    for (line, _) in split_php_lines_inclusive(raw) {
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .or_else(|| line.strip_suffix('\r'))
+            .unwrap_or(line);
+        let prefix = line.as_bytes().get(..indent.len().min(line.len()))?;
+        if !prefix.iter().all(|b| *b == indent_byte) {
+            return None;
         }
     }
-    Some(value)
+    let body = node.child_by_field_name("value");
+    if let Some(body) = body {
+        let mut cursor = body.walk();
+        if body.named_children(&mut cursor).any(|child| {
+            !matches!(
+                (kind, child.kind()),
+                ("heredoc", "string_content" | "escape_sequence") | ("nowdoc", "nowdoc_string")
+            )
+        }) {
+            return None;
+        }
+    }
+    let mut value = Vec::with_capacity(raw.len());
+    if body.is_none() {
+        if !raw
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return None;
+        }
+        for (line, _) in split_php_lines_inclusive(raw) {
+            let skip = indent.len().min(line.trim_end_matches(['\r', '\n']).len());
+            value.extend_from_slice(&line.as_bytes()[skip..]);
+        }
+        return String::from_utf8(value).ok();
+    }
+    let body = body?;
+    let raw_start = end.start_byte() - body_source.len();
+    // Check every node and every grammar gap before reading the source segments.
+    let raw_end = raw_start + raw.len();
+    let mut cursor = body.walk();
+    let mut position = raw_start;
+    let mut line_start = raw_start;
+    for child in body.named_children(&mut cursor) {
+        if !matches!(
+            (kind, child.kind()),
+            ("heredoc", "string_content" | "escape_sequence") | ("nowdoc", "nowdoc_string")
+        ) {
+            return None;
+        }
+        let start = child.start_byte().max(raw_start).min(raw_end);
+        let end = child.end_byte().max(raw_start).min(raw_end);
+        if start < position {
+            return None;
+        }
+        let gap = source.get(position..start)?;
+        push_heredoc_whitespace_gap(gap, position, indent.len(), &mut line_start, &mut value)?;
+        if child.kind() == "escape_sequence" {
+            if start < line_start + indent.len() {
+                return None;
+            }
+            php_escape_value(source.get(start..end)?, true, &mut value)?;
+        } else {
+            let mut segment_start = start;
+            for (segment, ends_line) in split_php_lines_inclusive(source.get(start..end)?) {
+                let segment_end = segment_start + segment.len();
+                let skip = (line_start + indent.len())
+                    .saturating_sub(segment_start)
+                    .min(segment.trim_end_matches(['\r', '\n']).len());
+                let content = source.get(segment_start + skip..segment_end)?.as_bytes();
+                if kind == "heredoc" {
+                    php_content_value(
+                        content,
+                        source.as_bytes().get(segment_end).copied(),
+                        true,
+                        &mut value,
+                    )?;
+                } else {
+                    value.extend_from_slice(content);
+                }
+                if ends_line {
+                    line_start = segment_end;
+                }
+                segment_start = segment_end;
+            }
+        }
+        position = end;
+    }
+    let gap = source.get(position..raw_end)?;
+    push_heredoc_whitespace_gap(gap, position, indent.len(), &mut line_start, &mut value)?;
+    String::from_utf8(value).ok()
 }
 
 fn php_integer_literal_value(node: Node<'_>, source: &str) -> Option<IntegerLiteralValue> {
@@ -625,11 +891,7 @@ fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
             attach_role_with_derived_name(sink, Role::Decorator, node, expression_name_node);
             continue;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
 }
 
@@ -1163,7 +1425,10 @@ impl StructuralSpec for PhpStructuralSpec {
     }
 
     fn string_literal_value_may_be_absent(&self, node: Node<'_>, source: &str) -> bool {
-        node.kind() == "string" && php_string_literal_value(node, source).is_none()
+        matches!(
+            node.kind(),
+            "string" | "encapsed_string" | "heredoc" | "nowdoc"
+        ) && php_string_literal_value(node, source).is_none()
     }
 
     fn string_literal_value(&self, node: Node<'_>, source: &str) -> Option<String> {
@@ -1194,7 +1459,10 @@ impl StructuralSpec for PhpStructuralSpec {
             &mut dyn brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission,
         >,
     ) -> Result<bool, brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
-        if !(node.kind() == "string") {
+        if !matches!(
+            node.kind(),
+            "string" | "encapsed_string" | "heredoc" | "nowdoc"
+        ) {
             return Ok(false);
         }
         match admission {
@@ -2639,13 +2907,13 @@ RAW;
             ("string", Some(r"literal\n\t\xE9\101\u{41}")),
             ("string", Some("caf\u{00e9}")),
             ("string", Some("dollar $x")),
+            ("encapsed_string", Some("plain")),
+            ("encapsed_string", Some("\n\tAAA")),
             ("encapsed_string", None),
+            ("encapsed_string", Some(r"unknown\q")),
             ("encapsed_string", None),
-            ("encapsed_string", None),
-            ("encapsed_string", None),
-            ("encapsed_string", None),
-            ("heredoc", None),
-            ("nowdoc", None),
+            ("heredoc", Some("line\n\tAAA")),
+            ("nowdoc", Some(r"line\n $x")),
         ];
         assert_eq!(root.named_child_count(), expected.len() + 1);
         for (i, (kind, value)) in expected.into_iter().enumerate() {
@@ -2688,7 +2956,112 @@ RAW;
                     .as_deref(),
                 value
             );
-            assert!(!PHP_STRUCTURAL_SPEC.string_literal_value_may_be_absent(literal, source));
+            assert_eq!(
+                PHP_STRUCTURAL_SPEC.string_literal_value_may_be_absent(literal, source),
+                value.is_none()
+            );
+        }
+    }
+    #[test]
+    fn fixed_php_string_values_and_indentation() {
+        let cases = [
+            (r#"b'one\'two'"#, Some("one'two")),
+            (r#"B"""#, Some("")),
+            (
+                r#""\n\r\t\v\e\f\\\$\"""#,
+                Some("\n\r\t\u{b}\u{1b}\u{c}\\$\""),
+            ),
+            (r#""\x41\101\u{41}\u{000041}""#, Some("AAAA")),
+            (r#""\xC3\xA9""#, Some("é")),
+            (r#""\xE9\351""#, None),
+            (r#""\x80""#, None),
+            (r#""\400""#, Some("\0")),
+            (r#""\501""#, Some("A")),
+            (r#""\600""#, None),
+            (r#""\703\651""#, Some("é")),
+            (r#""\\\X41""#, Some("\\A")),
+            ("<<<E\n  \\501\n  E", Some("A")),
+            ("<<< \"E\"\n  ok\n  E", Some("ok")),
+            ("<<< 'E'\n  ok\n  E", Some("ok")),
+            (r#""\u{D800}""#, None),
+            (r#""\u{xyz}""#, None),
+            (r#""\u{}""#, None),
+            (r#""$x""#, None),
+            ("<<<'E'\nE", Some("")),
+            ("<<<'E'\n \n  E", Some("")),
+            ("<<<'E'\n    \n  E", Some("  ")),
+            ("<<<'E'\n\t\n  E", None),
+            ("<<<'E'\n x\n  E", None),
+            ("<<<'E'\n x\n \tE", None),
+            ("<<<E\n\\tfoo\n\tE", None),
+            ("<<<E\n  abc\\\\def \\\"\n  E", Some("abc\\def \\\"")),
+            ("<<<E\n  $x\n  E", None),
+            ("<<<E\n  a\n\n  b\n  E", Some("a\n\nb")),
+            ("<<<E\n  \\u{xyz}\n  E", None),
+            ("<<<'E'\r\n  a\r\n  b\r\n  E", Some("a\r\nb")),
+            ("<<<\"E\"\n  quoted\n  E", Some("quoted")),
+            ("<<<\"E\n  bad\n  E", None),
+            ("<<<E\"\n  bad\n  E", None),
+            ("<<<'E'\n  a\n \n  E", Some("a\n")),
+            ("<<<'E'\n  a\n    \n  E", Some("a\n  ")),
+            ("<<<E\n  a\n    \n  E", Some("a\n  ")),
+            ("<<<E\n    \n  a\n  E", Some("  \na")),
+            ("<<<E\n  a\n \n  b\n  E", Some("a\n\nb")),
+            ("<<<E\n  \t\n  E", Some("\t")),
+            ("<<<'E'\n\n  E", Some("")),
+            ("<<<'E'\n\n\n  E", Some("\n")),
+            ("<<<E\n  \\\\u{xyz}\n  E", Some("\\u{xyz}")),
+            ("<<<E\n  \\\\\\u{xyz}\n  E", None),
+            ("<<<E\n  \\\\x41\n  E", Some("\\x41")),
+            ("<<<E\n  \\\\\\x41\n  E", Some("\\A")),
+            ("<<<E\n  a\\\n  E", Some("a\\")),
+            (r#""\{$x}""#, None),
+            (r#""{a}""#, Some("{a}")),
+            (r#""$ ""#, Some("$ ")),
+            (r#""\'""#, Some("\\'")),
+            (r#""\`""#, Some("\\`")),
+            (r#""\\u{xyz}""#, Some("\\u{xyz}")),
+            (r#""\\\u{xyz}""#, None),
+            (r#""\X41""#, Some("A")),
+            (r#""\X4""#, Some("\x04")),
+            (r#""\X4g""#, Some("\x04g")),
+            (r#""\XC3\XA9""#, Some("é")),
+            (r#""\X80""#, None),
+            (r#""\XZZ""#, Some("\\XZZ")),
+            (r#""\\X41""#, Some("\\X41")),
+            (r#""\U{41}""#, Some("\\U{41}")),
+            ("<<<E\n  \\X41\n  E", Some("A")),
+            ("<<<E\n  \\\\X41\n  E", Some("\\X41")),
+            ("<<<E\n  \\\\\\X41\n  E", Some("\\A")),
+            ("<<<E\n  \\u{41}\n  E", Some("A")),
+            ("<<<\nE\ntext\nE", None),
+            ("<<<\rE\rtext\rE", None),
+            ("<<<\" E\"\ntext\nE", None),
+            ("<<<' E'\ntext\nE", None),
+            ("<<<0E\ntext\n0E", None),
+            ("<<<  \t E\n  ok\n  E", Some("ok")),
+            ("<<<'E'\rtext\rE", Some("text")),
+            ("<<<'E'\r  a\r  b\r  E", Some("a\rb")),
+            ("<<<E\r  a\r  \\X41\r  E", Some("a\rA")),
+            ("<<<'E'\r \r  E", Some("")),
+            ("<<<'E'\r\r  E", Some("")),
+            ("<<<'E'\r\r\r  E", Some("\r")),
+            ("<<<'E'\r x\r  E", None),
+            ("<<<'E'\r  a\r    \r  E", Some("a\r  ")),
+        ];
+        for (literal, expected) in cases {
+            let source = format!("<?php {literal};");
+            let tree = parse(&source);
+            let statement = tree.root_node().named_child(1).unwrap();
+            let node = statement.named_child(0).unwrap();
+            assert_eq!(
+                PHP_STRUCTURAL_SPEC
+                    .string_literal_value(node, &source)
+                    .as_deref(),
+                expected,
+                "{literal:?}: {}",
+                tree.root_node().to_sexp()
+            );
         }
     }
 }
@@ -2721,42 +3094,48 @@ mod literal_admission_tests {
     }
     #[test]
     fn literal_decoder_refuses_before_allocating() {
-        let source = "<?php $x = 'abc';";
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
-            .unwrap();
-        let tree = parser.parse(source, None).unwrap();
-        assert!(!tree.root_node().has_error());
-        let mut literal = None;
-        brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
-            tree.root_node(),
-            true,
-            |node| {
-                if node.kind() == "string" {
-                    literal = Some(node);
-                }
-                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
-            },
-        );
-        let literal = literal.expect("literal fixture");
-        let mut budget = Budget { live: 0, limit: 0 };
-        assert!(
-            PHP_STRUCTURAL_SPEC
+        for (source, kind) in [
+            ("<?php $x = 'abc';", "string"),
+            ("<?php $x = \"abc\";", "encapsed_string"),
+            ("<?php $x = <<<E\nabc\nE;", "heredoc"),
+            ("<?php $x = <<<'E'\nabc\nE;", "nowdoc"),
+        ] {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            assert!(!tree.root_node().has_error());
+            let mut literal = None;
+            brokk_bifrost_core::analyzer::tree_walk::walk_tree_preorder(
+                tree.root_node(),
+                true,
+                |node| {
+                    if node.kind() == kind {
+                        literal = Some(node);
+                    }
+                    brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+                },
+            );
+            let literal = literal.expect("literal fixture");
+            let mut budget = Budget { live: 0, limit: 0 };
+            assert!(
+                PHP_STRUCTURAL_SPEC
+                    .try_string_literal_value(literal, source, Some(&mut budget))
+                    .is_err()
+            );
+            assert_eq!(budget.live, 0);
+            budget.limit = usize::MAX;
+            let value = PHP_STRUCTURAL_SPEC
                 .try_string_literal_value(literal, source, Some(&mut budget))
-                .is_err()
-        );
-        assert_eq!(budget.live, 0);
-        budget.limit = usize::MAX;
-        let value = PHP_STRUCTURAL_SPEC
-            .try_string_literal_value(literal, source, Some(&mut budget))
-            .unwrap()
-            .unwrap();
-        assert_eq!(value, "abc");
-        let bytes = vec_bytes::<u8>(value.capacity()).unwrap();
-        assert_eq!(budget.live, bytes);
-        drop(value);
-        budget.release(bytes);
-        assert_eq!(budget.live, 0);
+                .unwrap()
+                .unwrap();
+            assert_eq!(value, "abc");
+            let bytes = vec_bytes::<u8>(value.capacity()).unwrap();
+            assert_eq!(budget.live, bytes);
+            drop(value);
+            budget.release(bytes);
+            assert_eq!(budget.live, 0);
+        }
     }
 }

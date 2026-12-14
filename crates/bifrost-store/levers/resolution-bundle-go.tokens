@@ -16,3 +16,5 @@
 8380-canonical-completion-reasons
 # #18832: Go inferred local types no longer depend on later writes.
 18832-go-inferred-local-initializer-type
+20478-go-route-gaps
+20469-go-commented-type-params

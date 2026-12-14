@@ -122,6 +122,7 @@ pub(crate) mod rust_departing_root_tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let file = project.file("src/lib.rs");
         let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
             brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer,
@@ -2221,6 +2222,7 @@ fn callee(pair: &mut Pair, value: u32) {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let file = project.file("src/lib.rs");
         let publication = candidate_publication_for_file(&source, file.clone());
         let (parts, guarded) = publication
@@ -2475,6 +2477,7 @@ fn emit(mut target: u32, value: u32) {
                     AnalyzerConfig::default(),
                 )
                 .unwrap();
+                crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
                 ensure_rust_semantic_ir(&workspace);
                 let file = project.file("src/lib.rs");
                 let publication = candidate_publication_for_file(source, file.clone());
@@ -2792,6 +2795,7 @@ fn emit(mut target: u32, value: u32) {
                 ),
             ],
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
         brokk_bifrost_analysis::analyzer::usages::get_definition::test_support::assert_dispatch_failure_isolation(&fixture.analyzer, faults);
     }
 
@@ -2814,6 +2818,7 @@ fn emit(mut target: u32, value: u32) {
                 ),
             ],
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let artifact = fixture
@@ -2869,6 +2874,7 @@ fn emit(mut target: u32, value: u32) {
                 AnalyzerConfig::default(),
             )
             .unwrap();
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             ensure_rust_semantic_ir(&workspace);
             let caller_file = project.file("src/lib.rs");
             let cancellation = CancellationToken::default();
@@ -3247,6 +3253,7 @@ fn emit(target: &mut Target, value: u32) -> u32 {
                 ]));
                 ensure_rust_semantic_ir(workspace);
             }
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let live = CancellationToken::default();
             let select = |handle: &crate::analyzer::semantic::ProcedureHandle| {
                 let mut budget = SemanticBudget::default();

@@ -944,6 +944,11 @@ impl SelectedResolutionOperation<'_, '_> {
         if let Some(stale) = self.bounded_terminal_stale() {
             return Ok(stale);
         }
+        if cancellation.is_cancelled() {
+            return Ok(BoundedResolution::Cancelled {
+                work: Default::default(),
+            });
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let projected = self.resolve_reference_with_projection(
             super::NativeReferenceQuery {
@@ -961,13 +966,15 @@ impl SelectedResolutionOperation<'_, '_> {
                 query_result_slot: None,
                 point_metrics: None,
             },
-            |ready, _, _, answer| {
+            |_, operation, _, answer| {
                 Ok(match answer.binding().targets() {
-                    [binder] => ready
-                        .context_identities
-                        .unindexed_go_import(*binder)
-                        .filter(|frontier| frontier.member.is_none())
-                        .map(|frontier| frontier.provider_path),
+                    [binder] => operation
+                        .go_import_evidence()
+                        .and_then(|imports| imports.get(binder))
+                        .filter(|entries| entries.len() == 1)
+                        .and_then(|entries| entries.first())
+                        .and_then(Option::as_ref)
+                        .map(|frontier| frontier.provider_path.clone()),
                     _ => None,
                 })
             },
@@ -3967,7 +3974,7 @@ mod argument_reason_digest_tests {
             } else {
                 path
             };
-            assert_eq!(detail["path"], expected);
+            assert_eq!(detail.path.as_ref(), expected);
         }
     }
 
@@ -5796,7 +5803,9 @@ pub(super) fn call_target_read_causes(
     >,
 > {
     use crate::analyzer::resolution::ReasonDeterminism;
-    use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{
+        NativeReasonLowering, NativeReasonTransfer, QueryReadIncomplete,
+    };
     // Callers page their interned reasons; the key bind below stays bounded.
     assert!(
         reasons.len() <= MAX_CALL_REASONS_PER_PROJECTION,
@@ -5901,7 +5910,7 @@ pub(super) fn call_target_read_causes(
                 kind,
                 "type transfer kind",
             )?;
-            transfers.insert(*semantic, serde_json::json!({"path": path, "kind": format!("{kind:?}"), "indirection_delta": delta, "reference_indirection_delta": reference_delta}));
+            transfers.insert(*semantic, (serde_json::json!({"path": path, "kind": format!("{kind:?}"), "indirection_delta": delta, "reference_indirection_delta": reference_delta}), NativeReasonTransfer { kind: kind.label(), path: path.as_str().into(), indirection_delta: delta, reference_indirection_delta: reference_delta }));
         }
         let gaps = rows
             .into_iter()
@@ -5934,7 +5943,11 @@ pub(super) fn call_target_read_causes(
                     .label();
             origins.insert(
                 *semantic,
-                serde_json::json!({"path": path, "site": source_site, "origin": kind}),
+                NativeReasonLowering {
+                    origin: kind,
+                    path: path.as_str().into(),
+                    site: source_site,
+                },
             );
         }
     }
@@ -5975,17 +5988,19 @@ pub(super) fn call_target_read_causes(
         // the label or how often a reproduction gives the same result.
         let named = &reason.named;
         let mut detail = serde_json::Map::new();
+        let mut public_evidence = None;
         if let Some((name, _)) = named {
+            let text = public_named
+                .remove(&semantic)
+                .expect("each named producer has projected evidence");
+            let text = key_sorted_json_or_text(text);
+            public_evidence = Some(text.clone().into_boxed_str());
             detail.insert("producer".into(), serde_json::json!(name));
             detail.insert(
                 "evidence".into(),
                 // Project store blob keys through the one public-evidence owner;
                 // `reason.named` keeps the raw evidence for identity and joins.
-                serde_json::json!(key_sorted_json_or_text(
-                    public_named
-                        .remove(&semantic)
-                        .expect("each named producer has projected evidence")
-                )),
+                serde_json::json!(text),
             );
         }
         if let Some((name, anchors)) = service_reasons.get(&semantic) {
@@ -6000,22 +6015,29 @@ pub(super) fn call_target_read_causes(
                 ),
             );
         }
-        if let Some(origin) = origins.remove(&semantic) {
-            detail.insert("lowering".into(), origin);
+        let lowering = origins.remove(&semantic);
+        if let Some(origin) = &lowering {
+            detail.insert("lowering".into(), serde_json::json!({"path": origin.path, "site": origin.site, "origin": origin.origin}));
         }
-        if let Some(transfer) = transfers.remove(&semantic) {
-            detail.insert("type_transfer".into(), transfer);
-        }
+        let transfer = transfers.remove(&semantic).map(|(json, transfer)| {
+            detail.insert("type_transfer".into(), json);
+            transfer
+        });
         if detail.is_empty() {
             continue;
         }
-        let determinism = reason.determinism;
-        let read = match determinism {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            NativeReason, NativeReasonMetadata, SemanticEvidenceGap,
+            SemanticEvidenceUnavailableCause,
+        };
+        let (determinism, request_cause, snapshot_inputs, snapshot) = match reason.determinism {
             Some(ReasonDeterminism::Snapshot { inputs }) if named.is_some() => {
                 detail.insert("snapshot_inputs".into(), serde_json::json!(inputs));
-                QueryReadIncomplete::SemanticEvidenceGap(
-                    key_sorted_json(serde_json::Value::Object(detail)).into(),
-                )
+                ("snapshot", None, Some(inputs), true)
+            }
+            Some(ReasonDeterminism::Request { cause }) => {
+                detail.insert("request_cause".into(), serde_json::json!(cause));
+                ("request", Some(cause), None, false)
             }
             Some(ReasonDeterminism::Snapshot { .. })
             | Some(ReasonDeterminism::Unaudited(_))
@@ -6023,16 +6045,39 @@ pub(super) fn call_target_read_causes(
             | Some(ReasonDeterminism::Unlisted)
             | None => {
                 detail.insert("determinism".into(), serde_json::json!("unaudited"));
-                QueryReadIncomplete::SemanticEvidenceUnavailable(
-                    key_sorted_json(serde_json::Value::Object(detail)).into(),
-                )
+                ("unaudited", None, None, false)
             }
-            Some(ReasonDeterminism::Request { cause }) => {
-                detail.insert("request_cause".into(), serde_json::json!(cause));
-                QueryReadIncomplete::SemanticEvidenceUnavailable(
-                    key_sorted_json(serde_json::Value::Object(detail)).into(),
-                )
-            }
+        };
+        let native = NativeReason {
+            json: key_sorted_json(serde_json::Value::Object(detail)).into_boxed_str(),
+            metadata: NativeReasonMetadata {
+                determinism,
+                request_cause,
+                operation: service_reasons
+                    .get(&semantic)
+                    .map(|(name, _)| name.as_str().into()),
+                operands: service_reasons
+                    .get(&semantic)
+                    .map(|(_, anchors)| {
+                        anchors
+                            .iter()
+                            .map(|anchor| Box::<str>::from(operands[anchor].as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                producer: named.as_ref().map(|(name, _)| Box::<str>::from(*name)),
+                evidence: public_evidence,
+                lowering: lowering.map(Box::new),
+                type_transfer: transfer.map(Box::new),
+                snapshot_inputs,
+            },
+        };
+        let read = if snapshot {
+            QueryReadIncomplete::SemanticEvidenceGap(SemanticEvidenceGap::native_reason(native))
+        } else {
+            QueryReadIncomplete::SemanticEvidenceUnavailable(
+                SemanticEvidenceUnavailableCause::NativeReason(Box::new(native)),
+            )
         };
         reads.push((semantic, read));
     }
@@ -7001,12 +7046,13 @@ impl SelectedResolutionOperation<'_, '_> {
     ) -> Result<HierarchyCrosswalkBuild> {
         #[cfg(any(test, feature = "test-support"))]
         HIERARCHY_CROSSWALK_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Ready(rows) =
-            self.ready
-                .inventory
-                .hierarchy_definition_semantics_for_mount(mount.ordinal(), cancellation)?
-        else {
-            return Ok(HierarchyCrosswalkBuild::Cancelled);
+        let rows = match self.ready.inventory.hierarchy_definition_semantics_for_mount(mount.ordinal(), cancellation)? {
+            super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows,
+            super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Cancelled => return Ok(HierarchyCrosswalkBuild::Cancelled),
+            super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Unavailable => {
+                self.ready.refuse_selected_read_reuse();
+                return Err(StoreError::stale_resolution("selected hierarchy definition interior unavailable"));
+            }
         };
         let mut definitions = rows
             .iter()
@@ -7859,17 +7905,22 @@ impl super::super::language_support::SelectedTypeHeadSource for ReadySelectedRes
             if !spellings.insert(spelling.clone()) {
                 continue;
             }
-            let Some(RustInventoryRows::Imports(mut blobs)) = self.recorded_operator_inventory(
-                LookupKind::RustModuleImportCandidateInventory,
-                &spelling,
-                cancellation,
-            )?
+            let Some(RustInventoryRows::ImportCandidates { mut blobs, aliases }) = self
+                .recorded_operator_inventory(
+                    LookupKind::RustModuleImportCandidateInventory,
+                    &spelling,
+                    cancellation,
+                )?
             else {
                 return unavailable();
             };
+            pending.extend(aliases);
             blobs.sort_unstable();
             blobs.dedup();
             for blob in blobs {
+                if cancellation.is_cancelled() {
+                    return unavailable();
+                }
                 let files = self.selected_operator_files_for_blob(blob)?;
                 if files.is_empty() {
                     return unavailable();
@@ -7878,38 +7929,19 @@ impl super::super::language_support::SelectedTypeHeadSource for ReadySelectedRes
                     return unavailable();
                 };
                 for file in files {
+                    if cancellation.is_cancelled() {
+                        return unavailable();
+                    }
                     let absolute = file.abs_path();
                     let path = absolute
                         .strip_prefix(self.project.root())
                         .map_err(|error| StoreError::new(error.to_string()))?;
                     let path = brokk_bifrost_core::path_utils::workspace_relative_slash_path(path);
-                    let Some(content) = read.mount_by_path(Language::Rust, &path)? else {
-                        return unavailable();
-                    };
-                    read.selection::<super::super::selected_read::queries::rust::TraitAliasAdmission>(&content)?;
-                    pending.extend(
-                        read.selection::<super::super::selected_read::queries::rust::TraitAliases>(
-                            &super::super::selected_read::queries::rust::TraitAliasKey {
-                                content,
-                                spelling: spelling.clone(),
-                            },
-                        )?,
-                    );
-                    let Some((_, imports)) =
-                        self.selected_rust_import_infos(&file, None, cancellation)?
-                    else {
+                    let Some(_content) = read.mount_by_path(Language::Rust, &path)? else {
                         return unavailable();
                     };
                     if let Some(analyzer) = self.analyzer {
                         analyzer.record_source_read(&file);
-                    }
-                    for import in imports {
-                        if import.path.as_ref().and_then(|path| path.segments.last())
-                            == Some(&spelling)
-                            && let Some(alias) = import.alias
-                        {
-                            pending.push(alias);
-                        }
                     }
                 }
             }
@@ -8249,13 +8281,13 @@ impl super::super::language_support::SelectedTypeHeadSource for ReadySelectedRes
                 let Some(ordinal) = self.inventory.mount_ordinal_for_path("rust", &path)? else {
                     return Ok(None);
                 };
-                let super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Ready(
-                    rows,
-                ) = self
-                    .inventory
-                    .selected_definition_semantics_for_mount(ordinal, cancellation)?
-                else {
-                    return Ok(None);
+                let rows = match self.inventory.selected_definition_semantics_for_mount(ordinal, cancellation)? {
+                    super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows,
+                    super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Cancelled => return Ok(None),
+                    super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Unavailable => {
+                        self.refuse_selected_read_reuse();
+                        return Err(StoreError::stale_resolution("selected Rust definition interior unavailable"));
+                    }
                 };
                 let mount = SelectedMountTable::new(&self.inventory).mount_by_ordinal(ordinal)?;
                 let units = super::RustMountUnits::new(self, &mount)?;

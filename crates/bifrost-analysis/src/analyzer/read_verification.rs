@@ -7455,6 +7455,7 @@ pub(crate) mod workspace_fact_test_support {
                 root.to_path_buf(),
                 selected.iter().map(PathBuf::from),
                 vec![WorkspaceFileOmission {
+                    directory_entries: None,
                     path: PathBuf::new(),
                     reason: WorkspaceFileOmissionReason::NotSelected,
                     link_target: None,

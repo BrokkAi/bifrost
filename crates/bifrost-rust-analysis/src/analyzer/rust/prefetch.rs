@@ -638,6 +638,7 @@ mod receipt_tests {
             AnalyzerConfig::default(),
         )
         .expect("the fixture workspace builds");
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let file_a = ProjectFile::new(fixture.root(), "src/a.rs");
         let file_b = ProjectFile::new(fixture.root(), "src/b.rs");

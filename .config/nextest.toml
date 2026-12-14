@@ -268,6 +268,17 @@ filter = 'test(flow_evidence_contracts::golden_policy_flow_evidence)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+# golden_flow_query::flow_query_goldens_through_the_cli (#20269) starts a fresh
+# dev-profile CLI process per query, each spending about 12 s in semantic-pack
+# startup. Serially the 52 queries across 8 cases measured 636 s on a 128-CPU
+# host at load 14 to 22 and hit the 600 s kill. Cases copy their own
+# workspaces, so they render concurrently on the CPUs this reservation hands
+# the test; the longest case (rust-source-operands, 29 sequential queries on
+# one persisted workspace) measured 350 s.
+[[profile.default.overrides]]
+filter = 'test(golden_flow_query::flow_query_goldens_through_the_cli)'
+threads-required = "num-cpus"
+
 # protocol_summary_relations::oversized_exit_projection_preserves_source_results_without_publishing_a_prefix
 # (#12839) intentionally produces 65,792 exit summaries (257 bindings x 256
 # states) and solves the same oversized projection twice: once from an empty

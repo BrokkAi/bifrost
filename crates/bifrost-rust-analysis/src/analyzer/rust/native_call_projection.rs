@@ -1222,6 +1222,7 @@ mod tests {
         }
         let fixture = project.file("src/lib.rs", root).build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1458,6 +1459,20 @@ mod tests {
                 }
                 self.inner.read_file_snapshot(file)
             }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max_bytes: usize,
+            ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>
+            {
+                if self.forbid.load(Ordering::Relaxed) {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    return Err(std::io::Error::other(
+                        "source changed after incoming admission",
+                    ));
+                }
+                self.inner.read_source_snapshot_limited(file, max_bytes)
+            }
         }
         let text = "pub fn target() {} pub fn caller() { target(); }";
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -1477,6 +1492,7 @@ mod tests {
             reads: AtomicUsize::new(0),
         });
         let rust = RustAnalyzer::new(project.clone());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&file)
             .into_iter()
@@ -1677,6 +1693,7 @@ mod tests {
                     ..Default::default()
                 },
             );
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let target = rust
                 .declarations(&fixture.file("src/lib.rs"))
                 .into_iter()
@@ -1789,6 +1806,7 @@ mod tests {
             .build();
         let file = fixture.file("src/lib.rs");
         let prepared = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&prepared);
         assert!(!prepared.declarations(&file).is_empty());
         let declarations = prepared.declarations(&file);
         let target = declarations
@@ -1907,6 +1925,7 @@ mod tests {
             .file("src/dependency.rs", &dependency_source)
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1985,6 +2004,7 @@ mod tests {
             .file("Cargo.toml", "[package]\nname='chunked_call_causes'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nanyhow='1'\n")
             .file("src/lib.rs", source).build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2168,6 +2188,7 @@ mod tests {
                 .file("src/lib.rs", source)
                 .build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let target = rust
                 .declarations(&fixture.file("src/lib.rs"))
                 .into_iter()
@@ -2196,7 +2217,7 @@ mod tests {
             assert!(
                 incomplete
                     .iter()
-                    .all(|diagnostic| diagnostic.message().contains("Unwrap")),
+                    .all(|diagnostic| diagnostic.message().contains("type_transfer(kind=unwrap")),
                 "{incomplete:?}"
             );
             let selected = with_rust_selected_reverse_queries(
@@ -2290,6 +2311,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let targets = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2471,10 +2493,10 @@ mod tests {
         assert!(
             bounded[0].diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == CallRelationDiagnosticCode::BudgetExhausted
-                    && diagnostic.message().as_str()
-                        == format!(
-                            "selected Rust incoming call projection exceeded limits {limits:?}"
-                        )
+                    && matches!(&diagnostic.facts.payload,
+                        CallRelationDiagnosticPayload::RustIncomingBudget { limits: actual }
+                            if *actual == limits)
+                    && diagnostic.message().contains("limits(max_files=")
             }),
             "{bounded:?}"
         );
@@ -2531,6 +2553,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let declarations = rust.declarations(&fixture.file("src/lib.rs"));
         let unused = declarations
             .iter()
@@ -2590,6 +2613,7 @@ mod tests {
         }
         let fixture = project.build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
 
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
@@ -2792,6 +2816,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         (fixture, rust)
     }
 
@@ -2906,11 +2931,11 @@ mod tests {
             .diagnostics
             .iter()
             .map(CallRelationDiagnostic::message)
-            .find(|message| message.contains("InverseIndexOpenSite"))
+            .find(|message| message.contains("inverse_index_open_site"))
             .unwrap_or_else(|| panic!("no open-site diagnostic: {result:?}"));
         assert!(
             message.contains("src/lib.rs")
-                && message.contains("line: 5")
+                && message.contains("line=5")
                 && message.contains("wrapper::run")
                 && message.contains("unsupported_expression"),
             "{message}"
@@ -2934,12 +2959,12 @@ mod tests {
             .diagnostics
             .iter()
             .map(CallRelationDiagnostic::message)
-            .find(|message| message.contains("InverseIndexOpenSite"))
+            .find(|message| message.contains("inverse_index_open_site"))
             .unwrap_or_else(|| panic!("no open-site diagnostic: {result:?}"));
         assert!(
-            message.contains("file: \"src/lib.rs\"")
-                && message.contains("line: 3")
-                && message.contains("macro_name: Some(\"include\")"),
+            message.contains("file=\"src/lib.rs\"")
+                && message.contains("line=3")
+                && message.contains("macro_name=\"include\""),
             "{message}"
         );
     }

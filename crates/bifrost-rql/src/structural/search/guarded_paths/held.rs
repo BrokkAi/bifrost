@@ -1004,6 +1004,7 @@ fn place_is_binding(
 impl<'a, 'p> RowBuilder<'a, 'p> {
     /// The held values on `path` before the event, and the opens that explain
     /// every claim this analysis declined to make.
+    #[cfg(test)]
     pub(super) fn held_values(
         &mut self,
         path: &LocalPath<'_>,
@@ -1019,10 +1020,42 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         event_index: usize,
         observe: &mut HeldObserver<'_>,
     ) -> Result<HeldOutput, Truncation> {
+        let event = &self.analysis.events[event_index];
+        self.held_values_at(path, event.point, event.index, event.call_site, observe)
+    }
+
+    pub(super) fn held_values_for_target(
+        &mut self,
+        path: &LocalPath<'_>,
+        target: super::traverse::WitnessTarget<'_>,
+        observe: &mut HeldObserver<'_>,
+    ) -> Result<HeldOutput, Truncation> {
+        match target {
+            super::traverse::WitnessTarget::Event(index) => {
+                self.held_values_with_inputs(path, index, observe)
+            }
+            super::traverse::WitnessTarget::Point(point) => self.held_values_at(
+                path,
+                point.point,
+                point.effect_index,
+                point.call_site,
+                observe,
+            ),
+        }
+    }
+
+    /// Evaluate the held-value prefix at an arbitrary ordered IR point.
+    pub(super) fn held_values_at(
+        &mut self,
+        path: &LocalPath<'_>,
+        target_point: ProgramPointId,
+        target_index: usize,
+        target_call: Option<CallSiteId>,
+        observe: &mut HeldObserver<'_>,
+    ) -> Result<HeldOutput, Truncation> {
         let analysis = self.analysis;
         let sem = analysis.sem;
         let cancellation = self.cancellation;
-        let event = &analysis.events[event_index];
         let mut held = Vec::new();
         let mut opens = Vec::new();
         let position: HashMap<ProgramPointId, usize> = path
@@ -1032,7 +1065,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             .enumerate()
             .map(|(index, point)| (*point, index))
             .collect();
-        let Some(&event_position) = position.get(&event.point) else {
+        let Some(&event_position) = position.get(&target_point) else {
             return if cancellation.is_cancelled() {
                 Err(Truncation::Cancelled)
             } else {
@@ -1044,7 +1077,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         let before_event = |point: ProgramPointId, index: usize| -> bool {
             match position.get(&point) {
                 Some(&at) if at < event_position => true,
-                Some(&at) if at == event_position => index < event.index,
+                Some(&at) if at == event_position => index < target_index,
                 _ => false,
             }
         };
@@ -1444,7 +1477,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                 .any(|&i| {
                     let (call, point) = facts.receiver_calls[i];
                     call != acquisition.call
-                        && Some(call) != event.call_site
+                        && Some(call) != target_call
                         && !direct_non_trivial_drops.contains(&point)
                 });
             if passed_on {
@@ -1499,7 +1532,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                     points
                         .iter()
                         .take_while(|_| !cancellation.is_cancelled())
-                        .filter(|point| **point != event.point)
+                        .filter(|point| **point != target_point)
                         .copied()
                         .collect()
                 })
@@ -1553,7 +1586,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                     return Err(Truncation::Cancelled);
                 }
                 if self.reaches_after_avoiding(
-                    event.point,
+                    target_point,
                     read,
                     &read_blocked,
                     &stop_after,
@@ -1578,7 +1611,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                         return Err(Truncation::Cancelled);
                     }
                     if self.reaches_after_avoiding(
-                        event.point,
+                        target_point,
                         point,
                         &reassigned,
                         &stop_after,

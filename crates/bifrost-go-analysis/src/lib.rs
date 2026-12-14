@@ -38,8 +38,7 @@ pub mod analyzer {
     pub use go::persist_live_go_sources_for_test;
     #[cfg(any(test, feature = "test-support"))]
     pub use go::selected_reverse::{
-        GoNativeSelectedInverseProvider, GoNativeSelectedReferenceIndex, GoSelectedReverseOutcome,
-        go_selected_inverse_for,
+        GoNativeSelectedInverseProvider, GoSelectedReverseOutcome, go_selected_inverse_for,
     };
     pub use go::{
         GoAggregateOperand, GoAggregateSourceBinding, GoAnalyzer,

@@ -33,6 +33,9 @@ pub(super) struct Report<'d> {
     pub(super) diagnostics: &'d mut Vec<CodeQueryDiagnostic>,
     pub(super) sink: &'d mut DiagnosticSink,
     pub(super) cancelled: bool,
+    /// The cause of the first incompleteness reported since it was last cleared:
+    /// what a summary that could not be made reports as its failure.
+    pub(super) stop: Option<Incompleteness>,
 }
 
 impl<'d> Report<'d> {
@@ -46,10 +49,16 @@ impl<'d> Report<'d> {
             diagnostics,
             sink,
             cancelled: false,
+            stop: None,
         }
     }
 
+    fn note(&mut self, cause: Incompleteness) {
+        self.stop = Some(self.stop.map_or(cause, |held| held.combine(cause)));
+    }
+
     pub(super) fn partial(&mut self, message: brokk_bifrost_core::bounded_output::BoundedProse) {
+        self.note(Incompleteness::Content);
         push_once(
             self.diagnostics,
             self.sink,
@@ -63,6 +72,7 @@ impl<'d> Report<'d> {
         incompleteness: Incompleteness,
         message: brokk_bifrost_core::bounded_output::BoundedProse,
     ) {
+        self.note(incompleteness);
         push_once(
             self.diagnostics,
             self.sink,
@@ -89,6 +99,9 @@ impl<'d> Report<'d> {
         message: brokk_bifrost_core::bounded_output::BoundedProse,
         root: CodeQueryExhaustedRoot,
     ) {
+        self.note(Incompleteness::Operational(
+            DiagnosticExecutionCause::Budget,
+        ));
         push_once(
             self.diagnostics,
             self.sink,
@@ -97,6 +110,9 @@ impl<'d> Report<'d> {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.note(Incompleteness::Operational(
+            DiagnosticExecutionCause::Cancelled,
+        ));
         if !self.cancelled {
             self.cancelled = true;
             super::super::pipeline::push_cancelled_diagnostic(self.diagnostics);
@@ -143,7 +159,7 @@ pub(super) struct Arena {
 }
 
 impl Arena {
-    fn new(seed: &SemanticProcedureValue) -> Self {
+    pub(super) fn new(seed: &SemanticProcedureValue) -> Self {
         let key = ProcedureKey::of(seed);
         let mut arena = Self {
             procedures: Vec::new(),
@@ -195,6 +211,10 @@ pub(super) struct Callee {
     /// The arena index, present when the walk may enter the body.
     pub(super) procedure: Option<usize>,
     pub(super) bindings: Vec<GuardedPathBinding>,
+    /// Why the transfer of the actuals into this callee is only partly proven
+    /// (an argument conversion that may run user code): its formals are not
+    /// the written actuals.
+    pub(super) partial: Option<String>,
 }
 
 /// One gap in a call's dispatch: the row-level frontier it opens and the
@@ -432,8 +452,115 @@ pub(super) fn call_bindings(
         .collect()
 }
 
+/// The actual of `call` a callee port is bound to: `None` is the receiver, and
+/// `Some(index)` the argument at that position. An exact positional binding
+/// only: a keyword, spread or last-formal argument, a call that disagrees with
+/// the callee about its receiver (an associated-function call of a method) or
+/// about its arity, and a rest formal are not one actual and are refused with
+/// the reason.
+pub(super) fn actual_position(
+    call: &SemanticCallSite,
+    callee: &SemanticProcedureValue,
+    port: &brokk_bifrost_rql_api::structural::results::ContractPort,
+) -> Result<Option<u32>, String> {
+    use brokk_bifrost_rql_api::structural::results::ContractPort;
+    if call.arguments.iter().any(|argument| {
+        !matches!(
+            argument.expansion,
+            CallArgumentExpansion::Direct(ref domain) if !matches!(domain, ArgumentDomain::LanguageDefined(_))
+        ) || argument.keyword.is_some()
+    }) {
+        return Err("the call's arguments are not plain positional actuals".to_owned());
+    }
+    let mut has_receiver = false;
+    let mut positional = 0usize;
+    for formal in callee.handle.semantics().values() {
+        match &formal.kind {
+            SemanticValueKind::Receiver { .. } => has_receiver = true,
+            SemanticValueKind::Parameter { multiplicity, .. } => {
+                if !matches!(multiplicity, FormalMultiplicity::One) {
+                    return Err("the callee has a rest formal".to_owned());
+                }
+                positional += 1;
+            }
+            _ => {}
+        }
+    }
+    if has_receiver != call.receiver.is_some() {
+        return Err(
+            "the call and the callee disagree about the receiver (an associated-function call of a method)"
+                .to_owned(),
+        );
+    }
+    if positional != call.arguments.len() {
+        return Err(format!(
+            "the call passes {} actuals to {positional} formals",
+            call.arguments.len()
+        ));
+    }
+    match port {
+        ContractPort::Receiver if has_receiver => Ok(None),
+        ContractPort::Formal { index } if (*index as usize) < positional => Ok(Some(*index)),
+        _ => Err("the callee port is not a formal of the call".to_owned()),
+    }
+}
+
+/// What the provider proves about one transfer into a callee.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ProvenTransfer {
+    /// Why the proven transfer is only partly evidenced (an argument conversion
+    /// that may run user code, say); `None` when its evidence is complete.
+    pub partial: Option<String>,
+}
+
+/// The per-target decision both call directions share: a transfer is entered
+/// only when its dispatch is proven, and its completeness rides along as data.
+fn decide(
+    proof: &ProofStatus,
+    completeness: &EvidenceCompleteness,
+) -> Result<ProvenTransfer, String> {
+    match proof {
+        ProofStatus::Proven => Ok(ProvenTransfer {
+            partial: match completeness {
+                EvidenceCompleteness::Partial(reason) => Some(reason.to_string()),
+                _ => None,
+            },
+        }),
+        ProofStatus::Unproven(reason) => Err(reason.to_string()),
+    }
+}
+
+fn proven_transfer_of(transfer: &CallTransfer) -> Result<ProvenTransfer, String> {
+    decide(&transfer.proof, &transfer.completeness)
+}
+
+/// The proven transfer of `call` in `caller` into `callee`, by the same
+/// per-target checks `resolve_call` applies to each outgoing candidate. An
+/// unavailable outcome, a call that does not dispatch into `callee` and an
+/// unproven dispatch are all `Err` with the reason.
+pub(super) fn proven_transfer(
+    semantic: &mut SemanticQueryContext<'_>,
+    caller: &SemanticProcedureValue,
+    call: CallSiteId,
+    callee: &SemanticProcedureValue,
+) -> Result<ProvenTransfer, String> {
+    let provider = semantic.icfg_provider();
+    let outcome = semantic
+        .with_semantic_request(|request| provider.call_transfers(&caller.handle, call, request))
+        .map_err(|error| format!("call dispatch failed: {error}"))?;
+    let set = outcome
+        .available_value()
+        .ok_or_else(|| format!("call dispatch is {}", outcome.label()))?;
+    let transfer = set
+        .transfers
+        .iter()
+        .find(|transfer| transfer.callee.durable_key() == callee.handle.durable_key())
+        .ok_or_else(|| "the call does not dispatch into the procedure".to_owned())?;
+    proven_transfer_of(transfer)
+}
+
 /// Resolve one call site through the ICFG provider.
-fn resolve_call(
+pub(super) fn resolve_call(
     semantic: &mut SemanticQueryContext<'_>,
     provider: &WorkspaceIcfgProvider<'_>,
     arena: &mut Arena,
@@ -505,10 +632,10 @@ fn resolve_call(
             ));
             continue;
         }
-        if !matches!(transfer.proof, ProofStatus::Proven) {
+        let Ok(proven) = proven_transfer_of(transfer) else {
             unproven += 1;
             continue;
-        }
+        };
         if resolution.callees.len() >= MAX_CALLEE_TARGETS {
             resolution.find(
                 GuardedPathOpenKind::IncompleteDispatch,
@@ -518,7 +645,7 @@ fn resolve_call(
             );
             break;
         }
-        if let EvidenceCompleteness::Partial(reason) = &transfer.completeness {
+        if let Some(reason) = &proven.partial {
             resolution.find(
                 GuardedPathOpenKind::SemanticGap,
                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
@@ -531,6 +658,7 @@ fn resolve_call(
             name: name.clone(),
             procedure: None,
             bindings: Vec::new(),
+            partial: proven.partial,
         };
         if may_enter {
             match semantic.procedure_value_of_handle(&transfer.callee) {
@@ -797,16 +925,19 @@ pub(super) struct Chain {
 pub(super) struct IncomingPlan {
     pub(super) arena: Arena,
     pub(super) chains: Vec<Chain>,
+    /// What the discovery of the seed's own callers could not prove, which a
+    /// plan with no chain would otherwise not show.
+    pub(super) seed_opens: Vec<(GuardedPathOpenKind, String)>,
 }
 
-struct Callers {
-    edges: Vec<CallerEdge>,
-    opens: Vec<(GuardedPathOpenKind, String)>,
+pub(super) struct Callers {
+    pub(super) edges: Vec<CallerEdge>,
+    pub(super) opens: Vec<(GuardedPathOpenKind, String)>,
 }
 
 /// The proven callers of one procedure.
 #[allow(clippy::too_many_arguments)]
-fn callers_of(
+pub(super) fn callers_of(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
     semantic: &mut SemanticQueryContext<'_>,
@@ -1161,7 +1292,15 @@ pub(super) fn plan_incoming(
         }
         stack.extend(extensions.into_iter().rev());
     }
-    IncomingPlan { arena, chains }
+    let seed_opens = memo
+        .get(&0)
+        .map(|callers| callers.opens.clone())
+        .unwrap_or_default();
+    IncomingPlan {
+        arena,
+        chains,
+        seed_opens,
+    }
 }
 
 #[cfg(test)]
@@ -1212,6 +1351,7 @@ mod refusal_tests {
         let parts = || {
             std::rc::Rc::new(traverse::PathParts {
                 payload: None,
+                effects: None,
                 oracle_segment: None,
                 collapsed_branches: Vec::new(),
                 guards: Vec::new(),
@@ -1251,6 +1391,8 @@ mod refusal_tests {
                         procedure_id: None,
                     },
                     classification: Vec::new(),
+                    inputs: Vec::new(),
+                    procedure_open: Vec::new(),
                     events: vec![summary::EventFacts {
                         kind,
                         call_site: if i == 0 { call } else { None },
@@ -1301,6 +1443,7 @@ mod refusal_tests {
                 key: arena.procedures[i].key.clone(),
                 name: arena.procedures[i].name.clone(),
                 procedure: Some(i),
+                partial: None,
                 bindings: if i == 1 {
                     Vec::new()
                 } else {
@@ -1343,5 +1486,102 @@ mod refusal_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].row.calls[0].callee.name, "a");
         assert!(!engine.skipped.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proven_transfer_tests {
+    use super::*;
+    use crate::analyzer::AnalyzerConfig;
+    use crate::structural::search::tests::inline_project::InlineTestProject;
+
+    #[test]
+    fn only_a_proven_dispatch_is_a_transfer() {
+        let partial = EvidenceCompleteness::Partial("conversion".into());
+        assert_eq!(
+            decide(&ProofStatus::Proven, &EvidenceCompleteness::Complete),
+            Ok(ProvenTransfer { partial: None })
+        );
+        assert_eq!(
+            decide(&ProofStatus::Proven, &partial),
+            Ok(ProvenTransfer {
+                partial: Some("conversion".to_owned())
+            })
+        );
+        // Partial completeness never stands in for proof.
+        assert_eq!(
+            decide(&ProofStatus::Unproven("one of two impls".into()), &partial),
+            Err("one of two impls".to_owned())
+        );
+        assert!(
+            decide(
+                &ProofStatus::Unproven("x".into()),
+                &EvidenceCompleteness::Complete
+            )
+            .is_err()
+        );
+    }
+
+    /// `proven_transfer(caller, call, callee)` for the first call of `caller`
+    /// into `callee`, against the real provider.
+    fn lookup(source: &str, caller: &str, callee: &str) -> Result<ProvenTransfer, String> {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"transfer_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+        let mut semantic =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let file = project.file("src/lib.rs");
+        let outcome = semantic.materialized_outcome(&file).unwrap();
+        let artifact = outcome.available_value().unwrap();
+        let find = |name: &str| {
+            artifact
+                .procedures()
+                .iter()
+                .find(|p| p.locator().declaration().last_segment_name() == Some(name))
+                .unwrap()
+        };
+        let caller_row = find(caller);
+        let call = caller_row.call_sites()[0].id;
+        let caller_handle = artifact.procedure_handle(caller_row.id()).unwrap();
+        let callee_handle = artifact.procedure_handle(find(callee).id()).unwrap();
+        let caller = semantic.procedure_value_of_handle(&caller_handle).unwrap();
+        let callee = semantic.procedure_value_of_handle(&callee_handle).unwrap();
+        proven_transfer(&mut semantic, &caller, call, &callee)
+    }
+
+    #[test]
+    fn a_direct_call_is_proven_and_complete() {
+        assert_eq!(
+            lookup("fn a() { b(); } fn b() {}", "a", "b"),
+            Ok(ProvenTransfer { partial: None })
+        );
+    }
+
+    #[test]
+    fn a_conversion_through_deref_is_proven_but_partial() {
+        let source = "struct Wrapper(i32);\nimpl std::ops::Deref for Wrapper { type Target = i32; fn deref(&self) -> &i32 { &self.0 } }\nfn id_ref(x: &i32) -> &i32 { x }\nfn through_deref(w: &Wrapper) -> &i32 { id_ref(w) }";
+        let proven = lookup(source, "through_deref", "id_ref").unwrap();
+        assert!(proven.partial.is_some(), "{proven:?}");
+    }
+
+    #[test]
+    fn a_call_that_does_not_dispatch_into_the_procedure_is_not_a_transfer() {
+        let error = lookup("fn a() { b(); } fn b() {} fn c() {}", "a", "c").unwrap_err();
+        assert!(error.contains("does not dispatch"), "{error}");
+    }
+
+    #[test]
+    fn a_dyn_dispatch_candidate_is_not_proven() {
+        let source = "trait T { fn f(&self); } struct X; struct Y; impl T for X { fn f(&self) {} } impl T for Y { fn f(&self) {} } fn a(t: &dyn T) { t.f(); }";
+        assert_eq!(
+            lookup(source, "a", "f"),
+            Err("dispatch target is a possible implementor".to_owned())
+        );
     }
 }

@@ -1289,6 +1289,12 @@ fn completed_negative_host_proof_is_memoized() {
     // complete for the selected view it was built from, so the policy run's
     // demand ensure is a verify rather than an unreadable-source refusal.
     let cancellation = CancellationToken::default();
+    assert!(matches!(
+        workspace
+            .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+    ));
     match workspace
         .ensure_semantic_ir_for_languages(&[Language::Rust], &cancellation, &cancellation)
         .expect("pre-drift semantic IR ensure")
@@ -1574,4 +1580,252 @@ fn older_match_admission_does_not_require_single_family() {
         std::slice::from_ref(query),
         &anchors
     ));
+}
+
+#[test]
+fn certified_disjoint_intersect_occurrence_target_contract_and_negatives() {
+    let policy_source = r#"(policy :schema-version 1 :id "test.certified-disjoint-py-intersect"
+      :name "Python member target intersect" :message "Matched member target" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (except
+          (intersect
+            (occurrence-target
+              (occurrences-in :class reference :role member_position
+                (language python
+                  (call :callee (name "helper")
+                    :receiver (identifier (name "self"))))))
+            (enclosing-decl
+              (language python
+                (method :name "helper"))))
+          (occurrence-target
+            (occurrences-in :class reference :role member_position
+              (language python
+                (call :callee (name "excluded")
+                  :receiver (identifier (name "self"))))))))))"#;
+    let evaluate_for =
+        |workspace: &WorkspaceAnalyzer, root: &Path, paths: &[&str], disable: bool| {
+            let inputs = [embedded_input("py-intersect.rqlp", policy_source)];
+            let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+            let rel_paths: Vec<_> = paths.iter().map(|path| rel(path)).collect();
+            let options = eval_options().with_resident_selected_roots(rel_paths);
+            let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+            let _guard = disable.then(DisableCertifiedDisjointGuard::new);
+            evaluate_policy_inputs_with_analyzer(
+                root, &inputs, workspace, &flow, &options, None, &budget,
+            )
+            .unwrap()
+        };
+
+    // Clean Python sibling plus unrelated Rust, C# and unknown-language files.
+    let clean_root = fixture();
+    fs::create_dir_all(clean_root.path().join("pkg")).unwrap();
+    fs::write(
+        clean_root.path().join("pkg/shared.py"),
+        "class Box:\n    def helper(self):\n        return 1\n    def run(self):\n        return self.helper()\n",
+    )
+    .unwrap();
+    fs::write(
+        clean_root.path().join("Target.cs"),
+        "public class Holder { public object items; }\n",
+    )
+    .unwrap();
+    fs::write(clean_root.path().join("notes.txt"), "plain text\n").unwrap();
+    let clean_workspace = build_persisted_workspace(clean_root.path());
+
+    // Non-vacuous positive finding when selecting the Python file (never disjoint).
+    assert!(!dispatch_is_disjoint(
+        &clean_workspace,
+        policy_source,
+        &["pkg/shared.py"]
+    ));
+    let py_report = evaluate_for(
+        &clean_workspace,
+        clean_root.path(),
+        &["pkg/shared.py"],
+        false,
+    );
+    let py_run = run_by_id(py_report.report(), "test.certified-disjoint-py-intersect");
+    assert!(!py_run.findings().is_empty(), "{py_run:#?}");
+
+    // Rust-only selection certifies disjoint with zero scanned files and zero persisted writes.
+    assert!(dispatch_is_disjoint(
+        &clean_workspace,
+        policy_source,
+        &["src/nested/mod.rs"]
+    ));
+    let persisted_before = persistent_policy_state(&clean_workspace);
+    let clean_opt = evaluate_for(
+        &clean_workspace,
+        clean_root.path(),
+        &["src/nested/mod.rs"],
+        false,
+    );
+    assert_eq!(persistent_policy_state(&clean_workspace), persisted_before);
+    let clean_base = evaluate_for(
+        &clean_workspace,
+        clean_root.path(),
+        &["src/nested/mod.rs"],
+        true,
+    );
+    let clean_opt_run = run_by_id(clean_opt.report(), "test.certified-disjoint-py-intersect");
+    let clean_base_run = run_by_id(clean_base.report(), "test.certified-disjoint-py-intersect");
+    assert_eq!(
+        clean_opt_run.work().scanned_files(),
+        0,
+        "{clean_opt_run:#?}"
+    );
+    assert!(
+        clean_base_run.work().scanned_files() > 0,
+        "{clean_base_run:#?}"
+    );
+    assert_eq!(clean_opt_run.findings().len(), 0, "{clean_opt_run:#?}");
+    assert_eq!(clean_base_run.findings().len(), 0, "{clean_base_run:#?}");
+    assert_eq!(
+        clean_opt_run.completion(),
+        &PolicyRunCompletion::Complete,
+        "{clean_opt_run:#?}"
+    );
+    assert_same_run_evidence(clean_opt_run, clean_base_run);
+
+    // Unknown-language file declines disjoint certification.
+    assert!(!dispatch_is_disjoint(
+        &clean_workspace,
+        policy_source,
+        &["notes.txt"]
+    ));
+
+    // Cross-family policy where the first branch is Python occurrence-target and
+    // the later declaration arm is C# is rejected by queries_in_anchor_family.
+    let cross_family = policy_source.replace(
+        "(enclosing-decl\n              (language python\n                (method :name \"helper\")))",
+        "(enclosing-decl (language csharp (class)))",
+    );
+    assert!(!dispatch_is_disjoint(
+        &clean_workspace,
+        &cross_family,
+        &["src/nested/mod.rs"]
+    ));
+
+    // Selecting a pure C# host on the all-Python policy cannot receive a finding
+    // even if the Python occurrence branch inspects cross-language targets.
+    assert!(dispatch_is_disjoint(
+        &clean_workspace,
+        policy_source,
+        &["Target.cs"]
+    ));
+    let cs_opt = evaluate_for(&clean_workspace, clean_root.path(), &["Target.cs"], false);
+    let cs_base = evaluate_for(&clean_workspace, clean_root.path(), &["Target.cs"], true);
+    assert!(
+        run_by_id(cs_opt.report(), "test.certified-disjoint-py-intersect")
+            .findings()
+            .is_empty()
+    );
+    assert!(
+        run_by_id(cs_base.report(), "test.certified-disjoint-py-intersect")
+            .findings()
+            .is_empty()
+    );
+
+    // Unsupported occurrence role in a direct seed branch declines certification.
+    let unsupported_role = r#"(policy :schema-version 1 :id "test.certified-disjoint-cs-role"
+      :name "Unsupported role" :message "Match" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (except
+          (enclosing-decl (language csharp (class)))
+          (occurrence-target (occurrences-in :role type_operand (language csharp (identifier))))))))"#;
+    assert!(!dispatch_is_disjoint(
+        &clean_workspace,
+        unsupported_role,
+        &["src/nested/mod.rs"]
+    ));
+
+    // Non-overlapping intersect language bounds yield None and stay WholeFallback.
+    let disjoint_arms = r#"(policy :schema-version 1 :id "test.certified-disjoint-empty-intersect"
+      :name "Disjoint intersect" :message "Match" :severity warning
+      :analysis (analysis :type match :selector (rql :schema-version 1
+        (except
+          (intersect
+            (enclosing-decl (language python (assignment)))
+            (enclosing-decl (language rust (function))))
+          (occurrence-target
+            (occurrences-in :class reference :role member_position
+              (language python (call))))))))"#;
+    let registry =
+        crate::test_support::registry_with_policy("disjoint-arms.rqlp", disjoint_arms, "valid");
+    let disjoint_policy = registry.policies().next().unwrap();
+    assert!(matches!(
+        classify_resident_selected_roots_eligibility(disjoint_policy),
+        ResidentSelectedRootsEligibility::WholeFallback(_)
+    ));
+    assert_eq!(
+        crate::anchor_domain::selected_disjoint_anchor_languages(disjoint_policy),
+        None
+    );
+    let batch = ResidentSelectionBatch::build(
+        &[rel("target.cpp")],
+        clean_workspace.analyzer().project().root(),
+        Some(&clean_workspace),
+        &clean_workspace.analyzer().analyzed_files(),
+        None,
+        &HashMap::new(),
+        std::iter::once(disjoint_policy),
+        PolicyBatchBudget::default().per_policy(),
+        &eval_options(),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        batch
+            .require_dispatch(&disjoint_policy.definition().metadata.id)
+            .unwrap(),
+        ResidentPolicyDispatch::WholeFallback { .. }
+    ));
+
+    // Incomplete Python resolution: baseline evaluates Python and reports
+    // incomplete status while certified-disjoint omits unselected Python
+    // resolution gaps and returns Complete with empty findings.
+    let incomplete_root = fixture();
+    fs::create_dir_all(incomplete_root.path().join("pkg")).unwrap();
+    fs::write(
+        incomplete_root.path().join("pkg/incomplete.py"),
+        "from missing_dep import UnknownBase\nclass Box(UnknownBase):\n    def run(self):\n        return self.helper()\n",
+    )
+    .unwrap();
+    let incomplete_workspace = build_persisted_workspace(incomplete_root.path());
+    assert!(dispatch_is_disjoint(
+        &incomplete_workspace,
+        policy_source,
+        &["src/nested/mod.rs"]
+    ));
+    let inc_opt = evaluate_for(
+        &incomplete_workspace,
+        incomplete_root.path(),
+        &["src/nested/mod.rs"],
+        false,
+    );
+    let inc_base = evaluate_for(
+        &incomplete_workspace,
+        incomplete_root.path(),
+        &["src/nested/mod.rs"],
+        true,
+    );
+    let inc_opt_run = run_by_id(inc_opt.report(), "test.certified-disjoint-py-intersect");
+    let inc_base_run = run_by_id(inc_base.report(), "test.certified-disjoint-py-intersect");
+    assert!(inc_base_run.work().scanned_files() > 0, "{inc_base_run:#?}");
+    assert!(
+        matches!(
+            inc_base_run.completion(),
+            PolicyRunCompletion::Inconclusive { .. }
+        ),
+        "expected incomplete Python resolution in baseline: {inc_base_run:#?}"
+    );
+    assert_eq!(inc_opt_run.work().scanned_files(), 0, "{inc_opt_run:#?}");
+    assert!(inc_opt_run.findings().is_empty(), "{inc_opt_run:#?}");
+    assert!(inc_base_run.findings().is_empty(), "{inc_base_run:#?}");
+    assert_eq!(
+        inc_opt_run.completion(),
+        &PolicyRunCompletion::Complete,
+        "{inc_opt_run:#?}"
+    );
+    assert!(inc_opt_run.diagnostics().is_empty(), "{inc_opt_run:#?}");
 }

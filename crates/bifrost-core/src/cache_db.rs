@@ -294,6 +294,16 @@ const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
         sql: include_str!("../migrations/cache/0599-rust-legacy-topology-retirement.sql"),
         foreign_key_precheck: Some(&["rust_resolution_unit_summary_versions"]),
     },
+    CacheMigration {
+        version: 600,
+        sql: include_str!("../migrations/cache/0600-convention-reference-range-index.sql"),
+        foreign_key_precheck: None,
+    },
+    CacheMigration {
+        version: 601,
+        sql: include_str!("../migrations/cache/0601-rust-selection-epoch-triggers.sql"),
+        foreign_key_precheck: None,
+    },
 ];
 
 static CACHE_DB_FILE_NAME: Lazy<String> =
@@ -319,8 +329,8 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
 pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    69, 196, 126, 94, 251, 81, 181, 206, 0, 84, 231, 39, 6, 27, 112, 158, 36, 207, 120, 178, 105,
-    27, 194, 15, 203, 183, 46, 159, 70, 22, 117, 41,
+    249, 205, 234, 109, 181, 4, 8, 116, 100, 55, 189, 246, 236, 231, 197, 143, 54, 214, 38, 76, 85,
+    120, 134, 140, 23, 226, 186, 230, 176, 54, 129, 19,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.
@@ -8323,6 +8333,52 @@ mod tests {
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21231: upgrades must invalidate retained Rust selections after seal removal"
+    )]
+    fn rust_selection_epoch_triggers_upgrade_populated_store() {
+        let mut conn = test_connection_through_migration(600);
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             INSERT INTO workspace_revisions(workspace_id,lang,generation,revision)
+               VALUES(printf('%064x',1),'rust',0,1);
+             INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
+               VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),0,'building');
+             INSERT INTO rust_summary_coordinate_families VALUES(1,'placement_impl',zeroblob(32));
+             INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+               VALUES(printf('%064x',1),'rust',0,zeroblob(32),1,1);
+             DELETE FROM workspace_selection_epochs;",
+        ).unwrap();
+        migrate(&mut conn).unwrap();
+        verify_upgraded_store(&conn, Path::new("rust-selection-epoch-0601")).unwrap();
+        let sql = POST_BASELINE_MIGRATIONS
+            .iter()
+            .find(|migration| migration.version == 601)
+            .unwrap()
+            .sql;
+        let names: Vec<_> = sql
+            .lines()
+            .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
+            .map(|line| line.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(names.len(), 19); // Eighteen new triggers and one replacement.
+        for name in names {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND name=?1",
+                    [name],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                1,
+                "{name}"
+            );
+        }
+        conn.execute("DELETE FROM rust_summary_coordinate_families WHERE summary_id=1 AND family='placement_impl'", []).unwrap();
+        assert_eq!(conn.query_row("SELECT epoch FROM workspace_selection_epochs WHERE workspace_id=printf('%064x',1) AND lang='rust' AND generation=0 AND revision=1", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]

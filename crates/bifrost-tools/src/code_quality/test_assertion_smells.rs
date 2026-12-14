@@ -111,6 +111,23 @@ pub fn report_test_assertion_smells(
     analyzer: &dyn IAnalyzer,
     params: ReportTestAssertionSmellsParams,
 ) -> ReportTestAssertionSmellsResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || report_test_assertion_smells_once(analyzer, params.clone()),
+        |result, _| {
+            crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                result,
+                crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+            )
+        },
+    )
+}
+
+fn report_test_assertion_smells_once(
+    analyzer: &dyn IAnalyzer,
+    params: ReportTestAssertionSmellsParams,
+) -> ReportTestAssertionSmellsResult {
     crate::code_quality::with_read_completion(analyzer, || {
         test_assertion_smells_report(analyzer, params)
     })

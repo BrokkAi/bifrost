@@ -150,11 +150,11 @@ fn walk(root: Node<'_>, scan: &mut PhpScan<'_>, bindings: &mut LocalInferenceEng
                 }
                 record_reference(node, scan, scopes.last().unwrap_or(bindings));
                 stack.push(Visit::Leave(node));
-                for i in (0..node.named_child_count()).rev() {
-                    stack.push(Visit::Enter(
-                        node.named_child(i).expect("valid named child"),
-                    ));
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+                    node,
+                    &mut stack,
+                    Visit::Enter,
+                );
             }
             Visit::Leave(node) => {
                 // RHS references use incoming bindings; update the LHS afterwards.

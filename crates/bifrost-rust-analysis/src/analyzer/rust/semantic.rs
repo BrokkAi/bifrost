@@ -2216,6 +2216,7 @@ mod selected_call_result_ownership_tests {
                 parallelism: Some(1),
                 ..Default::default()
             });
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
             let cancellation = CancellationToken::default();
             let mut budget = SemanticBudget::default();
             let outcome = workspace
@@ -2276,6 +2277,7 @@ mod selected_call_result_ownership_tests {
                 let file = project.file("src/implementation.rs");
                 file.write("impl core::marker::Copy for crate::Payload {} impl core::clone::Clone for crate::Payload { fn clone(&self) -> Self { *self } }").unwrap();
                 let updated = workspace.update(&std::collections::BTreeSet::from([file]));
+                crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
                 let mut refresh_budget = SemanticBudget::default();
                 let refreshed = updated
                     .materialize_program_semantics(
@@ -2317,6 +2319,7 @@ mod selected_call_result_ownership_tests {
             parallelism: Some(1),
             ..Default::default()
         });
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let outcome = workspace
@@ -2371,6 +2374,7 @@ mod selected_call_result_ownership_tests {
             .file("copy.rs", "use crate::resource::CopyResource; pub fn copy(_r:CopyResource) {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let cancellation = CancellationToken::default();
         let procedure = |path: &str| {
             let mut budget = SemanticBudget::default();
@@ -14437,13 +14441,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 
         // Select named constants through the lexical resolver, not the file-wide
         // name inventory: a closer item can have the same spelling.
-        if let Some(relation) = match operator {
-            "<" => Some(IntegerComparison::LessThan),
-            "<=" => Some(IntegerComparison::LessThanOrEqual),
-            ">" => Some(IntegerComparison::GreaterThan),
-            ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-            _ => None,
-        } {
+        if let Some(relation) = IntegerComparison::from_operator(operator) {
             let left_item = left.kind() == "identifier"
                 && matches!(
                     self.value_name_kind(builder, left)?,
@@ -14544,13 +14542,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
         {
             if integer(subject_type) && integer(constant_type) {
-                let relation = match operator {
-                    "<" => Some(IntegerComparison::LessThan),
-                    "<=" => Some(IntegerComparison::LessThanOrEqual),
-                    ">" => Some(IntegerComparison::GreaterThan),
-                    ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-                    _ => None,
-                };
+                let relation = IntegerComparison::from_operator(operator);
                 let constant = if relation.is_some() {
                     let Some(constant) = self.ordered_integer_guard_constant(builder, constant)?
                     else {
@@ -14634,13 +14626,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             (None, Some(value)) => Some((left, right, value, false)),
             (Some(_), Some(_)) | (None, None) => None,
         } {
-            let relation = match operator {
-                "<" => Some(IntegerComparison::LessThan),
-                "<=" => Some(IntegerComparison::LessThanOrEqual),
-                ">" => Some(IntegerComparison::GreaterThan),
-                ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-                _ => None,
-            };
+            let relation = IntegerComparison::from_operator(operator);
             let constant = if relation.is_some() {
                 // The fallback retains master's literal-only ordered admission.
                 // Named constants are admitted only by the checked path above.

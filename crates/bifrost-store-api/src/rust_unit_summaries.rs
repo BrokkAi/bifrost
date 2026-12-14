@@ -1,3 +1,10 @@
+/// A selected Rust binding read either has a published roster or must be prepared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustBindingRead<T> {
+    NotPrepared,
+    Ready(T),
+}
+
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RustSummaryPackageRow {

@@ -20,6 +20,16 @@ impl Fixture {
         if language == Language::Python {
             crate::test_support::prepare_python_resolution_for_test(&workspace);
         }
+        if language == Language::Rust {
+            let token = CancellationToken::new();
+            let result = workspace
+                .ensure_resolution_for_languages(&[language], &token, &token)
+                .unwrap();
+            assert!(
+                matches!(result, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+                "{result:?}"
+            );
+        }
         Self {
             _project: project,
             workspace,

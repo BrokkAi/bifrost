@@ -211,24 +211,25 @@ fn execute_receipted<F: QueryRowsFinalizer>(
     let semantic = root.semantic_budget();
     let execution = SemanticExecutionBudget::new(limits.semantic.max_materialized_files);
     let leases = SemanticArtifactLeaseSet::new(limits.semantic.max_retained_bytes);
-    let observed = execute_code_query_detailed_eager_index_workspace_with_semantic_receipt_core(
-        workspace,
-        &brokk_bifrost_flow::FlowWorkspaceState::default(),
-        query,
-        limits,
-        root,
-        None,
-        &semantic,
-        &execution,
-        leases.snapshot(),
-        CodeQueryExecutionScope::whole_workspace(),
-        None,
-        AfterExecution {
-            finalizer,
-            owner: workspace.retention_budget().clone(),
-            headroom,
-        },
-    );
+    let observed =
+        execute_code_query_detailed_eager_index_workspace_with_semantic_receipt_core_once(
+            workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            query,
+            limits,
+            root,
+            None,
+            &semantic,
+            &execution,
+            leases.snapshot(),
+            CodeQueryExecutionScope::whole_workspace(),
+            None,
+            AfterExecution {
+                finalizer,
+                owner: workspace.retention_budget().clone(),
+                headroom,
+            },
+        );
     LedgerRun {
         observed,
         semantic,

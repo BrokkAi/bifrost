@@ -671,6 +671,20 @@ mod render_tests {
     use crate::structural::search::{DeclarationValue, PipelineRenderCache};
     use brokk_bifrost_test_macros::hardwon;
 
+    fn prepare_rust_for_test(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+        let token = crate::cancellation::CancellationToken::new();
+        let outcome = workspace
+            .ensure_resolution_for_languages(&[crate::analyzer::Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     #[hardwon(
         "#2445: witness captures shared rendering caches without replaying their retained source"
@@ -682,6 +696,7 @@ mod render_tests {
             .file("lib.rs", source)
             .build();
         let base = project.workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_for_test(&base);
         let file = project.file("lib.rs");
         let unit = base
             .analyzer()

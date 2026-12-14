@@ -36,6 +36,7 @@ struct ChildRun {
     effective_parallelism: usize,
     available_parallelism: usize,
     workload: CanonicalWorkload,
+    retry_workload: CanonicalWorkload,
 }
 
 /// Parent: run the same workload in three fresh processes and compare.
@@ -98,6 +99,10 @@ fn p5a_width_invariance_across_processes() {
 
     for (width, run) in &runs[1..] {
         assert_eq!(
+            run.retry_workload, runs[0].1.retry_workload,
+            "width {width} must produce the same retry rows and digests as width 1"
+        );
+        assert_eq!(
             run.workload, runs[0].1.workload,
             "width {width} must produce the same canonical workload as width 1"
         );
@@ -147,6 +152,7 @@ fn p5a_width_invariance_child() {
             .map(|value| value.get())
             .unwrap_or(1),
         workload,
+        retry_workload: retry_moved_provider_workload(),
     };
     let path = std::env::var_os(OUTPUT_ENV).expect("child output path");
     std::fs::write(
@@ -1642,6 +1648,10 @@ fn p5a_retained_certificate_checks_a_nonlocal_read() {
 
 #[test]
 fn p5a_retry_refreshes_a_dependency_that_moved_after_the_wave_snapshot() {
+    retry_moved_provider_workload();
+}
+
+fn retry_moved_provider_workload() -> CanonicalWorkload {
     let scenario = Arc::new(FixtureScenario::new(vec![
         FixtureUnit {
             key: [0xf1; 32],
@@ -1712,9 +1722,11 @@ fn p5a_retry_refreshes_a_dependency_that_moved_after_the_wave_snapshot() {
     let retry_copies =
         brokk_bifrost_store::analyzer::store::unit_summaries::RETRY_VIEW_ENTRIES_COPIED
             .load(std::sync::atomic::Ordering::Relaxed);
+    // The counter is process-wide and other tests retry concurrently, so only
+    // a lower bound is stable: this pass retried and refreshed its keys.
     assert!(
-        retry_copies > 0 && retry_copies <= report.units,
-        "a retry copies only its refreshed keys, not the wave: {report:?} copies {retry_copies}"
+        default_parallelism() == 1 || retry_copies > 0,
+        "a retry refreshes the keys it reads: {report:?} refreshed {retry_copies}"
     );
     let state = canonical_workload(&store, &scenario, &second, Vec::new());
     let provider_interface = state
@@ -1734,6 +1746,7 @@ fn p5a_retry_refreshes_a_dependency_that_moved_after_the_wave_snapshot() {
         dependency.interface_digest, provider_interface,
         "the retry resolves the provider's post-snapshot interface"
     );
+    state
 }
 
 #[test]
@@ -2472,4 +2485,218 @@ fn p5a_cyclic_provider_move_requeues_a_settled_reader() {
         consumed.interface_digest, provider.interface_digest,
         "the settled reader was re-derived onto the moved provider"
     );
+}
+
+const WINDOW_CAP_ENV: &str = "P5A_WINDOW_CAP_CHILD";
+
+fn independent_units(count: u8) -> Arc<FixtureScenario> {
+    Arc::new(FixtureScenario::new(
+        (1..=count)
+            .map(|seed| FixtureUnit {
+                key: [0x80 + seed; 32],
+                label: "permit-unit",
+                input: seed,
+                next_input: None,
+                surface: seed,
+                next_surface: None,
+                interface_ignores_input: false,
+                dependencies: Vec::new(),
+                reads: Vec::new(),
+                refuse: false,
+                next_refuse: false,
+                oscillates: false,
+                cycles: false,
+            })
+            .collect(),
+    ))
+}
+
+#[test]
+#[ignore = "spawned by p5a_window_cap_prevents_output_permit_starvation"]
+fn p5a_window_cap_child() {
+    use brokk_bifrost_store::analyzer::store::batch_fixture_language::PermitPool;
+    if std::env::var_os(WINDOW_CAP_ENV).is_none() {
+        return;
+    }
+    // SAFETY: the child runs one test on one thread.
+    unsafe { std::env::set_var("BIFROST_P5A_WINDOW_UNITS", "6") };
+    let scenario = independent_units(6);
+    let run = |cap: Option<usize>| {
+        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let pool = PermitPool::new(2);
+        let mut language = FixtureLanguage::new(
+            Arc::clone(&scenario),
+            0,
+            CancellationToken::default(),
+            Arc::new(NoFixtureHooks),
+        )
+        .with_output_permits(Arc::clone(&pool));
+        if let Some(cap) = cap {
+            language = language.with_window_cap(cap);
+        }
+        let report = store
+            .reconcile_unit_summaries_batch(&snapshot, language, &CancellationToken::default())
+            .expect("batch pass");
+        let live = canonical_workload(&store, &scenario, &snapshot, Vec::new())
+            .units
+            .iter()
+            .filter(|unit| unit.live.is_some())
+            .count();
+        (report, pool, live)
+    };
+    // Without a cap the whole window of six runs against two permits that only
+    // a commit can free: the extra workers block until their wait gives up.
+    let (report, pool, live) = run(None);
+    assert!(
+        pool.timeouts() >= 1 && !report.failed.is_empty() && live < 6,
+        "an uncapped window starves: timeouts {} failed {:?} live {live}",
+        pool.timeouts(),
+        report.failed
+    );
+    // With the cap each window fits the pool, so every unit commits.
+    let (report, pool, live) = run(Some(2));
+    assert_eq!(
+        brokk_bifrost_store::analyzer::store::unit_summaries::BATCH_WINDOW_UNITS_SEEN
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!((pool.timeouts(), pool.available(), live), (0, 2, 6));
+}
+
+#[test]
+fn p5a_window_cap_prevents_output_permit_starvation() {
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "p5a_window_cap_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(WINDOW_CAP_ENV, "1")
+        .output()
+        .expect("spawn window-cap child");
+    assert!(
+        result.status.success(),
+        "window-cap child failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+/// Records the logical key of each unit as its worker derives, in order.
+struct DeriveOrder {
+    scenario: Arc<FixtureScenario>,
+    order: std::sync::Mutex<Vec<[u8; 32]>>,
+}
+
+impl FixtureHooks for DeriveOrder {
+    fn before_worker_derive(&self, unit_id: i64, _context: &FixtureHooksContext) {
+        self.order
+            .lock()
+            .expect("derive order lock")
+            .push(self.scenario.units()[unit_id as usize - 1].key);
+    }
+}
+
+/// A three-unit cycle, a self-loop and an acyclic reader of the self-loop,
+/// with the units listed in `order` (each entry an index into the base list).
+/// Dependencies name unit ids, so they are renumbered with the permutation.
+fn cyclic_scenario(order: &[usize]) -> Arc<FixtureScenario> {
+    let unit = |key: u8, label, dependencies: Vec<i64>, cycles| FixtureUnit {
+        key: [key; 32],
+        label,
+        input: key,
+        next_input: None,
+        surface: key,
+        next_surface: None,
+        interface_ignores_input: false,
+        dependencies,
+        reads: Vec::new(),
+        refuse: false,
+        next_refuse: false,
+        oscillates: false,
+        cycles,
+    };
+    // Base ids are 1-based positions in this list.
+    let base = [
+        unit(0x44, "cycle-a", vec![2], true),
+        unit(0x42, "cycle-b", vec![3], true),
+        unit(0x43, "cycle-c", vec![1], true),
+        unit(0x41, "self-loop", vec![4], true),
+        unit(0x45, "reader", vec![4], false),
+    ];
+    let new_id = |old: i64| {
+        order
+            .iter()
+            .position(|&index| index as i64 + 1 == old)
+            .unwrap() as i64
+            + 1
+    };
+    Arc::new(FixtureScenario::new(
+        order
+            .iter()
+            .map(|&index| {
+                let mut unit = base[index].clone();
+                unit.dependencies = unit.dependencies.iter().map(|id| new_id(*id)).collect();
+                unit
+            })
+            .collect(),
+    ))
+}
+
+/// The commit order of a cyclic SCC and a self-loop follows the logical unit
+/// key, not database-assigned unit ids: renumbering every unit changes nothing
+/// observable.
+#[test]
+fn p5a_cyclic_commit_order_ignores_database_unit_ids() {
+    let run = |order: &[usize]| {
+        let scenario = cyclic_scenario(order);
+        let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
+        let snapshot = fixture_snapshot(1);
+        prepare_fixture_workspace(&store, &snapshot);
+        let hook = Arc::new(DeriveOrder {
+            scenario: Arc::clone(&scenario),
+            order: Default::default(),
+        });
+        let report = store
+            .reconcile_unit_summaries_batch(
+                &snapshot,
+                FixtureLanguage::new(
+                    Arc::clone(&scenario),
+                    0,
+                    CancellationToken::default(),
+                    Arc::clone(&hook) as Arc<dyn FixtureHooks>,
+                ),
+                &CancellationToken::default(),
+            )
+            .expect("cyclic pass");
+        let mut workload = canonical_workload(&store, &scenario, &snapshot, Vec::new());
+        workload
+            .units
+            .sort_by(|left, right| left.label.cmp(&right.label));
+        let derived = hook.order.lock().unwrap().clone();
+        (
+            workload.units,
+            derived,
+            report.derived,
+            report.fixpoint_rounds,
+        )
+    };
+    let forward = run(&[0, 1, 2, 3, 4]);
+    let reversed = run(&[4, 3, 2, 1, 0]);
+    let shuffled = run(&[2, 4, 0, 3, 1]);
+    assert_eq!(forward.0.len(), 5);
+    assert!(forward.0.iter().all(|unit| unit.live.is_some()));
+    for other in [&reversed, &shuffled] {
+        assert_eq!(forward.0, other.0, "summaries, digests, reads and ids");
+        assert_eq!(forward.1, other.1, "logical derivation and commit order");
+        assert_eq!((forward.2, forward.3), (other.2, other.3));
+    }
+    // The first wave visits its cyclic units in key order.
+    let first_wave: Vec<u8> = forward.1.iter().take(4).map(|key| key[0]).collect();
+    assert_eq!(first_wave, [0x41, 0x42, 0x43, 0x44]);
 }

@@ -206,10 +206,31 @@ impl StoreLifecycleApi for AnalyzerStore {
     fn building_candidate_fence_id(&self, workspace_id: &WorkspaceId) -> Option<String> {
         AnalyzerStore::building_candidate_fence_id(self, workspace_id)
     }
+    fn rust_resolution_write_epoch(&self) -> Option<u64> {
+        AnalyzerStore::rust_resolution_write_epoch(self)
+    }
+    fn rust_resolution_write_epoch_for_workspace(&self, workspace_id: &WorkspaceId) -> Option<u64> {
+        AnalyzerStore::rust_resolution_write_epoch_for_workspace(self, workspace_id)
+    }
+    fn try_rust_resolution_write_epoch_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<u64> {
+        AnalyzerStore::try_rust_resolution_write_epoch_for_workspace(self, workspace_id)
+    }
+    fn rust_derivation_override_generation(&self) -> u64 {
+        super::rust_crates::derivation_identity_override_generation()
+    }
+    fn try_building_candidate_fence_id(&self, workspace_id: &WorkspaceId) -> Option<String> {
+        AnalyzerStore::try_building_candidate_fence_id(self, workspace_id)
+    }
     fn current_candidate_fence_id(&self, workspace_id: &WorkspaceId) -> Option<String> {
         super::candidate_isolation::current_candidate_read_owner()
             .filter(|owner| owner.workspace == *workspace_id)
             .map(|owner| owner.fence_id.clone())
+    }
+    fn candidate_context_is_reversible(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
+        AnalyzerStore::candidate_context_is_reversible(self, snapshot)
     }
     fn prepare_candidate_context(
         &self,
@@ -767,6 +788,55 @@ impl brokk_bifrost_resolution::store_api::AnalyzerStoreApi for AnalyzerStore {
     #[doc(hidden)]
     fn publication_stamp(&self) -> Option<(u64, i64)> {
         AnalyzerStore::publication_stamp(self)
+    }
+    fn with_rust_readiness_snapshot(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+        action: &mut dyn FnMut(
+            &mut dyn brokk_bifrost_resolution::store_api::RustReadinessSnapshot,
+        ) -> Result<bool>,
+    ) -> Result<bool> {
+        AnalyzerStore::with_rust_readiness_snapshot(self, snapshot, cancellation, action)
+    }
+    fn rust_pending_paths_readiness(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        paths: &[String],
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<bool> {
+        AnalyzerStore::rust_pending_paths_readiness(self, snapshot, paths, cancellation)
+    }
+    fn rust_pending_paths_force_reconcile(&self, paths: &[String]) -> bool {
+        AnalyzerStore::rust_pending_paths_force_reconcile(self, paths)
+    }
+    fn witness_data_version(&self) -> Option<(u64, i64)> {
+        AnalyzerStore::witness_data_version(self)
+    }
+    fn wait_for_rust_resolution_idle(
+        &self,
+        workspace: &brokk_bifrost_store_api::snapshot::WorkspaceId,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<u64> {
+        AnalyzerStore::wait_for_rust_resolution_idle(self, workspace, cancellation)
+    }
+    fn rust_snapshot_is_non_head(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+    ) -> Result<Option<bool>> {
+        AnalyzerStore::rust_snapshot_is_non_head(self, snapshot)
+    }
+    fn local_write_epoch(&self) -> u64 {
+        AnalyzerStore::local_write_epoch(self)
+    }
+
+    fn wait_for_idle_writer(
+        &self,
+        workspace: &brokk_bifrost_store_api::snapshot::WorkspaceId,
+        expected: u64,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> bool {
+        AnalyzerStore::wait_for_idle_writer(self, workspace, expected, cancellation)
     }
     fn publication_commit_witness(
         &self,

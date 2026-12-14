@@ -608,6 +608,26 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20711: a drive-shaped normal component reset lexical analyzer-owned normalization on Windows"
+    )]
+    fn normalize_relative_preserves_drive_shaped_components() {
+        assert_eq!(
+            crate::path_utils::workspace_relative_slash_path(
+                &normalize_relative(Path::new(".bifrost/cache/a:b.db")).unwrap()
+            ),
+            ".bifrost/cache/a:b.db"
+        );
+        let root = crate::test_support::absolute_test_root("workspace");
+        let owned = AnalyzerOwnedPaths::lexical_namespace(&root)
+            .with_generated_directory(root.join(".bifrost/cache"));
+        assert_eq!(
+            owned.classify(&root.join(".bifrost/cache/a:b.db")),
+            Some(AnalyzerOwnedPathClass::GeneratedState)
+        );
+    }
 }
 
 /// Normalize a user-selected relative path without erasing an escape.
@@ -615,7 +635,9 @@ pub fn normalize_relative(path: &Path) -> Option<PathBuf> {
     let mut relative = PathBuf::new();
     for component in path.components() {
         match component {
-            std::path::Component::Normal(name) => relative.push(name),
+            std::path::Component::Normal(name) => {
+                crate::path_normalization::push_literal_component(&mut relative, name);
+            }
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 if !relative.pop() {

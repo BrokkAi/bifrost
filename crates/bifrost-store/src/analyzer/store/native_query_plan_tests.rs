@@ -68,6 +68,143 @@ pub mod shared_support {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21231: Rust selection epoch triggers must seek affected revisions"
+    )]
+    fn rust_selection_epoch_trigger_plans_are_bounded() {
+        use crate::analyzer::store::planner_statistics::pinned_plans::{
+            explain_pin, pinned_queries,
+        };
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let migration = include_str!(
+            "../../../../bifrost-core/migrations/cache/0601-rust-selection-epoch-triggers.sql"
+        );
+        let mut count = 0;
+        for part in migration.split("CREATE TRIGGER ").skip(1) {
+            let name = part.split_whitespace().next().unwrap();
+            let definition = format!(
+                "CREATE TRIGGER {}",
+                part.split_once("\nEND;").unwrap().0.to_owned() + "\nEND"
+            );
+            let live: String = conn
+                .query_row(
+                    "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(live, definition, "trigger definition drift: {name}");
+            count += 1;
+        }
+        assert_eq!(count, 19);
+        let pins = pinned_queries();
+        let epoch_pins: Vec<_> = pins
+            .iter()
+            .filter(|q| q.name.starts_with("workspace_selection_epochs_"))
+            .collect();
+        assert_eq!(epoch_pins.len(), 27);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for query in &epoch_pins {
+                let name = query.name.as_str();
+                let plan = explain_pin(&conn, query);
+                if name.starts_with(
+                    "workspace_selection_epochs_workspace_file_versions_interval_update_",
+                ) {
+                    let revisions: Vec<_> = plan
+                        .iter()
+                        .filter(|step| step.contains("workspace_revisions_observable"))
+                        .collect();
+                    assert_eq!(revisions.len(), 6, "{state}: {name}: {plan:?}");
+                    assert!(
+                        revisions
+                            .iter()
+                            .all(|step| step.contains("revision>?") && step.contains("revision<?")),
+                        "{state}: {name}: {plan:?}"
+                    );
+                }
+                let expected = match name {
+                    "workspace_selection_epochs_blobs_insert"
+                    | "workspace_selection_epochs_surface_sets_insert" => 3,
+                    "workspace_selection_epochs_blobs_update"
+                    | "workspace_selection_epochs_surface_sets_update" => 4,
+                    "workspace_selection_epochs_blobs_delete"
+                    | "workspace_selection_epochs_surface_sets_delete"
+                    | "workspace_selection_epochs_source_fact_manifests_insert"
+                    | "workspace_selection_epochs_source_fact_manifests_delete" => 1,
+                    _ => 0,
+                };
+                if expected > 0 {
+                    let seeks: Vec<_> = plan
+                        .iter()
+                        .filter(|step| step.contains("idx_workspace_file_versions_blob_root"))
+                        .collect();
+                    assert_eq!(seeks.len(), expected, "{state}: {name}: {plan:?}");
+                    for step in seeks {
+                        for column in ["blob_oid=?", "lang=?", "generation=?", "input_kind=?"] {
+                            assert!(step.contains(column), "{state}: {name}: {plan:?}");
+                        }
+                    }
+                }
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|step| step.starts_with("SCAN ") || step.contains("AUTOMATIC")),
+                    "{state}: {name}: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .filter(|step| step.contains("workspace_revisions_observable"))
+                        .all(|step| step.contains("revision>?") && step.contains("revision<?")),
+                    "{state}: {name}: {plan:?}"
+                );
+            }
+            for name in [
+                "register_blobs_insert_fresh",
+                "register_blobs_insert_replacement",
+            ] {
+                let query = pins.iter().find(|query| query.name == name).unwrap();
+                let plan = explain_pin(&conn, query);
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("sqlite_autoindex_blobs_1")),
+                    "{state}: {name}: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("blobs USING INTEGER PRIMARY KEY")),
+                    "{state}: {name}: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| (step.starts_with("SCAN ")
+                        && step != "SCAN CONSTANT ROW")
+                        || step.contains("AUTOMATIC")),
+                    "{state}: {name}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn epoch_trigger_pins_are_replayed_on_readonly_store_reader() {
+        use crate::analyzer::store::planner_statistics::pinned_plans::pinned_query_plans;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let plans = pinned_query_plans(&store).unwrap();
+        let selected: Vec<_> = plans
+            .iter()
+            .filter(|plan| {
+                plan.pin.starts_with("workspace_selection_epochs_")
+                    || plan.pin.starts_with("register_blobs_insert_")
+            })
+            .collect();
+        assert_eq!(selected.len(), 29);
+        assert!(selected.iter().all(|plan| !plan.plan.is_empty()));
+    }
+
+    #[test]
     fn native_input_readers_seek_in_both_statistics_states() {
         use crate::analyzer::store::planner_statistics::pinned_plans::{explain_pin, pinned};
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
@@ -904,6 +1041,147 @@ pub mod shared_support {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21049: store-wide method count changed rarity for unrelated blobs"
+    )]
+    fn go_method_count_ignores_unselected_blobs_and_deduplicates_mounts() {
+        use crate::analyzer::resolution::{SemanticId, SharedNameId};
+        use crate::analyzer::store::resolution::TypedFactRelation;
+        use crate::analyzer::store::resolution_operation::go_hierarchy::go_rarest_method_lookup;
+        use crate::analyzer::store::resolution_typed::GoLookupReadKey;
+        use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        store
+            .select_writer_workspace_snapshots(&conn, &HashMap::default())
+            .unwrap();
+        crate::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let workspace = "a".repeat(64);
+        conn.execute(
+            "INSERT INTO go_context_publications VALUES(1,1,?1,'go',1,1,NULL,?2,?2,1,jsonb('[]'))",
+            rusqlite::params![workspace, [1_u8; 32]],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO go_package_instances(package_id,context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key) VALUES(1,1,'p','p','','p',?1,1,jsonb('[]'),?1)", [[1_u8; 32]]).unwrap();
+        conn.execute(
+            "INSERT INTO temp.selected_workspace_revisions VALUES(?1,'go',1,1)",
+            [&workspace],
+        )
+        .unwrap();
+        for id in 1..=3_i64 {
+            let path = format!("{id}.go");
+            conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,?2,'go',1,?3,?4,?5,1)", rusqlite::params![id, workspace, path, "b".repeat(40), "c".repeat(64)]).unwrap();
+            conn.execute("INSERT INTO go_package_files VALUES(1,'go',?1)", [&path])
+                .unwrap();
+            conn.execute("INSERT INTO temp.selected_resolution_mounts(mount_ordinal,file_version_id,blob_id,storage_language,persisted_relative_path) VALUES(?1,?1,?2,'go',?3)", rusqlite::params![id, if id == 2 { 1 } else { id }, path]).unwrap();
+            conn.execute(
+                "INSERT INTO temp.selected_resolution_scope_mounts VALUES(?1)",
+                [id],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO resolution_typed_fact_lookups VALUES(1,22,10),(1,22,20),(3,22,20)",
+        )
+        .unwrap();
+        let counts = || {
+            [10_i64, 20].map(|identity| conn.query_row(
+                crate::analyzer::store::resolution_operation::go_hierarchy::GO_METHOD_LOOKUP_COUNT_SQL.as_str(),
+                rusqlite::params![identity, 1], |row| row.get::<_, i64>(0)).unwrap())
+        };
+        let keys: Vec<_> = [10_i64, 20]
+            .into_iter()
+            .map(|identity| GoLookupReadKey {
+                relation: TypedFactRelation::InterfaceMethodLookup,
+                name: SemanticId::shared_name(SharedNameId::interned(identity)),
+                identity_id: Some(identity),
+                selection_fingerprint: [0; 32],
+            })
+            .collect();
+        let selected = || {
+            go_rarest_method_lookup(
+                &conn,
+                1,
+                &keys,
+                &CancellationToken::new(),
+                &ResolutionSession::unbounded(),
+            )
+            .unwrap()
+        };
+        assert_eq!(counts(), [1, 2]);
+        assert_eq!(selected(), (Some(keys[0].name), false));
+        conn.execute_batch(
+            "INSERT INTO resolution_typed_fact_lookups VALUES(10,22,10),(11,22,10),(12,22,10)",
+        )
+        .unwrap();
+        let global: Vec<i64> = [10_i64, 20].into_iter().map(|identity| conn.query_row(
+            "SELECT COUNT(*) FROM resolution_typed_fact_lookups WHERE relation=22 AND identity_id=?1",
+            [identity], |row| row.get(0),
+        ).unwrap()).collect();
+        assert_eq!(global, [4, 2]);
+        assert_eq!(counts(), [1, 2]);
+        assert_eq!(selected(), (Some(keys[0].name), false));
+        conn.execute(
+            "DELETE FROM temp.selected_resolution_scope_mounts WHERE mount_ordinal=3",
+            [],
+        )
+        .unwrap();
+        assert_eq!(counts(), [1, 1]);
+    }
+
+    #[test]
+    fn go_method_count_seeks_selected_membership() {
+        use crate::analyzer::store::planner_statistics::pinned_plans::{explain_pin, pinned};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        crate::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        let query = pinned("go_method_lookup_count");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            assert!(
+                plan.iter().any(|step| step.contains(
+                    "SEARCH l USING COVERING INDEX resolution_typed_fact_lookups_identity"
+                )),
+                "{state}: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|step| step.contains(
+                    "SEARCH mount USING INDEX selected_resolution_mounts_blob_ordinal (blob_id=?)"
+                )),
+                "{state}: {plan:?}"
+            );
+            for table in [
+                "mount",
+                "scope",
+                "versions",
+                "source",
+                "package",
+                "publication",
+            ] {
+                assert!(
+                    plan.iter()
+                        .any(|step| step.starts_with(&format!("SEARCH {table} USING"))),
+                    "{state} missing {table} seek: {plan:?}"
+                );
+            }
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN l")
+                    || step.starts_with("SCAN mount ")
+                    || step.starts_with("SCAN scope ")
+                    || step.starts_with("SCAN versions")
+                    || step.starts_with("SCAN source")
+                    || step.starts_with("SCAN package")
+                    || step.starts_with("SCAN publication")),
+                "{state}: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
     fn retained_summary_conflicts_seek_by_summary() {
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
         use rusqlite::types::Value;
@@ -1475,6 +1753,10 @@ pub mod shared_support {
                 crate::analyzer::store::rust_unit_summaries::RUST_LIVE_SUMMARY_SQL,
             ),
             (
+                "rust_unit_summaries::WORKER_TOPOLOGY_PUBLICATION_SQL",
+                crate::analyzer::store::rust_unit_summaries::WORKER_TOPOLOGY_PUBLICATION_SQL,
+            ),
+            (
                 "rust_crates::DETACHED_UNCERTAIN_CARGO_CLAIM_SQL",
                 crate::analyzer::store::rust_crates::DETACHED_UNCERTAIN_CARGO_CLAIM_SQL,
             ),
@@ -1601,6 +1883,10 @@ pub mod shared_support {
             (
                 "rust_crates::BARRIER_FRONTIER_TRANSITIONS_SQL",
                 crate::analyzer::store::rust_crates::BARRIER_FRONTIER_TRANSITIONS_SQL,
+            ),
+            (
+                "rust_package_routes::BASE_REVISION_LIVE_SQL",
+                crate::analyzer::store::rust_crates::package_routes::BASE_REVISION_LIVE_SQL,
             ),
             (
                 "rust_crates::BARRIER_FRONTIER_MEMBERSHIP_SQL",

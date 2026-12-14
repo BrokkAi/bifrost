@@ -56,7 +56,8 @@ use brokk_bifrost_analysis::analyzer::store::policy_units::{
     PolicyEvaluationPolicyRow, PolicyEvaluationRow, PolicyEvaluationRowKey, PolicyReplayEvidence,
 };
 use brokk_bifrost_analysis::analyzer::usages::effects::{
-    ModeledProcedureKey, modeled_procedure_key_for_unit,
+    ModeledProcedureKey, modeled_procedure_key_for_unit, modeled_procedure_owner_and_member,
+    ruby_member_owner,
 };
 use brokk_bifrost_analysis::analyzer::{
     AnalyzerConfig, AnalyzerQueryScope, ChangedFacts, CodeUnit, DependencyPackActivationOutcome,
@@ -1738,6 +1739,7 @@ pub const ENGINE_POLICY_CAPABILITIES: &[&str] = &[
     "actual-to-formal-binding",
     "assignment-relations",
     "bounded-caller-reachability",
+    "branch-relation-runs",
     "branch-relations",
     "call-argument-conversion",
     "callable-metrics",
@@ -2179,6 +2181,7 @@ fn nonready_runtime_summary(runtime: &SemanticModelRuntimeOutcome) -> String {
 
 fn policy_capability_availability(
     label: &str,
+    engine_capabilities: &[&str],
     python_declaration_surface_unavailable: Option<&str>,
 ) -> PolicyCapabilityAvailability {
     if label == "python-declaration-models"
@@ -2188,12 +2191,40 @@ fn policy_capability_availability(
             reason: reason.to_owned(),
         };
     }
-    if ENGINE_POLICY_CAPABILITIES.binary_search(&label).is_err() {
+    if engine_capabilities.binary_search(&label).is_err() {
         return PolicyCapabilityAvailability::Unavailable {
             reason: format!("this engine does not provide the `{label}` capability"),
         };
     }
     PolicyCapabilityAvailability::Available
+}
+
+#[cfg(test)]
+mod policy_capability_availability_tests {
+    use super::{PolicyCapabilityAvailability, policy_capability_availability};
+
+    #[test]
+    fn missing_branch_relation_runs_profile_capability_is_unsupported() {
+        let capabilities = super::ENGINE_POLICY_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|capability| *capability != "branch-relation-runs")
+            .collect::<Vec<_>>();
+
+        assert!(matches!(
+            policy_capability_availability(
+                "branch-relation-runs",
+                super::ENGINE_POLICY_CAPABILITIES,
+                None,
+            ),
+            PolicyCapabilityAvailability::Available
+        ));
+        assert!(matches!(
+            policy_capability_availability("branch-relation-runs", &capabilities, None),
+            PolicyCapabilityAvailability::Unavailable { reason }
+                if reason == "this engine does not provide the `branch-relation-runs` capability"
+        ));
+    }
 }
 
 /// The workspace location to which a pack-activation review is attributed.
@@ -2229,45 +2260,57 @@ fn pack_activation_source_path(
 /// An analyzer without the complete index keeps the full-declaration fallback.
 fn procedure_summary_candidate_declarations(
     analyzer: &dyn IAnalyzer,
-    target_member_identifiers: &BTreeMap<String, HashSet<String>>,
+    target_owner_members: &BTreeMap<String, HashMap<String, HashSet<String>>>,
 ) -> BTreeSet<CodeUnit> {
     let has_target = |unit: &CodeUnit| {
-        let Some(members) =
-            target_member_identifiers.get(language_for_file(unit.source()).config_label())
-        else {
+        if !unit.is_callable() || unit.is_synthetic() {
+            return false;
+        }
+        let language = language_for_file(unit.source()).config_label();
+        let Some(by_member) = target_owner_members.get(language) else {
             return false;
         };
-        let fq_name = unit.fq_name();
-        // The same member computation as modeled_procedure_key, before the
-        // expensive signature read needed for its receiver/arity fields.
-        let member = brokk_bifrost_analysis::analyzer::semantic::split_qualified_member(&fq_name)
-            .map_or_else(|| unit.terminal_name(), |(_, member)| member);
-        members.contains(member)
+        let Some((owner, member)) = modeled_procedure_owner_and_member(unit) else {
+            return false;
+        };
+        let Some(owners) = by_member.get(&member) else {
+            return false;
+        };
+        owners.contains(&owner)
+            || (language == "ruby"
+                && ruby_member_owner(unit).is_some_and(|owner| owners.contains(&owner)))
     };
     if !analyzer.has_complete_symbol_lookup_index() {
-        // Preserve the complete declaration fallback for indexes that cannot
-        // answer identifier queries; filter before constructing modeled keys.
         return analyzer.all_declarations().filter(has_target).collect();
     }
 
-    analyzer
-        .languages()
-        .into_iter()
-        .flat_map(|language| {
-            // Exactly modeled_procedure_key_for_unit's language identity: semantic
-            // pack realms (including JVM) do not fold the declaration-side key.
-            target_member_identifiers
-                .get(language.config_label())
-                .into_iter()
-                .flat_map(move |members| {
-                    members.iter().flat_map(move |member| {
-                        analyzer.lookup_candidates_by_identifier_for_language(language, member)
+    let mut candidates: BTreeSet<CodeUnit> = {
+        let _scope = brokk_bifrost_analysis::profiling::scope(
+            "policy.preparation.procedure_summary_evidence.candidates",
+        );
+        analyzer
+            .languages()
+            .into_iter()
+            .flat_map(|language| {
+                target_owner_members
+                    .get(language.config_label())
+                    .into_iter()
+                    .flat_map(move |members| {
+                        members.keys().flat_map(move |member| {
+                            analyzer.lookup_candidates_by_identifier_for_language(language, member)
+                        })
                     })
-                })
-        })
-        .filter(has_target)
-        .filter(|unit| analyzer.declares(unit.source(), unit))
-        .collect()
+            })
+            .filter(has_target)
+            .collect()
+    };
+    {
+        let _scope = brokk_bifrost_analysis::profiling::scope(
+            "policy.preparation.procedure_summary_evidence.declares",
+        );
+        candidates.retain(|unit| analyzer.declares(unit.source(), unit));
+    }
+    candidates
 }
 
 /// The review evidence for the active procedure summaries. A scan whose reads
@@ -2316,7 +2359,8 @@ fn procedure_summary_match_evidence(
     brokk_bifrost_analysis::analyzer::semantic_model::FamilyOpen,
 > {
     let mut counts = BTreeMap::<(String, String), u64>::new();
-    let mut target_member_identifiers = BTreeMap::<String, HashSet<String>>::new();
+    let mut target_owner_members = BTreeMap::<String, HashMap<String, HashSet<String>>>::new();
+    let mut ordered_targets = BTreeMap::<String, Vec<(String, String)>>::new();
     let mut summaries_by_key = HashMap::<ModeledProcedureKey, Vec<(String, String)>>::new();
     let schemas = active
         .shards()
@@ -2328,15 +2372,23 @@ fn procedure_summary_match_evidence(
             )
         })
         .collect::<HashMap<_, _>>();
-    active.visit_procedure_summary_targets(|manifest_digest, language, targets| {
+    {
+        let _scope = brokk_bifrost_analysis::profiling::scope(
+            "policy.preparation.procedure_summary_evidence.targets",
+        );
+        active.visit_procedure_summary_targets(|manifest_digest, language, targets| {
+        let entries = ordered_targets.entry(manifest_digest.to_owned()).or_default();
         for (id, target) in targets {
+            entries.push((id.to_owned(), target.symbol.clone()));
             if let Some((owner, member)) =
                 brokk_bifrost_analysis::analyzer::semantic::authored_procedure_target_identity_for_pack(language, *schemas.get(manifest_digest).expect("active summary has a manifest"), &target.path, &target.symbol)
             {
-                target_member_identifiers
+                target_owner_members
                     .entry(language.to_owned())
                     .or_default()
-                    .insert(member.to_owned());
+                    .entry(member.to_owned())
+                    .or_default()
+                    .insert(owner.to_string());
                 summaries_by_key
                     .entry(ModeledProcedureKey {
                         ruby_is_static: (language == "ruby" && schemas[manifest_digest] >= brokk_bifrost_analysis::analyzer::semantic_model::model::RUBY_MEMBER_DOMAIN_SYMBOLS_MIN_SCHEMA_VERSION)
@@ -2355,57 +2407,61 @@ fn procedure_summary_match_evidence(
             counts.insert((manifest_digest.to_owned(), id.to_owned()), 0);
         }
     })?;
-    // The candidate set is already narrowed to declarations whose terminal name
-    // one active summary names. The canonical key is what decides the rest, so
-    // there is no second owner derivation here to disagree with it -- the
-    // duplicate that #2610 found dropped every module-level declaration before
-    // the shared key path ever saw it.
-    for unit in procedure_summary_candidate_declarations(analyzer, &target_member_identifiers) {
-        let Some(mut key) = modeled_procedure_key_for_unit(analyzer, &unit) else {
-            continue;
-        };
-        // Dot targets predate member domains and remain eligible for either
-        // Ruby domain in this raw reachability census. Runtime binding still
-        // refuses a dot target if both domains are active.
-        // The raw reachability census compares the canonical procedure identity
-        // a summary target names, not a workspace declaration's source path.
-        // Clear the path discriminator so the census still counts candidate
-        // declarations; runtime binding enforces declaration identity.
-        key.ruby_workspace_source_path = None;
-        let legacy_key = (key.language == "ruby" && key.ruby_is_static.is_some()).then(|| {
-            let mut legacy = key.clone();
-            legacy.ruby_is_static = None;
-            legacy
-        });
-        for summaries in summaries_by_key.get(&key).into_iter().chain(
-            legacy_key
-                .as_ref()
-                .and_then(|legacy| summaries_by_key.get(legacy)),
-        ) {
-            for summary in summaries {
-                let count = counts
-                    .get_mut(summary)
-                    .expect("every active summary target was initialized");
-                *count = count.saturating_add(1);
+    }
+    // Share owner derivation with the canonical key path, including Ruby's
+    // joined owner, so module-level declarations cannot drift as in #2610.
+    let candidates = procedure_summary_candidate_declarations(analyzer, &target_owner_members);
+    {
+        let _scope = brokk_bifrost_analysis::profiling::scope(
+            "policy.preparation.procedure_summary_evidence.keys",
+        );
+        for unit in candidates {
+            let Some(mut key) = modeled_procedure_key_for_unit(analyzer, &unit) else {
+                continue;
+            };
+            // Dot targets predate member domains and remain eligible for either
+            // Ruby domain in this raw reachability census. Runtime binding still
+            // refuses a dot target if both domains are active.
+            // The raw reachability census compares the canonical procedure identity
+            // a summary target names, not a workspace declaration's source path.
+            // Clear the path discriminator so the census still counts candidate
+            // declarations; runtime binding enforces declaration identity.
+            key.ruby_workspace_source_path = None;
+            let legacy_key = (key.language == "ruby" && key.ruby_is_static.is_some()).then(|| {
+                let mut legacy = key.clone();
+                legacy.ruby_is_static = None;
+                legacy
+            });
+            for summaries in summaries_by_key.get(&key).into_iter().chain(
+                legacy_key
+                    .as_ref()
+                    .and_then(|legacy| summaries_by_key.get(legacy)),
+            ) {
+                for summary in summaries {
+                    let count = counts
+                        .get_mut(summary)
+                        .expect("every active summary target was initialized");
+                    *count = count.saturating_add(1);
+                }
             }
         }
     }
-
-    let mut evidence = BTreeMap::<String, Vec<PolicyPackProcedureSummaryEvidence>>::new();
-    active.visit_procedure_summary_targets(|manifest_digest, _language, targets| {
-        let entries = evidence.entry(manifest_digest.to_owned()).or_default();
-        for (id, target) in targets {
-            let match_count = counts
-                .get(&(manifest_digest.to_owned(), id.to_owned()))
-                .copied()
-                .unwrap_or(0);
-            entries.push(PolicyPackProcedureSummaryEvidence::new(
-                id.to_owned(),
-                target.symbol.clone(),
-                match_count,
-            ));
-        }
-    })?;
+    let evidence = ordered_targets
+        .into_iter()
+        .map(|(manifest, targets)| {
+            let entries = targets
+                .into_iter()
+                .map(|(id, symbol)| {
+                    let count = counts
+                        .get(&(manifest.clone(), id.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    PolicyPackProcedureSummaryEvidence::new(id, symbol, count)
+                })
+                .collect();
+            (manifest, entries)
+        })
+        .collect();
     Ok(evidence)
 }
 
@@ -3803,18 +3859,23 @@ fn queries_in_anchor_family(
     true
 }
 
-// These steps were not statically admitted before #16759. A match query
-// using either needs the family proof even when the step only appears in an
-// exclusion. Other match queries retain their existing disjoint admissions.
+// These steps were not statically admitted before #16759 (or were admitted
+// later for selected-root disjointness). A match query using any of them needs
+// the family proof even when the step only appears in a non-primary operand.
+// Other match queries retain their existing disjoint admissions.
 fn query_uses_expanded_disjoint_admission(query: &brokk_bifrost_rql_api::query::CodeQuery) -> bool {
     use brokk_bifrost_rql_api::query::{CodeQueryPlanSource, QueryStep};
     let mut pending = vec![&query.plan];
     while let Some(plan) = pending.pop() {
-        if plan
-            .steps
-            .iter()
-            .any(|step| matches!(step, QueryStep::EnclosingDecl | QueryStep::ProcedureEffects))
-        {
+        if plan.steps.iter().any(|step| {
+            matches!(
+                step,
+                QueryStep::EnclosingDecl
+                    | QueryStep::ProcedureEffects
+                    | QueryStep::OccurrencesIn(..)
+                    | QueryStep::OccurrenceTarget
+            )
+        }) {
             return true;
         }
         if let CodeQueryPlanSource::Set { branches, .. } = &plan.source {
@@ -3824,40 +3885,53 @@ fn query_uses_expanded_disjoint_admission(query: &brokk_bifrost_rql_api::query::
     false
 }
 
-fn query_uses_statement_reachability(query: &brokk_bifrost_rql_api::query::CodeQuery) -> bool {
-    use brokk_bifrost_rql_api::query::{CodeQueryPlanSource, QueryStep};
-    let mut pending = vec![&query.plan];
-    while let Some(plan) = pending.pop() {
-        if plan
+fn selected_roots_effect_families_are_audited(
+    queries: &[brokk_bifrost_rql_api::query::CodeQuery],
+    workspace: Option<&WorkspaceAnalyzer>,
+    project_root: &Path,
+    effective_paths: impl Fn() -> Vec<WorkspaceRelativePath>,
+) -> bool {
+    use brokk_bifrost_rql_api::query::partition::{
+        selected_roots_presence_step_rule, strict_plan_code_language_families,
+    };
+    let paths = std::cell::OnceCell::new();
+    let mut pending = queries.iter().map(|query| &query.plan).collect::<Vec<_>>();
+    while let Some(node) = pending.pop() {
+        pending.extend(node.source.child_plans());
+        let mut rules = node
             .steps
             .iter()
-            .any(|step| matches!(step, QueryStep::StatementReachability))
-        {
-            return true;
+            .filter_map(selected_roots_presence_step_rule)
+            .peekable();
+        if rules.peek().is_none() {
+            continue;
         }
-        if let CodeQueryPlanSource::Set { branches, .. } = &plan.source {
-            pending.extend(branches);
+        let paths = paths.get_or_init(&effective_paths);
+        if paths.is_empty() {
+            continue;
+        }
+        let Some(workspace) = workspace else {
+            return false;
+        };
+        let node_families = strict_plan_code_language_families(node);
+        for rule in rules {
+            for path in paths {
+                let file = ProjectFile::new(project_root, path.as_path());
+                let path_family = resident_file_language(workspace.analyzer(), &file)
+                    .and_then(DiagnosticLanguageFamily::of_language);
+                let can_seed = match &node_families {
+                    Some(families) => path_family.is_some_and(|family| families.contains(&family)),
+                    None => true,
+                };
+                if can_seed
+                    && !path_family.is_some_and(|family| rule.audited_families.contains(&family))
+                {
+                    return false;
+                }
+            }
         }
     }
-    false
-}
-
-fn query_uses_call_result_obligations(query: &brokk_bifrost_rql_api::query::CodeQuery) -> bool {
-    use brokk_bifrost_rql_api::query::{CodeQueryPlanSource, QueryStep};
-    let mut pending = vec![&query.plan];
-    while let Some(plan) = pending.pop() {
-        if plan
-            .steps
-            .iter()
-            .any(|step| matches!(step, QueryStep::CallResultObligations))
-        {
-            return true;
-        }
-        if let CodeQueryPlanSource::Set { branches, .. } = &plan.source {
-            pending.extend(branches);
-        }
-    }
-    false
+    true
 }
 
 /// Every query the policy would execute must be free of static capability
@@ -4077,6 +4151,8 @@ impl ResidentSelectionBatch {
         let mut proof_timed_out = HashSet::new();
 
         let mut dispatch_entries = Vec::new();
+        let mut dispatch_trace = brokk_bifrost_analysis::profiling::enabled()
+            .then(Vec::<(String, &'static str, &'static str)>::new);
         let mut all_unindexed_paths = HashSet::<WorkspaceRelativePath>::new();
         let mut workspace_has_nonportable_native_path = None;
         let mut all_files = None;
@@ -4194,21 +4270,13 @@ impl ResidentSelectionBatch {
                     ResidentSelectedRootsFallbackReason::AssertionOverFileSet,
                 );
             }
-            // Statement reachability's selected-root proof is currently audited
-            // only for the Rust family. Unknown and other selected families
-            // retain whole-workspace evaluation until their differential passes.
             if prepared.as_ref().is_some_and(|prepared| {
-                prepared.queries.iter().any(|query| {
-                    query_uses_statement_reachability(query)
-                        || query_uses_call_result_obligations(query)
-                })
-            }) && workspace.is_none_or(|workspace| {
-                effective_paths().iter().any(|path| {
-                    let file = ProjectFile::new(&project_root, path.as_path());
-                    resident_file_language(workspace.analyzer(), &file)
-                        .and_then(DiagnosticLanguageFamily::of_language)
-                        != Some(DiagnosticLanguageFamily::Rust)
-                })
+                !selected_roots_effect_families_are_audited(
+                    &prepared.queries,
+                    workspace,
+                    &project_root,
+                    effective_paths,
+                )
             }) {
                 eligibility = ResidentSelectedRootsEligibility::WholeFallback(
                     ResidentSelectedRootsFallbackReason::RelationalAssertion,
@@ -4318,6 +4386,13 @@ impl ResidentSelectionBatch {
                                     "failed to reserve resident selected-roots scope: {error}"
                                 ))
                             })?;
+                            if let Some(trace) = dispatch_trace.as_mut() {
+                                trace.push((
+                                    policy_id.to_string(),
+                                    "WholeFallback",
+                                    "option_iii_snapshot_unavailable",
+                                ));
+                            }
                             dispatch_entries.push((
                                 policy_id,
                                 ResidentPolicyDispatch::WholeFallback {
@@ -4371,6 +4446,19 @@ impl ResidentSelectionBatch {
                                 snapshot_diagnostics,
                             }
                         };
+                    if let Some(trace) = dispatch_trace.as_mut() {
+                        let (dispatch_name, reason) = match &dispatch {
+                            ResidentPolicyDispatch::BoundedForwardReachability { .. } => {
+                                ("BoundedForwardReachability", "bounded_forward_reachability")
+                            }
+                            ResidentPolicyDispatch::SelectedRoots { .. } => {
+                                ("SelectedRoots", "selected_roots")
+                            }
+                            ResidentPolicyDispatch::CertifiedDisjoint { .. }
+                            | ResidentPolicyDispatch::WholeFallback { .. } => unreachable!(),
+                        };
+                        trace.push((policy_id.to_string(), dispatch_name, reason));
+                    }
                     dispatch_entries.push((policy_id, dispatch));
                 }
                 ResidentSelectedRootsEligibility::WholeFallback(reason) => {
@@ -4494,6 +4582,13 @@ impl ResidentSelectionBatch {
                                         "failed to reserve resident selected-roots scope: {error}"
                                     ))
                                 })?;
+                        if let Some(trace) = dispatch_trace.as_mut() {
+                            trace.push((
+                                policy_id.to_string(),
+                                "CertifiedDisjoint",
+                                "certified_disjoint",
+                            ));
+                        }
                         dispatch_entries.push((
                             policy_id,
                             ResidentPolicyDispatch::CertifiedDisjoint { scope },
@@ -4547,6 +4642,20 @@ impl ResidentSelectionBatch {
                             },
                         )?
                     };
+                    if let Some(trace) = dispatch_trace.as_mut() {
+                        let reason = match reason {
+                            ResidentSelectedRootsFallbackReason::TaintAnalysis => "taint_analysis",
+                            ResidentSelectedRootsFallbackReason::FlowAnalysis => "flow_analysis",
+                            ResidentSelectedRootsFallbackReason::TypestateAnalysis => "typestate_analysis",
+                            ResidentSelectedRootsFallbackReason::RelationalAssertion => "relational_assertion_unsupported",
+                            ResidentSelectedRootsFallbackReason::AssertionOverFileSet => "file_set_assertion",
+                            ResidentSelectedRootsFallbackReason::AssertionSubjectMayLeaveSeedFile => "assertion_subject_may_leave_seed_file",
+                            ResidentSelectedRootsFallbackReason::MissingOrInvalidSelectorQuery => "missing_or_invalid_selector_query",
+                            ResidentSelectedRootsFallbackReason::NonPositiveRootSource => "non_positive_root_source",
+                            ResidentSelectedRootsFallbackReason::PlanCrossesSeeds(_) => "plan_crosses_seeds",
+                        };
+                        trace.push((policy_id.to_string(), "WholeFallback", reason));
+                    }
                     dispatch_entries.push((
                         policy_id,
                         ResidentPolicyDispatch::WholeFallback {
@@ -4653,6 +4762,14 @@ impl ResidentSelectionBatch {
             return Ok(Self::stopped(root));
         }
 
+        if let Some(mut trace) = dispatch_trace {
+            trace.sort();
+            for (policy_id, dispatch, reason) in trace {
+                brokk_bifrost_analysis::profiling::note(format!(
+                    "resident_dispatch policy_id={policy_id} dispatch={dispatch} reason={reason}"
+                ));
+            }
+        }
         let dispatch_by_policy = dispatch_entries.into_iter().collect();
 
         Ok(Self {
@@ -5895,6 +6012,29 @@ impl<'a> PolicyRunProgress<'a> {
     }
 }
 
+#[cfg(test)]
+type JvmPrewarmObserver = Box<dyn Fn(bool, &WorkspaceAnalyzer)>;
+#[cfg(test)]
+thread_local! {
+    static JVM_PREWARM_OBSERVER: std::cell::RefCell<Option<JvmPrewarmObserver>> = const {
+        std::cell::RefCell::new(None)
+    };
+    static ASSERT_JVM_INVENTORY_GEN_STABLE: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+#[cfg(test)]
+fn assert_jvm_inventory_gen_stable_for_test() -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASSERT_JVM_INVENTORY_GEN_STABLE.with(|flag| flag.set(self.0));
+        }
+    }
+    Restore(ASSERT_JVM_INVENTORY_GEN_STABLE.with(|flag| flag.replace(true)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_prepared_policy_inputs(
     roots: &PreparedPolicyRoots,
@@ -6528,6 +6668,82 @@ fn evaluate_prepared_policy_inputs(
     let icfg_active_semantic_model_snapshot = scope_activation_read
         .as_ref()
         .and_then(|read| read.snapshot().cloned());
+    let has_jvm_languages = workspace.is_some_and(|workspace| {
+        workspace.analyzer().languages().iter().any(|language| {
+            matches!(
+                language,
+                Language::Java | Language::Kotlin | Language::Scala
+            )
+        })
+    });
+    if let Some(workspace) = workspace.filter(|workspace| {
+        needs_workspace
+            && has_jvm_languages
+            && workspace.analyzer().allows_jvm_external_inventory_writes()
+    }) {
+        let effective_cancellation = cancellation
+            .cloned()
+            .or_else(brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation);
+        let deadline_outcome = || {
+            deadline_before_evaluation_outcome(
+                options,
+                batch_budget,
+                Some(registry_limits),
+                None,
+                suppression_sources.clone(),
+                scope_document_state,
+                vec![PolicyStageTiming::from_duration(
+                    PolicyExecutionStage::PolicyRegistration,
+                    registration_started.elapsed(),
+                )],
+                PolicyExecutionStage::PolicyRegistration,
+                requested_policy_ids.clone(),
+                None,
+            )
+        };
+        if policy_deadline_reached(effective_cancellation.as_ref())? {
+            return deadline_outcome();
+        }
+        #[cfg(test)]
+        JVM_PREWARM_OBSERVER.with(|observer| {
+            if let Some(observer) = observer.borrow().as_ref() {
+                observer(false, workspace);
+            }
+        });
+        brokk_bifrost_analysis::analyzer::i_analyzer::run_isolated_build_phase_preparation(
+            workspace.analyzer(),
+            scope_activation_read.clone(),
+            effective_cancellation.as_ref(),
+            || {
+                if !brokk_bifrost_core::hosted_resident::enabled()
+                    && !brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
+                        .is_some_and(|token| token.is_cancelled())
+                    && let Some(active) = scope_activation_read
+                        .as_ref()
+                        .and_then(SemanticModelInput::active_models)
+                    && let Some(open) = active.request_jvm_open("java")
+                {
+                    brokk_bifrost_analysis::profiling::note_with(|| {
+                        format!("JVM prewarm catalog remains open: {open:?}")
+                    });
+                }
+                if !brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    workspace.analyzer().warm_jvm_external_inventory();
+                }
+            },
+        );
+        #[cfg(test)]
+        JVM_PREWARM_OBSERVER.with(|observer| {
+            if let Some(observer) = observer.borrow().as_ref() {
+                observer(true, workspace);
+            }
+        });
+        if policy_deadline_reached(effective_cancellation.as_ref())? {
+            return deadline_outcome();
+        }
+    }
     // The run's deadline must reach every analyzer read that cannot take a
     // token, not only the evaluators that receive it explicitly (#14874). The
     // policy request below resets its outer request, so install the token on
@@ -6553,6 +6769,17 @@ fn evaluate_prepared_policy_inputs(
                     read.clone(),
                 )
             });
+    #[cfg(test)]
+    let assert_jvm_gen_stable = ASSERT_JVM_INVENTORY_GEN_STABLE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let assert_jvm_gen_stable = false;
+    let track_jvm_gen = brokk_bifrost_analysis::profiling::enabled()
+        || brokk_bifrost_core::profiling::view_trace_enabled()
+        || assert_jvm_gen_stable;
+    let eval_open_jvm_gen = workspace
+        .filter(|_| has_jvm_languages && track_jvm_gen && options.diff_base().is_none())
+        .and_then(WorkspaceAnalyzer::store)
+        .and_then(|store| store.jvm_external_inventory_generation().ok());
     let workspace_source_evidence_sufficient =
         workspace_source_evidence_sufficient.unwrap_or_else(|| {
             workspace.is_some_and(|workspace| !workspace.analyzer().analyzed_files().is_empty())
@@ -6995,6 +7222,7 @@ fn evaluate_prepared_policy_inputs(
                 .filter_map(|label| {
                     match policy_capability_availability(
                         label,
+                        ENGINE_POLICY_CAPABILITIES,
                         python_declaration_surface_unavailable.as_deref(),
                     ) {
                         PolicyCapabilityAvailability::Available => None,
@@ -7126,17 +7354,24 @@ fn evaluate_prepared_policy_inputs(
     let root_memo =
         brokk_bifrost_rql_api::structural::search::root_memo::TypeFlowRootMemo::default();
     let caller_batch_budget = batch_budget;
-    let certified_census = workspace.and_then(|workspace| match &workspace_source {
-        PolicyWorkspaceSource::Revision { census, .. } => *census,
-        _ => resolve_revision_subtree(root, "HEAD")
-            .ok()
-            .and_then(|revision| certified_source_census(workspace, &revision, cancellation)),
-    });
+    let certified_census = {
+        let _scope = brokk_bifrost_analysis::profiling::scope("policy.preparation.source_census");
+        workspace.and_then(|workspace| match &workspace_source {
+            PolicyWorkspaceSource::Revision { census, .. } => *census,
+            _ => resolve_revision_subtree(root, "HEAD")
+                .ok()
+                .and_then(|revision| certified_source_census(workspace, &revision, cancellation)),
+        })
+    };
     let census = match certified_census {
         Some(census) => Some(census),
         None => match workspace {
-            Some(workspace) => analyzed_source_volume(workspace, cancellation)?
-                .map(|(bytes, files)| PolicySourceCensus { bytes, files }),
+            Some(workspace) => {
+                let _scope =
+                    brokk_bifrost_analysis::profiling::scope("policy.preparation.source_volume");
+                analyzed_source_volume(workspace, cancellation)?
+                    .map(|(bytes, files)| PolicySourceCensus { bytes, files })
+            }
             None => None,
         },
     };
@@ -7183,18 +7418,27 @@ fn evaluate_prepared_policy_inputs(
     {
         secondary_diagnostics.push(diagnostic);
     }
-    let summary_evidence = workspace.and_then(|workspace| {
-        let activation = activation_for_report?;
-        procedure_summary_match_evidence_for_review(
-            workspace.analyzer(),
-            activation_config_for_report,
-            activation,
-        )
-    });
-    let node_builtin_imports = workspace
-        .filter(|_| activation_for_report.is_some())
-        .map(imported_node_builtin_modules)
-        .unwrap_or_default();
+    let summary_evidence = {
+        let _scope = brokk_bifrost_analysis::profiling::scope(
+            "policy.preparation.procedure_summary_evidence",
+        );
+        workspace.and_then(|workspace| {
+            let activation = activation_for_report?;
+            procedure_summary_match_evidence_for_review(
+                workspace.analyzer(),
+                activation_config_for_report,
+                activation,
+            )
+        })
+    };
+    let node_builtin_imports = {
+        let _scope =
+            brokk_bifrost_analysis::profiling::scope("policy.preparation.node_builtin_imports");
+        workspace
+            .filter(|_| activation_for_report.is_some())
+            .map(imported_node_builtin_modules)
+            .unwrap_or_default()
+    };
     let mut packs_review = match workspace_activation.as_ref() {
         // Dependency activation or a reviewed workspace model earns an audit
         // row. Intrinsic shipped models can share the transaction without
@@ -7483,17 +7727,19 @@ fn evaluate_prepared_policy_inputs(
                         .analyzer()
                         .workspace_listing_omissions()
                         .hiding_source()
-                        .filter(|omission| {
+                        .filter(|entry| {
+                            let omission = entry.omission.as_ref();
                             !omission.path.as_os_str().is_empty()
                                 && !brokk_bifrost_core::analyzer::project::omission_may_hide_source(
                                     omission.reason,
                                 )
-                                && !brokk_bifrost_analysis::analyzer::languages::omission_is_language_wide_input(
+                                && !brokk_bifrost_analysis::analyzer::languages::omission_is_language_wide_for_hiding_source(
                                     omission,
+                                    entry.via_symlink_dir,
                                     &present_languages,
                                 )
                         })
-                        .map(|omission| rel_path_string(&ProjectFile::new(root, &omission.path))),
+                        .map(|entry| rel_path_string(&ProjectFile::new(root, &entry.omission.path))),
                 )
                 .collect::<Vec<_>>();
             refused_sources.sort();
@@ -7520,6 +7766,8 @@ fn evaluate_prepared_policy_inputs(
         ),
         _ => None,
     };
+    let policy_outer_request =
+        workspace.map(|_| brokk_bifrost_analysis::analyzer::current_outer_request_or_transient());
     let scoped_files = registry
         .policies()
         .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id))
@@ -7562,6 +7810,7 @@ fn evaluate_prepared_policy_inputs(
                 .collect::<HashSet<_>>();
             let excludes_own_refused_source = !excluded_refused_sources.is_empty()
                 && workspace.is_some_and(|workspace| {
+                    let _scope = policy_outer_request.as_ref().map(|request| AnalyzerQueryScope::with_outer_request(workspace.analyzer(), Arc::clone(request)));
                     policy
                         .resolved_selectors()
                         .iter()
@@ -7864,6 +8113,40 @@ fn evaluate_prepared_policy_inputs(
                     revision,
                 );
             }
+            if needs_workspace
+                && !runnable_policies.is_empty()
+                && pinned_host_workspace.is_none()
+                && let Some(workspace) = workspace
+                && !workspace.analyzer().rust_declaration_placement_ready()
+                && let Err(error) = ensure_policy_semantic_ir(
+                    workspace,
+                    semantic_ir_build_cancellation,
+                    cancellation,
+                )
+            {
+                if matches!(
+                    error.kind(),
+                    PolicyCoordinatorErrorKind::ResolutionCancelled
+                        | PolicyCoordinatorErrorKind::ResolutionStillPreparing { .. }
+                        | PolicyCoordinatorErrorKind::SemanticIrStillPreparing { .. }
+                ) && cancellation.is_some_and(CancellationToken::is_timed_out)
+                {
+                    return diff_base_deadline_outcome(
+                        options,
+                        batch_budget,
+                        registry_limits,
+                        census,
+                        suppression_sources.clone(),
+                        scope_document_state,
+                        registration_elapsed,
+                        preparation_before_diff,
+                        diff_base_started.elapsed(),
+                        evaluation_policy_ids,
+                        revision,
+                    );
+                }
+                return Err(error);
+            }
             outcome
         }
         None => None,
@@ -8129,8 +8412,6 @@ fn evaluate_prepared_policy_inputs(
             )
         })
         .collect::<HashMap<_, _>>();
-    let policy_outer_request =
-        workspace.map(|_| brokk_bifrost_analysis::analyzer::current_outer_request_or_transient());
     let parallelism = super::policy_evaluation_parallelism();
     let run_phase_text = format!(
         "evaluating {} policies with {parallelism} workers",
@@ -9215,7 +9496,38 @@ fn evaluate_prepared_policy_inputs(
             }),
         }))
     };
-    build_outcome()
+    let outcome = build_outcome();
+    let eval_close_jvm_gen = workspace
+        .filter(|_| has_jvm_languages && track_jvm_gen && options.diff_base().is_none())
+        .and_then(WorkspaceAnalyzer::store)
+        .and_then(|store| store.jvm_external_inventory_generation().ok());
+    if let (Some(open_gen), Some(close_gen)) = (eval_open_jvm_gen, eval_close_jvm_gen) {
+        // The persisted cache is shared with other processes and background
+        // cache GC (#21158), which can legitimately advance this generation.
+        // Existing fail-closed handling covers concurrent writers until #19991.
+        if open_gen != close_gen {
+            brokk_bifrost_analysis::profiling::note_with(|| {
+                format!(
+                    "JVM external inventory generation advanced during policy evaluation scope (open={open_gen}, close={close_gen})"
+                )
+            });
+            brokk_bifrost_core::profiling::view_trace(|| {
+                format!(
+                    "JVM external inventory generation advanced during policy evaluation scope (open={open_gen}, close={close_gen})"
+                )
+            });
+        }
+        #[cfg(test)]
+        ASSERT_JVM_INVENTORY_GEN_STABLE.with(|flag| {
+            if flag.get() {
+                assert_eq!(
+                    open_gen, close_gen,
+                    "JVM external inventory generation advanced during isolated single-process policy evaluation scope (open={open_gen}, close={close_gen}); an in-process writer published after Warm-First"
+                );
+            }
+        });
+    }
+    outcome
 }
 
 /// Where one batch's evaluation units live.
@@ -9420,7 +9732,9 @@ pub(crate) fn base_evaluation_key_under_icfg_domains(
     // Python definition before ordinary scopes carried the selected model.
     // #17209: v15 (above master v14) retires base evaluations whose JVM pack review reported discovery complete despite a partially read manifest.
     // #16461: v16 retires base evaluations missing C# unseen-branch scope gaps.
-    let mut engine = b"bifrost-policy-evaluation-key:engine:v16".to_vec();
+    // #20280: v17 retires base evaluations whose typestate selector stop reported an
+    // `unknown` execution cause instead of the stop's structured incompleteness.
+    let mut engine = b"bifrost-policy-evaluation-key:engine:v17".to_vec();
     for part in [
         inputs.epoch().as_bytes().as_slice(),
         icfg_domains.0,
@@ -12613,6 +12927,1176 @@ mod tests {
     };
     use crate::write_policy_json;
 
+    // All artifacts here are synthetic and are written without a JDK.
+    // This test reads publication metadata directly to observe the write boundary.
+    #[allow(clippy::disallowed_methods)]
+    fn jvm_warm_first_product_fixture(language: Language, mixed: bool) {
+        let _parallelism = crate::parallel::test_parallelism(1);
+        use brokk_bifrost_core::analyzer::config::{
+            JvmAnalyzerConfig, JvmExternalArtifact, JvmExternalDependencies,
+            JvmStandardLibraryDiscoveryConfig,
+        };
+        use brokk_bifrost_jvm_analysis::analyzer::jvm::external::{
+            TestClassFile, TestClassMethod, write_test_class_jar,
+        };
+
+        let artifacts = tempfile::tempdir().unwrap();
+        let first = artifacts.path().join("first.jar");
+        let second = artifacts.path().join("second.jar");
+        for (path, name, method, descriptor) in [
+            (&first, "demo/Inputs", "readValue", "()Ljava/lang/String;"),
+            (
+                &second,
+                "demo/Outputs",
+                "recordValue",
+                "(Ljava/lang/String;)V",
+            ),
+        ] {
+            write_test_class_jar(
+                path,
+                &[TestClassFile {
+                    internal_name: name,
+                    super_internal_name: "java/lang/Object",
+                    methods: &[TestClassMethod {
+                        name: method,
+                        descriptor,
+                        is_static: true,
+                    }],
+                    private_nested: false,
+                }],
+            );
+        }
+        let mut project = InlineTestProject::new();
+        if mixed || language == Language::Scala {
+            project = project.file("Main.scala", "object Main { def run(): Unit = demo.Outputs.recordValue(demo.Inputs.readValue()); def keep(): String = \"ok\" }");
+        }
+        if mixed || language == Language::Java {
+            project = project.file("Main.java", "class MainJava { void run() { demo.Outputs.recordValue(demo.Inputs.readValue()); } String keep() { return \"ok\"; } }");
+        }
+        if mixed {
+            project = project.file("Main.kt", "class MainKt { fun run() { demo.Outputs.recordValue(demo.Inputs.readValue()) }; fun keep(): String = \"ok\" }");
+        }
+        let project = project.build();
+        let config = AnalyzerConfig {
+            jvm: JvmAnalyzerConfig {
+                standard_library_discovery: JvmStandardLibraryDiscoveryConfig {
+                    discover_java_home: false,
+                    ..Default::default()
+                },
+                external_dependencies: JvmExternalDependencies {
+                    artifact_paths: [first, second]
+                        .into_iter()
+                        .map(|artifact_path| JvmExternalArtifact {
+                            artifact_path,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let workspace = project.workspace_analyzer(config.clone());
+        let lang = if language == Language::Java {
+            "java"
+        } else {
+            "scala"
+        };
+        let model = json!({
+            "schema_version": 2, "pack_id": "test.warm-first-model", "version": "1.0.0",
+            "producer": {"name": "bifrost-test", "version": "1.0.0"},
+            "language": lang, "ecosystem": "maven", "compatibility": {"bifrost": "*"},
+            "provenance": {"source": "test-only #20697"}, "license": "NOASSERTION",
+            "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [
+                {"id": "decls", "activation": [{}], "payload": {
+                    "kind": "declaration_facts", "types": [{"id": "test.modeled", "name": "demo.Modeled", "type_kind": "class", "visibility": "public", "locator": {"kind": "artifact", "path": "demo/Modeled.class", "symbol": "demo.Modeled"}}], "members": [], "relations": []
+                }},
+                {"id": "summaries", "activation": [{}], "payload": {
+                    "kind": "procedure_summaries", "summaries": [{"id": "test.modeled.read", "target": {"path": "demo/Modeled.class", "symbol": "demo.Modeled.readValue()", "has_receiver": false, "parameter_count": 0}, "completeness": "complete", "normal_result_count": 1, "transfers": []}]
+                }}
+            ]
+        });
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&model).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &compiled,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:20697".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+            evidence: vec![SemanticModelActivationEvidence {
+                authored_block: None, language: lang.into(), ecosystem: "maven".into(),
+                package: None, module: None, toolchain: None, target: None,
+                configuration: None, production_input_digest: None, verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(), limits: SemanticModelRuntimeLimits::default(),
+        };
+        let review_config =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":["jvm"]}"#).unwrap();
+        let activation = brokk_bifrost_analysis::analyzer::packs_document::activate_workspace_semantic_sources_in_catalog(
+            &workspace, &config, &catalog,
+            brokk_bifrost_analysis::analyzer::packs_document::WorkspaceActivationSources {
+                catalog_root: project.root(), workspace_model_root: None,
+                config: Some(&review_config), intrinsic_shipped_models: false,
+            },
+            &request.evidence, &CancellationToken::default(),
+        ).unwrap().expect("synthetic model activation");
+        let policies = [
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("a.rqlp"),
+                if language == Language::Java {
+                    r#"(policy :schema-version 1 :id "test.warm-first-a" :name "A" :message "read" :severity warning :analysis (analysis :type taint :mode may :call-modeling (call-modeling :unmodeled optimistic) :sources (endpoint-set :entries [(source :id src :display-name "source" :categories [input.user] :selector (rql :schema-version 1 (language java (call :callee (name "readValue")))) :bind return-value :labels [attacker-controlled])]) :sinks (endpoint-set :entries [(sink :id sink :display-name "sink" :categories [data.sensitive] :selector (rql :schema-version 1 (language java (call :callee (name "recordValue")))) :dangerous-operand (argument :index 0) :accepts [attacker-controlled])])))"#
+                } else {
+                    r#"(policy :schema-version 1 :id "test.warm-first-a" :name "A" :message "read" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (call-sites-from (enclosing-decl (call :callee "readValue"))))))"#
+                },
+            ),
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("b.rqlp"),
+                format!(
+                    r#"(policy :schema-version 1 :id "test.warm-first-b" :name "B" :message "keep" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language {lang} (method :name "keep")))))"#
+                ),
+            ),
+        ];
+        let options = evaluation_options();
+        let retention = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let outer_ledger =
+            Arc::new(brokk_bifrost_analysis::analyzer::read_ledger::ReadLedger::new());
+        let outer_execution =
+            Arc::new(brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default());
+        let _outer_execution = outer_execution.install();
+        let _outer_query =
+            AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), Arc::clone(&outer_ledger));
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observations);
+        let observed_ledger = Arc::clone(&outer_ledger);
+        let observed_execution = Arc::clone(&outer_execution);
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |finished, workspace| {
+                let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().expect("fixture store").as_ref(),
+                );
+                let providers: i64 = store
+                    .read_conn()
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*) FROM jvm_external_provider_publications",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                seen.lock().unwrap().push((
+                    finished,
+                    providers,
+                    store.jvm_external_inventory_generation().unwrap(),
+                    observed_ledger.keys(),
+                    observed_execution.verdict(),
+                    observed_execution
+                        .selection_reads::<EvaluationSelectionReads>()
+                        .keys(),
+                ));
+            }));
+        });
+        let run = |ws: &WorkspaceAnalyzer, activation: &_| {
+            let flow = brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new();
+            evaluate_policy_inputs_with_analyzer_and_host_activation(
+                project.root(),
+                &policies,
+                ws,
+                &flow,
+                &options,
+                PolicyHostActivationContext::new(Some(&review_config), Some(activation), &[], None),
+                None,
+                &retention,
+            )
+            .unwrap()
+        };
+        let cold = run(&workspace, &activation);
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        let observed = observations.lock().unwrap();
+        assert_eq!(observed.len(), 2, "one prewarm before registration");
+        assert!(!observed[0].0 && observed[1].0);
+        assert_eq!(
+            observed[0].3, observed[1].3,
+            "warm reads leaked into enclosing ledger"
+        );
+        assert_eq!(
+            observed[0].4, observed[1].4,
+            "warm verdict leaked into enclosing evaluation"
+        );
+        assert_eq!(
+            observed[0].5, observed[1].5,
+            "warm selection reads leaked into enclosing evaluation"
+        );
+        if mixed {
+            assert!(
+                observed[1].1 >= observed[0].1 + 2,
+                "both providers must publish before registration: {observed:?}"
+            );
+        }
+        let generation = workspace
+            .store()
+            .unwrap()
+            .jvm_external_inventory_generation()
+            .unwrap();
+        assert_eq!(
+            observed[1].2, generation,
+            "inventory changed during evaluation"
+        );
+        drop(observed);
+        drop(_outer_query);
+        drop(_outer_execution);
+        let warm_workspace = project.workspace_analyzer(config.clone());
+        let warm_activation = brokk_bifrost_analysis::analyzer::packs_document::activate_workspace_semantic_sources_in_catalog(
+            &warm_workspace, &config, &catalog,
+            brokk_bifrost_analysis::analyzer::packs_document::WorkspaceActivationSources {
+                catalog_root: project.root(), workspace_model_root: None,
+                config: Some(&review_config), intrinsic_shipped_models: false,
+            },
+            &request.evidence, &CancellationToken::default(),
+        ).unwrap().expect("warm synthetic model activation");
+        brokk_bifrost_analysis::analyzer::i_analyzer::run_isolated_build_phase_preparation(
+            warm_workspace.analyzer(),
+            None,
+            None,
+            || warm_workspace.analyzer().warm_jvm_external_inventory(),
+        );
+        let warm = run(&warm_workspace, &warm_activation);
+        assert!(!format!("{:?}", cold.report()).contains("StaleResolution"));
+        assert!(!format!("{:?}", warm.report()).contains("StaleResolution"));
+        assert_eq!(cold.report().runs().len(), 2);
+        for (cold, warm) in cold.report().runs().iter().zip(warm.report().runs()) {
+            assert_eq!(cold.findings(), warm.findings());
+            assert_eq!(cold.diagnostics(), warm.diagnostics());
+        }
+        assert_eq!(cold.report().packs(), warm.report().packs());
+    }
+
+    #[test]
+    #[hardwon("#20697: Scala inventory must publish before a multi-policy request opens")]
+    fn scala_multi_policy_jvm_warm_first() {
+        let _stable_jvm_inventory = assert_jvm_inventory_gen_stable_for_test();
+        jvm_warm_first_product_fixture(Language::Scala, false);
+    }
+
+    #[test]
+    #[hardwon("#20697: all JVM providers must publish before policy registration")]
+    fn mixed_jvm_warm_first() {
+        let _stable_jvm_inventory = assert_jvm_inventory_gen_stable_for_test();
+        jvm_warm_first_product_fixture(Language::Scala, true);
+    }
+
+    #[test]
+    #[hardwon("#20697: native Java inventory must publish before policy evaluation")]
+    fn java_trial_jvm_warm_first() {
+        let _stable_jvm_inventory = assert_jvm_inventory_gen_stable_for_test();
+        const CHILD: &str = "BIFROST_TEST_20697_JAVA_TRIAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::var_os("BIFROST_TRIAL_NATIVE_JAVA").is_some());
+            jvm_warm_first_product_fixture(Language::Java, false);
+        } else {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "coordinator::tests::java_trial_jvm_warm_first",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("BIFROST_TRIAL_NATIVE_JAVA", "1")
+                .env("JAVA_HOME", "")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+    }
+
+    #[test]
+    #[hardwon("#20697: isolated inventory preparation must not contaminate an enclosing request")]
+    fn jvm_warm_first_isolates_attribution_and_failures() {
+        let _stable_jvm_inventory = assert_jvm_inventory_gen_stable_for_test();
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            PolicyCompletionOwner, observe_thread_read_completeness,
+            run_isolated_build_phase_preparation,
+        };
+        use brokk_bifrost_analysis::analyzer::read_ledger::{
+            EvaluationSelectionReads, ReadKey, ReadLedger,
+        };
+        use brokk_bifrost_analysis::analyzer::store::StoreError;
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Main.java", "class Main { void f() {} }")
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let analyzer = workspace.analyzer();
+        let ledger = Arc::new(ReadLedger::new());
+        let execution = Arc::new(EvaluationExecution::default());
+        let _execution = execution.install();
+        let owner = Arc::new(PolicyCompletionOwner::default());
+        let _owner = owner.install();
+        let outer = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        let key = ReadKey::Configuration(StableDigest::sha256(b"20697-isolated-warm"));
+        let cancellation = CancellationToken::new();
+        let (_, complete) = observe_thread_read_completeness(|| {
+            run_isolated_build_phase_preparation(analyzer, None, Some(&cancellation), || {
+                assert!(
+                    brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
+                        .is_some()
+                );
+                analyzer.record_read(key.clone());
+                analyzer.record_query_failure(StoreError::new("isolated test failure"));
+                brokk_bifrost_core::analyzer::carried_context::current_evaluation()
+                    .unwrap()
+                    .join(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+            });
+        });
+        assert!(complete);
+        assert!(ledger.keys().is_empty());
+        assert!(owner.errors().is_empty());
+        assert!(outer.store_error().is_none());
+        assert_eq!(execution.verdict(), ReuseVerdict::Content);
+        assert!(
+            execution
+                .selection_reads::<EvaluationSelectionReads>()
+                .keys()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[hardwon("#20697: empty or invalid policy inputs must not warm JVM inventory")]
+    fn jvm_warm_first_skips_prewarm_when_no_policies_to_register() {
+        let _parallelism = crate::parallel::test_parallelism(1);
+        use brokk_bifrost_core::analyzer::config::{
+            JvmAnalyzerConfig, JvmExternalArtifact, JvmExternalDependencies,
+        };
+        use brokk_bifrost_jvm_analysis::analyzer::jvm::external::{
+            TestClassFile, external_index_build_count_for_test, write_test_class_jar,
+        };
+        let artifacts = tempfile::tempdir().unwrap();
+        let jar = artifacts.path().join("dependency.jar");
+        write_test_class_jar(
+            &jar,
+            &[TestClassFile {
+                internal_name: "demo/Dependency",
+                super_internal_name: "java/lang/Object",
+                methods: &[],
+                private_nested: false,
+            }],
+        );
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Main.java", "class Main { void keep() {} }")
+            .build();
+        let mut config = brokk_bifrost_analysis::test_support::no_host_jdk_config();
+        config.jvm = JvmAnalyzerConfig {
+            external_dependencies: JvmExternalDependencies {
+                artifact_paths: vec![JvmExternalArtifact {
+                    artifact_path: jar,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..config.jvm
+        };
+        let workspace = project.workspace_analyzer(config);
+        let builds_before = external_index_build_count_for_test();
+        let generation_before = workspace
+            .store()
+            .unwrap()
+            .jvm_external_inventory_generation()
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, _| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }))
+        });
+        let flow = brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new();
+        let retention = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let invalid = [PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("invalid.rqlp"),
+            "(",
+        )];
+        let run = |inputs: &[PolicyEvaluationInput]| {
+            evaluate_policy_inputs_with_analyzer(
+                project.root(),
+                inputs,
+                &workspace,
+                &flow,
+                &evaluation_options(),
+                None,
+                &retention,
+            )
+            .unwrap()
+        };
+        let plain_result = run(&invalid);
+        let expired = CancellationToken::new().with_timeout(Duration::ZERO);
+        let invalid_result = {
+            let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &expired);
+            run(&invalid)
+        };
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        assert!(plain_result.report().runs().is_empty());
+        assert!(
+            plain_result.report().diagnostics().iter().any(
+                |diagnostic| diagnostic.code() == PolicyReportDiagnosticCode::PolicyParseFailed
+            ),
+            "{:#?}",
+            plain_result.report()
+        );
+        assert!(invalid_result.report().runs().is_empty());
+        assert_ne!(
+            invalid_result.report().execution().termination(),
+            Some(PolicyExecutionTermination::DeadlineExceeded)
+        );
+        assert!(
+            invalid_result.report().diagnostics().iter().any(
+                |diagnostic| diagnostic.code() == PolicyReportDiagnosticCode::PolicyParseFailed
+            ),
+            "{:#?}",
+            invalid_result.report()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(external_index_build_count_for_test(), builds_before);
+        assert_eq!(
+            workspace
+                .store()
+                .unwrap()
+                .jvm_external_inventory_generation()
+                .unwrap(),
+            generation_before
+        );
+    }
+
+    #[test]
+    #[hardwon("#20697: cancellation and read-only views must stop inventory publication")]
+    fn jvm_warm_first_cancellation_deadline_and_read_only_view() {
+        let _stable_jvm_inventory = assert_jvm_inventory_gen_stable_for_test();
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Main.java", "class Main { void f() {} }")
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let pinned = workspace
+            .pin_current_view(&CancellationToken::new())
+            .unwrap();
+        let pinned = pinned.analyzer();
+        assert!(!pinned.analyzer().allows_jvm_external_inventory_writes());
+        let before = pinned
+            .store()
+            .unwrap()
+            .jvm_external_inventory_generation()
+            .unwrap();
+        brokk_bifrost_analysis::analyzer::i_analyzer::run_isolated_build_phase_preparation(
+            pinned.analyzer(),
+            None,
+            None,
+            || pinned.analyzer().warm_jvm_external_inventory(),
+        );
+        assert_eq!(
+            before,
+            pinned
+                .store()
+                .unwrap()
+                .jvm_external_inventory_generation()
+                .unwrap()
+        );
+        let source = [PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("test.rqlp"),
+            r#"(policy :schema-version 1 :id "test.warm-cancel" :name "C" :message "c" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language java (method :name "f")))))"#,
+        )];
+        let flow = brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new();
+        let retention = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let options = evaluation_options();
+        let run = |token: &CancellationToken| {
+            evaluate_policy_inputs_with_analyzer(
+                project.root(),
+                &source,
+                &workspace,
+                &flow,
+                &options,
+                Some(token),
+                &retention,
+            )
+        };
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            run(&cancelled)
+                .err()
+                .expect("cancelled")
+                .to_string()
+                .contains("cancelled")
+        );
+        let expired = CancellationToken::new().with_timeout(Duration::ZERO);
+        assert_eq!(
+            run(&expired).unwrap().report().execution().termination(),
+            Some(PolicyExecutionTermination::DeadlineExceeded)
+        );
+        let cancelled = CancellationToken::new();
+        let cancel_in_warm = cancelled.clone();
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |finished, _| {
+                if !finished {
+                    cancel_in_warm.cancel();
+                }
+            }))
+        });
+        let result = run(&cancelled);
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        assert!(
+            result
+                .err()
+                .expect("cancelled")
+                .to_string()
+                .contains("cancelled")
+        );
+        let timeout = CancellationToken::timeout_after_checks_for_test(10000);
+        let timeout_in_warm = timeout.clone();
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |finished, _| {
+                if !finished {
+                    while !timeout_in_warm.is_cancelled() {}
+                }
+            }))
+        });
+        let result = run(&timeout);
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        assert_eq!(
+            result.unwrap().report().execution().termination(),
+            Some(PolicyExecutionTermination::DeadlineExceeded)
+        );
+    }
+
+    #[test]
+    #[hardwon("#20697: prewarm deadline report preserves registry effective_grant limits")]
+    fn jvm_warm_first_prewarm_deadline_preserves_registry_grant() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Main.java", "class Main { void f() {} }")
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let inputs = [PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("test.rqlp"),
+            r#"(policy :schema-version 1 :id "test.deadline-grant" :name "C" :message "c" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language java (method :name "f")))))"#,
+        )];
+        let batch_budget = PolicyBatchBudget::default();
+        let registry_limits = PolicyRegistryLimits::default()
+            .with_max_endpoint_set_files(7)
+            .unwrap();
+        let expired = CancellationToken::new().with_timeout(Duration::ZERO);
+        let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &expired);
+        let flow = brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new();
+        let outcome = evaluate_policy_inputs_with_limits(
+            project.root(),
+            &inputs,
+            &evaluation_options(),
+            batch_budget,
+            registry_limits,
+            PolicyWorkspaceSource::Supplied(&workspace),
+            Some(&flow),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect("inherited prewarm deadline produces a report");
+        assert_eq!(
+            outcome.report().execution().termination(),
+            Some(PolicyExecutionTermination::DeadlineExceeded)
+        );
+        assert_eq!(
+            outcome.report().execution().terminal_stage(),
+            Some(PolicyExecutionStage::PolicyRegistration)
+        );
+        let grant = &outcome
+            .report()
+            .evaluation()
+            .budget()
+            .expect("deadline budget")
+            .effective_grant;
+        let expected = batch_budget.replay_caps(registry_limits);
+        assert_eq!(grant.get("registry.max_endpoint_set_files"), Some(&7));
+        let registry_entries = |values: &std::collections::BTreeMap<String, u64>| {
+            values
+                .iter()
+                .filter(|(name, _)| name.starts_with("registry."))
+                .map(|(name, value)| (name.clone(), *value))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(registry_entries(grant), registry_entries(&expected));
+    }
+
+    #[test]
+    #[hardwon("#20697: isolated JVM prewarm must inherit enclosing cancellation")]
+    #[allow(clippy::disallowed_methods)] // Inspect the publication boundary directly.
+    fn jvm_warm_first_inherits_enclosing_cancellation() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            current_query_cancellation, run_isolated_build_phase_preparation,
+        };
+        use brokk_bifrost_analysis::analyzer::store::model_catalog::{
+            RequestRowReader, RequestRowReaderSource,
+        };
+        use brokk_bifrost_core::analyzer::config::{
+            JvmAnalyzerConfig, JvmExternalArtifact, JvmExternalDependencies,
+        };
+        use brokk_bifrost_jvm_analysis::analyzer::jvm::external::{
+            TestClassFile, TestClassMethod, write_test_class_jar,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CatalogProbe(Arc<AtomicUsize>);
+        impl RequestRowReaderSource for CatalogProbe {
+            fn jvm_reader(
+                &self,
+                _activation: &ResolvedActiveSemanticModels,
+            ) -> Result<RequestRowReader, FamilyOpen> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(FamilyOpen::jvm("catalog probe"))
+            }
+        }
+
+        let _stable_jvm_inventory = assert_jvm_inventory_gen_stable_for_test();
+        let artifacts = tempfile::tempdir().unwrap();
+        let jar = artifacts.path().join("dependency.jar");
+        write_test_class_jar(
+            &jar,
+            &[TestClassFile {
+                internal_name: "demo/Dependency",
+                super_internal_name: "java/lang/Object",
+                methods: &[TestClassMethod {
+                    name: "readValue",
+                    descriptor: "()V",
+                    is_static: true,
+                }],
+                private_nested: false,
+            }],
+        );
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Main.java", "class Main { void f() {} }")
+            .build();
+        let mut config = brokk_bifrost_analysis::test_support::no_host_jdk_config();
+        config.jvm = JvmAnalyzerConfig {
+            external_dependencies: JvmExternalDependencies {
+                artifact_paths: vec![JvmExternalArtifact {
+                    artifact_path: jar,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..config.jvm
+        };
+        let workspace = project.workspace_analyzer(config);
+        let analyzer = workspace.analyzer();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let provider_count = || {
+            store
+                .read_conn()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM jvm_external_provider_publications",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(provider_count(), 0);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        {
+            let _outer = AnalyzerQueryScope::with_cancellation(analyzer, &cancelled);
+            run_isolated_build_phase_preparation(analyzer, None, None, || {
+                assert!(current_query_cancellation().is_some_and(|token| token.is_cancelled()));
+            });
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut active = ResolvedActiveSemanticModels::default();
+        active
+            .install_request_source(Some(Arc::new(CatalogProbe(Arc::clone(&calls)))))
+            .unwrap();
+        let snapshot =
+            ActiveSemanticModelSnapshot::for_test_with_active_models_only(Arc::new(active));
+        analyzer
+            .snapshot_caches()
+            .unwrap()
+            .publish_semantic_model_snapshot_for_test(&snapshot);
+        let outer_token = CancellationToken::new();
+        let captured_token = outer_token.clone();
+        let observed_calls = Arc::clone(&calls);
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observations);
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |finished, workspace| {
+                let generation = workspace
+                    .store()
+                    .unwrap()
+                    .jvm_external_inventory_generation()
+                    .unwrap();
+                if !finished {
+                    observed_calls.store(0, Ordering::Relaxed);
+                    captured_token.cancel();
+                }
+                seen.lock().unwrap().push((
+                    finished,
+                    generation,
+                    observed_calls.load(Ordering::Relaxed),
+                ));
+            }))
+        });
+        let policies = [PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("test.rqlp"),
+            r#"(policy :schema-version 1 :id "test.outer-cancel" :name "C" :message "c" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language java (method :name "f")))))"#,
+        )];
+        let _outer = AnalyzerQueryScope::with_cancellation(analyzer, &outer_token);
+        let outcome = evaluate_policy_inputs_with_analyzer(
+            project.root(),
+            &policies,
+            &workspace,
+            &brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new(),
+            &evaluation_options(),
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        );
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        let error = outcome
+            .err()
+            .expect("inherited cancellation must fail the request");
+        assert!(
+            error.to_string().contains("policy evaluation cancelled"),
+            "{error}"
+        );
+        let observed = observations.lock().unwrap();
+        assert_eq!(observed.len(), 2, "prewarm must have run: {observed:?}");
+        assert!(!observed[0].0 && observed[1].0);
+        assert_eq!(
+            observed[0].1, observed[1].1,
+            "cancelled warm must not publish the dependency"
+        );
+        assert_eq!(
+            observed[1].2, 0,
+            "cancelled warm must not bind the catalog source"
+        );
+        assert_eq!(
+            workspace
+                .store()
+                .unwrap()
+                .jvm_external_inventory_generation()
+                .unwrap(),
+            observed[0].1
+        );
+        assert_eq!(
+            provider_count(),
+            0,
+            "cancelled request must not publish a provider"
+        );
+        drop(observed);
+        drop(_outer);
+        let expired = CancellationToken::new().with_timeout(Duration::ZERO);
+        let _deadline_scope = AnalyzerQueryScope::with_cancellation(analyzer, &expired);
+        let deadline = evaluate_policy_inputs_with_analyzer(
+            project.root(),
+            &policies,
+            &workspace,
+            &brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new(),
+            &evaluation_options(),
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect("inherited deadline produces a report");
+        assert_eq!(
+            deadline.report().execution().termination(),
+            Some(PolicyExecutionTermination::DeadlineExceeded)
+        );
+        assert_eq!(
+            deadline.report().execution().terminal_stage(),
+            Some(PolicyExecutionStage::PolicyRegistration)
+        );
+        assert_eq!(
+            provider_count(),
+            0,
+            "expired deadline must not publish a provider"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#20697: a diff baseline must never return a head finding from the wrong JVM dependency"
+    )]
+    fn jvm_warm_first_diff_dependency_bump_never_answers_from_wrong_jar() {
+        const CHILD: &str = "BIFROST_TEST_20697_DIFF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "coordinator::tests::jvm_warm_first_diff_dependency_bump_never_answers_from_wrong_jar",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("BIFROST_TRIAL_NATIVE_JAVA")
+                .env("HOME", home.path())
+                .env("JAVA_HOME", "")
+                .env("BIFROST_OPEN_PACKS_DISABLE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        use brokk_bifrost_jvm_analysis::analyzer::jvm::external::{
+            TestClassFile, TestClassMethod, write_test_class_jar,
+        };
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        for version in ["1.0", "2.0"] {
+            let jar = home.join(format!(
+                ".m2/repository/demo/dep/{version}/dep-{version}.jar"
+            ));
+            fs::create_dir_all(jar.parent().unwrap()).unwrap();
+            write_test_class_jar(
+                &jar,
+                &[TestClassFile {
+                    internal_name: "demo/Dependency",
+                    super_internal_name: "java/lang/Object",
+                    private_nested: false,
+                    methods: &[TestClassMethod {
+                        name: "value",
+                        descriptor: if version == "1.0" { "()I" } else { "()J" },
+                        is_static: true,
+                    }],
+                }],
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        init_git_workspace(root.path());
+        fs::write(
+            root.path().join("Main.java"),
+            "import demo.Dependency;\nfinal class Main {\n  private static void accept(long n) {}\n  static void keep() {\n    accept(Dependency.value());\n  }\n}\n",
+        )
+        .unwrap();
+        let pom = |version| {
+            format!(
+                r#"<project><modelVersion>4.0.0</modelVersion><groupId>demo</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>demo</groupId><artifactId>dep</artifactId><version>{version}</version></dependency></dependencies></project>"#
+            )
+        };
+        fs::write(root.path().join("pom.xml"), pom("1.0")).unwrap();
+        commit_everything(root.path(), "base dependency");
+        fs::write(root.path().join("pom.xml"), pom("2.0")).unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let config = brokk_bifrost_analysis::test_support::no_host_jdk_config();
+        let workspace = WorkspaceAnalyzer::build_persisted(project, config.clone()).unwrap();
+        let policies = [
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("v1.rqlp"),
+                r#"(policy :schema-version 1 :id "test.diff-jvm-v1" :name "D1" :message "d1" :severity warning :analysis (analysis :type assertion (bind :name calls :query (rql :schema-version 1 (filter :where ((conversion eq java_primitive_widening) (conversion_status eq proven)) (call-bindings (call-shape (language java (call :callee (name "accept") (arity 1)))))))) (group :name by-call :by (calls.site_id) (aggregate :name violations :op count)) (assert :group by-call :value violations :cardinality (exactly 0))))"#,
+            ),
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("v2.rqlp"),
+                r#"(policy :schema-version 1 :id "test.diff-jvm-v2" :name "D2" :message "d2" :severity warning :analysis (analysis :type assertion (bind :name calls :query (rql :schema-version 1 (filter :where ((conversion eq java_identity) (conversion_status eq proven)) (call-bindings (call-shape (language java (call :callee (name "accept") (arity 1)))))))) (group :name by-call :by (calls.site_id) (aggregate :name violations :op count)) (assert :group by-call :value violations :cardinality (exactly 0))))"#,
+            ),
+        ];
+        let options = evaluation_options().with_diff_base("HEAD".to_owned());
+        let retention = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let run = || {
+            evaluate_policy_inputs_with_analyzer(
+                root.path(),
+                &policies,
+                &workspace,
+                &brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new(),
+                &options,
+                None,
+                &retention,
+            )
+            .unwrap()
+        };
+        let activation =
+            brokk_bifrost_analysis::analyzer::packs_document::activate_workspace_semantic_sources(
+                &workspace,
+                &config,
+                brokk_bifrost_analysis::analyzer::packs_document::WorkspaceActivationSources {
+                    catalog_root: root.path(),
+                    workspace_model_root: None,
+                    config: None,
+                    intrinsic_shipped_models: false,
+                },
+                &CancellationToken::new(),
+            )
+            .expect("workspace JVM activation succeeds")
+            .expect("Maven workspace activates generated JVM dependency pack");
+        let snapshot = activation
+            .activation_read
+            .snapshot()
+            .expect("activated JVM semantic model snapshot");
+        let captured = SemanticModelInput::capture(workspace.analyzer());
+        assert!(Arc::ptr_eq(
+            snapshot,
+            captured.snapshot().expect("captured JVM model snapshot")
+        ));
+        let active = Arc::clone(snapshot.active_models());
+        assert!(
+            active
+                .shards()
+                .iter()
+                .any(|shard| { shard.request_owned() && shard.manifest.language == "java" }),
+            "diff fixture must bind a request-owned Java shard"
+        );
+        let result = run();
+        assert_eq!(result.report().runs().len(), 2);
+        let v1 = result
+            .report()
+            .runs()
+            .iter()
+            .find(|run| run.policy_id().as_str() == "test.diff-jvm-v1")
+            .unwrap();
+        let v2 = result
+            .report()
+            .runs()
+            .iter()
+            .find(|run| run.policy_id().as_str() == "test.diff-jvm-v2")
+            .unwrap();
+        assert!(
+            v1.findings().is_empty(),
+            "head must never silently answer from base dep-1.0.jar: {v1:?}"
+        );
+        // PR 1 retains master diff-base behavior; head scope rebinding is tracked in #21226.
+        if v1.completion().is_complete() && v2.completion().is_complete() {
+            assert_eq!(v2.findings().len(), 1, "head must use dep-2.0.jar: {v2:?}");
+            assert_eq!(v2.findings()[0].primary().region().unwrap().start_line(), 5);
+            let diff = result.report().diff().expect("diff review");
+            assert!(!diff.degraded(), "diff: {diff:?}");
+            assert!(diff.unqualified_policies().is_empty(), "diff: {diff:?}");
+            assert_eq!(diff.fixed_count(), 1, "diff: {diff:?}");
+            assert_eq!(diff.new_count(), 1, "diff: {diff:?}");
+        } else {
+            let rendered = format!("{:?}", result.report());
+            assert!(
+                rendered.contains("StaleResolution")
+                    || rendered.contains("JVM provider inventory changed"),
+                "non-complete head must explicitly report stale resolution: {rendered}"
+            );
+            assert!(
+                result
+                    .report()
+                    .runs()
+                    .iter()
+                    .all(|run| !matches!(run.completion(), PolicyRunCompletion::NotRun { .. })),
+                "both policies must execute rather than be skipped: {:#?}",
+                result.report()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#20697: uncertified JVM catalog providers must bind before policy registration")]
+    #[allow(clippy::disallowed_methods)]
+    fn jvm_warm_first_binds_uncertified_catalog_provider() {
+        let _stable_jvm_inventory = assert_jvm_inventory_gen_stable_for_test();
+        let _parallelism = crate::parallel::test_parallelism(1);
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, resolve_row_backed_semantic_models_for_test,
+        };
+        use brokk_bifrost_jvm_analysis::analyzer::jvm::external::external_index_build_count_for_test;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "Main.java",
+                "import demo.Modeled;\nclass Main { void keep() { Modeled.readValue(); } }",
+            )
+            .build();
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        let lang = "java";
+        let model = json!({
+            "schema_version": 2, "pack_id": "test.uncertified-model", "version": "1.0.0",
+            "producer": {"name": "bifrost-test", "version": "1.0.0"},
+            "language": lang, "ecosystem": "maven", "compatibility": {"bifrost": "*"},
+            "provenance": {"source": "test-only #20697"}, "license": "NOASSERTION",
+            "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [
+                {"id": "decls", "activation": [{}], "payload": {
+                    "kind": "declaration_facts", "types": [{"id": "test.modeled", "name": "demo.Modeled", "type_kind": "class", "visibility": "public", "locator": {"kind": "artifact", "path": "demo/Modeled.class", "symbol": "demo.Modeled"}}], "members": [{"id":"test.modeled.member.read", "owner":"test.modeled", "name":"readValue", "member_kind":"method", "visibility":"public", "is_static":true, "callable_family_complete":true, "signature":{"parameters":[]}, "locator":{"kind":"artifact", "path":"demo/Modeled.class", "symbol":"demo.Modeled.readValue()"}}], "relations": []
+                }},
+                {"id": "summaries", "activation": [{}], "payload": {
+                    "kind": "procedure_summaries", "summaries": [{"id": "test.modeled.read", "target": {"path": "demo/Modeled.class", "symbol": "demo.Modeled.readValue()", "has_receiver": false, "parameter_count": 0}, "completeness": "complete", "normal_result_count": 1, "transfers": []}]
+                }}
+            ]
+        });
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&model).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        catalog
+            .register_session_pack(
+                &compiled,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::Embedded,
+                    source_id: "test:20697".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+            evidence: vec![SemanticModelActivationEvidence {
+                authored_block: None, language: lang.into(), ecosystem: "maven".into(),
+                package: None, module: None, toolchain: None, target: None,
+                configuration: None, production_input_digest: None, verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(), limits: SemanticModelRuntimeLimits::default(),
+        };
+        let SemanticModelResolutionOutcome::Ready(mut active) =
+            resolve_row_backed_semantic_models_for_test(
+                &catalog,
+                &request,
+                &CancellationToken::new(),
+                &["java"],
+            )
+        else {
+            panic!("row-backed model resolution must succeed")
+        };
+        let hashes = active
+            .shards()
+            .iter()
+            .map(|shard| shard.manifest.semantic_sha256.clone())
+            .collect::<Vec<_>>();
+        assert!(!hashes.is_empty());
+        let retention = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let budget = brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+            &retention,
+        );
+        let pinned = catalog.pinned_catalog_source(&budget);
+        let source = workspace
+            .analyzer()
+            .request_row_reader_source(&pinned)
+            .expect("real JVM source");
+        assert!(!source.reads_through_activation());
+        active.install_request_source(Some(source)).unwrap();
+        let active = Arc::new(active);
+        let overlay =
+            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay::build(
+                workspace.analyzer(),
+                &active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &retention,
+            )
+            .unwrap();
+        let snapshot =
+            ActiveSemanticModelSnapshot::for_test_with_active_models(active, Arc::new(overlay));
+        workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .publish_semantic_model_snapshot_for_test(&snapshot);
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observations);
+        JVM_PREWARM_OBSERVER.with(|slot| *slot.borrow_mut() = Some(Box::new(move |finished, workspace| {
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref());
+            let count = hashes.iter().filter(|hash| store.read_conn().unwrap().query_row(
+                "SELECT EXISTS(SELECT 1 FROM jvm_external_provider_publications WHERE semantic_sha256=?1 AND publication_state='sealed')",
+                [hash.as_str()], |row| row.get::<_, bool>(0),
+            ).unwrap()).count();
+            seen.lock().unwrap().push((finished, count, store.jvm_external_inventory_generation().unwrap(), external_index_build_count_for_test()));
+        })));
+        let policies = [PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("test.rqlp"),
+            r#"(policy :schema-version 1 :id "test.catalog-bind" :name "Catalog" :message "catalog" :severity warning :analysis (analysis :type assertion (bind :name calls :query (rql :schema-version 1 (resolved-call :resolves-to "demo.Modeled.readValue" :proof declared (language java (call-bindings (call-shape (call :callee (name "readValue")))))))) (group :name by-call :by (calls.id) (aggregate :name violations :op count)) (assert :group by-call :value violations :cardinality (exactly 0))))"#,
+        )];
+        let result = evaluate_policy_inputs_with_analyzer(
+            project.root(),
+            &policies,
+            &workspace,
+            &brokk_bifrost_flow_lib::engine::FlowWorkspaceState::new(),
+            &evaluation_options(),
+            None,
+            &retention,
+        )
+        .unwrap();
+        JVM_PREWARM_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        let builds_after_eval = external_index_build_count_for_test();
+        let observed = observations.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_eq!((observed[0].0, observed[0].1), (false, 0));
+        let builds_before = observed[0].3;
+        assert_eq!(
+            observed[1].3,
+            builds_before + 1,
+            "prewarm must build once: {observed:?}"
+        );
+        assert_eq!(
+            builds_after_eval,
+            builds_before + 1,
+            "evaluation must reuse prewarmed index: {observed:?}"
+        );
+        assert!(
+            observed[1].0 && observed[1].1 > 0 && observed[1].2 > observed[0].2,
+            "{observed:?}"
+        );
+        assert_eq!(
+            observed[1].2,
+            workspace
+                .store()
+                .unwrap()
+                .jvm_external_inventory_generation()
+                .unwrap()
+        );
+        assert!(!format!("{:?}", result.report()).contains("StaleResolution"));
+        assert_eq!(result.report().runs().len(), 1);
+        for run in result.report().runs() {
+            assert!(run.completion().is_complete(), "{run:#?}");
+            assert!(!run.findings().is_empty(), "{run:#?}");
+        }
+    }
+
     /// A rendezvous with a bounded wait, so a run that never uses the bounded
     /// worker pool fails its test instead of hanging.
     struct ProbeRendezvous {
@@ -13455,6 +14939,13 @@ mod tests {
         )
         .unwrap();
         let before = cargo_evidence_policy_workspace(&root);
+        let cancellation = CancellationToken::new();
+        assert!(matches!(
+            before
+                .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let (evidence_before, evidence_reads) =
             brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(
                 before.analyzer(),
@@ -13549,6 +15040,12 @@ mod tests {
         )
         .unwrap();
         let after = before.update_all();
+        assert!(matches!(
+            after
+                .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let snapshots_after = after
             .analyzer()
             .selected_workspace_snapshots_for_reads()
@@ -16351,6 +17848,13 @@ pub fn run() {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let analyzer = workspace.analyzer();
         analyzer
             .test_hooks()
@@ -16358,7 +17862,10 @@ pub fn run() {
 
         let candidates = procedure_summary_candidate_declarations(
             analyzer,
-            &BTreeMap::from([(String::from("rust"), HashSet::from([String::from("run")]))]),
+            &BTreeMap::from([(
+                String::from("rust"),
+                HashMap::from([(String::from("run"), HashSet::from([String::from("Acme")]))]),
+            )]),
         );
 
         assert!(
@@ -18915,6 +20422,30 @@ pub fn run() {
             batch(0),
             registry_limits
         ));
+        // Raising MAX_POLICIES_PER_BATCH from 256 to 1,024 must admit complete
+        // units cached under the old 256-policy grant and refuse incomplete ones.
+        let legacy_batch = PolicyBatchBudget::builder()
+            .with_max_policies(256)
+            .unwrap()
+            .build()
+            .unwrap();
+        let legacy_grant = effective_grant(legacy_batch, census);
+        let mut legacy_policy_cap = replay_evidence(legacy_grant, registry_limits, census);
+        let mut legacy_caps = legacy_grant.replay_caps(registry_limits);
+        legacy_caps.insert("registry.max_policies".to_owned(), 256);
+        legacy_policy_cap.effective_grant = serde_json::to_string(&legacy_caps).unwrap();
+        assert!(replay_grant_admits(
+            Some(&legacy_policy_cap),
+            true,
+            PolicyBatchBudget::default(),
+            PolicyRegistryLimits::default()
+        ));
+        assert!(!replay_grant_admits(
+            Some(&legacy_policy_cap),
+            false,
+            PolicyBatchBudget::default(),
+            PolicyRegistryLimits::default()
+        ));
 
         let mut legacy = complete.clone();
         legacy.evidence_complete = None;
@@ -21111,6 +22642,46 @@ pub fn run() {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: a diff with no runnable policies must not prepare cold Rust after the baseline"
+    )]
+    fn diff_without_runnable_policies_keeps_supplied_rust_workspace_cold() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::{
+            fail_next_rust_context_prepare_for_test, take_rust_context_prepare_failure_for_test,
+        };
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='cold_diff'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct Marker;\n")
+            .file("policies/qualified.rqlp", "(policy")
+            .build();
+        init_git_workspace(project.root());
+        commit_everything(project.root(), "base");
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        assert!(!workspace.analyzer().rust_declaration_placement_ready());
+        fail_next_rust_context_prepare_for_test(project.root(), true);
+        let result = evaluate_policy_files_with_analyzer(
+            project.root(),
+            &[PathBuf::from("policies/qualified.rqlp")],
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &evaluation_options().with_diff_base("HEAD".to_owned()),
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        );
+        assert!(
+            take_rust_context_prepare_failure_for_test(project.root()),
+            "Rust preparation was invoked"
+        );
+        let result =
+            result.expect("registration outcome must not be replaced by Rust preparation failure");
+        assert!(!result.report().diagnostics().is_empty());
+        assert!(!workspace.analyzer().rust_declaration_placement_ready());
+    }
+
+    #[test]
     fn diff_base_without_runnable_policies_is_unreliable_and_never_fixes_findings() {
         let project = InlineTestProject::with_language(Language::Python)
             .file("app.py", "def create(): return 1\nvalue = create()\n")
@@ -21715,13 +23286,14 @@ pub fn run() {
     fn maximum_duplicate_group_is_bounded_complete_and_argument_order_independent() {
         let workspace = tempfile::tempdir().expect("workspace");
         let source = match_policy("test.duplicate", "Duplicate");
+        let max_policies = PolicyBatchBudget::default().max_policies();
         let mut paths = Vec::new();
-        let filename_len = "duplicate-000.rqlp".len();
+        let filename_len = "duplicate-0000.rqlp".len();
         let relative_directory =
             relative_directory_with_len(MAX_POLICY_SOURCE_IDENTITY_BYTES - filename_len - 1);
         let directory = create_deep_policy_directory(workspace.path(), &relative_directory);
-        for index in 0..PolicyBatchBudget::default().max_policies() {
-            let filename = format!("duplicate-{index:03}.rqlp");
+        for index in 0..max_policies {
+            let filename = format!("duplicate-{index:04}.rqlp");
             directory
                 .write(&filename, &source)
                 .expect("write duplicate policy");
@@ -21754,15 +23326,17 @@ pub fn run() {
         );
         assert!(forward.report().rules().is_empty());
         assert!(forward.report().runs().is_empty());
-        assert_eq!(forward.report().diagnostics().len(), 256);
+        assert_eq!(forward.report().diagnostics().len(), max_policies);
         assert!(
             forward.report().diagnostics().iter().all(|diagnostic| {
                 diagnostic.related().len() == MAX_DUPLICATE_RELATED_DIAGNOSTICS
             })
         );
+        let expected_omitted = u64::try_from(max_policies - 1 - MAX_DUPLICATE_RELATED_DIAGNOSTICS)
+            .expect("omitted count fits in u64");
         assert!(forward.report().diagnostics().iter().all(|diagnostic| {
             diagnostic.omitted_related_locations_lower_bound()
-                == crate::RelatedLocationOmissions::Known(253)
+                == crate::RelatedLocationOmissions::Known(expected_omitted)
         }));
         let named_sources = forward
             .report()
@@ -21771,19 +23345,28 @@ pub fn run() {
             .filter_map(PolicyReportDiagnostic::source)
             .map(PolicySourceIdentity::as_str)
             .collect::<HashSet<_>>();
-        assert_eq!(named_sources.len(), 256);
-        let first = format!("{relative_directory}/duplicate-000.rqlp");
-        let last = format!("{relative_directory}/duplicate-255.rqlp");
+        assert_eq!(named_sources.len(), max_policies);
+        let first = format!("{relative_directory}/duplicate-0000.rqlp");
+        let last = format!(
+            "{relative_directory}/duplicate-{:04}.rqlp",
+            max_policies - 1
+        );
         assert!(named_sources.contains(first.as_str()));
         assert!(named_sources.contains(last.as_str()));
         assert!(named_sources.iter().all(|source| {
             validate_policy_source_identity(&PolicySourceIdentity::new(source)).is_ok()
                 && source.len() == MAX_POLICY_SOURCE_IDENTITY_BYTES
         }));
-        assert!(forward.report().diagnostics().iter().all(|diagnostic| {
-            diagnostic.message()
-                == "policy ID `test.duplicate` has 256 requested definitions across 256 source identities; every definition was excluded"
-        }));
+        let expected_message = format!(
+            "policy ID `test.duplicate` has {max_policies} requested definitions across {max_policies} source identities; every definition was excluded"
+        );
+        assert!(
+            forward
+                .report()
+                .diagnostics()
+                .iter()
+                .all(|diagnostic| diagnostic.message() == expected_message)
+        );
     }
 
     #[test]
@@ -22020,6 +23603,27 @@ mod pack_catalog_tests {
 
     #[test]
     fn installed_pack_catalogs_select_categories_and_record_provenance_per_run() {
+        // The built-in catalog is process-global and may already have been
+        // initialized by another test before this fixture installs its pack.
+        const CHILD: &str = "BIFROST_CATALOG_PROVENANCE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "coordinator::pack_catalog_tests::installed_pack_catalogs_select_categories_and_record_provenance_per_run",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run catalog provenance test in a fresh process");
+            assert!(
+                output.status.success(),
+                "child failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let project = InlineTestProject::with_language(Language::Rust)
             .file("src/lib.rs", "fn source() -> String { String::new() }\nfn sink(s: String) {}\npub fn run() { sink(source()); }\n")
             .build();
@@ -22393,7 +23997,8 @@ class Other { void exec(String[] value) {} }
         unsafe {
             std::env::set_var(crate::builtin::POLICY_PACK_ROOT_ENV, packs.path());
         }
-        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let workspace =
+            project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
         let outcome = evaluate_policy_inputs_with_analyzer_and_semantic_models(
             project.root(),
             &[PolicyEvaluationInput::embedded(

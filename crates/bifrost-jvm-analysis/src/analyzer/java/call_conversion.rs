@@ -401,6 +401,7 @@ pub(crate) enum TypeResolutionFailure {
     AmbiguousBinding,
     GenericSubstitution,
     UnsupportedConversion,
+    ProviderStopped,
     BudgetExhausted,
     Cancelled,
 }
@@ -412,6 +413,7 @@ impl TypeResolutionFailure {
             Self::AmbiguousBinding => ConversionUnknown::AmbiguousBinding,
             Self::GenericSubstitution => ConversionUnknown::GenericSubstitution,
             Self::UnsupportedConversion => ConversionUnknown::UnsupportedConversion,
+            Self::ProviderStopped => ConversionUnknown::IncompleteHierarchy,
             Self::BudgetExhausted => ConversionUnknown::BudgetExhausted,
             Self::Cancelled => ConversionUnknown::Cancelled,
         }
@@ -423,6 +425,7 @@ impl TypeResolutionFailure {
             Self::AmbiguousBinding => ConversionUnknown::AmbiguousBinding,
             Self::GenericSubstitution => ConversionUnknown::GenericSubstitution,
             Self::UnsupportedConversion => ConversionUnknown::UnsupportedConversion,
+            Self::ProviderStopped => ConversionUnknown::IncompleteHierarchy,
             Self::BudgetExhausted => ConversionUnknown::BudgetExhausted,
             Self::Cancelled => ConversionUnknown::Cancelled,
         }
@@ -1897,7 +1900,8 @@ impl CallArgumentConversionProver for JavaCallArgumentConversionProver {
                 let surface = match java.selected_jdk_identity_for_file(analyzer, file).as_ref() {
                     Some(digest) => java.external_declarations_for_jdk_identity(packs, digest),
                     None => java.external_declarations(packs),
-                };
+                }
+                .map_err(|_| ConversionUnknown::IncompleteHierarchy)?;
                 crate::analyzer::jvm::external::select_java_external_model_invocation(
                     &actuals, signatures, &surface,
                 )
@@ -3652,11 +3656,21 @@ fn resolve_named_type_fallback(
         return Err(TypeResolutionFailure::AmbiguousBinding);
     }
 
-    match java.resolve_type_name_at(token, packs.clone(), file, name, None, site) {
+    match java
+        .resolve_type_name_at(token, packs.clone(), file, name, None, site)
+        .map_err(|_| TypeResolutionFailure::ProviderStopped)?
+    {
         Some(JavaTypeResolution::Source(unit)) => workspace_type_identity(java, unit),
         Some(JavaTypeResolution::External(external)) => {
-            let identity = external_identity(java, packs.as_deref(), &external)
-                .ok_or(TypeResolutionFailure::Unresolved)?;
+            let (identity, stopped) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                    java,
+                    || external_identity(java, packs.as_deref(), &external),
+                );
+            if stopped {
+                return Err(TypeResolutionFailure::ProviderStopped);
+            }
+            let identity = identity.ok_or(TypeResolutionFailure::Unresolved)?;
             Ok(ResolvedConversionType::External { identity })
         }
         None => Err(TypeResolutionFailure::Unresolved),
@@ -3671,14 +3685,21 @@ fn resolve_external_spelling(
     unknown: ConversionUnknown,
 ) -> Result<ResolvedConversionType, ConversionUnknown> {
     let access_package = java.package_name_of(file).unwrap_or_default();
-    let surface = java.external_declarations(packs.clone());
+    let surface = java
+        .external_declarations(packs.clone())
+        .map_err(|_| ConversionUnknown::IncompleteHierarchy)?;
     let recorder = QueryGapRecorder::new(java);
-    let external = surface
-        .or_record_miss(
-            &recorder,
-            surface.resolve_qualified_name(&recorder, spelling, &access_package),
-        )
-        .and_then(|external| external_identity(java, packs.as_deref(), &external));
+    let declaration = surface.or_record_miss(
+        &recorder,
+        surface.resolve_qualified_name(&recorder, spelling, &access_package),
+    );
+    let (external, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(java, || {
+            declaration.and_then(|external| external_identity(java, packs.as_deref(), &external))
+        });
+    if stopped {
+        return Err(ConversionUnknown::IncompleteHierarchy);
+    }
     external
         .map(|identity| ResolvedConversionType::External { identity })
         .ok_or(unknown)
@@ -3753,12 +3774,20 @@ fn resolve_model_named_type(
             ResolvedConversionType::JavaPrimitive(primitive),
         ));
     }
-    let external = java.external_declarations(packs.clone());
+    let external = java
+        .external_declarations(packs.clone())
+        .map_err(|_| ConversionUnknown::IncompleteHierarchy)?;
     let declaration = external
         .resolve_model_signature_type(&QueryGapRecorder::new(java), name, witness)
         .ok_or(ConversionUnknown::UnresolvedTargetType)?;
-    let identity = external_identity(java, packs.as_deref(), &declaration)
-        .ok_or(ConversionUnknown::UnresolvedTargetType)?;
+    let (identity, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(java, || {
+            external_identity(java, packs.as_deref(), &declaration)
+        });
+    if stopped {
+        return Err(ConversionUnknown::IncompleteHierarchy);
+    }
+    let identity = identity.ok_or(ConversionUnknown::UnresolvedTargetType)?;
     Ok(JavaConversionType::Value(
         ResolvedConversionType::External { identity },
     ))
@@ -4109,9 +4138,10 @@ fn external_identity(
     packs: Option<&brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
     external: &JvmExternalType,
 ) -> Option<ExternalConversionIdentity> {
-    let external_surface_identity = java
-        .external_declaration_index()
-        .dispatch_behavior_identity();
+    let external_surface_identity = crate::analyzer::jvm::external::external_identity_or_unprepared(
+        java.external_declaration_index(),
+        Language::Java,
+    );
     let active_model_set_identity =
         packs.map(|overlay| StableDigest::sha256(overlay.active_model_set_hash().as_bytes()));
     let provenance = match external.source() {
@@ -4389,8 +4419,11 @@ fn native_argument_applicability(
     let surface = match java.selected_jdk_identity_for_file(analyzer, file).as_ref() {
         Some(digest) => java.external_declarations_for_jdk_identity(packs.clone(), digest),
         None => java.external_declarations(packs.clone()),
-    }
-    .with_active_models(
+    };
+    let Ok(surface) = surface else {
+        return ModelArgumentApplicability::Unknown(ConversionUnknown::IncompleteHierarchy);
+    };
+    let surface = surface.with_active_models(
         analyzer
             .active_semantic_model_snapshot()
             .map(|snapshot| std::sync::Arc::clone(snapshot.active_models())),
@@ -4463,8 +4496,10 @@ fn native_argument_applicability(
                     scope_identity,
                 },
                 false,
-                java.external_declaration_index()
-                    .dispatch_behavior_identity(),
+                crate::analyzer::jvm::external::external_identity_or_unprepared(
+                    java.external_declaration_index(),
+                    Language::Java,
+                ),
                 packs.as_ref().map(|overlay| {
                     StableDigest::sha256(overlay.active_model_set_hash().as_bytes())
                 }),
@@ -4472,9 +4507,17 @@ fn native_argument_applicability(
             .expect("native static evidence has no model-declaration provenance prerequisite"),
         }
     };
+    let ((source, target), stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            analyzer,
+            || (identity(actual_type), identity(formal_type)),
+        );
+    if stopped {
+        return ModelArgumentApplicability::Unknown(ConversionUnknown::IncompleteHierarchy);
+    }
     ModelArgumentApplicability::Applicable(Box::new(ArgumentTypeConversion {
-        source: identity(actual_type),
-        target: identity(formal_type),
+        source,
+        target,
         kind,
         hierarchy: None,
     }))
@@ -4484,6 +4527,38 @@ fn native_argument_applicability(
 mod tests {
 
     use crate::analyzer::java::call_conversion::*;
+
+    #[test]
+    fn stopped_wildcard_argument_type_never_binds_a_fallback() {
+        use crate::analyzer::jvm::external::{ConsumedJvmModels, with_external_data_stop_for_test};
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
+        let source = "import dep.*; class Use { void accept(Mode m) {} }";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("dep/Mode.java", "package dep; public class Mode {}")
+            .file("Use.java", source)
+            .build();
+        let java = JavaAnalyzer::from_project(project.project().clone());
+        let file = project.file("Use.java");
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+        let start = source.find("Mode m").unwrap();
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(start, start + 4)
+            .unwrap();
+        assert_eq!(node.kind(), "type_identifier");
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&java);
+        let packs = ConsumedJvmModels::read(&java);
+        assert!(
+            resolve_type_node(&java, scope.token(), packs.clone(), &file, node, source).is_ok()
+        );
+        let stopped = with_external_data_stop_for_test(|| {
+            resolve_type_node(&java, scope.token(), packs, &file, node, source)
+        });
+        assert!(
+            matches!(stopped, Err(TypeResolutionFailure::Unresolved)),
+            "{stopped:?}"
+        );
+    }
 
     #[test]
     fn pattern_variable_never_falls_back_to_shadowed_field() {

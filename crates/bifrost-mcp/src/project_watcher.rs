@@ -3,6 +3,7 @@ use crate::hash::HashSet;
 use crate::path_normalization::NormalizePath;
 use crate::{BIFROST_IGNORE_FILE_NAME, Project, ProjectFile};
 use brokk_bifrost_core::analyzer::project::AnalyzerOwnedPaths;
+use brokk_bifrost_core::profiling::view_trace;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{
     Config, Event, EventKind, EventKindMask, PathOp, PollWatcher, RecommendedWatcher,
@@ -691,7 +692,15 @@ fn handle_event_with_exclude_directory(
     for path in &event.paths {
         // Configuration remains an authority even when its catalog encloses it.
         if is_packs_config_path(project.as_ref(), path) {
+            let before = project.view_stamp();
             project.invalidate_cached_file_listing();
+            view_trace(|| {
+                format!(
+                    "watcher branch=packs-config path={} before={before:?} after={:?}",
+                    path.display(),
+                    project.view_stamp()
+                )
+            });
             mark_full_refresh(pending);
             pending
                 .lock()
@@ -750,6 +759,11 @@ fn handle_event_with_exclude_directory(
                 continue;
             }
         }
+        if lifecycle && is_nested_git_marker(project.root(), path) {
+            project.invalidate_cached_file_listing();
+            mark_full_refresh(pending);
+            continue;
+        }
         match git_internal_disposition(project.as_ref(), path) {
             Some(GitInternalPath::RefState) => git_ref_state_changed = true,
             Some(GitInternalPath::Churn) => {}
@@ -793,7 +807,15 @@ fn handle_event_with_exclude_directory(
         && !project_paths.is_empty()
         && !update_listing_incrementally(project.as_ref(), &event, &project_paths)
     {
+        let before = project.view_stamp();
         project.invalidate_cached_file_listing();
+        view_trace(|| {
+            format!(
+                "watcher branch=listing kind={:?} paths={project_paths:?} before={before:?} after={:?}",
+                event.kind,
+                project.view_stamp()
+            )
+        });
     }
 
     let mut saw_refresh_fallback_path = false;
@@ -1408,6 +1430,26 @@ fn existing_bounded_watch_directory(
 /// sub-repository's internals are outside the project-file universe exactly
 /// like the workspace's own. Paths outside the root are not classified here:
 /// they keep feeding the refresh fallback.
+fn is_nested_git_marker(root: &Path, path: &Path) -> bool {
+    let path = path.to_path_buf().normalize();
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(first) = components.next() else {
+        return false;
+    };
+    if first.as_os_str() == GIT_DIR_NAME {
+        return false;
+    }
+    while let Some(component) = components.next() {
+        if component.as_os_str() == GIT_DIR_NAME {
+            return components.as_path().as_os_str().is_empty();
+        }
+    }
+    false
+}
+
 fn git_internal_disposition(project: &dyn Project, path: &Path) -> Option<GitInternalPath> {
     let path = path.to_path_buf().normalize();
     let rel_path = path.strip_prefix(project.root()).ok()?;
@@ -2794,6 +2836,32 @@ mod tests {
             root.join(".git/logs/HEAD"),
             root.join(".git"),
         ]
+    }
+
+    #[test]
+    #[hardwon("#20757: nested Git marker lifecycle must invalidate directory certificates")]
+    fn nested_git_marker_lifecycle_invalidates_listing() {
+        let (_temp, project) = project_with_files(&["pkg/data/a.rs"]);
+        for (relative, refresh) in [
+            ("pkg/.git", true),
+            ("pkg/.git/objects/a", false),
+            ("pkg/.git/index.lock", false),
+            (".git", false),
+        ] {
+            let pending = Arc::new(Mutex::new(PendingChanges::default()));
+            handle_event(
+                &project,
+                &AnalyzerOwnedPaths::new(project.root()),
+                &pending,
+                Event::new(EventKind::Create(CreateKind::Any))
+                    .add_path(project.root().join(relative)),
+            );
+            assert_eq!(
+                pending.lock().unwrap().requires_full_refresh,
+                refresh,
+                "{relative}"
+            );
+        }
     }
 
     #[test]

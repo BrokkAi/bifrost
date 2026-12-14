@@ -20,6 +20,7 @@ mod tests {
             .file("src/lib.rs", "pub fn probe() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let scope = AnalyzerQueryScope::new(&analyzer);
         let calls = AtomicUsize::new(0);
@@ -57,9 +58,11 @@ mod tests {
 
     use brokk_bifrost_core::analyzer::model::ProjectFile;
 
-    use brokk_bifrost_rust::usage::RustReferenceResolution;
-    use brokk_bifrost_rust::usage::{Domain, ModuleKey, RustSymbolIdentity, RustSymbolNamespace};
-    use brokk_bifrost_rust::usage_queries::RustUsageQueries;
+    use brokk_bifrost_rust::declaration_rows::RustUsageQueries;
+    use brokk_bifrost_rust::rust_paths::RustReferenceResolution;
+    use brokk_bifrost_rust::rust_paths::{
+        Domain, ModuleKey, RustSymbolIdentity, RustSymbolNamespace,
+    };
     use brokk_bifrost_rust::usage_walks::RustUsageWalks;
     use std::collections::BTreeSet;
     #[test]
@@ -71,6 +74,7 @@ mod tests {
             .file("src/db.rs", "")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let source = fixture.file("src/db.rs");
         let target = CodeUnit::new(
             source.clone(),

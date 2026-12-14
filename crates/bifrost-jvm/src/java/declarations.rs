@@ -1560,7 +1560,9 @@ fn parameter_labels(parameters: Node<'_>, source: &str) -> Vec<String> {
     labels
 }
 
-fn callable_arity_for_parameters(parameters: Node<'_>) -> CallableArity {
+/// Callable argument arity, excluding an explicit receiver parameter.
+#[doc(hidden)]
+pub fn callable_arity_for_parameters(parameters: Node<'_>) -> CallableArity {
     let mut total = 0usize;
     let mut repeated = false;
     let mut cursor = parameters.walk();
@@ -2385,9 +2387,7 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
         };
         let (unit, top_level) =
             self.register_class_scope(facts.unit, facts.anchor, facts.raw_supertypes, Some(parent));
-        if parent_node.kind() == "object_creation_expression" {
-            self.resolution.record_synthetic_type_unit(node, &unit);
-        }
+        self.resolution.record_synthetic_type_unit(node, &unit);
         self.parsed.add_signature_with_metadata(
             unit.clone(),
             SignatureMetadata::new(facts.signature, Vec::new())

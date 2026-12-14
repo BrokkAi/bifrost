@@ -426,6 +426,7 @@ mod tests {
     fn omissions_and_admission_fail_closed() {
         let budget = RetentionBudget::for_test_capacity(1024 * 1024);
         let omitted = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("src"),
             reason: WorkspaceFileOmissionReason::WalkError,
@@ -499,6 +500,7 @@ mod tests {
         let unknown = listing(
             &[],
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::Unknown,

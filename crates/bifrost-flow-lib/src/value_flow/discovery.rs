@@ -1166,7 +1166,9 @@ mod tests {
             call: &CallSiteHandle,
             request: &mut SemanticRequest<'_>,
         ) -> Result<
-            SemanticOutcome<Option<brokk_bifrost_analysis::analyzer::semantic::ValueFlowEndpoint>>,
+            SemanticOutcome<
+                Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+            >,
             Self::Error,
         > {
             Ok(self
@@ -1429,7 +1431,9 @@ mod tests {
             call: &CallSiteHandle,
             request: &mut SemanticRequest<'_>,
         ) -> Result<
-            SemanticOutcome<Option<brokk_bifrost_analysis::analyzer::semantic::ValueFlowEndpoint>>,
+            SemanticOutcome<
+                Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+            >,
             Self::Error,
         > {
             self.inner.payload_constructor_output(call, request)

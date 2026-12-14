@@ -270,7 +270,7 @@ The `ServiceAlias` type alias is a normalized `declaration`; Go's `type Service 
 
 ## Traverse Indexed Types And Members
 
-<!-- code-query-fixture:go/hierarchy.go -->
+<!-- code-query-fixture:hierarchy/hierarchy.go -->
 ```go
 package hierarchy
 
@@ -299,16 +299,16 @@ func (QueryLeaf) QueryMember() {}
   "results": [
     {
       "end_line": 5,
-      "fq_name": "go.QueryRoot",
+      "fq_name": "hierarchy.QueryRoot",
       "kind": "class",
       "language": "go",
-      "path": "go/hierarchy.go",
+      "path": "hierarchy/hierarchy.go",
       "provenance": [
         {
           "seed": {
             "end_line": 7,
             "kind": "class",
-            "path": "go/hierarchy.go",
+            "path": "hierarchy/hierarchy.go",
             "result_type": "structural_match",
             "start_line": 7
           },
@@ -317,9 +317,9 @@ func (QueryLeaf) QueryMember() {}
               "op": "enclosing_decl",
               "result": {
                 "end_line": 7,
-                "fq_name": "go.QueryLeaf",
+                "fq_name": "hierarchy.QueryLeaf",
                 "kind": "class",
-                "path": "go/hierarchy.go",
+                "path": "hierarchy/hierarchy.go",
                 "result_type": "declaration",
                 "start_line": 7
               }
@@ -328,9 +328,9 @@ func (QueryLeaf) QueryMember() {}
               "op": "supertypes",
               "result": {
                 "end_line": 5,
-                "fq_name": "go.QueryRoot",
+                "fq_name": "hierarchy.QueryRoot",
                 "kind": "class",
-                "path": "go/hierarchy.go",
+                "path": "hierarchy/hierarchy.go",
                 "result_type": "declaration",
                 "start_line": 3
               }
@@ -363,16 +363,16 @@ func (QueryLeaf) QueryMember() {}
   "results": [
     {
       "end_line": 7,
-      "fq_name": "go.QueryLeaf",
+      "fq_name": "hierarchy.QueryLeaf",
       "kind": "class",
       "language": "go",
-      "path": "go/hierarchy.go",
+      "path": "hierarchy/hierarchy.go",
       "provenance": [
         {
           "seed": {
             "end_line": 5,
             "kind": "class",
-            "path": "go/hierarchy.go",
+            "path": "hierarchy/hierarchy.go",
             "result_type": "structural_match",
             "start_line": 3
           },
@@ -381,9 +381,9 @@ func (QueryLeaf) QueryMember() {}
               "op": "enclosing_decl",
               "result": {
                 "end_line": 5,
-                "fq_name": "go.QueryRoot",
+                "fq_name": "hierarchy.QueryRoot",
                 "kind": "class",
-                "path": "go/hierarchy.go",
+                "path": "hierarchy/hierarchy.go",
                 "result_type": "declaration",
                 "start_line": 3
               }
@@ -392,9 +392,9 @@ func (QueryLeaf) QueryMember() {}
               "op": "subtypes",
               "result": {
                 "end_line": 7,
-                "fq_name": "go.QueryLeaf",
+                "fq_name": "hierarchy.QueryLeaf",
                 "kind": "class",
-                "path": "go/hierarchy.go",
+                "path": "hierarchy/hierarchy.go",
                 "result_type": "declaration",
                 "start_line": 7
               }
@@ -403,9 +403,9 @@ func (QueryLeaf) QueryMember() {}
               "op": "members",
               "result": {
                 "end_line": 9,
-                "fq_name": "go.QueryLeaf.QueryMember",
+                "fq_name": "hierarchy.QueryLeaf.QueryMember",
                 "kind": "function",
-                "path": "go/hierarchy.go",
+                "path": "hierarchy/hierarchy.go",
                 "result_type": "declaration",
                 "start_line": 9
               }
@@ -414,9 +414,9 @@ func (QueryLeaf) QueryMember() {}
               "op": "owner",
               "result": {
                 "end_line": 7,
-                "fq_name": "go.QueryLeaf",
+                "fq_name": "hierarchy.QueryLeaf",
                 "kind": "class",
-                "path": "go/hierarchy.go",
+                "path": "hierarchy/hierarchy.go",
                 "result_type": "declaration",
                 "start_line": 7
               }

@@ -150,9 +150,9 @@ pub fn cyclomatic_complexity_at_root(
     let analyzed = analyze_prepared_symbol_changes(&prepared, params.include_tests)?;
     let (base_analyzer, target_analyzer) = analyzed.endpoint_analyzers();
     let (base_complexities, mut unresolved_changed_paths) =
-        complexity_map(base_analyzer, &base_paths);
+        complexity_map(base_analyzer, &base_paths, cancellation)?;
     let (target_complexities, target_unresolved_paths) =
-        complexity_map(target_analyzer, &target_paths);
+        complexity_map(target_analyzer, &target_paths, cancellation)?;
     unresolved_changed_paths.extend(target_unresolved_paths);
 
     let mut functions = Vec::new();
@@ -281,6 +281,19 @@ fn complexity_paths(
 }
 
 fn complexity_map(
+    analyzer: &dyn IAnalyzer,
+    paths: &BTreeSet<PathBuf>,
+    cancellation: &CancellationToken,
+) -> Result<(BTreeMap<FunctionKey, u32>, BTreeSet<String>), String> {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        Some(cancellation),
+        || Ok(complexity_map_once(analyzer, paths)),
+        |result, detail| *result = Err(detail),
+    )
+}
+
+fn complexity_map_once(
     analyzer: &dyn IAnalyzer,
     paths: &BTreeSet<PathBuf>,
 ) -> (BTreeMap<FunctionKey, u32>, BTreeSet<String>) {

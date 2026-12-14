@@ -40,6 +40,14 @@
 
 mod anonymous_type;
 mod call_arguments;
+pub(crate) mod closed_world;
+/// A JVM external data read stopped before a provider was prepared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalDataStop {
+    NotPrepared,
+}
+
+pub mod annotation_effect;
 mod constructor_site;
 pub(crate) mod graph_hits;
 mod implicit_supertype;
@@ -56,6 +64,26 @@ pub mod scala;
 mod synthetic_members;
 mod type_parameters;
 pub mod version;
+
+/// Record both gaps for a newly allocated site.
+fn add_malformed_enumeration_gap(
+    facts: &mut brokk_bifrost_core::analyzer::resolution_facts::FileResolutionFacts,
+    site: brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId,
+) {
+    use brokk_bifrost_core::analyzer::resolution_facts::{
+        ResolutionGapFact, ResolutionGapKind, ResolutionReferenceEnumerationGapFact,
+    };
+    facts.gaps.push(ResolutionGapFact::new(
+        site,
+        ResolutionGapKind::MalformedSyntax,
+    ));
+    facts
+        .reference_enumeration_gaps
+        .push(ResolutionReferenceEnumerationGapFact {
+            site,
+            kind: ResolutionGapKind::MalformedSyntax,
+        });
+}
 
 pub(crate) fn source_header(source: &str, start_byte: usize, end_byte: usize) -> String {
     brokk_bifrost_core::analyzer::common::collapse_whitespace(

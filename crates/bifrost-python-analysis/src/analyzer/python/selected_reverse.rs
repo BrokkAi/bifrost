@@ -355,6 +355,7 @@ pub(super) fn project_reverse(
                 let mut edge = ReferenceEdgeRow {
                     dispatch_extensibility: None,
                     site: EdgeSite {
+                        site_kind: None,
                         file: file.clone(),
                         range,
                         ast_id: classifier.ast_id(site.start, site.end),

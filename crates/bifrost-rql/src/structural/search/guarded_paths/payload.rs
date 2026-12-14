@@ -6,6 +6,9 @@
 
 use super::analysis::ProcedureAnalysis;
 use super::events::exact_chain;
+use super::state_effects::{
+    Bounded, DependencyDraft, Place, PlaceOutcome, Root, list_heap, place_of_field,
+};
 use super::*;
 use crate::analyzer::semantic::{
     CallSiteId, MemoryLocationId, ProgramPointId, SemanticEffect, SemanticValueKind,
@@ -14,9 +17,9 @@ use crate::analyzer::semantic::{
 use brokk_bifrost_analysis::analyzer::i_analyzer::{RustStdReturnType, RustStdVariant};
 use brokk_bifrost_rql_api::structural::results::{
     ContractConstructor, ContractConstructorIdentity, ContractConstructorVariant,
-    ContractErrorConversion, ContractErrorOrigin, ContractErrorOriginKind, ContractOperand,
-    ContractOperandFlow, ContractOperandLeaf, ContractOperandOpenReason, ContractOperandProjection,
-    ContractOutcome,
+    ContractDependencyRole, ContractErrorConversion, ContractErrorOrigin, ContractErrorOriginKind,
+    ContractOperand, ContractOperandFlow, ContractOperandLeaf, ContractOperandOpenReason,
+    ContractOperandProjection, ContractOutcome, ValueTransferStep, ValueTransferTag,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +50,11 @@ pub(super) struct Producer {
 pub(super) struct PayloadIndex {
     pub(super) producers: HashMap<ValueId, Vec<Producer>>,
     pub(super) slice_points: HashSet<ProgramPointId>,
+    /// Points where Rust lowering recorded that a place may invoke custom
+    /// `Deref`, `DerefMut` or `Index` behavior (a Calls or FieldMemory gap),
+    /// built once with the producer index and under the same charge: the
+    /// payload estimate counts a slot per semantic gap.
+    pub(super) custom_dispatch_points: HashSet<ProgramPointId>,
     predicates: HashMap<CallSiteId, Vec<PredicateOperand>>,
     /// Every non-synthetic value whose exact source mapping is `span`, grouped
     /// by that span. Both assertion predicates and `?` operands select a value
@@ -64,6 +72,13 @@ pub(super) struct PayloadContext {
     pub(super) index: PayloadIndex,
     pub(super) identities: std::rc::Rc<super::identities::FileIdentities>,
     pub(super) return_type: ReturnType,
+    /// Per loop region: some point of it calls a callee body. Built once per
+    /// procedure, and only for a requested depth above zero, where a call in a
+    /// loop the route enters is on the route.
+    pub(super) loop_has_call: Option<Vec<bool>>,
+    /// Keep the ordered transfers behind each operand's origin (value
+    /// transfers); contract cases leave them out.
+    pub(super) record_transfers: bool,
     pub(super) seed_opens: Vec<(GuardedPathOpenKind, String, std::ops::Range<usize>)>,
 }
 
@@ -83,10 +98,108 @@ pub(super) struct ExitPayload {
     pub(super) operands: Vec<ContractOperand>,
     pub(super) variant: Option<RustStdVariant>,
     pub(super) return_type: ReturnType,
+    /// What each operand reads, with the operand index as `via`. A constant
+    /// operand has no entry.
+    pub(super) dependencies: Vec<DependencyDraft>,
+    /// A distinct dependency past the cap was met and dropped.
+    pub(super) dependencies_truncated: bool,
+    /// With `record_transfers` and a value-returning exit: the transfers behind
+    /// each operand's origin, aligned with `operands`.
+    pub(super) steps: Vec<Steps>,
+    /// The transfers from a constructed return value's call result to the exit.
+    pub(super) root_steps: Steps,
+    /// The call that constructs the returned value, when it is a standard
+    /// constructor.
+    pub(super) root_construct: Option<GuardedPathSiteRef>,
+    /// A call event's ports, in the order of their root operands: the receiver
+    /// first when there is one, then each actual. Empty for a call that has no
+    /// callee body (a macro or a standard constructor).
+    pub(super) ports: Vec<CallPort>,
+    /// The call a call event's ports belong to.
+    pub(super) call: Option<GuardedPathSiteRef>,
+    /// What a write event stores.
+    pub(super) write: Option<super::state_effects::WritePort>,
+}
+
+/// One operand of a call: its receiver, or the actual at `ordinal`.
+#[derive(Clone)]
+pub(super) struct CallPort {
+    pub(super) receiver: bool,
+    pub(super) ordinal: u32,
+    /// The operand expression as the call's own evidence writes it, with its
+    /// byte span: the row's evidence location.
+    pub(super) site: Option<GuardedPathSiteRef>,
+    pub(super) span: Option<std::ops::Range<usize>>,
+}
+
+/// The most transfers one origin keeps. A longer chain is cut and flagged, so
+/// a walk stops at the cap instead of building the whole chain.
+pub(super) const TRANSFER_CAP: usize = 32;
+
+/// The transfers one origin crossed, from the origin toward the use.
+#[derive(Clone, Default)]
+pub(super) struct Steps {
+    pub(super) list: Vec<ValueTransferStep>,
+    /// The chain crossed more than `TRANSFER_CAP` transfers and was cut.
+    pub(super) truncated: bool,
+    /// The origin's own evidence: the literal, the formal or receiver binding,
+    /// the field read or the call it ends at.
+    pub(super) origin: Option<GuardedPathSiteRef>,
+    /// The origin literal's own syntax is an explicit Rust literal, so its
+    /// value is what the source wrote. A named constant or any other
+    /// constant-valued expression is not.
+    pub(super) explicit_literal: bool,
+    /// The std constructor (`Some`, `None`, ...) the operand resolved to, from
+    /// the identity hook.
+    pub(super) constructor: Option<RustStdVariant>,
+    /// The receiver or formal place the operand reads, as its own proof: the
+    /// shared dependency list merges equal places under one operand index.
+    pub(super) place: Option<ContractPlace>,
+    /// A field read whose exact path is over the place cap or has an unnamed
+    /// segment, so the walk stopped at the read.
+    pub(super) path_unrepresentable: bool,
+    /// The call whose result is the origin, when the walk ended at one.
+    pub(super) origin_call: Option<CallSiteId>,
+}
+
+impl Steps {
+    fn heap_bytes(&self) -> usize {
+        list_heap(&self.list, super::state_effects::step_heap)
+            + super::state_effects::site_heap(&self.origin)
+            + self
+                .place
+                .as_ref()
+                .map_or(0, super::state_effects::place_heap)
+    }
 }
 
 impl ExitPayload {
+    /// Everything the summary retains for this exit.
     pub(super) fn retained_bytes(&self) -> usize {
+        self.operand_bytes()
+            + list_heap(&self.dependencies, DependencyDraft::owned_heap)
+            + list_heap(&self.steps, Steps::heap_bytes)
+            + self.root_steps.heap_bytes()
+            + super::state_effects::site_heap(&self.root_construct)
+            + list_heap(&self.ports, |port| {
+                super::state_effects::site_heap(&port.site)
+            })
+            + super::state_effects::site_heap(&self.call)
+            + self.write.as_ref().map_or(0, |write| {
+                write
+                    .place
+                    .as_ref()
+                    .map_or(0, super::state_effects::place_heap)
+                    + write.open.as_ref().map_or(0, String::capacity)
+                    + super::state_effects::site_heap(&write.binder)
+                    + write.target.as_ref().map_or(0, String::capacity)
+            })
+    }
+
+    /// The outcome and operands, which a row copies. The dependency drafts are
+    /// not copied (a row builds its own wire dependencies from them), so a row
+    /// charge leaves them to the summary charge that already counted them.
+    pub(super) fn operand_bytes(&self) -> usize {
         256 + self.outcome.as_ref().map_or(0, |outcome| {
             outcome.written.len() + outcome.operands.capacity() * 4
         }) + self
@@ -115,6 +228,8 @@ impl PayloadContext {
         analysis: &ProcedureAnalysis<'_>,
         identities: std::rc::Rc<super::identities::FileIdentities>,
         cancellation: &CancellationToken,
+        callee_substitution: bool,
+        port: Option<ValueTransferPort>,
     ) -> Option<Self> {
         let return_type = analysis
             .syntax
@@ -163,12 +278,22 @@ impl PayloadContext {
             })
             .unwrap_or(ReturnType::Unknown);
         let seed_opens = seed_opens(analysis, &identities, cancellation)?;
-        Some(Self {
-            index: PayloadIndex::new(analysis, cancellation)?,
+        let mut context = Self {
+            index: PayloadIndex::new(analysis, cancellation, port)?,
             identities,
             return_type,
             seed_opens,
-        })
+            loop_has_call: None,
+            record_transfers: port.is_some(),
+        };
+        if callee_substitution {
+            context.loop_has_call = Some(super::state_effects::loops_with_calls(
+                analysis,
+                &context,
+                cancellation,
+            )?);
+        }
+        Some(context)
     }
 }
 
@@ -377,9 +502,13 @@ fn seed_opens(
 }
 
 impl PayloadIndex {
+    /// `port` is the value-transfer port the query selects: its roots (a call's
+    /// operands, a write's value) are sliced like the exits' operands, so a
+    /// branch whose alternatives feed them is not folded into one definition.
     pub(super) fn new(
         analysis: &ProcedureAnalysis<'_>,
         cancellation: &CancellationToken,
+        port: Option<ValueTransferPort>,
     ) -> Option<Self> {
         let sem = analysis.sem;
         let mut producers: HashMap<ValueId, Vec<Producer>> = HashMap::default();
@@ -438,6 +567,21 @@ impl PayloadIndex {
                     SemanticEffect::ProcedureReturn { value } | SemanticEffect::Throw { value } => {
                         pending.extend(value);
                     }
+                    _ => {}
+                }
+                // The selected port's own roots.
+                match (port, &event.effect) {
+                    (Some(ValueTransferPort::Argument), SemanticEffect::Invoke { call_site }) => {
+                        if let Some(call) = sem.call_site(*call_site) {
+                            pending.extend(call.receiver);
+                            pending.extend(call.arguments.iter().map(|argument| argument.value));
+                        }
+                    }
+                    (
+                        Some(ValueTransferPort::Write),
+                        SemanticEffect::Assignment { value, .. }
+                        | SemanticEffect::MemoryStore { value, .. },
+                    ) => pending.push(*value),
                     _ => {}
                 }
             }
@@ -574,9 +718,22 @@ impl PayloadIndex {
                 }
             }
         }
+        let custom_dispatch_points = sem
+            .gaps()
+            .iter()
+            .filter(|gap| {
+                matches!(
+                    gap.capability,
+                    crate::analyzer::semantic::SemanticCapability::Calls
+                        | crate::analyzer::semantic::SemanticCapability::FieldMemory
+                )
+            })
+            .map(|gap| gap.point)
+            .collect();
         Some(Self {
             producers,
             slice_points,
+            custom_dispatch_points,
             predicates,
             values_by_span,
         })
@@ -740,7 +897,9 @@ pub(super) fn keep_positions(
         .collect()
 }
 
-struct Resolved {
+/// Where one value comes from: the leaf its producers lead back to, and why the
+/// walk stopped there when that is not proven.
+pub(super) struct Origin {
     value: ValueId,
     leaf: ContractOperandLeaf,
     reason: Option<ContractOperandOpenReason>,
@@ -749,9 +908,17 @@ struct Resolved {
     base_binding: Option<String>,
     field_name: Option<String>,
     field_source: Option<crate::analyzer::semantic::SourceMappingId>,
+    /// The loaded field's memory location, for the place of a field leaf.
+    field_location: Option<MemoryLocationId>,
+    /// The point of that load.
+    field_point: Option<ProgramPointId>,
+    /// The receiver binding a receiver leaf reads, for its place.
+    receiver_binding: Option<ValueId>,
     call: Option<CallSiteId>,
     variant: Option<RustStdVariant>,
     definitions: Vec<GuardedPathReachingDef>,
+    /// The transfers from the leaf to the use, with `record_transfers`.
+    steps: Steps,
 }
 
 /// A field chain is proven only when each intermediate load is gap-free and
@@ -759,10 +926,32 @@ struct Resolved {
 fn field_base(
     analysis: &ProcedureAnalysis<'_>,
     context: &PayloadContext,
-    mut base: ValueId,
+    base: ValueId,
 ) -> Option<ValueId> {
+    field_chain(analysis, context, base)
+        .map(|(root, _, _)| root)
+        .filter(|root| {
+            !matches!(
+                analysis.sem.value(*root).map(|value| &value.kind),
+                Some(SemanticValueKind::Local)
+            )
+        })
+}
+
+/// The binding a field chain ends at and the intermediate field loads between
+/// it and `base`, outermost load first, and the points those loads happen at.
+/// The binding is a receiver, a formal or a single named local. `base` is the base of the field the
+/// caller already holds, so `a.b.c` read as a load of `c` with base `a.b`
+/// yields the root `a` and the load of `b`.
+pub(super) fn field_chain(
+    analysis: &ProcedureAnalysis<'_>,
+    context: &PayloadContext,
+    mut base: ValueId,
+) -> Option<(ValueId, Vec<MemoryLocationId>, Vec<ProgramPointId>)> {
     use crate::analyzer::semantic::MemoryLocationKind;
     let mut visited = HashSet::default();
+    let mut loads = Vec::new();
+    let mut points = Vec::new();
     while !super::analysis::is_binding(analysis.sem, base) {
         if !visited.insert(base) {
             return None;
@@ -771,14 +960,16 @@ fn field_base(
         if producers.len() != 1 {
             return None;
         }
-        if let ProducerKind::Flow {
-            source,
-            kind: ValueFlowKind::Parameter | ValueFlowKind::Receiver,
-        } = producers[0].kind
+        // A read of a binding is one flow from that binding's own value: a
+        // formal or the receiver by their kinds, a named local by `Local`.
+        if let ProducerKind::Flow { source, kind } = producers[0].kind
             && analysis.sem.value(source).is_some_and(|value| {
                 matches!(
-                    value.kind,
-                    SemanticValueKind::Parameter { .. } | SemanticValueKind::Receiver { .. }
+                    (kind, &value.kind),
+                    (
+                        ValueFlowKind::Parameter | ValueFlowKind::Receiver,
+                        SemanticValueKind::Parameter { .. } | SemanticValueKind::Receiver { .. }
+                    ) | (ValueFlowKind::Local, SemanticValueKind::Local)
                 )
             })
         {
@@ -807,14 +998,17 @@ fn field_base(
             }
             location = Some(current);
         }
+        let location = location?;
         let MemoryLocationKind::Field { base: next, .. } =
-            &analysis.sem.memory_location(location?)?.kind
+            &analysis.sem.memory_location(location)?.kind
         else {
             return None;
         };
+        loads.push(location);
+        points.extend(producers.iter().map(|producer| producer.point));
         base = *next;
     }
-    Some(base)
+    Some((base, loads, points))
 }
 
 fn pattern_binding(analysis: &ProcedureAnalysis<'_>, value: ValueId) -> bool {
@@ -932,7 +1126,441 @@ fn reaching_definitions(
         .collect()
 }
 
-fn resolve(
+/// Add a dependency to the bounded list. A constant reads no state and takes
+/// no slot.
+fn push_dependency(list: &mut Bounded<DependencyDraft>, draft: DependencyDraft) {
+    if !matches!(draft.outcome, PlaceOutcome::Constant) {
+        list.push(draft, DependencyDraft::same);
+    }
+}
+
+/// The receiver or formal state a resolved value reads. Only a proven source
+/// names a place: an open operand (mutable binding, alternative definitions,
+/// operator, call result) has no single state source.
+fn place_of_resolved(
+    analysis: &ProcedureAnalysis<'_>,
+    context: &PayloadContext,
+    resolved: &Origin,
+) -> PlaceOutcome {
+    if resolved.leaf == ContractOperandLeaf::Opaque
+        && resolved.reason == Some(ContractOperandOpenReason::OpaqueProducer)
+        && is_item_path(analysis, context, resolved.value)
+    {
+        return PlaceOutcome::Constant;
+    }
+    // A whole-receiver read is a place when the receiver binding cannot be
+    // reassigned, whatever the borrow mode: `&mut self` read as `self` is
+    // still the receiver. (The operand stays open for the outcome.)
+    if resolved.leaf == ContractOperandLeaf::Receiver
+        && let Some(binding) = resolved.receiver_binding
+    {
+        return if super::state_effects::receiver_is_rebindable(analysis, binding) {
+            PlaceOutcome::Opaque
+        } else {
+            PlaceOutcome::Place(Place {
+                root: Root::Receiver,
+                path: Vec::new(),
+            })
+        };
+    }
+    if resolved.reason.is_some() {
+        return PlaceOutcome::Opaque;
+    }
+    match resolved.leaf {
+        ContractOperandLeaf::Literal | ContractOperandLeaf::Constructed => PlaceOutcome::Constant,
+        ContractOperandLeaf::Receiver => PlaceOutcome::Place(Place {
+            root: Root::Receiver,
+            path: Vec::new(),
+        }),
+        ContractOperandLeaf::Parameter => match resolved.formal_index {
+            Some(index) => PlaceOutcome::Place(Place {
+                root: Root::Formal(index),
+                path: Vec::new(),
+            }),
+            None => PlaceOutcome::Opaque,
+        },
+        ContractOperandLeaf::Field => match resolved.field_location.zip(resolved.field_point) {
+            Some((location, point)) => {
+                match place_of_field(analysis, context, location, None, point) {
+                    Ok(place) => PlaceOutcome::Place(place),
+                    Err(_) => PlaceOutcome::Opaque,
+                }
+            }
+            None => PlaceOutcome::Opaque,
+        },
+        ContractOperandLeaf::CallResult => PlaceOutcome::Opaque,
+        ContractOperandLeaf::Binding | ContractOperandLeaf::Opaque => PlaceOutcome::Opaque,
+    }
+}
+
+/// A path to an item (a unit variant, a constant, a static or a function):
+/// a value with no producer and no binding whose syntax is a bare or scoped
+/// identifier. It names no receiver or formal state.
+fn is_item_path(
+    analysis: &ProcedureAnalysis<'_>,
+    context: &PayloadContext,
+    value: ValueId,
+) -> bool {
+    let Some(row) = analysis.sem.value(value) else {
+        return false;
+    };
+    !context.index.producers.contains_key(&value)
+        && !matches!(
+            row.kind,
+            SemanticValueKind::Local
+                | SemanticValueKind::Parameter { .. }
+                | SemanticValueKind::Receiver { .. }
+                | SemanticValueKind::DefaultArgument { .. }
+                | SemanticValueKind::Return
+                | SemanticValueKind::Exception
+                | SemanticValueKind::Callable
+                | SemanticValueKind::AwaitResult
+                | SemanticValueKind::Address
+        )
+        && analysis.syntax.as_ref().is_some_and(|syntax| {
+            exact_chain(syntax.tree(), &analysis.span_of(row.source))
+                .first()
+                .is_some_and(|node| matches!(node.kind(), "scoped_identifier" | "identifier"))
+        })
+}
+
+/// The standard `Some`, `None`, `Ok` or `Err` constructor a call site names,
+/// proven by the shared identity authority from the call's function path.
+pub(super) fn std_constructor_of_call(
+    analysis: &ProcedureAnalysis<'_>,
+    context: &PayloadContext,
+    call: &crate::analyzer::semantic::SemanticCallSite,
+) -> Option<RustStdVariant> {
+    analysis.syntax.as_ref().and_then(|syntax| {
+        exact_chain(syntax.tree(), &analysis.span_of(call.source))
+            .into_iter()
+            .find(|node| node.kind() == "call_expression")
+            .and_then(|node| node.child_by_field_name("function"))
+            .map(brokk_bifrost_rust::structural::call_function_target)
+            .filter(|node| {
+                matches!(
+                    node.kind(),
+                    "identifier"
+                        | "scoped_identifier"
+                        | "type_identifier"
+                        | "scoped_type_identifier"
+                )
+            })
+            .and_then(|node| context.identities.constructor(&node.byte_range()))
+    })
+}
+
+/// The transfers a walk crosses, nearest the use first.
+struct Trail {
+    record: bool,
+    steps: Vec<ValueTransferStep>,
+    truncated: bool,
+    /// The walk stopped at a field read whose path it cannot represent.
+    path_unrepresentable: bool,
+    /// The latest value the walk reached, and its call when it is a call
+    /// result: the origin's own evidence once the walk stops.
+    evidence: Option<(
+        crate::analyzer::semantic::SourceMappingId,
+        Option<CallSiteId>,
+    )>,
+}
+
+impl Trail {
+    /// Record the transfer the producer at `(point, effect)` performs. Nothing
+    /// is built when the walk does not record; past the cap the chain is only
+    /// flagged.
+    fn cross(
+        &mut self,
+        builder: &super::traverse::RowBuilder<'_, '_>,
+        tag: ValueTransferTag,
+        point: ProgramPointId,
+        effect: usize,
+    ) {
+        if !self.record {
+            return;
+        }
+        let site = builder
+            .analysis
+            .sem
+            .point(point)
+            .and_then(|point| point.events.get(effect))
+            .filter(|event| {
+                !super::analysis::mapping_is_synthetic(builder.analysis.sem, event.source)
+            })
+            .map(|event| builder.site_ref(event.source, None));
+        // One operation can publish adjacent events at one site: that is one
+        // transfer. A synthetic event has no site to compare.
+        if site.is_some()
+            && self
+                .steps
+                .last()
+                .is_some_and(|last| last.tag == tag && last.site == site)
+        {
+            return;
+        }
+        if self.steps.len() >= TRANSFER_CAP {
+            self.truncated = true;
+            return;
+        }
+        self.steps.push(ValueTransferStep {
+            tag,
+            site,
+            path: Vec::new(),
+        });
+    }
+}
+
+/// The tree-sitter-rust node kinds of an explicit literal. Byte, byte-string
+/// and C-string literals are `char_literal` and `string_literal` nodes in the
+/// grammar.
+const EXPLICIT_LITERAL_KINDS: &[&str] = &[
+    "integer_literal",
+    "float_literal",
+    "string_literal",
+    "raw_string_literal",
+    "char_literal",
+    "boolean_literal",
+    "negative_literal",
+    "unit_expression",
+];
+
+/// Whether a named node spanning exactly `mapping` is an explicit literal.
+fn explicit_literal_syntax(
+    analysis: &ProcedureAnalysis<'_>,
+    mapping: crate::analyzer::semantic::SourceMappingId,
+) -> bool {
+    analysis.syntax.as_ref().is_some_and(|syntax| {
+        // The nodes that span exactly these bytes: `true` is an anonymous token
+        // whose named `boolean_literal` parent has the same span.
+        exact_chain(syntax.tree(), &analysis.span_of(mapping))
+            .iter()
+            .any(|node| node.is_named() && EXPLICIT_LITERAL_KINDS.contains(&node.kind()))
+    })
+}
+
+/// One formal parameter or the receiver of the seed procedure.
+#[derive(Clone)]
+pub(super) struct InputPort {
+    /// The formal's or receiver's declaration value.
+    pub(super) value: ValueId,
+    /// The formal's ordinal; `None` is the receiver.
+    pub(super) formal: Option<u32>,
+    pub(super) site: Option<GuardedPathSiteRef>,
+    pub(super) written: String,
+    /// A destructured pattern parameter, which has no single binding.
+    pub(super) pattern: bool,
+    /// The formal's position depends on the cfg configuration, so it is neither
+    /// a numbered formal nor the receiver.
+    pub(super) cfg_dependent: bool,
+    /// The declaration written is the receiver (`self`), whether or not its
+    /// position depends on the configuration.
+    pub(super) receiver_declaration: bool,
+    /// The declaration's byte span, for the row's evidence.
+    pub(super) span: Option<std::ops::Range<usize>>,
+}
+
+impl InputPort {
+    pub(super) fn heap_bytes(&self) -> usize {
+        super::state_effects::site_heap(&self.site) + self.written.capacity()
+    }
+}
+
+/// Whether the declaration is a `parameter` node that binds one identifier
+/// (`x` or `mut x`). A destructuring pattern, or a declaration the syntax does
+/// not show, is not one binding.
+fn single_binding_parameter(
+    analysis: &ProcedureAnalysis<'_>,
+    mapping: crate::analyzer::semantic::SourceMappingId,
+) -> bool {
+    analysis.syntax.as_ref().is_some_and(|syntax| {
+        let chain = exact_chain(syntax.tree(), &analysis.span_of(mapping));
+        // An untyped closure formal `|x|` is the pattern itself under
+        // `closure_parameters`; any other formal is a `parameter` node.
+        chain
+            .iter()
+            .find(|node| node.kind() == "parameter")
+            .and_then(|node| node.child_by_field_name("pattern"))
+            .or_else(|| {
+                chain.first().copied().filter(|node| {
+                    node.parent()
+                        .is_some_and(|parent| parent.kind() == "closure_parameters")
+                })
+            })
+            .is_some_and(super::events::single_identifier_pattern)
+    })
+}
+
+/// The receiver and the formals the procedure declares, receiver first and
+/// then by ordinal.
+pub(super) fn input_ports(builder: &super::traverse::RowBuilder<'_, '_>) -> Vec<InputPort> {
+    let analysis = builder.analysis;
+    let sem = analysis.sem;
+    let mut ports: Vec<InputPort> = Vec::new();
+    for value in sem.values() {
+        let (formal, cfg_dependent) = match &value.kind {
+            SemanticValueKind::Parameter { ordinal, .. } => (Some(*ordinal), false),
+            SemanticValueKind::Receiver { .. } => (None, false),
+            // The lowering admits no numbered formal for a cfg-dependent one.
+            // When several declarations share a name it also adds a lookup
+            // value for that name, mapped to the whole parameter list instead of
+            // one written parameter: it is no declaration, so it has no port.
+            SemanticValueKind::LanguageDefined(name)
+                if &**name == "rust_configuration_dependent_formal" =>
+            {
+                let written = analysis.syntax.as_ref().is_some_and(|syntax| {
+                    !exact_chain(syntax.tree(), &analysis.span_of(value.source))
+                        .iter()
+                        .any(|node| node.kind() == "parameters")
+                });
+                if !written {
+                    continue;
+                }
+                (None, true)
+            }
+            _ => continue,
+        };
+        // The lowering numbers each formal once and admits one receiver, so a
+        // repeat is a lowering defect, not a case to merge.
+        assert!(
+            cfg_dependent
+                || ports
+                    .iter()
+                    .all(|port| port.cfg_dependent || port.formal != formal),
+            "two formal values share one ordinal or receiver in {}",
+            analysis.procedure.file()
+        );
+        let located = !super::analysis::mapping_is_synthetic(sem, value.source);
+        ports.push(InputPort {
+            value: value.id,
+            formal,
+            site: located.then(|| builder.site_ref(value.source, None)),
+            written: analysis
+                .text_of(value.source)
+                .map(super::traverse::clip)
+                .unwrap_or_default(),
+            pattern: formal.is_some() && !single_binding_parameter(analysis, value.source),
+            cfg_dependent,
+            receiver_declaration: matches!(value.kind, SemanticValueKind::Receiver { .. })
+                || (cfg_dependent
+                    && analysis.syntax.as_ref().is_some_and(|syntax| {
+                        exact_chain(syntax.tree(), &analysis.span_of(value.source))
+                            .iter()
+                            .any(|node| {
+                                brokk_bifrost_rust::declarations::rust_parameter_is_receiver(*node)
+                            })
+                    })),
+            span: located.then(|| analysis.span_of(value.source)),
+        });
+    }
+    ports.sort_by_key(|port| {
+        (
+            port.cfg_dependent,
+            port.formal.map_or(0, |ordinal| u64::from(ordinal) + 1),
+        )
+    });
+    ports.shrink_to_fit();
+    ports
+}
+
+/// The exact field path a load reads from its base, from the field locations
+/// of the load and of the loads that produce its base. The base need not
+/// resolve to an entry value. `None` when a name is missing or the path passes
+/// the cap a place keeps.
+fn read_path(
+    analysis: &ProcedureAnalysis<'_>,
+    context: &PayloadContext,
+    mut base: ValueId,
+    last: crate::analyzer::semantic::SourceMappingId,
+) -> Option<Vec<String>> {
+    use crate::analyzer::semantic::MemoryLocationKind;
+    let cap = brokk_bifrost_rql_api::structural::results::CONTRACT_PLACE_PATH_CAP;
+    let name = |source| super::state_effects::field_name(analysis, &[source]);
+    let last = name(last)?;
+    // Innermost load first; reversed into path order below.
+    let mut path = vec![last];
+    let mut visited = HashSet::default();
+    while let Some([producer]) = context.index.producers.get(&base).map(Vec::as_slice)
+        && visited.insert(base)
+    {
+        let (ProducerKind::Field { location }
+        | ProducerKind::Flow {
+            kind: ValueFlowKind::MemoryLoad { location },
+            ..
+        }) = producer.kind
+        else {
+            break;
+        };
+        let Some(location) = analysis.sem.memory_location(location) else {
+            break;
+        };
+        let MemoryLocationKind::Field { base: next, .. } = &location.kind else {
+            break;
+        };
+        path.push(name(location.source)?);
+        base = *next;
+        if path.len() > cap {
+            return None;
+        }
+    }
+    path.reverse();
+    Some(path)
+}
+
+/// The origin of `value` as used at effect `effect` of `point` on `path`: the
+/// leaf the value's producers lead back to along the route, and the transfers
+/// between them when the context records transfers. A chain that is not one
+/// proven leaf ends open, with the reason, rather than guessing a producer.
+///
+/// `residual` skips the `?` success projection of the residual a `?` exit
+/// returns.
+pub(super) fn origins_of(
+    builder: &super::traverse::RowBuilder<'_, '_>,
+    context: &PayloadContext,
+    path: &super::traverse::LocalPath<'_>,
+    value: ValueId,
+    point: ProgramPointId,
+    effect: usize,
+    residual: bool,
+) -> Origin {
+    let mut trail = Trail {
+        record: context.record_transfers,
+        steps: Vec::new(),
+        truncated: false,
+        path_unrepresentable: false,
+        evidence: None,
+    };
+    let mut origin = walk_origin(
+        builder, context, path, value, point, effect, residual, &mut trail,
+    );
+    // Crossed nearest the use first; transfers run from the origin.
+    trail.steps.reverse();
+    trail.steps.shrink_to_fit();
+    origin.steps = Steps {
+        list: trail.steps,
+        truncated: trail.truncated,
+        origin: trail
+            .evidence
+            .filter(|(mapping, _)| {
+                context.record_transfers
+                    && !super::analysis::mapping_is_synthetic(builder.analysis.sem, *mapping)
+            })
+            .map(|(mapping, call)| builder.site_ref(mapping, call)),
+        explicit_literal: origin.leaf == ContractOperandLeaf::Literal
+            && trail.evidence.is_some_and(|(mapping, _)| {
+                context.record_transfers
+                    && !super::analysis::mapping_is_synthetic(builder.analysis.sem, mapping)
+                    && explicit_literal_syntax(builder.analysis, mapping)
+            }),
+        constructor: None,
+        place: None,
+        path_unrepresentable: trail.path_unrepresentable,
+        origin_call: None,
+    };
+    origin
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_origin(
     builder: &super::traverse::RowBuilder<'_, '_>,
     context: &PayloadContext,
     path: &super::traverse::LocalPath<'_>,
@@ -940,14 +1568,15 @@ fn resolve(
     mut point: ProgramPointId,
     mut effect: usize,
     residual: bool,
-) -> Resolved {
+    trail: &mut Trail,
+) -> Origin {
     use crate::analyzer::semantic::SemanticValueKind;
     let analysis = builder.analysis;
     let sem = analysis.sem;
     let mut projection = ContractOperandProjection::None;
     let mut visited = HashSet::default();
     loop {
-        let mut result = Resolved {
+        let mut result = Origin {
             value,
             leaf: ContractOperandLeaf::Opaque,
             reason: Some(ContractOperandOpenReason::OpaqueProducer),
@@ -956,11 +1585,15 @@ fn resolve(
             base_binding: None,
             field_name: None,
             field_source: None,
+            field_location: None,
+            field_point: None,
+            receiver_binding: None,
             call: None,
             variant: None,
             definitions: Vec::new(),
+            steps: Steps::default(),
         };
-        if builder.cancelled() {
+        if builder.cancelled() || trail.truncated {
             return result;
         }
         if !visited.insert((value, point, effect)) {
@@ -969,6 +1602,7 @@ fn resolve(
         let Some(row) = sem.value(value) else {
             return result;
         };
+        trail.evidence = Some((row.source, None));
         let chain = analysis
             .syntax
             .as_ref()
@@ -1017,6 +1651,7 @@ fn resolve(
             }
             SemanticValueKind::Receiver { .. } => {
                 result.leaf = ContractOperandLeaf::Receiver;
+                result.receiver_binding = Some(value);
                 result.reason = (!immutable_receiver(analysis, value))
                     .then_some(ContractOperandOpenReason::MutableBinding);
                 if result.reason.is_some() {
@@ -1151,23 +1786,8 @@ fn resolve(
         match producer.kind {
             ProducerKind::Call { site } => {
                 let call = sem.call_site(site).expect("producer call exists");
-                let variant = analysis.syntax.as_ref().and_then(|syntax| {
-                    exact_chain(syntax.tree(), &analysis.span_of(call.source))
-                        .into_iter()
-                        .find(|node| node.kind() == "call_expression")
-                        .and_then(|node| node.child_by_field_name("function"))
-                        .map(brokk_bifrost_rust::structural::call_function_target)
-                        .filter(|node| {
-                            matches!(
-                                node.kind(),
-                                "identifier"
-                                    | "scoped_identifier"
-                                    | "type_identifier"
-                                    | "scoped_type_identifier"
-                            )
-                        })
-                        .and_then(|node| context.identities.constructor(&node.byte_range()))
-                });
+                let variant = std_constructor_of_call(analysis, context, call);
+                trail.evidence = Some((call.source, Some(site)));
                 result.call = Some(site);
                 result.variant = variant;
                 result.leaf = if variant.is_some() {
@@ -1184,6 +1804,12 @@ fn resolve(
                 source,
                 kind: ValueFlowKind::Return,
             } => {
+                trail.cross(
+                    builder,
+                    ValueTransferTag::Bind,
+                    producer.point,
+                    producer.effect,
+                );
                 value = source;
                 point = producer.point;
                 effect = producer.effect;
@@ -1193,6 +1819,12 @@ fn resolve(
                 kind: ValueFlowKind::Transfer(transfer),
             } => match transfer.kind {
                 TransferKind::Copy | TransferKind::AggregateCopy | TransferKind::Move { .. } => {
+                    trail.cross(
+                        builder,
+                        ValueTransferTag::Bind,
+                        producer.point,
+                        producer.effect,
+                    );
                     value = source;
                     point = producer.point;
                     effect = producer.effect;
@@ -1217,7 +1849,20 @@ fn resolve(
                         return result;
                     }
                     projection = ContractOperandProjection::TrySuccess;
+                    if trail.record {
+                        // The lowering approximates the payload this `?` takes
+                        // out of its operand, so the walk ends here: the origin is
+                        // this expression, open, and nothing past it is a transfer.
+                        result.projection = projection;
+                        return result;
+                    }
                 }
+                trail.cross(
+                    builder,
+                    ValueTransferTag::Bind,
+                    producer.point,
+                    producer.effect,
+                );
                 value = source;
                 point = producer.point;
                 effect = producer.effect;
@@ -1228,6 +1873,13 @@ fn resolve(
             } => {
                 // Rust emits formal reads as Parameter flows (rust/semantic.rs:13370-13410).
                 // They identify a formal leaf; they are not general value hops.
+                trail.cross(
+                    builder,
+                    ValueTransferTag::Bind,
+                    producer.point,
+                    producer.effect,
+                );
+                trail.evidence = sem.value(source).map(|value| (value.source, None));
                 match sem.value(source).map(|value| &value.kind) {
                     Some(SemanticValueKind::Parameter { ordinal, .. }) => {
                         result.leaf = ContractOperandLeaf::Parameter;
@@ -1245,6 +1897,7 @@ fn resolve(
                     }
                     Some(SemanticValueKind::Receiver { .. }) => {
                         result.leaf = ContractOperandLeaf::Receiver;
+                        result.receiver_binding = Some(source);
                         result.reason = (!immutable_receiver(analysis, source))
                             .then_some(ContractOperandOpenReason::MutableBinding);
                         if result.reason.is_some() {
@@ -1264,7 +1917,15 @@ fn resolve(
                 source,
                 kind: ValueFlowKind::Receiver,
             } => {
+                trail.cross(
+                    builder,
+                    ValueTransferTag::Bind,
+                    producer.point,
+                    producer.effect,
+                );
+                trail.evidence = sem.value(source).map(|value| (value.source, None));
                 result.leaf = ContractOperandLeaf::Receiver;
+                result.receiver_binding = Some(source);
                 result.reason = (!immutable_receiver(analysis, source))
                     .then_some(ContractOperandOpenReason::MutableBinding);
                 if result.reason.is_some() {
@@ -1279,12 +1940,41 @@ fn resolve(
                 ..
             } => {
                 use crate::analyzer::semantic::MemoryLocationKind;
+                let location_id = location;
                 let Some(location) = sem.memory_location(location) else {
                     return result;
                 };
                 let MemoryLocationKind::Field { base, .. } = &location.kind else {
                     return result;
                 };
+                // The load is a transfer whether or not its base resolves to an
+                // entry value or a gap opens the place, and it names its own
+                // field path.
+                trail.cross(
+                    builder,
+                    ValueTransferTag::Read,
+                    producer.point,
+                    producer.effect,
+                );
+                if trail.record && !trail.truncated {
+                    let Some(path) = read_path(analysis, context, *base, location.source) else {
+                        // A path the row cannot name exactly is no transfer: the
+                        // prefix stops here, open at the read.
+                        if trail
+                            .steps
+                            .last()
+                            .is_some_and(|step| step.tag == ValueTransferTag::Read)
+                        {
+                            trail.steps.pop();
+                        }
+                        trail.path_unrepresentable = true;
+                        trail.evidence = Some((location.source, None));
+                        return result;
+                    };
+                    if let Some(step) = trail.steps.last_mut() {
+                        step.path = path;
+                    }
+                }
                 let Some(load_point) = sem.point(producer.point) else {
                     return result;
                 };
@@ -1329,7 +2019,10 @@ fn resolve(
                 result.reason = None;
                 result.base_binding = Some(binding);
                 result.field_name = Some(field_name);
+                trail.evidence = Some((location.source, None));
                 result.field_source = Some(location.source);
+                result.field_location = Some(location_id);
+                result.field_point = Some(producer.point);
                 return result;
             }
             _ => {
@@ -1467,8 +2160,23 @@ pub(super) fn trace(
         operands: Vec::new(),
         variant: None,
         return_type: context.return_type,
+        dependencies: Vec::new(),
+        dependencies_truncated: false,
+        steps: Vec::new(),
+        root_steps: Steps::default(),
+        root_construct: None,
+        ports: Vec::new(),
+        call: None,
+        write: None,
     };
+    let mut dependencies: Bounded<DependencyDraft> = Bounded::default();
     let mut root_value = None;
+    // A call's operands and a write's value are the roots of a port event.
+    let mut port_roots: Vec<ValueId> = Vec::new();
+    let port_event = matches!(
+        event.kind,
+        GuardedPathEventKind::Call | GuardedPathEventKind::Write
+    );
     let mut predicate = false;
     if event.fallthrough {
         payload.operands.push(ContractOperand {
@@ -1499,7 +2207,68 @@ pub(super) fn trace(
         });
         return payload;
     }
-    if event.kind == GuardedPathEventKind::Raise {
+    if port_event {
+        if event.kind == GuardedPathEventKind::Call {
+            if let Some(call) = event.call_site.and_then(|site| sem.call_site(site))
+                && super::state_effects::has_callee_body(analysis, context, call.id)
+            {
+                let located = |value: ValueId| {
+                    sem.value(value).filter(|row| {
+                        context.record_transfers
+                            && !super::analysis::mapping_is_synthetic(sem, row.source)
+                    })
+                };
+                let site_of =
+                    |value: ValueId| located(value).map(|row| builder.site_ref(row.source, None));
+                let span_of =
+                    |value: ValueId| located(value).map(|row| analysis.span_of(row.source));
+                if let Some(receiver) = call.receiver {
+                    port_roots.push(receiver);
+                    payload.ports.push(CallPort {
+                        receiver: true,
+                        ordinal: 0,
+                        site: site_of(receiver),
+                        span: span_of(receiver),
+                    });
+                }
+                for (ordinal, argument) in call.arguments.iter().enumerate() {
+                    port_roots.push(argument.value);
+                    payload.ports.push(CallPort {
+                        receiver: false,
+                        ordinal: ordinal as u32,
+                        site: site_of(argument.value),
+                        span: span_of(argument.value),
+                    });
+                }
+                payload.call = Some(builder.site_ref(call.source, Some(call.id)));
+            }
+        } else {
+            let mut write = super::state_effects::write_port(analysis, context, event);
+            // A destructuring `let` writes each local it binds at that
+            // identifier in the pattern.
+            if write
+                .open
+                .as_ref()
+                .is_some_and(|detail| detail.starts_with(super::events::PATTERN_BINDING))
+                && let Some(name) = event.target_or_place.as_deref()
+                && let Some(span) = super::events::let_pattern_binder(
+                    analysis,
+                    &analysis.span_of(event.source),
+                    name,
+                )
+            {
+                write.binder = Some(builder.site_at(&span));
+                write.binder_span = Some(span);
+            }
+            if write.kind == brokk_bifrost_rql_api::structural::results::ValueTransferSelectedPortKind::WriteLocal
+                && write.binder.is_none()
+            {
+                write.target = super::events::mutation_target_text(analysis, event.source);
+            }
+            port_roots.extend(write.value);
+            payload.write = Some(write);
+        }
+    } else if event.kind == GuardedPathEventKind::Raise {
         let origin = event.exit_or_panic_origin.as_deref().unwrap_or_default();
         payload.origin.kind = match event.raise.map(|(certainty, _)| certainty) {
             Some(GuardedPathRaiseCertainty::ExplicitThrow) => {
@@ -1615,6 +2384,21 @@ pub(super) fn trace(
                     open_reason: Some(ContractOperandOpenReason::TryOperandUntraced),
                 });
                 payload.origin.try_operand = Some(index);
+                push_dependency(
+                    &mut dependencies,
+                    DependencyDraft {
+                        role: ContractDependencyRole::Outcome,
+                        outcome: PlaceOutcome::Opaque,
+                        site: span.as_ref().map(|span| GuardedPathSiteRef {
+                            file: builder.path_string(),
+                            range: Some(builder.range_of(span)),
+                            call_site_id: None,
+                            ast_id: None,
+                            snippet: None,
+                        }),
+                        via: index,
+                    },
+                );
                 if let Some(outcome) = &mut payload.outcome {
                     outcome.operands.push(index);
                 }
@@ -1637,17 +2421,63 @@ pub(super) fn trace(
                     position as u32,
                     true,
                     entry.span.clone(),
+                    ContractOperandProjection::None,
                 ));
             }
         } else {
-            work.push((None, event.point, event.index, None, 0, true, None));
+            work.push((
+                None,
+                event.point,
+                event.index,
+                None,
+                0,
+                true,
+                None,
+                ContractOperandProjection::None,
+            ));
         }
     } else if let Some(root) = root_value {
-        work.push((Some(root), event.point, event.index, None, 0u32, true, None));
+        work.push((
+            Some(root),
+            event.point,
+            event.index,
+            None,
+            0u32,
+            true,
+            None,
+            ContractOperandProjection::None,
+        ));
     }
-    let mut constructed = HashSet::default();
-    while let Some((value, use_point, use_effect, parent, position, is_root, missing_span)) =
-        work.pop()
+    for (position, value) in port_roots.iter().enumerate().rev() {
+        work.push((
+            Some(*value),
+            event.point,
+            event.index,
+            None,
+            position as u32,
+            true,
+            None,
+            ContractOperandProjection::None,
+        ));
+    }
+    // A constructed value cycles only when it is expanded inside itself, so
+    // the check follows one operand's ancestry; siblings and separate roots may
+    // share a value (`take(v, v)`).
+    let mut root_constructed: Option<ValueId> = None;
+    let mut constructed_at: HashMap<u32, ValueId> = HashMap::default();
+    // `inherited` is the projection of the constructor a value is an argument
+    // of: a `?` applied to a constructor approximates what its arguments
+    // become, so they carry it.
+    while let Some((
+        value,
+        use_point,
+        use_effect,
+        parent,
+        position,
+        is_root,
+        missing_span,
+        inherited,
+    )) = work.pop()
     {
         if builder.cancelled() {
             break;
@@ -1676,9 +2506,18 @@ pub(super) fn trace(
                 open_reason: Some(ContractOperandOpenReason::MacroOperandUnlowered),
             });
             payload.origin.predicate.push(index);
+            push_dependency(
+                &mut dependencies,
+                DependencyDraft {
+                    role: ContractDependencyRole::Predicate,
+                    outcome: PlaceOutcome::Opaque,
+                    site: None,
+                    via: index,
+                },
+            );
             continue;
         };
-        let resolved = resolve(
+        let resolved = origins_of(
             builder,
             context,
             path,
@@ -1737,9 +2576,15 @@ pub(super) fn trace(
                 outcome.constructor = constructor(Some(variant));
                 outcome.constructor.written_callee = written_callee;
             }
+            if context.record_transfers {
+                payload.root_steps = resolved.steps;
+            }
             if let Some(site) = resolved.call {
-                constructed.insert(resolved.value);
+                root_constructed = Some(resolved.value);
                 let call = sem.call_site(site).expect("resolved call exists");
+                if context.record_transfers {
+                    payload.root_construct = Some(builder.site_ref(call.source, Some(call.id)));
+                }
                 let call_effect = sem.point(call.point).expect("call point exists").events.iter().position(|effect| matches!(effect.effect, SemanticEffect::Invoke { call_site } if call_site == site)).unwrap_or(usize::MAX);
                 for (position, argument) in call.arguments.iter().enumerate().rev() {
                     work.push((
@@ -1750,11 +2595,17 @@ pub(super) fn trace(
                         position as u32,
                         false,
                         None,
+                        resolved.projection,
                     ));
                 }
             }
             continue;
         }
+        let projection = if resolved.projection == ContractOperandProjection::None {
+            inherited
+        } else {
+            resolved.projection
+        };
         let index = payload.operands.len() as u32;
         let row = sem.value(value);
         let source = resolved.field_source.or_else(|| row.map(|row| row.source));
@@ -1781,11 +2632,51 @@ pub(super) fn trace(
             reason = Some(ContractOperandOpenReason::OpaqueProducer);
         }
         let is_constructed = resolved.variant.is_some();
-        let cyclic = is_constructed && !constructed.insert(resolved.value);
+        let cyclic = is_constructed && {
+            let mut ancestor = parent;
+            let mut found = root_constructed == Some(resolved.value);
+            while !found && let Some(operand) = ancestor {
+                found = constructed_at.get(&operand) == Some(&resolved.value);
+                ancestor = payload.operands[operand as usize].parent;
+            }
+            found
+        };
+        if is_constructed && !cyclic {
+            constructed_at.insert(index, resolved.value);
+        }
         if cyclic {
             reason = Some(ContractOperandOpenReason::OpaqueProducer);
         }
         let call = resolved.call.and_then(|site| sem.call_site(site));
+        let transfer_place =
+            (context.record_transfers && !cyclic).then(|| {
+                match place_of_resolved(analysis, context, &resolved) {
+                    PlaceOutcome::Place(place) => Some(place.wire()),
+                    PlaceOutcome::Constant | PlaceOutcome::Opaque => None,
+                }
+            });
+        // After truncation the place is not even resolved.
+        if !dependencies.is_truncated() {
+            push_dependency(
+                &mut dependencies,
+                DependencyDraft {
+                    role: if predicate {
+                        ContractDependencyRole::Predicate
+                    } else {
+                        ContractDependencyRole::Outcome
+                    },
+                    outcome: if cyclic {
+                        PlaceOutcome::Opaque
+                    } else {
+                        place_of_resolved(analysis, context, &resolved)
+                    },
+                    site: source
+                        .filter(|_| located)
+                        .map(|source| builder.site_ref(source, None)),
+                    via: index,
+                },
+            );
+        }
         payload.operands.push(ContractOperand {
             index,
             parent,
@@ -1796,7 +2687,7 @@ pub(super) fn trace(
                 .as_ref()
                 .filter(|_| located)
                 .map(|span| builder.range_of(span)),
-            projection: resolved.projection,
+            projection,
             leaf: if cyclic {
                 ContractOperandLeaf::Opaque
             } else {
@@ -1816,6 +2707,15 @@ pub(super) fn trace(
             },
             open_reason: reason,
         });
+        if context.record_transfers {
+            let mut steps = resolved.steps;
+            steps.constructor = resolved.variant;
+            steps.place = transfer_place.flatten();
+            steps.origin_call = resolved
+                .call
+                .filter(|_| !is_constructed && resolved.leaf == ContractOperandLeaf::CallResult);
+            payload.steps.push(steps);
+        }
         if parent.is_none() {
             if predicate {
                 payload.origin.predicate.push(index);
@@ -1842,10 +2742,14 @@ pub(super) fn trace(
                     position as u32,
                     false,
                     None,
+                    projection,
                 ));
             }
         }
     }
+    payload.dependencies_truncated = dependencies.is_truncated();
+    payload.dependencies = dependencies.into_vec();
+    payload.steps.shrink_to_fit();
     payload
 }
 

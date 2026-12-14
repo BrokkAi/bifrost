@@ -1166,6 +1166,772 @@ impl UnstableWorkingTreeFile {
     }
 }
 
+/// Maximum retained distinct skip-worktree boundary nodes. Below this cap, work
+/// tracks only the actual boundary count (never more nodes than skip entries),
+/// so this limit bounds only retained receipt memory rather than typical reuse.
+/// Set to 16,384 so broad file-extension exclusions stay well below the cap as
+/// repositories grow; measured unmaterialized-dir/existing-parent counts on a
+/// 29,320-file monorepo: docs+fixtures 2/8,705, lockfiles 153/153, test dirs
+/// 157/551, markdown 338/387, Cargo.toml 1,088/1,092, JSON 1,635/1,774,
+/// expected.txt 3,921/4,001; a 2,920-file service repository: docs+fixtures
+/// 1/12, lockfiles 7/7, JSON 38/51, test dirs 100/145; excalidraw (1,455)
+/// max 23/39; gin (130) max 7/8.
+pub(crate) const MAX_SKIP_WORKTREE_BOUNDARY_WITNESSES: usize = 16_384;
+
+#[cfg(test)]
+thread_local! { static SKIP_WITNESS_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_SKIP_WORKTREE_BOUNDARY_WITNESSES) }; }
+#[cfg(test)]
+pub(crate) struct SkipWorktreeWitnessLimitGuard(usize);
+#[cfg(test)]
+impl Drop for SkipWorktreeWitnessLimitGuard {
+    fn drop(&mut self) {
+        SKIP_WITNESS_LIMIT.with(|limit| limit.set(self.0));
+    }
+}
+#[cfg(test)]
+pub(crate) fn set_skip_worktree_witness_limit_for_test(
+    limit: usize,
+) -> SkipWorktreeWitnessLimitGuard {
+    SkipWorktreeWitnessLimitGuard(SKIP_WITNESS_LIMIT.with(|value| value.replace(limit)))
+}
+fn skip_witness_limit() -> usize {
+    #[cfg(test)]
+    {
+        SKIP_WITNESS_LIMIT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_SKIP_WORKTREE_BOUNDARY_WITNESSES
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SkipWorktreeUnresolvedKind {
+    AncestorSymlink,
+    Unreadable,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SkipWorktreeBoundaryState {
+    Absent,
+    Directory,
+    NonDirectory {
+        is_symlink: bool,
+        is_regular: bool,
+        identity: crate::content_digest::FileIdentity,
+    },
+}
+impl SkipWorktreeBoundaryState {
+    pub(crate) fn identity(&self) -> Option<&crate::content_digest::FileIdentity> {
+        match self {
+            Self::Absent | Self::Directory => None,
+            Self::NonDirectory { identity, .. } => Some(identity),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct SkipWorktreeBoundaryWitness {
+    workdir: PathBuf,
+    root_identity: crate::contained_read::DirectoryIdentity,
+    entries: Vec<(PathBuf, SkipWorktreeBoundaryState)>,
+    /// Parent directories observed when recording `Absent` or leaf `Directory`
+    /// boundaries. Guarded only at receipt capture (`verify_capture`), never on
+    /// warm `verify_current` checks, so unrelated sibling churn preserves warm
+    /// updates.
+    capture_directories: Vec<(PathBuf, crate::content_digest::FileIdentity)>,
+}
+impl PartialEq for SkipWorktreeBoundaryWitness {
+    fn eq(&self, other: &Self) -> bool {
+        self.workdir == other.workdir
+            && self.root_identity == other.root_identity
+            && self.entries == other.entries
+    }
+}
+impl Eq for SkipWorktreeBoundaryWitness {}
+impl SkipWorktreeBoundaryWitness {
+    pub(crate) fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+    pub(crate) fn root_identity(&self) -> crate::contained_read::DirectoryIdentity {
+        self.root_identity
+    }
+    pub(crate) fn entries(&self) -> &[(PathBuf, SkipWorktreeBoundaryState)] {
+        &self.entries
+    }
+    pub(crate) fn capture_directories(&self) -> &[(PathBuf, crate::content_digest::FileIdentity)] {
+        &self.capture_directories
+    }
+    pub(crate) fn clear_capture_directories(&mut self) {
+        self.capture_directories.clear();
+        self.capture_directories.shrink_to_fit();
+    }
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.workdir.capacity()
+            + self.entries.capacity() * std::mem::size_of::<(PathBuf, SkipWorktreeBoundaryState)>()
+            + self
+                .entries
+                .iter()
+                .map(|(p, _)| p.capacity())
+                .sum::<usize>()
+            + self.capture_directories.capacity()
+                * std::mem::size_of::<(PathBuf, crate::content_digest::FileIdentity)>()
+            + self
+                .capture_directories
+                .iter()
+                .map(|(p, _)| p.capacity())
+                .sum::<usize>()
+    }
+    fn open_lookup_root(&self) -> io::Result<Option<crate::contained_read::ContainedRoot>> {
+        let root = match crate::contained_read::ContainedRoot::open_for_lookup(&self.workdir) {
+            Ok(root) => root,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if root.directory_identity() != self.root_identity {
+            return Ok(None);
+        }
+        Ok(Some(root))
+    }
+    pub(crate) fn verify_current(&self) -> io::Result<bool> {
+        let Some(root) = self.open_lookup_root()? else {
+            return Ok(false);
+        };
+        self.verify_entries(&root)
+    }
+    pub(crate) fn verify_capture(&self) -> io::Result<bool> {
+        use crate::contained_read::ChildComponentProbe;
+        let Some(root) = self.open_lookup_root()? else {
+            return Ok(false);
+        };
+        if !self.verify_entries(&root)? {
+            return Ok(false);
+        }
+        for (dir_path, expected) in &self.capture_directories {
+            if dir_path.as_os_str().is_empty() {
+                if root.dir_file_identity()? != *expected {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let mut held = None;
+            let components: Vec<_> = dir_path.components().collect();
+            for (i, part) in components.iter().enumerate() {
+                let std::path::Component::Normal(name) = part else {
+                    return Ok(false);
+                };
+                let last = i + 1 == components.len();
+                let current = held.as_ref().unwrap_or(&root);
+                match current.probe_child_component_for_lookup(name) {
+                    ChildComponentProbe::Directory(child) if !last => {
+                        held = Some(child);
+                    }
+                    ChildComponentProbe::Directory(child) => {
+                        let identity = match child.dir_file_identity() {
+                            Ok(v) => v,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                            Err(e) => return Err(e),
+                        };
+                        if identity != *expected {
+                            return Ok(false);
+                        }
+                    }
+                    ChildComponentProbe::Indeterminate(error) => return Err(error),
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+    fn verify_entries(&self, root: &crate::contained_read::ContainedRoot) -> io::Result<bool> {
+        use crate::contained_read::ChildComponentProbe;
+        for (path, expected) in &self.entries {
+            if path.as_os_str().is_empty() {
+                return Ok(false);
+            }
+            let mut held = None;
+            let components: Vec<_> = path.components().collect();
+            for (i, part) in components.iter().enumerate() {
+                let std::path::Component::Normal(name) = part else {
+                    return Ok(false);
+                };
+                let last = i + 1 == components.len();
+                let current = held.as_ref().unwrap_or(root);
+                match current.probe_child_component_for_lookup(name) {
+                    ChildComponentProbe::Directory(child) if !last => {
+                        held = Some(child);
+                    }
+                    ChildComponentProbe::Absent
+                        if last && matches!(expected, SkipWorktreeBoundaryState::Absent) => {}
+                    ChildComponentProbe::Directory(_)
+                        if last && matches!(expected, SkipWorktreeBoundaryState::Directory) => {}
+                    ChildComponentProbe::NonDirectory {
+                        is_symlink,
+                        is_regular,
+                    } if last => {
+                        let identity = match current.child_link_identity(name) {
+                            Ok(v) => v,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                            Err(e) => return Err(e),
+                        };
+                        if (SkipWorktreeBoundaryState::NonDirectory {
+                            is_symlink,
+                            is_regular,
+                            identity,
+                        }) != *expected
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    ChildComponentProbe::Indeterminate(error) => return Err(error),
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) enum SkipWorktreeWitnessCapture {
+    None,
+    Ready(SkipWorktreeBoundaryWitness),
+    ChangedDuringCapture { path: PathBuf },
+    Unresolved { path: PathBuf },
+    CapExceeded { observed: usize, limit: usize },
+}
+#[derive(Debug)]
+enum SkipWorktreeProbe {
+    Present,
+    Absent,
+    Unresolved {
+        blocked_rel: PathBuf,
+        kind: SkipWorktreeUnresolvedKind,
+        detail: String,
+    },
+}
+fn is_stage0_skip_worktree_entry(entry: &IndexEntry) -> bool {
+    entry.mode != 0o160000
+        && entry.flags & 0x3000 == 0
+        && entry.flags_extended & git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits() != 0
+}
+
+fn absent_skip_worktree_diff_error(path: &str) -> String {
+    format!(
+        "analyze_diff against the working tree does not yet support absent skip-worktree entry `{path}` (tracked in #13089)"
+    )
+}
+
+fn changed_skip_worktree_diff_error(detail: &str) -> String {
+    format!(
+        "analyze_diff against the working tree aborted because skip-worktree state changed during diff capture: {detail} (tracked in #13089)"
+    )
+}
+
+/// Captures stage-0 non-gitlink `skip-worktree` entries and materialized leaf
+/// identities before `diff_tree_to_workdir_with_index`, then verifies before
+/// rename detection that the index and skipped entries stayed intact and no
+/// skipped entry produced a missing-worktree delta during capture.
+pub struct SkipWorktreeDiffGuard {
+    index_path: PathBuf,
+    index_before: Option<crate::content_digest::FileIdentity>,
+    skip_paths: HashSet<Vec<u8>>,
+    witness: Option<SkipWorktreeBoundaryWitness>,
+}
+
+impl SkipWorktreeDiffGuard {
+    pub fn capture(repo: &Repository) -> Result<Self> {
+        let raw_workdir = workdir(repo)?;
+        let mut index = repo
+            .index()
+            .map_err(|err| format!("failed to open git index: {err}"))?;
+        let index_path = index
+            .path()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "failed to locate git index file".to_string())?;
+        let index_before = crate::analyzer::project::ignore_inputs::index_identity(&index_path)
+            .map_err(|err| err.to_string())?;
+        index
+            .read(true)
+            .map_err(|err| format!("failed to read git index: {err}"))?;
+        let mut skip_paths = HashSet::new();
+        let mut prober = None;
+        for entry in index.iter() {
+            if !is_stage0_skip_worktree_entry(&entry) {
+                continue;
+            }
+            #[cfg(unix)]
+            let rel = bytes_to_path(&entry.path);
+            #[cfg(not(unix))]
+            let rel = PathBuf::from(index_path_to_string(&entry)?);
+            let active = match prober.as_mut() {
+                Some(active) => active,
+                None => {
+                    let canonical = raw_workdir.canonicalize().map_err(|err| err.to_string())?;
+                    prober.insert(
+                        SkipWorktreeProber::new(&canonical, true).map_err(|err| err.to_string())?,
+                    )
+                }
+            };
+            match active.probe_path(&rel) {
+                SkipWorktreeProbe::Absent => {
+                    let display = String::from_utf8_lossy(&entry.path);
+                    return Err(absent_skip_worktree_diff_error(&display));
+                }
+                SkipWorktreeProbe::Unresolved { detail, .. } => return Err(detail),
+                SkipWorktreeProbe::Present => {
+                    skip_paths.insert(entry.path);
+                }
+            }
+        }
+        let witness = match prober.map(SkipWorktreeProber::finish) {
+            None => None,
+            Some(SkipWorktreeWitnessCapture::Ready(witness)) => Some(witness),
+            Some(SkipWorktreeWitnessCapture::ChangedDuringCapture { path }) => {
+                return Err(changed_skip_worktree_diff_error(
+                    &crate::path_utils::workspace_relative_slash_path(&path),
+                ));
+            }
+            Some(SkipWorktreeWitnessCapture::Unresolved { path }) => {
+                return Err(format!(
+                    "skip-worktree path could not be verified: {}",
+                    crate::path_utils::workspace_relative_slash_path(&path)
+                ));
+            }
+            Some(SkipWorktreeWitnessCapture::CapExceeded { observed, limit }) => {
+                return Err(format!(
+                    "analyze_diff against the working tree cannot certify more than {limit} materialized skip-worktree entries (observed at least {observed}; tracked in #13089)"
+                ));
+            }
+            Some(SkipWorktreeWitnessCapture::None) => {
+                unreachable!("recording SkipWorktreeProber always produces a witness or failure")
+            }
+        };
+        let index_after_read = crate::analyzer::project::ignore_inputs::index_identity(&index_path)
+            .map_err(|err| err.to_string())?;
+        if index_after_read != index_before {
+            return Err(changed_skip_worktree_diff_error("git index modified"));
+        }
+        Ok(Self {
+            index_path,
+            index_before,
+            skip_paths,
+            witness,
+        })
+    }
+
+    pub fn verify(self, repo: &Repository, diff: &git2::Diff<'_>) -> Result<()> {
+        let mut index = repo
+            .index()
+            .map_err(|err| format!("failed to open git index: {err}"))?;
+        if index.path() != Some(self.index_path.as_path()) {
+            return Err(changed_skip_worktree_diff_error("git index path changed"));
+        }
+        let index_before_post =
+            crate::analyzer::project::ignore_inputs::index_identity(&self.index_path)
+                .map_err(|err| err.to_string())?;
+        if index_before_post != self.index_before {
+            return Err(changed_skip_worktree_diff_error("git index modified"));
+        }
+        index
+            .read(true)
+            .map_err(|err| format!("failed to read git index: {err}"))?;
+        let index_after = crate::analyzer::project::ignore_inputs::index_identity(&self.index_path)
+            .map_err(|err| err.to_string())?;
+        if index_after != self.index_before {
+            return Err(changed_skip_worktree_diff_error("git index modified"));
+        }
+        let post_skip: HashSet<Vec<u8>> = index
+            .iter()
+            .filter(is_stage0_skip_worktree_entry)
+            .map(|entry| entry.path)
+            .collect();
+        if post_skip != self.skip_paths {
+            return Err(changed_skip_worktree_diff_error(
+                "skip-worktree index entries changed",
+            ));
+        }
+        if let Some(witness) = self.witness {
+            let mut present_new_skip_paths: HashSet<&[u8]> = HashSet::new();
+            let mut removed_skip_paths: Vec<&[u8]> = Vec::new();
+            for delta in diff.deltas() {
+                let old_file = delta.old_file();
+                let new_file = delta.new_file();
+                let old_bytes = old_file.path_bytes();
+                let new_bytes = new_file.path_bytes();
+                let new_materialized = delta.status() != git2::Delta::Deleted
+                    && new_file.exists()
+                    && !matches!(
+                        new_file.mode(),
+                        git2::FileMode::Unreadable | git2::FileMode::Tree
+                    );
+                if let Some(key) = new_bytes.and_then(|bytes| self.skip_paths.get(bytes)) {
+                    if new_materialized {
+                        present_new_skip_paths.insert(key.as_slice());
+                    } else if delta.status() == git2::Delta::Deleted {
+                        removed_skip_paths.push(key.as_slice());
+                    } else {
+                        let display = String::from_utf8_lossy(key);
+                        return Err(absent_skip_worktree_diff_error(&display));
+                    }
+                }
+                if let Some(key) = old_bytes.and_then(|bytes| self.skip_paths.get(bytes))
+                    && (delta.status() == git2::Delta::Deleted || new_bytes != old_bytes)
+                {
+                    removed_skip_paths.push(key.as_slice());
+                }
+            }
+            for path_bytes in removed_skip_paths {
+                if !present_new_skip_paths.contains(path_bytes) {
+                    let display = String::from_utf8_lossy(path_bytes);
+                    return Err(absent_skip_worktree_diff_error(&display));
+                }
+            }
+            if !witness.verify_current().map_err(|err| err.to_string())? {
+                return Err(changed_skip_worktree_diff_error(
+                    "materialized skip-worktree entry changed or disappeared",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+enum WitnessRecorder {
+    Disabled,
+    Recording {
+        entries: std::collections::BTreeMap<PathBuf, SkipWorktreeBoundaryState>,
+        capture_directories:
+            std::collections::BTreeMap<PathBuf, crate::content_digest::FileIdentity>,
+    },
+    Failed(SkipWorktreeWitnessCapture),
+}
+
+struct SkipWorktreeProber {
+    workdir: PathBuf,
+    root: crate::contained_read::ContainedRoot,
+    recorder: WitnessRecorder,
+}
+impl SkipWorktreeProber {
+    fn new(workdir: &Path, record: bool) -> io::Result<Self> {
+        Ok(Self {
+            workdir: workdir.to_path_buf(),
+            root: crate::contained_read::ContainedRoot::open_for_lookup(workdir)?,
+            recorder: if record {
+                WitnessRecorder::Recording {
+                    entries: Default::default(),
+                    capture_directories: Default::default(),
+                }
+            } else {
+                WitnessRecorder::Disabled
+            },
+        })
+    }
+    fn is_recording(&self) -> bool {
+        matches!(self.recorder, WitnessRecorder::Recording { .. })
+    }
+    fn fail_witness(&mut self, failure: SkipWorktreeWitnessCapture) {
+        self.recorder = WitnessRecorder::Failed(failure);
+    }
+    fn mark_unresolved(
+        &mut self,
+        path: &Path,
+        kind: SkipWorktreeUnresolvedKind,
+        detail: String,
+    ) -> SkipWorktreeProbe {
+        if matches!(
+            self.recorder,
+            WitnessRecorder::Recording { .. }
+                | WitnessRecorder::Failed(
+                    SkipWorktreeWitnessCapture::CapExceeded { .. }
+                        | SkipWorktreeWitnessCapture::ChangedDuringCapture { .. }
+                )
+        ) {
+            self.fail_witness(SkipWorktreeWitnessCapture::Unresolved {
+                path: path.to_path_buf(),
+            });
+        }
+        SkipWorktreeProbe::Unresolved {
+            blocked_rel: path.to_path_buf(),
+            kind,
+            detail,
+        }
+    }
+    fn record(&mut self, path: PathBuf, state: SkipWorktreeBoundaryState) {
+        let WitnessRecorder::Recording { entries, .. } = &mut self.recorder else {
+            return;
+        };
+        if let Some(old) = entries.get(&path) {
+            if *old != state {
+                self.fail_witness(SkipWorktreeWitnessCapture::ChangedDuringCapture { path });
+            }
+        } else if entries.len() >= skip_witness_limit() {
+            let limit = skip_witness_limit();
+            self.fail_witness(SkipWorktreeWitnessCapture::CapExceeded {
+                observed: limit + 1,
+                limit,
+            });
+        } else {
+            entries.insert(path, state);
+        }
+    }
+    fn record_capture_directory(
+        &mut self,
+        dir_path: PathBuf,
+        identity: crate::content_digest::FileIdentity,
+    ) {
+        let WitnessRecorder::Recording {
+            capture_directories,
+            ..
+        } = &mut self.recorder
+        else {
+            return;
+        };
+        if let Some(old) = capture_directories.get(&dir_path) {
+            if *old != identity {
+                self.fail_witness(SkipWorktreeWitnessCapture::ChangedDuringCapture {
+                    path: dir_path,
+                });
+            }
+        } else {
+            capture_directories.insert(dir_path, identity);
+        }
+    }
+    fn finish(self) -> SkipWorktreeWitnessCapture {
+        match self.recorder {
+            WitnessRecorder::Disabled => SkipWorktreeWitnessCapture::None,
+            WitnessRecorder::Failed(failure) => failure,
+            WitnessRecorder::Recording {
+                entries,
+                capture_directories,
+            } => SkipWorktreeWitnessCapture::Ready(SkipWorktreeBoundaryWitness {
+                workdir: self.workdir,
+                root_identity: self.root.directory_identity(),
+                entries: entries.into_iter().collect(),
+                capture_directories: capture_directories.into_iter().collect(),
+            }),
+        }
+    }
+    fn probe_path(&mut self, rel: &Path) -> SkipWorktreeProbe {
+        use crate::contained_read::ChildComponentProbe;
+        let parts: Vec<_> = rel
+            .components()
+            .map(|part| match part {
+                std::path::Component::Normal(name) => Some(name.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() || parts.iter().any(Option::is_none) {
+            return self.mark_unresolved(
+                rel,
+                SkipWorktreeUnresolvedKind::Unreadable,
+                format!("invalid skip-worktree path {}", rel.display()),
+            );
+        }
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        let parents = &parts[..parts.len() - 1];
+        let mut current = PathBuf::new();
+        let mut held = None;
+        for name in parents {
+            let parent = held.as_ref().unwrap_or(&self.root);
+            let child = parent.probe_child_component_for_lookup(name);
+            let mut next = current.clone();
+            next.push(name);
+            match child {
+                ChildComponentProbe::Directory(child) => {
+                    held = Some(child);
+                    current = next;
+                }
+                ChildComponentProbe::Absent => {
+                    if !self.is_recording() {
+                        return SkipWorktreeProbe::Absent;
+                    }
+                    match parent.dir_file_identity() {
+                        Ok(id) => {
+                            self.record(next, SkipWorktreeBoundaryState::Absent);
+                            self.record_capture_directory(current, id);
+                        }
+                        Err(e) => {
+                            return self.mark_unresolved(
+                                &next,
+                                SkipWorktreeUnresolvedKind::Unreadable,
+                                e.to_string(),
+                            );
+                        }
+                    }
+                    return SkipWorktreeProbe::Absent;
+                }
+                ChildComponentProbe::NonDirectory {
+                    is_symlink,
+                    is_regular,
+                } => {
+                    if !self.is_recording() {
+                        return if is_symlink {
+                            self.mark_unresolved(
+                                &next,
+                                SkipWorktreeUnresolvedKind::AncestorSymlink,
+                                format!("skip-worktree ancestor is a symlink: {}", next.display()),
+                            )
+                        } else {
+                            SkipWorktreeProbe::Absent
+                        };
+                    }
+                    match parent.child_link_identity(name) {
+                        Ok(identity) => self.record(
+                            next.clone(),
+                            SkipWorktreeBoundaryState::NonDirectory {
+                                is_symlink,
+                                is_regular,
+                                identity,
+                            },
+                        ),
+                        Err(e) => {
+                            return self.mark_unresolved(
+                                &next,
+                                SkipWorktreeUnresolvedKind::Unreadable,
+                                e.to_string(),
+                            );
+                        }
+                    }
+                    if is_symlink {
+                        return self.mark_unresolved(
+                            &next,
+                            SkipWorktreeUnresolvedKind::AncestorSymlink,
+                            format!("skip-worktree ancestor is a symlink: {}", next.display()),
+                        );
+                    }
+                    return SkipWorktreeProbe::Absent;
+                }
+                ChildComponentProbe::Refused => {
+                    return self.mark_unresolved(
+                        &next,
+                        SkipWorktreeUnresolvedKind::Unreadable,
+                        format!("skip-worktree path refused: {}", next.display()),
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                ChildComponentProbe::Indeterminate(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    // The parent was opened with O_PATH, which needs no
+                    // permission on the parent itself. Its search permission is
+                    // checked when looking up a child, so this denial means the
+                    // held directory's entries are unknown, not just `next`.
+                    return self.mark_unresolved(
+                        &current,
+                        SkipWorktreeUnresolvedKind::Unreadable,
+                        e.to_string(),
+                    );
+                }
+                ChildComponentProbe::Indeterminate(e) => {
+                    return self.mark_unresolved(
+                        &next,
+                        SkipWorktreeUnresolvedKind::Unreadable,
+                        e.to_string(),
+                    );
+                }
+            }
+        }
+        let name = parts.last().expect("nonempty");
+        let parent = held.as_ref().unwrap_or(&self.root);
+        match parent.probe_child_component_for_lookup(name) {
+            ChildComponentProbe::Directory(_) => {
+                if !self.is_recording() {
+                    SkipWorktreeProbe::Absent
+                } else {
+                    match parent.dir_file_identity() {
+                        Ok(id) => {
+                            self.record(rel.to_path_buf(), SkipWorktreeBoundaryState::Directory);
+                            self.record_capture_directory(current, id);
+                            SkipWorktreeProbe::Absent
+                        }
+                        Err(e) => self.mark_unresolved(
+                            rel,
+                            SkipWorktreeUnresolvedKind::Unreadable,
+                            e.to_string(),
+                        ),
+                    }
+                }
+            }
+            ChildComponentProbe::Absent => {
+                if !self.is_recording() {
+                    SkipWorktreeProbe::Absent
+                } else {
+                    match parent.dir_file_identity() {
+                        Ok(id) => {
+                            self.record(rel.to_path_buf(), SkipWorktreeBoundaryState::Absent);
+                            self.record_capture_directory(current, id);
+                            SkipWorktreeProbe::Absent
+                        }
+                        Err(e) => self.mark_unresolved(
+                            rel,
+                            SkipWorktreeUnresolvedKind::Unreadable,
+                            e.to_string(),
+                        ),
+                    }
+                }
+            }
+            ChildComponentProbe::NonDirectory {
+                is_symlink,
+                is_regular,
+            } => {
+                if !self.is_recording() {
+                    if is_symlink || is_regular {
+                        SkipWorktreeProbe::Present
+                    } else {
+                        SkipWorktreeProbe::Absent
+                    }
+                } else {
+                    match parent.child_link_identity(name) {
+                        Ok(identity) => {
+                            self.record(
+                                rel.to_path_buf(),
+                                SkipWorktreeBoundaryState::NonDirectory {
+                                    is_symlink,
+                                    is_regular,
+                                    identity,
+                                },
+                            );
+                            if is_symlink || is_regular {
+                                SkipWorktreeProbe::Present
+                            } else {
+                                SkipWorktreeProbe::Absent
+                            }
+                        }
+                        Err(e) => self.mark_unresolved(
+                            rel,
+                            SkipWorktreeUnresolvedKind::Unreadable,
+                            e.to_string(),
+                        ),
+                    }
+                }
+            }
+            ChildComponentProbe::Refused => self.mark_unresolved(
+                rel,
+                SkipWorktreeUnresolvedKind::Unreadable,
+                format!("skip-worktree path refused: {}", rel.display()),
+            ),
+            #[cfg(target_os = "linux")]
+            ChildComponentProbe::Indeterminate(e)
+                if e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                self.mark_unresolved(
+                    &current,
+                    SkipWorktreeUnresolvedKind::Unreadable,
+                    e.to_string(),
+                )
+            }
+            ChildComponentProbe::Indeterminate(e) => {
+                self.mark_unresolved(rel, SkipWorktreeUnresolvedKind::Unreadable, e.to_string())
+            }
+        }
+    }
+}
+
 struct TrackedIdentity {
     oid: Oid,
     /// The index entry's mode. A symbolic link's entry names the link text,
@@ -1174,6 +1940,7 @@ struct TrackedIdentity {
     /// The entry is assume-unchanged or skip-worktree: `git status` does not
     /// check it, so its absence from the dirty set proves nothing.
     unchecked: bool,
+    skip_worktree: bool,
     file_size: u32,
     mtime_seconds: i32,
     mtime_nanoseconds: u32,
@@ -1217,9 +1984,10 @@ impl WorkingTreeIdentity {
     pub fn working_tree_paths(
         &self,
         subtree: Option<&str>,
-    ) -> Option<(HashSet<String>, Vec<PathBuf>)> {
+        owned: Option<&crate::analyzer::project::AnalyzerOwnedPaths>,
+    ) -> Result<Option<(HashSet<String>, Vec<PathBuf>)>> {
         if self.has_gitlinks {
-            return None;
+            return Ok(None);
         }
         let mut dirty = self.dirty.clone();
         dirty.extend(
@@ -1230,6 +1998,7 @@ impl WorkingTreeIdentity {
                 .cloned(),
         );
         let mut paths = HashSet::new();
+        let mut prober = None;
         listed_git_paths(
             self.tracked.keys().map(String::as_str),
             &dirty,
@@ -1238,10 +2007,35 @@ impl WorkingTreeIdentity {
             "",
             subtree,
             |_| Ok(true),
+            |rel| {
+                if !self
+                    .tracked
+                    .get(rel)
+                    .is_some_and(|entry| entry.skip_worktree)
+                {
+                    return Ok(None);
+                }
+                if owned.is_some_and(|owned| owned.contains(&self.workdir.join(rel))) {
+                    return Ok(Some(false));
+                }
+                if prober.is_none() {
+                    prober = Some(
+                        SkipWorktreeProber::new(&self.workdir, false).map_err(|e| e.to_string())?,
+                    );
+                }
+                match prober
+                    .as_mut()
+                    .expect("initialized")
+                    .probe_path(Path::new(rel))
+                {
+                    SkipWorktreeProbe::Present => Ok(Some(true)),
+                    SkipWorktreeProbe::Absent => Ok(Some(false)),
+                    SkipWorktreeProbe::Unresolved { detail, .. } => Err(detail),
+                }
+            },
             &mut paths,
-        )
-        .expect("an unprefixed listing checks no containment");
-        Some((paths, self.non_utf8_dirty.clone()))
+        )?;
+        Ok(Some((paths, self.non_utf8_dirty.clone())))
     }
 
     /// Stop serving this snapshot's index identity for explicitly changed paths.
@@ -1817,6 +2611,10 @@ fn working_tree_identity_from_parts(
                 // GIT_INDEX_ENTRY_VALID (assume-unchanged) and
                 // GIT_INDEX_ENTRY_SKIP_WORKTREE.
                 unchecked: entry.flags & 0x8000 != 0 || entry.flags_extended & 0x4000 != 0,
+                skip_worktree: entry.mode != 0o160000
+                    && entry.flags & 0x3000 == 0
+                    && entry.flags_extended & git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits()
+                        != 0,
                 file_size: entry.file_size,
                 mtime_seconds: entry.mtime.seconds(),
                 mtime_nanoseconds: entry.mtime.nanoseconds(),
@@ -2317,7 +3115,14 @@ fn contained_child_file(workdir: &Path, rel: &Path) -> Result<bool> {
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
         // Removed since Git reported it: not listed, as before.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
         Err(error) => return Err(error.to_string()),
     };
     if metadata.is_symlink() && !path.is_file() {
@@ -2358,13 +3163,15 @@ fn listed_git_paths<'a>(
     prefix: &str,
     scope: Option<&str>,
     contained: impl Fn(&Path) -> Result<bool>,
+    mut probe_skip: impl FnMut(&str) -> Result<Option<bool>>,
     paths: &mut HashSet<String>,
 ) -> Result<()> {
     for rel in tracked {
         if scope.is_some_and(|scope| !rel.starts_with(scope)) {
             continue;
         }
-        if (!dirty.contains(rel) || listed_working_tree_kind(&workdir.join(rel)))
+        if probe_skip(rel)?
+            .unwrap_or_else(|| !dirty.contains(rel) || listed_working_tree_kind(&workdir.join(rel)))
             && (prefix.is_empty() || contained(Path::new(rel))?)
         {
             paths.insert(format!("{prefix}{rel}"));
@@ -2525,7 +3332,14 @@ pub fn working_tree_paths_with_non_utf8(
     repo: &Repository,
     subtree: Option<&str>,
 ) -> Result<(HashSet<String>, Vec<std::path::PathBuf>)> {
-    let listing = working_tree_listing_with_inputs(repo, subtree, None, None)?;
+    let listing =
+        working_tree_listing_with_demand(repo, subtree, None, None, WitnessDemand::Discard)?;
+    if !listing.unresolved_skip_worktree.is_empty() {
+        return Err(format!(
+            "unresolved skip-worktree paths: {:?}",
+            listing.unresolved_skip_worktree
+        ));
+    }
     Ok((listing.paths, listing.non_utf8))
 }
 
@@ -2540,8 +3354,16 @@ pub struct WorkingTreeCaptureListing {
 pub fn working_tree_paths_for_capture(
     repo: &Repository,
     subtree: Option<&str>,
+    owned: Option<&crate::analyzer::project::AnalyzerOwnedPaths>,
 ) -> Result<WorkingTreeCaptureListing> {
-    let listing = working_tree_listing_with_inputs(repo, subtree, None, None)?;
+    let listing =
+        working_tree_listing_with_demand(repo, subtree, owned, None, WitnessDemand::Discard)?;
+    if !listing.unresolved_skip_worktree.is_empty() {
+        return Err(format!(
+            "unresolved skip-worktree paths: {:?}",
+            listing.unresolved_skip_worktree
+        ));
+    }
     Ok(WorkingTreeCaptureListing {
         paths: listing.paths,
         non_utf8: listing.non_utf8,
@@ -2557,6 +3379,30 @@ pub(crate) struct WorkingTreeListing {
     pub index_receipt: std::io::Result<crate::analyzer::project::ignore_inputs::IndexReceipt>,
     uninitialized_gitlinks: Vec<(String, Oid)>,
     skip_worktree: HashSet<String>,
+    pub(crate) unresolved_skip_worktree:
+        std::collections::BTreeSet<(String, SkipWorktreeUnresolvedKind)>,
+    pub(crate) skip_worktree_witness: SkipWorktreeWitnessCapture,
+}
+impl WorkingTreeListing {
+    pub(crate) fn has_scoped_skip_worktree(&self) -> bool {
+        !self.skip_worktree.is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        paths: impl IntoIterator<Item = String>,
+        non_utf8: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        Self {
+            paths: paths.into_iter().collect(),
+            non_utf8: non_utf8.into_iter().collect(),
+            directories: Ok(Default::default()),
+            index_receipt: Err(io::Error::other("test")),
+            uninitialized_gitlinks: Vec::new(),
+            skip_worktree: Default::default(),
+            unresolved_skip_worktree: Default::default(),
+            skip_worktree_witness: SkipWorktreeWitnessCapture::None,
+        }
+    }
 }
 
 /// `owned` is the listing's analyzer-owned path set. Its entries, and the
@@ -2570,6 +3416,22 @@ pub(crate) fn working_tree_listing_with_inputs(
     owned: Option<&crate::analyzer::project::AnalyzerOwnedPaths>,
     pre_inputs: Option<&crate::analyzer::project::ignore_inputs::GitPreInputs>,
 ) -> Result<WorkingTreeListing> {
+    working_tree_listing_with_demand(repo, subtree, owned, pre_inputs, WitnessDemand::Retain)
+}
+
+#[derive(Clone, Copy)]
+enum WitnessDemand {
+    Retain,
+    Discard,
+}
+
+fn working_tree_listing_with_demand(
+    repo: &Repository,
+    subtree: Option<&str>,
+    owned: Option<&crate::analyzer::project::AnalyzerOwnedPaths>,
+    pre_inputs: Option<&crate::analyzer::project::ignore_inputs::GitPreInputs>,
+    witness_demand: WitnessDemand,
+) -> Result<WorkingTreeListing> {
     let mut index_receipt = Err(std::io::Error::other("no listing index"));
     let mut directories = std::collections::BTreeSet::new();
     let mut census_failure = None;
@@ -2577,6 +3439,8 @@ pub(crate) fn working_tree_listing_with_inputs(
     let mut non_utf8 = Vec::new();
     let mut uninitialized_gitlinks = Vec::new();
     let mut skip_worktree = HashSet::new();
+    let mut unresolved_skip_worktree = std::collections::BTreeSet::new();
+    let mut skip_worktree_witness = SkipWorktreeWitnessCapture::None;
     // Strict descendant workdirs make traversal acyclic. The stack and full
     // listing belong to this query only, not to a retained workspace index.
     let mut pending = vec![(
@@ -2649,14 +3513,9 @@ pub(crate) fn working_tree_listing_with_inputs(
         let mut has_gitlinks = false;
         let mut visited_gitlinks = HashSet::new();
         let mut tracked = Vec::new();
+        let mut local_skip = HashSet::new();
         for entry in index.iter() {
             let rel = index_path_to_string(&entry)?;
-            if entry.flags & 0x3000 == 0
-                && entry.flags_extended & git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits() != 0
-                && scope.as_deref().is_none_or(|scope| rel.starts_with(scope))
-            {
-                skip_worktree.insert(format!("{prefix}{rel}"));
-            }
             if scope.as_deref().is_none_or(|scope| rel.starts_with(scope)) {
                 record_entry(Path::new(&rel));
             }
@@ -2686,8 +3545,30 @@ pub(crate) fn working_tree_listing_with_inputs(
                 }
                 continue;
             }
+            if scope.as_deref().is_none_or(|scope| rel.starts_with(scope))
+                && is_stage0_skip_worktree_entry(&entry)
+            {
+                if owned.is_some_and(|owned| owned.contains(&workdir.join(&rel))) {
+                    continue;
+                }
+                local_skip.insert(rel.clone());
+                skip_worktree.insert(format!("{prefix}{rel}"));
+            }
             tracked.push(rel);
         }
+        let mut prober = if local_skip.is_empty() {
+            None
+        } else {
+            Some(
+                SkipWorktreeProber::new(
+                    &workdir,
+                    matches!(witness_demand, WitnessDemand::Retain)
+                        && prefix.is_empty()
+                        && !has_gitlinks,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        };
         if has_gitlinks {
             census_failure = Some("submodule input scope".to_owned());
         }
@@ -2699,8 +3580,34 @@ pub(crate) fn working_tree_listing_with_inputs(
             &prefix,
             scope.as_deref(),
             |rel| contained_child_file(&workdir, rel),
+            |rel| {
+                if !local_skip.contains(rel) {
+                    return Ok(None);
+                }
+                match prober
+                    .as_mut()
+                    .expect("skip prober")
+                    .probe_path(Path::new(rel))
+                {
+                    SkipWorktreeProbe::Present => Ok(Some(true)),
+                    SkipWorktreeProbe::Absent => Ok(Some(false)),
+                    SkipWorktreeProbe::Unresolved {
+                        blocked_rel, kind, ..
+                    } => {
+                        let blocked =
+                            crate::path_utils::workspace_relative_slash_path(&blocked_rel);
+                        unresolved_skip_worktree.insert((format!("{prefix}{blocked}"), kind));
+                        Ok(Some(false))
+                    }
+                }
+            },
             &mut paths,
         )?;
+        if prefix.is_empty()
+            && let Some(prober) = prober
+        {
+            skip_worktree_witness = prober.finish();
+        }
     }
     Ok(WorkingTreeListing {
         paths,
@@ -2709,6 +3616,8 @@ pub(crate) fn working_tree_listing_with_inputs(
         index_receipt,
         uninitialized_gitlinks,
         skip_worktree,
+        unresolved_skip_worktree,
+        skip_worktree_witness,
     })
 }
 
@@ -2837,6 +3746,24 @@ impl WorkingTreeMembership {
                 child_membership = Some(WorkingTreeMembership::new(&child)?);
                 in_child = true;
                 continue;
+            }
+            let is_stage0_skip = !relative.as_os_str().is_empty()
+                && index
+                    .get_path(&relative, 0)
+                    .is_some_and(|entry| is_stage0_skip_worktree_entry(&entry));
+            if is_stage0_skip {
+                let mut prober = SkipWorktreeProber::new(&membership.workdir, false)
+                    .map_err(|e| e.to_string())?;
+                match prober.probe_path(&relative) {
+                    SkipWorktreeProbe::Absent => return Ok(false),
+                    SkipWorktreeProbe::Unresolved { detail, .. } => return Err(detail),
+                    SkipWorktreeProbe::Present => {
+                        if in_child && !contained_child_file(&membership.workdir, &relative)? {
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                }
             }
             if !listed_working_tree_kind(&membership.workdir.join(&relative)) {
                 return Ok(false);
@@ -3065,7 +3992,7 @@ pub fn existing_working_tree_oids(root: &Path) -> Result<HashSet<String>> {
     let index_path = repo.path().join("index");
     let index_before = std::fs::metadata(&index_path).ok();
     let identity = working_tree_identity(&repo)?;
-    let paths: Vec<String> = match identity.working_tree_paths(None) {
+    let paths: Vec<String> = match identity.working_tree_paths(None, None)? {
         Some((paths, _non_utf8)) => paths.into_iter().collect(),
         None => all_working_tree_paths(&repo)?.into_iter().collect(),
     };
@@ -4986,6 +5913,611 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    #[hardwon("#13089: one-shot sibling probes must not reuse a replaced parent")]
+    fn one_shot_skip_probe_reopens_replaced_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        let mut prober = SkipWorktreeProber::new(root, false).unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("dir/a.rs")),
+            SkipWorktreeProbe::Absent
+        ));
+        std::fs::rename(root.join("dir"), root.join("old")).unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/b.rs"), "new").unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("dir/b.rs")),
+            SkipWorktreeProbe::Present
+        ));
+    }
+
+    #[test]
+    #[hardwon("#13089: probes after witness capture fails must reopen replaced parents")]
+    fn failed_witness_skip_probe_reopens_replaced_parent() {
+        {
+            let _limit = set_skip_worktree_witness_limit_for_test(1);
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+            let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+            assert!(matches!(
+                prober.probe_path(Path::new("dir/a.rs")),
+                SkipWorktreeProbe::Absent
+            ));
+            assert!(matches!(
+                prober.probe_path(Path::new("dir/sub/x.rs")),
+                SkipWorktreeProbe::Absent
+            ));
+            std::fs::rename(root.join("dir"), root.join("old")).unwrap();
+            std::fs::create_dir(root.join("dir")).unwrap();
+            std::fs::write(root.join("dir/b.rs"), "new").unwrap();
+            assert!(matches!(
+                prober.probe_path(Path::new("dir/b.rs")),
+                SkipWorktreeProbe::Present
+            ));
+            assert!(matches!(
+                prober.finish(),
+                SkipWorktreeWitnessCapture::CapExceeded {
+                    observed: 2,
+                    limit: 1
+                }
+            ));
+        }
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::create_dir(root.join("dir")).unwrap();
+            let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+            assert!(matches!(
+                prober.probe_path(Path::new("dir/a.rs")),
+                SkipWorktreeProbe::Absent
+            ));
+            assert!(matches!(
+                prober.probe_path(Path::new("../escape")),
+                SkipWorktreeProbe::Unresolved { .. }
+            ));
+            std::fs::rename(root.join("dir"), root.join("old")).unwrap();
+            std::fs::create_dir(root.join("dir")).unwrap();
+            std::fs::write(root.join("dir/b.rs"), "new").unwrap();
+            assert!(matches!(
+                prober.probe_path(Path::new("dir/b.rs")),
+                SkipWorktreeProbe::Present
+            ));
+            assert!(matches!(
+                prober.finish(),
+                SkipWorktreeWitnessCapture::Unresolved { .. }
+            ));
+        }
+    }
+
+    #[test]
+    #[hardwon("#13089: recording probes must not reuse a replaced parent")]
+    fn recording_skip_probe_reopens_replaced_parent_and_detects_change() {
+        for materialized in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::create_dir(root.join("dir")).unwrap();
+            let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+            assert!(matches!(
+                prober.probe_path(Path::new("dir/a.rs")),
+                SkipWorktreeProbe::Absent
+            ));
+            std::fs::rename(root.join("dir"), root.join("old")).unwrap();
+            std::fs::create_dir(root.join("dir")).unwrap();
+            if materialized {
+                std::fs::write(root.join("dir/b.rs"), "new").unwrap();
+                assert!(matches!(
+                    prober.probe_path(Path::new("dir/b.rs")),
+                    SkipWorktreeProbe::Present
+                ));
+                let SkipWorktreeWitnessCapture::Ready(witness) = prober.finish() else {
+                    panic!("expected witness")
+                };
+                assert!(!witness.verify_capture().unwrap());
+            } else {
+                assert!(matches!(
+                    prober.probe_path(Path::new("dir/b.rs")),
+                    SkipWorktreeProbe::Absent
+                ));
+                assert!(
+                    matches!(prober.finish(), SkipWorktreeWitnessCapture::ChangedDuringCapture { path } if path == Path::new("dir"))
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#13089: materialized skip-worktree type changes must not be refused as absent")]
+    fn skip_worktree_diff_guard_allows_materialized_typechange() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        std::fs::write(root.join("a.rs"), "pub fn old() {}\n").unwrap();
+        std::fs::write(root.join("target.rs"), "pub fn linked() {}\n").unwrap();
+        commit_all(&repo, "base");
+        let base_tree = repo.head().unwrap().peel_to_tree().unwrap();
+        std::fs::remove_file(root.join("a.rs")).unwrap();
+        std::os::unix::fs::symlink("target.rs", root.join("a.rs")).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["add", "a.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "a.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let guard = SkipWorktreeDiffGuard::capture(&repo).unwrap();
+        let mut opts = git2::DiffOptions::new();
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true);
+        let diff =
+            diff_tree_to_workdir_with_index(&repo, Some(&base_tree), Some(&mut opts)).unwrap();
+        let statuses: Vec<_> = diff
+            .deltas()
+            .filter(|delta| {
+                delta.old_file().path() == Some(Path::new("a.rs"))
+                    || delta.new_file().path() == Some(Path::new("a.rs"))
+            })
+            .map(|delta| delta.status())
+            .collect();
+        assert!(
+            statuses.contains(&git2::Delta::Deleted) && statuses.contains(&git2::Delta::Added),
+            "expected split typechange deltas for a.rs, got {statuses:?}"
+        );
+        guard.verify(&repo, &diff).unwrap();
+        // Removing the materialized symlink after capture must still fail verification.
+        let guard_after = SkipWorktreeDiffGuard::capture(&repo).unwrap();
+        std::fs::remove_file(root.join("a.rs")).unwrap();
+        let removed_diff =
+            diff_tree_to_workdir_with_index(&repo, Some(&base_tree), Some(&mut opts)).unwrap();
+        assert!(guard_after.verify(&repo, &removed_diff).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon("#13089: search-only worktree roots must open with O_PATH on Linux")]
+    fn skipped_file_below_search_only_root_uses_opath() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore root permissions");
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        std::fs::write(root.join("file.rs"), "present").unwrap();
+        std::fs::write(root.join("missing.rs"), "missing").unwrap();
+        commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "file.rs", "missing.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("missing.rs")).unwrap();
+        std::fs::set_permissions(root.join(".git"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let _restore = Restore(root.to_path_buf());
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let lookup = crate::contained_read::ContainedRoot::open_for_lookup(root).unwrap();
+        // SAFETY: lookup holds this descriptor throughout the call.
+        let flags = unsafe { libc::fcntl(lookup.raw_fd_for_test(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_PATH != 0);
+        assert!(working_tree_path_is_listed(&repo, Path::new("file.rs")).unwrap());
+        assert!(!working_tree_path_is_listed(&repo, Path::new("missing.rs")).unwrap());
+        let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("missing.rs")),
+            SkipWorktreeProbe::Absent
+        ));
+        let SkipWorktreeWitnessCapture::Ready(witness) = prober.finish() else {
+            panic!("expected witness")
+        };
+        assert!(witness.verify_current().unwrap());
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.join("missing.rs"), "created").unwrap();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o111)).unwrap();
+        assert!(!witness.verify_current().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon("#13089: search-only ancestors must be traversed with O_PATH")]
+    fn skipped_file_below_search_only_directory_uses_opath() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore directory permissions");
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        let directory = root.join("dir");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("file.rs"), "source").unwrap();
+        commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "dir/file.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _restore = Restore(directory.clone());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let parent = crate::contained_read::ContainedRoot::open(root).unwrap();
+        let crate::contained_read::ChildComponentProbe::Directory(child) =
+            parent.probe_child_component_for_lookup(std::ffi::OsStr::new("dir"))
+        else {
+            panic!("expected lookup directory")
+        };
+        // SAFETY: child holds this open descriptor throughout the call.
+        let flags = unsafe { libc::fcntl(child.raw_fd_for_test(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_PATH != 0);
+        assert!(
+            all_working_tree_paths(&repo)
+                .unwrap()
+                .contains("dir/file.rs")
+        );
+        let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("dir/file.rs")),
+            SkipWorktreeProbe::Present
+        ));
+        let SkipWorktreeWitnessCapture::Ready(witness) = prober.finish() else {
+            panic!("expected witness")
+        };
+        assert!(witness.verify_current().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon("#21160: a skipped leaf below an unsearchable ancestor reports the ancestor")]
+    fn skip_worktree_nested_path_below_unsearchable_ancestor_reports_the_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore directory permissions");
+            }
+        }
+        let temp = tempfile::tempdir().expect("temporary workspace");
+        let root = temp.path();
+        std::fs::create_dir(root.join("blocked")).expect("create blocked directory");
+        let _restore = Restore(root.join("blocked"));
+        std::fs::set_permissions(root.join("blocked"), std::fs::Permissions::from_mode(0o0))
+            .expect("make blocked directory unsearchable");
+        let mut prober = SkipWorktreeProber::new(root, false).expect("open skip-worktree prober");
+        match prober.probe_path(Path::new("blocked/sub/skip.rs")) {
+            SkipWorktreeProbe::Unresolved {
+                blocked_rel, kind, ..
+            } => {
+                assert_eq!(blocked_rel, Path::new("blocked"));
+                assert_eq!(kind, SkipWorktreeUnresolvedKind::Unreadable);
+            }
+            other => panic!("expected the unsearchable ancestor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[hardwon("#13089: skipped index entries are listed only when materialized")]
+    fn skip_worktree_listing_follows_materialization_and_preserves_assume_valid() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        std::fs::write(root.join("skip.rs"), "old").unwrap();
+        std::fs::write(root.join("assumed.rs"), "old").unwrap();
+        commit_all(&repo, "initial");
+        for (flag, path) in [
+            ("--skip-worktree", "skip.rs"),
+            ("--assume-unchanged", "assumed.rs"),
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(["update-index", flag, path])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-t", "skip.rs"])
+            .output()
+            .unwrap();
+        assert!(status.stdout.starts_with(b"S "));
+        std::fs::remove_file(root.join("skip.rs")).unwrap();
+        std::fs::remove_file(root.join("assumed.rs")).unwrap();
+        let paths = all_working_tree_paths(&repo).unwrap();
+        assert!(!paths.contains("skip.rs"));
+        assert!(paths.contains("assumed.rs"));
+        assert!(!working_tree_path_is_listed(&repo, Path::new("skip.rs")).unwrap());
+        std::fs::write(root.join("skip.rs"), "changed").unwrap();
+        assert!(all_working_tree_paths(&repo).unwrap().contains("skip.rs"));
+        assert_eq!(std::fs::read(root.join("skip.rs")).unwrap(), b"changed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#13089: skipped paths behind symlinks must fail closed")]
+    fn skip_worktree_probe_preserves_dangling_leaf_and_refuses_ancestor_link() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/file.rs"), "old").unwrap();
+        symlink("missing", root.join("leaf.rs")).unwrap();
+        commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "dir/file.rs", "leaf.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(all_working_tree_paths(&repo).unwrap().contains("leaf.rs"));
+        std::fs::remove_file(root.join("dir/file.rs")).unwrap();
+        std::fs::remove_dir(root.join("dir")).unwrap();
+        symlink(".", root.join("dir")).unwrap();
+        let listing = working_tree_listing_with_inputs(&repo, None, None, None).unwrap();
+        assert!(listing.unresolved_skip_worktree.contains(&(
+            "dir".to_owned(),
+            SkipWorktreeUnresolvedKind::AncestorSymlink
+        )));
+        assert!(all_working_tree_paths(&repo).is_err());
+        assert!(working_tree_path_is_listed(&repo, Path::new("dir/file.rs")).is_err());
+        assert!(
+            working_tree_identity(&repo)
+                .unwrap()
+                .working_tree_paths(None, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[hardwon("#13089: skip-worktree boundary changes must invalidate a listing witness")]
+    fn skip_worktree_boundary_witness_detects_creation_and_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("pkg/new/file.rs")),
+            SkipWorktreeProbe::Absent
+        ));
+        let SkipWorktreeWitnessCapture::Ready(witness) = prober.finish() else {
+            panic!("expected witness")
+        };
+        assert!(witness.verify_current().unwrap());
+        std::fs::create_dir(root.join("pkg/new")).unwrap();
+        std::fs::write(root.join("pkg/new/file.rs"), "new").unwrap();
+        assert!(!witness.verify_current().unwrap());
+        let _limit = set_skip_worktree_witness_limit_for_test(0);
+        let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("pkg/new/file.rs")),
+            SkipWorktreeProbe::Present
+        ));
+        assert!(matches!(
+            prober.finish(),
+            SkipWorktreeWitnessCapture::CapExceeded {
+                observed: 1,
+                limit: 0
+            }
+        ));
+    }
+
+    #[test]
+    #[hardwon("#13089: plain sparse checkout listed absent skipped entries")]
+    fn plain_sparse_checkout_matches_git_materialization_in_both_modes() {
+        for cone in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let repo = init_repo(root);
+            for dir in ["inside", "outside"] {
+                std::fs::create_dir(root.join(dir)).unwrap();
+            }
+            for path in ["inside/a.rs", "outside/b.rs"] {
+                std::fs::write(root.join(path), "fn f() {}\n").unwrap();
+            }
+            commit_all(&repo, "initial");
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                output.stdout
+            };
+            if cone {
+                run(&["sparse-checkout", "init", "--cone"]);
+                run(&["sparse-checkout", "set", "inside"]);
+            } else {
+                run(&["sparse-checkout", "init", "--no-cone"]);
+                run(&["sparse-checkout", "set", "--no-cone", "/inside/"]);
+            }
+            assert!(run(&["ls-files", "-t", "outside/b.rs"]).starts_with(b"S "));
+            assert!(!root.join("outside/b.rs").exists());
+            let listed = all_working_tree_paths(&repo).unwrap();
+            assert!(listed.contains("inside/a.rs"));
+            assert!(!listed.contains("outside/b.rs"));
+        }
+    }
+
+    #[test]
+    #[hardwon("#13089: skip-worktree parent replacement must invalidate the boundary")]
+    fn skip_worktree_boundary_detects_removal_and_non_directory_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("block"), "old").unwrap();
+        let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("block/file.rs")),
+            SkipWorktreeProbe::Absent
+        ));
+        let SkipWorktreeWitnessCapture::Ready(witness) = prober.finish() else {
+            panic!("expected witness")
+        };
+        std::fs::remove_file(root.join("block")).unwrap();
+        std::fs::create_dir(root.join("block")).unwrap();
+        std::fs::write(root.join("block/file.rs"), "new").unwrap();
+        assert!(!witness.verify_current().unwrap());
+        let mut prober = SkipWorktreeProber::new(root, true).unwrap();
+        assert!(matches!(
+            prober.probe_path(Path::new("block/file.rs")),
+            SkipWorktreeProbe::Present
+        ));
+        let SkipWorktreeWitnessCapture::Ready(witness) = prober.finish() else {
+            panic!("expected witness")
+        };
+        std::fs::remove_file(root.join("block/file.rs")).unwrap();
+        assert!(!witness.verify_current().unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13089: capture guards directory churn while warm updates survive unrelated siblings"
+    )]
+    fn skip_worktree_boundary_detects_sibling_and_directory_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        let capture = || {
+            let mut probe = SkipWorktreeProber::new(root, true).unwrap();
+            assert!(matches!(
+                probe.probe_path(Path::new("pkg/missing.rs")),
+                SkipWorktreeProbe::Absent
+            ));
+            let SkipWorktreeWitnessCapture::Ready(witness) = probe.finish() else {
+                panic!("expected witness")
+            };
+            witness
+        };
+        let witness = capture();
+        std::fs::write(root.join("pkg/ignored.txt"), "ignored").unwrap();
+        // NTFS can apply a directory's timestamp update lazily, so an
+        // immediate sibling write does not reliably move the captured
+        // identity. Force the change this capture-only guard compares instead
+        // of depending on the filesystem's update timing (#21328).
+        filetime::set_file_mtime(
+            root.join("pkg"),
+            filetime::FileTime::from_unix_time(1_000_000_000, 0),
+        )
+        .unwrap();
+        assert!(!witness.verify_capture().unwrap());
+        assert!(witness.verify_current().unwrap());
+        let witness = capture();
+        std::fs::rename(root.join("pkg"), root.join("old-pkg")).unwrap();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        assert!(!witness.verify_capture().unwrap());
+        assert!(witness.verify_current().unwrap());
+        std::fs::write(root.join("pkg/missing.rs"), "materialized").unwrap();
+        assert!(!witness.verify_current().unwrap());
+        std::fs::remove_file(root.join("pkg/missing.rs")).unwrap();
+        #[cfg(unix)]
+        {
+            let witness = capture();
+            std::fs::remove_dir(root.join("pkg")).unwrap();
+            std::os::unix::fs::symlink(root.join("old-pkg"), root.join("pkg")).unwrap();
+            assert!(!witness.verify_capture().unwrap());
+            assert!(!witness.verify_current().unwrap());
+        }
+    }
+
+    #[test]
+    #[hardwon("#13089: owned skip-worktree paths must not enter listing witnesses")]
+    fn skip_worktree_owned_path_is_filtered_before_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        std::fs::create_dir_all(root.join(".bifrost/cache")).unwrap();
+        std::fs::write(root.join(".bifrost/cache/owned.rs"), "private").unwrap();
+        commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", ".bifrost/cache/owned.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join(".bifrost/cache/owned.rs")).unwrap();
+        let owned = crate::analyzer::project::AnalyzerOwnedPaths::new(root);
+        let listing = working_tree_listing_with_inputs(&repo, None, Some(&owned), None).unwrap();
+        assert!(listing.skip_worktree.is_empty());
+        assert!(listing.unresolved_skip_worktree.is_empty());
+        assert!(matches!(
+            listing.skip_worktree_witness,
+            SkipWorktreeWitnessCapture::None
+        ));
+        let capture = working_tree_paths_for_capture(&repo, None, Some(&owned)).unwrap();
+        assert!(capture.skip_worktree.is_empty());
+        assert!(!capture.paths.contains(".bifrost/cache/owned.rs"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            struct Restore(PathBuf, std::fs::Permissions);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    std::fs::set_permissions(&self.0, self.1.clone())
+                        .expect("restore directory permissions");
+                }
+            }
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                let dir = root.join(".bifrost/cache");
+                let _restore = Restore(dir.clone(), std::fs::metadata(&dir).unwrap().permissions());
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+                let capture = working_tree_paths_for_capture(&repo, None, Some(&owned)).unwrap();
+                assert!(capture.skip_worktree.is_empty());
+                assert!(!capture.paths.contains(".bifrost/cache/owned.rs"));
+            }
+        }
+    }
+
     fn stage_cache_file(repo: &Repository, relative: &str) {
         let path = repo.workdir().unwrap().join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -6497,6 +8029,73 @@ mod tests {
         index.write().unwrap();
         drop(index);
         commit_paths(parent, &[".gitmodules"], "register child");
+    }
+
+    #[test]
+    #[hardwon("#13089: submodule skip-worktree paths must use their own working directory")]
+    fn submodule_skip_worktree_uses_child_root_and_prefixed_membership() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = init_repo(temp.path());
+        let child = initialized_child(&parent, "vendor/child");
+        let root = child.workdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "tracked.py"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("tracked.py")).unwrap();
+        let listing = working_tree_listing_with_inputs(&parent, None, None, None).unwrap();
+        assert!(listing.skip_worktree.contains("vendor/child/tracked.py"));
+        assert!(!listing.paths.contains("vendor/child/tracked.py"));
+        std::fs::write(root.join("tracked.py"), "changed").unwrap();
+        let listing = working_tree_listing_with_inputs(&parent, None, None, None).unwrap();
+        assert!(listing.paths.contains("vendor/child/tracked.py"));
+    }
+
+    #[test]
+    #[hardwon("#13089: capture fallback outside a gitlink scope must not create a witness")]
+    fn capture_outside_gitlink_scope_does_not_record_skip_witness() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(temp.path().join("src/skip.rs"), "old").unwrap();
+        std::fs::write(temp.path().join("src/kept.rs"), "kept").unwrap();
+        commit_all(&repo, "initial");
+        let _child = initialized_child(&repo, "vendor/child");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(temp.path())
+                .args(["update-index", "--skip-worktree", "src/skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(temp.path().join("src/skip.rs")).unwrap();
+        let _limit = set_skip_worktree_witness_limit_for_test(0);
+        let scan = working_tree_listing_with_demand(
+            &repo,
+            Some("src/"),
+            None,
+            None,
+            WitnessDemand::Discard,
+        )
+        .unwrap();
+        assert!(matches!(
+            scan.skip_worktree_witness,
+            SkipWorktreeWitnessCapture::None
+        ));
+        let listing = working_tree_paths_for_capture(&repo, Some("src/"), None).unwrap();
+        assert_eq!(listing.paths, HashSet::from(["src/kept.rs".to_owned()]));
+        assert_eq!(
+            listing.skip_worktree,
+            HashSet::from(["src/skip.rs".to_owned()])
+        );
+        assert!(listing.uninitialized_gitlinks.is_empty());
     }
 
     #[test]

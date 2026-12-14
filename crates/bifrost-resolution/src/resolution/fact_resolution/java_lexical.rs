@@ -12,7 +12,7 @@ pub(super) struct JavaLexicalMemberOrigin {
 }
 
 pub(super) struct PendingLexicalHierarchy {
-    answers: Vec<(SemanticId, SharedAnswer)>,
+    answers: Vec<(SemanticId, AnswerEntry)>,
     completion: ResolutionCompletion,
     cursor: usize,
     replay: Option<JavaLexicalReplay>,
@@ -64,7 +64,7 @@ fn settle_selected_hierarchy_occurrence(
 
 impl PendingLexicalHierarchy {
     pub(super) fn new(
-        answers: Vec<(SemanticId, SharedAnswer)>,
+        answers: Vec<(SemanticId, AnswerEntry)>,
         completion: ResolutionCompletion,
     ) -> Self {
         Self {
@@ -79,7 +79,7 @@ impl PendingLexicalHierarchy {
         self.cursor == self.answers.len()
     }
 
-    pub(super) fn into_answers(self) -> (Vec<(SemanticId, SharedAnswer)>, ResolutionCompletion) {
+    pub(super) fn into_answers(self) -> (Vec<(SemanticId, AnswerEntry)>, ResolutionCompletion) {
         (self.answers, self.completion)
     }
 
@@ -119,7 +119,7 @@ impl PendingLexicalHierarchy {
     pub(super) fn cancel(mut self, evaluation: &mut FactEvaluation<'_, '_>) {
         evaluation.observe_cancellation_completion(&self.completion);
         for (_, answer) in &self.answers {
-            evaluation.observe_resolution_answer_cancellation_evidence(answer);
+            evaluation.observe_resolution_answer_cancellation_evidence(&answer.answer);
         }
         if let Some(replay) = self.replay.take() {
             replay.cancel(evaluation);
@@ -143,7 +143,7 @@ impl PendingLexicalHierarchy {
         }
         let (reference, answer) = &self.answers[self.cursor];
         if self.replay.is_none() {
-            self.replay = JavaLexicalReplay::prepare(evaluation, *reference, answer)?;
+            self.replay = JavaLexicalReplay::prepare(evaluation, *reference, &answer.answer)?;
             if self.replay.is_none() {
                 self.cursor += 1;
                 return Ok(DemandFactEvaluationPoll::Continue);
@@ -162,7 +162,8 @@ impl PendingLexicalHierarchy {
             ),
             DemandQualifiedPoll::Ready(answer) => {
                 if let Some(answer) = answer {
-                    self.answers[self.cursor].1 = Arc::new(answer);
+                    self.answers[self.cursor].1 =
+                        AnswerEntry::pending_member_evidence(Arc::new(answer));
                 }
                 let replay = self.replay.take().unwrap();
                 if evaluation.cancellation_observed {
@@ -990,15 +991,15 @@ impl FactEvaluation<'_, '_> {
     pub(super) fn replay_eager_java_lexical(
         &mut self,
         reference: SemanticId,
-        answer: SharedAnswer,
-    ) -> StoreResult<Option<SharedAnswer>> {
-        if !matches!(answer.completion(), ResolutionCompletion::Incomplete(reasons)
+        entry: AnswerEntry,
+    ) -> StoreResult<Option<AnswerEntry>> {
+        if !matches!(entry.answer.completion(), ResolutionCompletion::Incomplete(reasons)
             if reasons.iter().any(|reason| matches!(reason, ResolutionIncompleteReason::UnsupportedSemantic(_))))
         {
-            return Ok(Some(answer));
+            return Ok(Some(entry));
         }
         let mut frame =
-            PendingLexicalHierarchy::new(vec![(reference, answer)], ResolutionCompletion::Complete);
+            PendingLexicalHierarchy::new(vec![(reference, entry)], ResolutionCompletion::Complete);
         while !frame.is_finished() {
             let result = frame.poll(self, &mut |_| Ok(DemandForwardReadiness::Ready))?;
             if self.cancellation_observed || self.cancellation.is_cancelled() {

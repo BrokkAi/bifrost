@@ -398,27 +398,6 @@ pub struct GuardedPathOpenFrontier {
     pub detail: String,
 }
 
-// Keep query/column labels aligned with the serialized enum values.
-macro_rules! labeled_enum {
-    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name {
-            $($variant),+
-        }
-
-        impl $name {
-            pub const LABELS: &'static [&'static str] = &[$($label),+];
-
-            pub const fn label(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $label),+
-                }
-            }
-        }
-    };
-}
-
 labeled_enum! {
     GuardedPathDirection {
         Outgoing => "outgoing",
@@ -544,6 +523,10 @@ labeled_enum! {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+/// What a guarded-path or contract-case frontier is open about.
+///
+/// `callee_not_entered`: a call on a contract case's route was not entered, so
+/// the case does not describe the callee's outcomes or effects.
 pub enum GuardedPathOpenKind {
     GuardedMatchDispatchOpen,
     SwitchFallthroughOpen,
@@ -570,6 +553,8 @@ pub enum GuardedPathOpenKind {
     ExitOperandOpen,
     OutcomeConstructorUnresolved,
     AsyncBodyFlowOpen,
+    CalleeNotEntered,
+    TraceOpen,
 }
 
 pub(super) fn event_location(event: &GuardedPathEvent) -> String {

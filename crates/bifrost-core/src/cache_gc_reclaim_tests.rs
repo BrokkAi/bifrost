@@ -4314,6 +4314,8 @@ fn rust_manifest_intervals_keep_live_digests_and_drain_retired_payload() {
                VALUES(printf('%064x',1),'rust',0,1,'computed',zeroblob(32)),
                      (printf('%064x',1),'rust',0,2,'computed',zeroblob(32));",
         ).unwrap();
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
         state.install(&conn);
         let access = Collection::Forced(cache_db::BUSY_TIMEOUT).into();
         mark_retiring_revisions(&mut conn, &db, access).unwrap();

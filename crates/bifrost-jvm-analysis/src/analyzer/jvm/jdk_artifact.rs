@@ -2,7 +2,7 @@ use crate::analyzer::jvm::java_artifact::MAX_SOURCE_ENTRY_BYTES;
 
 use crate::analyzer::jvm::java_artifact::ZipDirectoryStatus;
 
-use crate::analyzer::jvm::java_artifact::java_api_facts_with_loss_budget;
+use crate::analyzer::jvm::java_artifact::jdk_curated_java_api_facts_with_loss_budget;
 
 use crate::analyzer::jvm::java_artifact::select_hidden_ancestors;
 use crate::analyzer::jvm::java_artifact::{
@@ -1311,7 +1311,7 @@ impl JdkSourceArchivePackProducer {
                         std::mem::take(&mut declaration.hierarchy_unknown_candidates);
                     let unknown_unbounded = declaration.hierarchy_unknown_unbounded;
                     let unknown_truncated = declaration.hierarchy_unknown_truncated;
-                    let (mut types, members) = java_api_facts_with_loss_budget(
+                    let (mut types, members) = jdk_curated_java_api_facts_with_loss_budget(
                         vec![declaration],
                         usize::MAX,
                         &mut entry_header_diagnostics,
@@ -1663,7 +1663,7 @@ impl JdkSourceArchivePackProducer {
                             && !sanitized
                             && !sanitize_truncated;
                         let hidden_inventory = declaration.hidden_jvm_inventory.take();
-                        let (mut types, members) = java_api_facts_with_loss_budget(
+                        let (mut types, members) = jdk_curated_java_api_facts_with_loss_budget(
                             vec![declaration],
                             limits.max_records,
                             current_diagnostics,

@@ -70,7 +70,7 @@ use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
 
 use crate::kotlin::syntax::{
-    kotlin_binding_name_nodes, kotlin_binding_node,
+    is_kotlin_wildcard, kotlin_binding_name_nodes, kotlin_binding_node,
     kotlin_call_trailing_lambda_body as trailing_lambda, kotlin_callee,
     kotlin_first_token as jump_keyword, kotlin_import_header_segments, kotlin_named_argument_label,
     kotlin_navigation_member as navigation_member, kotlin_navigation_receiver,
@@ -160,11 +160,6 @@ fn span_from(first: Node<'_>, last: Node<'_>) -> Span {
     brokk_bifrost_core::analyzer::common::span_from_nodes(first, last)
 }
 
-fn is_kotlin_wildcard(node: Node<'_>, source: &str) -> bool {
-    node.utf8_text(source.as_bytes())
-        .is_ok_and(|text| text == "_")
-}
-
 fn add_kotlin_binding_names(sink: &mut RoleSink<'_>, binding: Node<'_>) {
     let source = sink.source();
     for name in kotlin_binding_name_nodes(binding) {
@@ -184,7 +179,7 @@ fn annotation_subject<'tree>(annotation: Node<'tree>) -> Option<Node<'tree>> {
 
 /// The terminal identifier that names an expression, or `None` when the shape
 /// has no single name (a `when`, an arithmetic expression, an object literal).
-fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
+pub fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = expression;
     loop {
         match current.kind() {

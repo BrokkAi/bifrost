@@ -110,7 +110,7 @@ pub(super) struct FrameRef {
 /// The summaries of every visited procedure and the query's cumulative
 /// path-state charge.
 pub(super) struct Engine<'a, 's, 'q> {
-    account: &'a super::super::semantic::GuardedPathsResidentAccount<'s, 'q>,
+    pub(super) account: &'a super::super::semantic::GuardedPathsResidentAccount<'s, 'q>,
     anchors: std::cell::RefCell<HashMap<(usize, usize), RowDraft>>,
     refused_events: std::cell::RefCell<HashSet<(usize, usize)>>,
     pub(super) skipped: std::cell::RefCell<Vec<String>>,
@@ -1140,6 +1140,7 @@ mod ordinal_tests {
     fn omitted_predecessors_are_unioned_across_frames() {
         let parts = |items: &[&str], file: &str| PathParts {
             payload: None,
+            effects: None,
             oracle_segment: None,
             collapsed_branches: Vec::new(),
             guards: Vec::new(),

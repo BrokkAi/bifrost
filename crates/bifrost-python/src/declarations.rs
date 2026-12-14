@@ -840,6 +840,7 @@ where
     generic_imports: Vec<SourceImportId>,
     source_declaration_units: Vec<(SourceDeclarationId, CodeUnit)>,
     receiver_field_owners: HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
+    receiver_field_witnesses: HashMap<CodeUnit, (CodeUnit, Vec<(usize, usize)>)>,
     // Source links can outlive the indexed unit when an enclosing class is replaced.
     // This membership belongs only to the current file walk.
     source_declaration_unit_keys: HashSet<CodeUnit>,
@@ -1543,7 +1544,12 @@ where
             return;
         }
         for left in &targets {
-            self.visit_instance_attribute_assignment(*left, scope);
+            self.visit_instance_attribute_assignment(
+                *left,
+                scope,
+                assignment.kind() == "augmented_assignment"
+                    || assignment.child_by_field_name("right").is_some(),
+            );
         }
         let names = targets
             .iter()
@@ -1633,7 +1639,12 @@ where
         }
     }
 
-    fn visit_instance_attribute_assignment(&mut self, left: Node<'_>, scope: &[Scope]) {
+    fn visit_instance_attribute_assignment(
+        &mut self,
+        left: Node<'_>,
+        scope: &[Scope],
+        runtime_write: bool,
+    ) {
         let Some(function) = scope
             .last()
             .filter(|scope| scope.kind == ScopeKind::Function)
@@ -1663,6 +1674,13 @@ where
                     .clone()
                     .with_pushed(segment_interner().intern(&name, SegmentKind::Member)),
             );
+            if runtime_write {
+                self.receiver_field_witnesses
+                    .entry(code_unit.clone())
+                    .or_insert_with(|| (parent_cu.clone(), Vec::new()))
+                    .1
+                    .push((node.start_byte(), node.end_byte()));
+            }
             if !self.parsed.contains_declaration(&code_unit) {
                 self.parsed.replace_code_unit(
                     code_unit.clone(),
@@ -1719,6 +1737,7 @@ where
             &mut PrimarySourceFactCollector<'source>,
             &[(SourceDeclarationId, CodeUnit)],
             &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
+            &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
         ) -> NativeSourceBridges,
     ) {
         let PythonVisitor {
@@ -1731,6 +1750,7 @@ where
             generic_imports,
             source_declaration_units,
             mut receiver_field_owners,
+            receiver_field_witnesses,
             python_source_facts,
             python_callable_return_by_node: _,
             overload_decorators,
@@ -1752,11 +1772,25 @@ where
                 .get(unit)
                 .is_some_and(|ranges| ranges.contains(&range))
         });
+        // Select the first runtime write in the currently published class.
+        let receiver_field_witnesses = receiver_field_witnesses
+            .into_iter()
+            .filter_map(|(unit, (owner, writes))| {
+                let ranges = parsed.ranges.get(&owner)?;
+                let write = writes.into_iter().find(|(start, _)| {
+                    ranges
+                        .iter()
+                        .any(|range| range.start_byte <= *start && *start < range.end_byte)
+                })?;
+                Some((unit, (owner, write)))
+            })
+            .collect::<HashMap<_, _>>();
         let (native_site_occurrences, native_declaration_sources) = native_step(
             parsed,
             &mut source_facts,
             &source_declaration_units,
             &receiver_field_owners,
+            &receiver_field_witnesses,
         );
         let occurrences = source_facts.finish();
         assert!(
@@ -1824,7 +1858,7 @@ pub fn parse_python_file(
         file,
         source,
         tree,
-        |parsed, collector, units, receiver_fields| {
+        |parsed, collector, units, receiver_fields, receiver_witnesses| {
             // Class replacement withdraws old descendant CodeUnits, while their
             // source occurrences and lexical identities remain in the native facts.
             let (facts, occurrences, declarations) = crate::resolution::produce(
@@ -1835,6 +1869,7 @@ pub fn parse_python_file(
                     .iter()
                     .filter(|(_, unit)| parsed.contains_declaration(unit)),
                 receiver_fields,
+                receiver_witnesses,
             );
             parsed.resolution_facts = facts;
             (occurrences, declarations)
@@ -1852,6 +1887,7 @@ fn parse_python_file_with_step<'source>(
         &mut PrimarySourceFactCollector<'source>,
         &[(SourceDeclarationId, CodeUnit)],
         &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
+        &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
     ) -> NativeSourceBridges,
 ) -> ParsedFile {
     let module_components = python_module_components(project, file);
@@ -1896,6 +1932,7 @@ fn parse_python_file_with_step<'source>(
         generic_imports: Vec::new(),
         source_declaration_units: Vec::new(),
         receiver_field_owners: HashMap::default(),
+        receiver_field_witnesses: HashMap::default(),
         source_declaration_unit_keys: HashSet::default(),
         python_source_facts: PythonSourceFacts::default(),
         python_callable_return_by_node: HashMap::default(),

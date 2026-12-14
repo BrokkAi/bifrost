@@ -2557,6 +2557,100 @@ MIDDLEWARE = ["\x64jango.middleware.csrf.CsrfViewMiddleware"]
 }
 ```
 
+## Match A Dictionary Literal Key
+
+Explicit `key: value` pairs in Python dictionary literals are `object_property` nodes with direct `key` and `value` roles. Matching the decoded string literal in the `key` role selects dictionary keys without matching text that appears only in a value, nested value, or comment.
+
+<!-- code-query-fixture:python/dict_keys.py -->
+```python
+send(headers={"Cookie": token})
+send(headers={"Accept": accept, "cookie": token})
+send(headers={"X-Name": "Cookie"})
+send(headers={"X-Meta": '{"Cookie": "x"}'})
+send(headers={"X-Meta": {"Cookie": "x"}})
+send(headers={  # "Cookie": token
+    "Accept": accept,
+})
+```
+
+<!-- code-query-case:dict-literal-key:rql -->
+```lisp
+(language python
+  (call
+    :kwargs [(headers
+      (collection_literal
+        :elements [(object_property
+          :key (string_literal (value/regex "(?i)^cookie$") :capture "header_key"))]))]))
+```
+
+<!-- code-query-case:dict-literal-key:json -->
+```json
+{
+  "languages": ["python"],
+  "match": {
+    "kind": "call",
+    "kwargs": {
+      "headers": {
+        "kind": "collection_literal",
+        "elements": [
+          {
+            "kind": "object_property",
+            "key": {
+              "kind": "string_literal",
+              "string_value": {"regex": "(?i)^cookie$"},
+              "capture": "header_key"
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+<!-- code-query-case:dict-literal-key:expected -->
+```json
+{
+  "results": [
+    {
+      "result_type": "structural_match",
+      "path": "python/dict_keys.py",
+      "language": "python",
+      "kind": "call",
+      "start_line": 1,
+      "end_line": 1,
+      "text": "send(headers={\"Cookie\": token})",
+      "captures": [
+        {
+          "name": "header_key",
+          "text": "\"Cookie\"",
+          "start_line": 1
+        }
+      ],
+      "enclosing_symbol": "python.dict_keys"
+    },
+    {
+      "result_type": "structural_match",
+      "path": "python/dict_keys.py",
+      "language": "python",
+      "kind": "call",
+      "start_line": 2,
+      "end_line": 2,
+      "text": "send(headers={\"Accept\": accept, \"cookie\": token})",
+      "captures": [
+        {
+          "name": "header_key",
+          "text": "\"cookie\"",
+          "start_line": 2
+        }
+      ],
+      "enclosing_symbol": "python.dict_keys"
+    }
+  ],
+  "truncated": false
+}
+```
+
 ## Compare Operand Identity
 
 Python comparison steps can narrow comparison rows using the lexical binding identities already recorded by the analyzer. `identical-operands` selects a repeated bound name or a static attribute path with the same root binding. `python-missing-self` finds the same bare name compared in a method when the class also uses that name through `self`.
@@ -4551,14 +4645,21 @@ returns match that count.
 
 ## Implicit String Concatenation
 
-`python_implicit_string_concatenation` expands an implicit string-concatenation
-group into one finding row per literal part. Each row's range is the literal's
-own range, so both missing-comma locations remain independently selectable.
+`python_implicit_string_concatenation` emits one finding row per implicit
+string-concatenation group that is a direct list element next to another string
+constant. The row's range is the whole group, and a seed selects it when the
+seed is the group or the group's first literal; another part selects nothing.
+A parenthesized group, as in `("parenthesized" "parts")`, is an explicit
+grouping and produces no row. `proof` is `proven` when some adjacent parts
+share a line, the unambiguous missing comma, and `best_effort` when every
+adjacent pair is separated by a line break, which looks the same as a
+deliberately wrapped literal. The query below keeps both so the wrapped group
+stays visible.
 
 <!-- code-query-case:python-implicit-string-concatenation:rql -->
 ```lisp
 (filter :where ((relation eq implicit_string_concatenation)
-    (proof eq proven) (completeness eq complete))
+    (completeness eq complete))
   (python-implicit-string-concatenation
     (where "python/public-vocabulary.py"
       (language python (string_literal)))))
@@ -4574,7 +4675,6 @@ own range, so both missing-comma locations remain independently selectable.
     {"op": "python_implicit_string_concatenation"},
     {"op": "filter", "where": [
       {"field": "relation", "op": "eq", "value": {"enum": "implicit_string_concatenation"}},
-      {"field": "proof", "op": "eq", "value": {"enum": "proven"}},
       {"field": "completeness", "op": "eq", "value": {"enum": "complete"}}
     ]}
   ]
@@ -4592,112 +4692,7 @@ own range, so both missing-comma locations remain independently selectable.
       "outcome": "issue",
       "owner_id": null,
       "path": "python/public-vocabulary.py",
-      "proof": "proven",
-      "provenance": [
-        {
-          "seed": {
-            "end_line": 75,
-            "kind": "string_literal",
-            "path": "python/public-vocabulary.py",
-            "result_type": "structural_match",
-            "start_line": 74
-          },
-          "steps": [
-            {
-              "op": "python_implicit_string_concatenation",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 12,
-                  "end_line": 74,
-                  "start_column": 5,
-                  "start_line": 74
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            },
-            {
-              "op": "filter",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 12,
-                  "end_line": 74,
-                  "start_column": 5,
-                  "start_line": 74
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            }
-          ]
-        },
-        {
-          "seed": {
-            "end_line": 74,
-            "kind": "string_literal",
-            "path": "python/public-vocabulary.py",
-            "result_type": "structural_match",
-            "start_line": 74
-          },
-          "steps": [
-            {
-              "op": "python_implicit_string_concatenation",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 12,
-                  "end_line": 74,
-                  "start_column": 5,
-                  "start_line": 74
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            },
-            {
-              "op": "filter",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 12,
-                  "end_line": 74,
-                  "start_column": 5,
-                  "start_line": 74
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            }
-          ]
-        }
-      ],
-      "range": {
-        "end_column": 12,
-        "end_line": 74,
-        "start_column": 5,
-        "start_line": 74
-      },
-      "relation": "implicit_string_concatenation",
-      "result_type": "python_rule_fact"
-    },
-    {
-      "completeness": "complete",
-      "id": "<public-id>",
-      "language": "python",
-      "outcome": "issue",
-      "owner_id": null,
-      "path": "python/public-vocabulary.py",
-      "proof": "proven",
+      "proof": "best_effort",
       "provenance": [
         {
           "seed": {
@@ -4718,7 +4713,7 @@ own range, so both missing-comma locations remain independently selectable.
                   "end_column": 13,
                   "end_line": 75,
                   "start_column": 5,
-                  "start_line": 75
+                  "start_line": 74
                 },
                 "relation": "implicit_string_concatenation",
                 "result_type": "python_rule_fact"
@@ -4734,7 +4729,7 @@ own range, so both missing-comma locations remain independently selectable.
                   "end_column": 13,
                   "end_line": 75,
                   "start_column": 5,
-                  "start_line": 75
+                  "start_line": 74
                 },
                 "relation": "implicit_string_concatenation",
                 "result_type": "python_rule_fact"
@@ -4761,7 +4756,7 @@ own range, so both missing-comma locations remain independently selectable.
                   "end_column": 13,
                   "end_line": 75,
                   "start_column": 5,
-                  "start_line": 75
+                  "start_line": 74
                 },
                 "relation": "implicit_string_concatenation",
                 "result_type": "python_rule_fact"
@@ -4777,7 +4772,7 @@ own range, so both missing-comma locations remain independently selectable.
                   "end_column": 13,
                   "end_line": 75,
                   "start_column": 5,
-                  "start_line": 75
+                  "start_line": 74
                 },
                 "relation": "implicit_string_concatenation",
                 "result_type": "python_rule_fact"
@@ -4790,218 +4785,9 @@ own range, so both missing-comma locations remain independently selectable.
         "end_column": 13,
         "end_line": 75,
         "start_column": 5,
-        "start_line": 75
+        "start_line": 74
       },
-      "relation": "implicit_string_concatenation",
-      "result_type": "python_rule_fact"
-    },
-    {
-      "completeness": "complete",
-      "id": "<public-id>",
-      "language": "python",
-      "outcome": "issue",
-      "owner_id": null,
-      "path": "python/public-vocabulary.py",
-      "proof": "proven",
-      "provenance": [
-        {
-          "seed": {
-            "end_line": 77,
-            "kind": "string_literal",
-            "path": "python/public-vocabulary.py",
-            "result_type": "structural_match",
-            "start_line": 76
-          },
-          "steps": [
-            {
-              "op": "python_implicit_string_concatenation",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 21,
-                  "end_line": 76,
-                  "start_column": 6,
-                  "start_line": 76
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            },
-            {
-              "op": "filter",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 21,
-                  "end_line": 76,
-                  "start_column": 6,
-                  "start_line": 76
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            }
-          ]
-        },
-        {
-          "seed": {
-            "end_line": 76,
-            "kind": "string_literal",
-            "path": "python/public-vocabulary.py",
-            "result_type": "structural_match",
-            "start_line": 76
-          },
-          "steps": [
-            {
-              "op": "python_implicit_string_concatenation",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 21,
-                  "end_line": 76,
-                  "start_column": 6,
-                  "start_line": 76
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            },
-            {
-              "op": "filter",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 21,
-                  "end_line": 76,
-                  "start_column": 6,
-                  "start_line": 76
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            }
-          ]
-        }
-      ],
-      "range": {
-        "end_column": 21,
-        "end_line": 76,
-        "start_column": 6,
-        "start_line": 76
-      },
-      "relation": "implicit_string_concatenation",
-      "result_type": "python_rule_fact"
-    },
-    {
-      "completeness": "complete",
-      "id": "<public-id>",
-      "language": "python",
-      "outcome": "issue",
-      "owner_id": null,
-      "path": "python/public-vocabulary.py",
-      "proof": "proven",
-      "provenance": [
-        {
-          "seed": {
-            "end_line": 77,
-            "kind": "string_literal",
-            "path": "python/public-vocabulary.py",
-            "result_type": "structural_match",
-            "start_line": 76
-          },
-          "steps": [
-            {
-              "op": "python_implicit_string_concatenation",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 13,
-                  "end_line": 77,
-                  "start_column": 6,
-                  "start_line": 77
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            },
-            {
-              "op": "filter",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 13,
-                  "end_line": 77,
-                  "start_column": 6,
-                  "start_line": 77
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            }
-          ]
-        },
-        {
-          "seed": {
-            "end_line": 76,
-            "kind": "string_literal",
-            "path": "python/public-vocabulary.py",
-            "result_type": "structural_match",
-            "start_line": 76
-          },
-          "steps": [
-            {
-              "op": "python_implicit_string_concatenation",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 13,
-                  "end_line": 77,
-                  "start_column": 6,
-                  "start_line": 77
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            },
-            {
-              "op": "filter",
-              "result": {
-                "id": "<public-id>",
-                "outcome": "issue",
-                "path": "python/public-vocabulary.py",
-                "range": {
-                  "end_column": 13,
-                  "end_line": 77,
-                  "start_column": 6,
-                  "start_line": 77
-                },
-                "relation": "implicit_string_concatenation",
-                "result_type": "python_rule_fact"
-              }
-            }
-          ]
-        }
-      ],
-      "range": {
-        "end_column": 13,
-        "end_line": 77,
-        "start_column": 6,
-        "start_line": 77
-      },
+      "reason": "implicit_string_concatenation_wrapped_across_lines",
       "relation": "implicit_string_concatenation",
       "result_type": "python_rule_fact"
     }

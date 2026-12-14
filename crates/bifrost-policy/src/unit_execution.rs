@@ -3497,6 +3497,7 @@ mod cache_fill_tests {
             .file("src/lib.rs", "pub fn base() {}\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::test_support::prepare_test_resolution(workspace.analyzer());
         let base = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
         for (source, topology_kept) in [
             ("pub fn changed() {}\n", true),
@@ -3508,6 +3509,7 @@ mod cache_fill_tests {
             let file = fixture.file("src/lib.rs");
             file.write(source).expect("write the changed source");
             let rust = base.clone_with_project(fixture.project_dyn());
+            crate::test_support::prepare_test_resolution(&rust);
             let analyzer: &dyn IAnalyzer = &rust;
             let files = vec![file.clone()];
             let query = CodeQuery::from_json(&serde_json::json!({
@@ -4183,6 +4185,13 @@ mod field_slot_verification_tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        let cancellation = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let target = workspace
             .analyzer()
             .get_definitions("optional_replay.target")
@@ -4345,7 +4354,9 @@ mod field_slot_verification_tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        crate::test_support::prepare_test_resolution(base.analyzer());
         let read = |workspace: &WorkspaceAnalyzer, name: &str| {
+            crate::test_support::prepare_test_resolution(workspace.analyzer());
             let analyzer = workspace.analyzer();
             let _scope = AnalyzerQueryScope::new(analyzer);
             let (answer, ledger) = capture_query_reads(analyzer, || {
@@ -4424,6 +4435,7 @@ mod field_slot_verification_tests {
         body.write("pub fn body() -> u32 { 2 }\n").unwrap();
         fixture.commit("edit an unrelated crate body");
         let same_placement = base.update(&std::collections::BTreeSet::from([body]));
+        crate::test_support::prepare_test_resolution(same_placement.analyzer());
         for (question, digest) in &observations {
             assert_eq!(
                 replay_lookup(
@@ -4476,6 +4488,7 @@ mod field_slot_verification_tests {
             fixture.root().to_path_buf(),
             [PathBuf::from("src/lib.rs")],
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::NotSelected,
                 link_target: None,
@@ -5884,12 +5897,12 @@ mod field_slot_verification_tests {
             .summary_state(&head, &flow.type_flow_summaries())
             .field_slot_indexes();
         let provider =
-            WorkspaceIcfgProvider::with_semantic_model_input(&head, SemanticModelInput::ModelFree);
+            WorkspaceIcfgProvider::with_semantic_model_input(&head, reuse.answers.models.clone());
         let evaluation = FieldSlotIndex::acquire(
             &head,
             type_flow_adapter(Language::Python).unwrap(),
             provider.behavior_identity(),
-            SemanticModelInput::ModelFree,
+            reuse.answers.models.clone(),
             &evaluation_cache,
             flow.value_flow_cache(),
             &mut reuse.answers.allotment.semantic_budget(),

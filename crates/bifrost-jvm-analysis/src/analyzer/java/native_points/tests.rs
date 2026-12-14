@@ -18,7 +18,9 @@ use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
 use brokk_bifrost_core::analyzer::model::Range;
-use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+use brokk_bifrost_core::analyzer::usages::receiver_analysis::{
+    ReceiverAnalysisBudget, ReceiverBudgetLimit,
+};
 use std::sync::Arc;
 
 use brokk_bifrost_analysis::test_support::{
@@ -2828,7 +2830,8 @@ fn java_native_carrier_frontier_preserves_type_variables_and_arrays() {
             "package java.io; public interface Serializable {}",
         )
         .build();
-    let analyzer = prepared_java_analyzer(fixture.project_dyn());
+    // Acquisition completeness requires the filesystem project's certified view.
+    let analyzer = prepared_java_analyzer(fixture.certified_project_dyn());
     let file = fixture.file("p/Use.java");
     for (name, expected) in [
         (
@@ -2926,7 +2929,8 @@ fn java_native_batch_reuses_nested_points_and_keeps_sibling_contexts_separate() 
         let fixture = InlineTestProject::with_language(Language::Java)
             .file(path, &source)
             .build();
-        let analyzer = prepared_java_analyzer(fixture.project_dyn());
+        // Acquisition completeness requires the filesystem project's certified view.
+        let analyzer = prepared_java_analyzer(fixture.certified_project_dyn());
         let _inventory = analyzer.external_declaration_index();
         let file = fixture.file(path);
         let tree =
@@ -3313,7 +3317,8 @@ fn java_native_batch_persisted_reads_keep_operation_ledgers() {
         .file(CALLER_PATH, CALLER)
         .file(PROVIDER_PATH, "package dep; public class Target {}")
         .build();
-    let analyzer = prepared_java_analyzer(fixture.project_dyn());
+    // Acquisition completeness requires the filesystem project's certified view.
+    let analyzer = prepared_java_analyzer(fixture.certified_project_dyn());
     let _inventory = analyzer.external_declaration_index();
     let file = fixture.file(CALLER_PATH);
     let site = site(CALLER);
@@ -3891,6 +3896,53 @@ fn java_import_context_snapshot_keeps_traced_and_untraced_contexts_apart() {
 }
 
 #[test]
+fn import_snapshot_acquisition_cancellation_takes_precedence() {
+    use crate::analyzer::jvm::external::{
+        with_acquisition_observer, with_external_data_stop_for_test,
+    };
+    use brokk_bifrost_analysis::analyzer::native_points::{
+        open_native_point_operation_with_services_for_test, selected_analyzer_services_for_test,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+    let (_project, analyzer) = fixture();
+    let cancellation = CancellationToken::new();
+    let _scope = AnalyzerQueryScope::with_outer_request(
+        &analyzer,
+        brokk_bifrost_analysis::analyzer::OuterRequest::new(),
+    );
+    let services = selected_analyzer_services_for_test(&analyzer);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        open_native_point_operation_with_services_for_test(
+            &analyzer.inner,
+            &services,
+            &cancellation,
+        )
+        .unwrap()
+    else {
+        panic!("selected operation unavailable")
+    };
+    let cancelled = cancellation.clone();
+    let result = with_acquisition_observer(
+        move || cancelled.cancel(),
+        || {
+            with_external_data_stop_for_test(|| {
+                crate::analyzer::jvm::native_points::request_base_import_context(
+                    &analyzer.inner,
+                    &analyzer,
+                    operation.as_ref(),
+                    Language::Java,
+                    CALLER_PATH,
+                    &cancellation,
+                )
+                .unwrap()
+            })
+        },
+    );
+    assert!(cancellation.is_cancelled(), "acquisition observer must run");
+    assert!(matches!(result, Some(JavaImportContext::Cancelled)));
+}
+
+#[test]
 fn java_import_context_snapshot_operation_ordering() {
     use brokk_bifrost_analysis::analyzer::native_points::open_native_point_operation_for_test;
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
@@ -3912,6 +3964,7 @@ fn java_import_context_snapshot_operation_ordering() {
         let operation = open();
         let key = operation
             .jvm_import_context_snapshot_key(Language::Java, CALLER_PATH)
+            .unwrap()
             .unwrap();
         let (JavaImportContext::Ready { context, .. }, snapshot) = operation
             .jvm_import_context_with_snapshot(Language::Java, CALLER_PATH, &cancellation)
@@ -4045,7 +4098,8 @@ fn java_native_batch_candidate_paths_keep_operation_ledgers() {
         .file(CALLER_PATH, CALLER)
         .file(PROVIDER_PATH, "package dep; public class Target {}")
         .build();
-    let analyzer = prepared_java_analyzer(fixture.project_dyn());
+    // Acquisition completeness requires the filesystem project's certified view.
+    let analyzer = prepared_java_analyzer(fixture.certified_project_dyn());
     let _inventory = analyzer.external_declaration_index();
     let file = fixture.file(CALLER_PATH);
     let site = site(CALLER);
@@ -5043,6 +5097,206 @@ fn anonymous_supertype_site_walk_stays_structured_and_observes_cancellation() {
 }
 
 #[test]
+fn provider_stop_keeps_previously_spent_native_work() {
+    let spent = ReceiverAnalysisWork {
+        scope_nodes: 3,
+        summary_expansions: 5,
+        hierarchy_order_steps: 7,
+        ..ReceiverAnalysisWork::default()
+    };
+    let result = preserve_work_on_provider_stop(
+        BoundedResolution::Complete {
+            value: (),
+            work: spent,
+        },
+        true,
+        None,
+    );
+    assert!(matches!(result, BoundedResolution::Unavailable { .. }));
+    assert_eq!(result.work(), spent);
+    assert_eq!(result.work().charged_total(), 15);
+    let cancelled = preserve_work_on_provider_stop::<()>(
+        BoundedResolution::Cancelled { work: spent },
+        true,
+        None,
+    );
+    assert!(matches!(cancelled, BoundedResolution::Cancelled { work } if work == spent));
+    let exceeded = preserve_work_on_provider_stop::<()>(
+        BoundedResolution::Exceeded {
+            limit: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::SummaryExpansions,
+            work: spent,
+        },
+        true,
+        None,
+    );
+    assert!(matches!(exceeded, BoundedResolution::Exceeded {
+        limit: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::SummaryExpansions,
+        work,
+    } if work == spent));
+    let site = site(CALLER);
+    let mut inner = unavailable_definition(&site, "earlier_gap", "earlier reason".into());
+    inner.status = DefinitionLookupStatus::Incomplete;
+    let incomplete = crate::analyzer::jvm::native_points::apply_provider_stop(
+        BoundedResolution::Complete {
+            value: inner.clone(),
+            work: spent,
+        },
+        true,
+    );
+    assert!(
+        matches!(incomplete, BoundedResolution::Complete { value, work }
+        if value.status == DefinitionLookupStatus::Incomplete
+            && value.diagnostics.iter().any(|diagnostic| diagnostic.kind == "earlier_gap")
+            && value.definitions.is_empty() && work == spent)
+    );
+    inner.status = DefinitionLookupStatus::Cancelled;
+    assert!(matches!(
+        crate::analyzer::jvm::native_points::apply_provider_stop(
+            BoundedResolution::Complete { value: inner.clone(), work: spent }, true,
+        ),
+        BoundedResolution::Cancelled { work } if work == spent
+    ));
+    inner.status = DefinitionLookupStatus::ExceededBudget(ReceiverBudgetLimit::ResolutionRounds);
+    assert!(matches!(
+        crate::analyzer::jvm::native_points::apply_provider_stop(
+            BoundedResolution::Complete { value: inner.clone(), work: spent }, true,
+        ),
+        BoundedResolution::Exceeded { limit: ReceiverBudgetLimit::ResolutionRounds, work } if work == spent
+    ));
+    inner.status = DefinitionLookupStatus::Unavailable;
+    assert!(matches!(
+        crate::analyzer::jvm::native_points::apply_provider_stop(
+            BoundedResolution::Complete { value: inner, work: spent }, true,
+        ),
+        BoundedResolution::Unavailable { work, .. } if work == spent
+    ));
+}
+
+#[test]
+fn stopped_native_point_does_not_disable_retained_batch() {
+    use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+    let (fixture, analyzer) = fixture();
+    let file = fixture.file(CALLER_PATH);
+    let site = site(CALLER);
+    let tree = brokk_bifrost_jvm::java::declarations::parse_tree(CALLER).unwrap();
+    let query = BoundedReceiverQuery {
+        analyzer: &analyzer,
+        file: &file,
+        source: CALLER,
+        tree: Some(&tree),
+        site: &site,
+        budget: Default::default(),
+        cancellation: None,
+    };
+    let _scope = AnalyzerQueryScope::new(&analyzer);
+    let batch = NativePointBatch::new(
+        &analyzer.inner,
+        &analyzer,
+        file.clone(),
+        CALLER.into(),
+        None,
+    )
+    .unwrap()
+    .expect("selected batch inputs are ready");
+    let first = with_external_data_stop_for_test(|| {
+        resolve_java_definition_with_evidence_in_batch(query, Some(&batch), || {})
+    });
+    assert!(
+        matches!(
+            first,
+            BoundedResolution::Unavailable { .. }
+                | BoundedResolution::Complete {
+                    value: JavaNativeDefinitionResolution {
+                        outcome: DefinitionLookupOutcome {
+                            status: DefinitionLookupStatus::Unavailable
+                                | DefinitionLookupStatus::Incomplete,
+                            ..
+                        },
+                        ..
+                    },
+                    ..
+                }
+        ),
+        "{first:?}"
+    );
+    let second = resolve_java_definition_with_evidence_in_batch(query, Some(&batch), || {});
+    assert!(
+        matches!(
+            second,
+            BoundedResolution::Complete {
+                value: JavaNativeDefinitionResolution {
+                    outcome: DefinitionLookupOutcome {
+                        status: DefinitionLookupStatus::Resolved,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ),
+        "{second:?}"
+    );
+}
+
+#[test]
+fn stopped_native_point_does_not_disable_retained_scalar_session() {
+    const CHILD: &str = "BIFROST_TEST_STOPPED_SCALAR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "analyzer::java::native_points::tests::stopped_native_point_does_not_disable_retained_scalar_session", "--nocapture"])
+            .env(CHILD, "1")
+            .env("BIFROST_TRIAL_NATIVE_JAVA", "1")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupRequest, test_support::scalar_provider_stop_recovery,
+    };
+    let (fixture, analyzer) = fixture();
+    let file = fixture.file(CALLER_PATH);
+    let start = CALLER.rfind("Target").unwrap();
+    let tree = brokk_bifrost_jvm::java::declarations::parse_tree(CALLER).unwrap();
+    let request = DefinitionLookupRequest {
+        file: file.clone(),
+        line: None,
+        column: None,
+        start_byte: Some(start),
+        end_byte: Some(start + "Target".len()),
+    };
+    let (first, second, store_failed) =
+        scalar_provider_stop_recovery(&analyzer, request, file, CALLER.into(), &tree);
+    assert!(
+        !store_failed,
+        "a provider stop must not record a sticky store failure: {first:?}, {second:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .all(|answer| answer.outcome.definitions.is_empty()),
+        "{first:?}"
+    );
+    assert!(
+        first.iter().any(|answer| matches!(
+            answer.outcome.status,
+            DefinitionLookupStatus::Unavailable | DefinitionLookupStatus::Incomplete
+        )),
+        "{first:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|answer| answer.outcome.status == DefinitionLookupStatus::Resolved),
+        "{second:?}"
+    );
+}
+
+#[test]
 fn jvm_external_owner_hook_cache_hit_preserves_selected_read_ledger() {
     use brokk_bifrost_analysis::analyzer::native_points::{
         open_native_point_operation_with_services_for_test, selected_analyzer_services_for_test,
@@ -5229,4 +5483,176 @@ fn jvm_external_owner_hook_cache_hit_preserves_selected_read_ledger() {
         cold_ledger.execution_dependences(),
         warm_ledger.execution_dependences()
     );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#9853: enum constant body lacked its native synthetic definition identity"
+)]
+fn enum_constant_body_projects_to_its_native_hierarchy_definition() {
+    use crate::analyzer::jvm::selected_operation::{
+        SelectedJvmOperationOutcome, SelectedJvmRecipe,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::{
+        SelectedNativeDefinition, SelectedNativeDefinitions,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        JvmSelectedOperation, LocatedSemantic,
+    };
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+
+    let fixture = InlineTestProject::with_language(Language::Java)
+        .file(
+            "p/Letter.java",
+            "package p; enum Letter { A { void describe() {} }; void describe() {} }",
+        )
+        .build();
+    let java = prepared_java_analyzer(fixture.project_dyn());
+    let unit = java
+        .all_declarations()
+        .into_iter()
+        .find(|unit| unit.fq_name_str() == "p.Letter$enum$0")
+        .expect("enum constant synthetic class");
+    assert!(unit.is_class() && unit.is_synthetic());
+    let cancellation = CancellationToken::new();
+    let recipe = SelectedJvmRecipe::new(&java.inner).unwrap();
+    let SelectedJvmOperationOutcome::Ready(selected) = recipe.open(&cancellation).unwrap() else {
+        panic!("selected JVM operation unavailable");
+    };
+    let operation: &dyn JvmSelectedOperation<'_> = &*selected;
+    let session = ResolutionSession::unbounded();
+    let LocatedSemantic::Found(definition) = operation
+        .selected_hierarchy_definition(&unit, &cancellation, &session)
+        .unwrap()
+    else {
+        panic!("enum body has no selected native definition");
+    };
+    let SelectedNativeDefinitions::Ready(rows) = operation
+        .selected_hierarchy_definition_units(&[definition], &cancellation, &session)
+        .unwrap()
+    else {
+        panic!("native definition projection unavailable");
+    };
+    assert_eq!(
+        rows,
+        vec![(definition, SelectedNativeDefinition::Unit(unit))]
+    );
+}
+
+#[brokk_bifrost_test_macros::hardwon(
+    "#9853: access filtering must not certify an inherited private member absent"
+)]
+#[test]
+fn java_native_inaccessible_super_member_is_not_absent() {
+    let source = "package p; class Base { private void hidden() {} } class Child extends Base { void use() { super.hidden(); } }";
+    let outcome = native_java_definition_at("src/p/Child.java", source, "super.hidden()", "hidden");
+    assert_eq!(
+        outcome.status,
+        DefinitionLookupStatus::Incomplete,
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .all(|d| d.kind != "no_indexed_definition"),
+        "{outcome:?}"
+    );
+}
+
+#[brokk_bifrost_test_macros::hardwon(
+    "#9853: a denied inherited candidate must not obscure an accessible winner"
+)]
+#[test]
+fn java_native_accessible_winner_stays_complete_with_denied_inherited_candidate() {
+    let source = "package p; class Base { private void call() {} } class Child extends Base { public void call() {} void use() { this.call(); } }";
+    let without_winner = source.replace("public void call() {} ", "");
+    let denied =
+        native_java_definition_at("src/p/Child.java", &without_winner, "this.call()", "call");
+    assert_eq!(
+        denied.status,
+        DefinitionLookupStatus::Incomplete,
+        "{denied:?}"
+    );
+    assert!(
+        denied
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "UnsupportedSemantic"
+                && diagnostic.message.contains("candidate-access-denied")),
+        "{denied:?}"
+    );
+    let outcome = native_java_definition_at("src/p/Child.java", source, "this.call()", "call");
+    assert_eq!(
+        outcome.status,
+        DefinitionLookupStatus::Resolved,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.definitions[0].fq_name(), "p.Child.call");
+}
+
+#[brokk_bifrost_test_macros::hardwon(
+    "#9853: an accessible same-owner overload must discharge a denied candidate"
+)]
+#[test]
+fn java_native_same_owner_accessible_overload_stays_complete() {
+    let source = "package p; class Target { public void run() {} private void run(int x) {} } class Use { void call(Target t) { t.run(); } }";
+    let outcome = native_java_definition_at("src/p/Use.java", source, "t.run()", "run");
+    assert_eq!(
+        outcome.status,
+        DefinitionLookupStatus::Resolved,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.definitions[0].fq_name(), "p.Target.run");
+}
+
+#[brokk_bifrost_test_macros::hardwon("#9853: a propagated denial retains the denied declaration")]
+#[test]
+fn java_native_chained_denial_names_denied_declaration() {
+    let source = "package p; class Value { public int shown; } class Target { private Value hidden; } class Use { int call(Target t) { return t.hidden.shown; } }";
+    let outcome = native_java_definition_at("src/p/Use.java", source, "t.hidden.shown", "shown");
+    assert_eq!(
+        outcome.status,
+        DefinitionLookupStatus::Incomplete,
+        "{outcome:?}"
+    );
+    let access = outcome
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("candidate-access-denied"))
+        .collect::<Vec<_>>();
+    assert!(!access.is_empty(), "{outcome:?}");
+    assert!(
+        access.iter().all(|d| d.message.contains("hidden")
+            && !d.message.contains("\\\"spelling\\\":\\\"shown\\\"")),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#9853: a repeated member name cannot discharge its receiver's access denial"
+)]
+fn java_native_same_name_chain_keeps_denied_receiver_incomplete() {
+    for source in [
+        "package p; class B { public B hidden; } class A { private B hidden; } class Use { B call(A a) { return a.hidden.hidden; } }",
+        "package p; class B { public B hidden; } class A { private B hidden; } class Use { A a; B call() { return this.a.hidden.hidden; } }",
+    ] {
+        let outcome = native_java_definition_at("src/p/Use.java", source, ".hidden;", "hidden");
+        eprintln!("SAME_NAME_CHAIN {outcome:?}");
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Incomplete,
+            "{outcome:?}"
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("candidate-access-denied")),
+            "{outcome:?}"
+        );
+    }
 }

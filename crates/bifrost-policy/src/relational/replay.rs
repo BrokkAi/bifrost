@@ -34,12 +34,31 @@ pub(crate) struct CandidateReplay {
 
 /// Replay a lowered left-deep plan. The source row indexes are the candidate's
 /// structured lineage in the first binding, not indexes into other bindings.
+#[cfg(test)]
 pub(crate) fn replay_candidate_ir(
     plan: &RelationalPlanIr,
     seed: ReplayInput,
     candidate_rows: &[usize],
     load: &mut impl FnMut(&RowBindingName, &ReplayConstraints) -> EvalResult<ReplayInput>,
     cancellation: Option<&CancellationToken>,
+) -> EvalResult<CandidateReplay> {
+    replay_candidate_ir_with_may_evidence(
+        plan,
+        seed,
+        candidate_rows,
+        load,
+        cancellation,
+        MayEvidencePolicy::WithholdAsObligation,
+    )
+}
+
+pub(crate) fn replay_candidate_ir_with_may_evidence(
+    plan: &RelationalPlanIr,
+    seed: ReplayInput,
+    candidate_rows: &[usize],
+    load: &mut impl FnMut(&RowBindingName, &ReplayConstraints) -> EvalResult<ReplayInput>,
+    cancellation: Option<&CancellationToken>,
+    may_evidence: MayEvidencePolicy,
 ) -> EvalResult<CandidateReplay> {
     // This boundary accepts the lowered source/join/group form, including
     // left joins. Fail at construction if a caller bypasses lowering.
@@ -74,6 +93,7 @@ pub(crate) fn replay_candidate_ir(
         cancellation,
         file_inputs: None,
         owner_proof: None,
+        may_evidence,
     };
     state.check_cancelled()?;
     let mut observations = Vec::new();
@@ -165,6 +185,10 @@ pub(crate) fn replay_candidate_ir(
                 });
                 continue;
             }
+            // Witness soundness here tracks row coverage/availability only;
+            // explicit `may` policy is resolved from the reconstructed group so
+            // querying a `may` candidate matches ordinary evaluation when
+            // definite peers decide the group's assertion.
             let candidate_witnessed = candidate.tuples.iter().any(|tuple| {
                 tuple.witness_sound
                     && key_indices.iter().zip(&key).all(|(&index, value)| {
@@ -236,6 +260,8 @@ pub(crate) fn replay_candidate_ir(
                 let value_index = grouped
                     .index_of(&assertion.column)
                     .expect("validated aggregate");
+                let aggregate_index = value_index.checked_sub(by.len());
+                let aggregate_entry = grouped.aggregate_evidence(0, aggregate_index);
                 let tuple = grouped.tuples.first();
                 let actual = tuple.and_then(|tuple| tuple.values[value_index].as_ref());
                 let mut reasons = grouped.coverage.incomplete_reasons();
@@ -244,18 +270,39 @@ pub(crate) fn replay_candidate_ir(
                     reasons.extend(candidate.witness_reasons.iter().copied());
                     reasons.extend(candidate.coverage.incomplete_reasons());
                 }
+                let may_reasons = aggregate_entry.map_or_else(
+                    || tuple.map_or(&MayEvidence::Definite, |tuple| &tuple.may_evidence),
+                    |entry| &entry.may_evidence,
+                );
+                let definite_verdict = tuple.and_then(|tuple| {
+                    definite_lower_bound_verdict(
+                        assertion.cardinality,
+                        tuple.witness_sound,
+                        aggregate_entry
+                            .and_then(|entry| entry.definite_lower_bound.as_ref())
+                            .map(|(value, _)| *value),
+                    )
+                });
+                let (tuple_witnessed, may_blocked) = tuple.map_or((false, false), |tuple| {
+                    evidence_is_witnessed(tuple.witness_sound, may_reasons, may_evidence)
+                });
                 let outcome = if let Some(RowScalar::Integer(value)) = actual {
-                    let bounded = u32::try_from(*value).unwrap_or(u32::MAX);
-                    let passes = assertion.cardinality.satisfied_by(bounded);
-                    if !candidate_witnessed
-                        || verdict_obligation(
-                            assertion,
-                            aggregates,
-                            tuple.expect("aggregate has a tuple").witness_sound,
-                            grouped.coverage.is_exhaustive(),
-                            bounded,
-                        )
-                        .is_some()
+                    let passes = cardinality_satisfied_by(assertion.cardinality, *value);
+                    if !candidate_witnessed {
+                        ExplanationOutcome::Unknown
+                    } else if let Some(verdict) = definite_verdict {
+                        match verdict {
+                            DefiniteLowerBoundVerdict::Violated(_) => ExplanationOutcome::Satisfied,
+                            DefiniteLowerBoundVerdict::Satisfied => ExplanationOutcome::Failed,
+                        }
+                    } else if verdict_obligation(
+                        assertion,
+                        aggregates,
+                        tuple_witnessed,
+                        grouped.coverage.is_exhaustive(),
+                        *value,
+                    )
+                    .is_some()
                     {
                         ExplanationOutcome::Unknown
                     } else if passes {
@@ -269,18 +316,55 @@ pub(crate) fn replay_candidate_ir(
                 } else {
                     ExplanationOutcome::Unknown
                 };
+                let withheld_may = outcome == ExplanationOutcome::Unknown && may_blocked;
+                if withheld_may {
+                    reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
+                }
                 if state.memory_budget_refused {
                     reasons.push(PolicyIncompleteReason::ExecutionMemoryBudget);
                 }
                 reasons.sort();
                 reasons.dedup();
                 verdicts.push(outcome);
+                let mut detail = format!(
+                    "assertion {}; group key {key:?}; aggregate {actual:?}; cardinality {:?}; outcome describes whether a violation is established",
+                    assertion.id, assertion.cardinality
+                );
+                if let Some(DefiniteLowerBoundVerdict::Violated(definite_value)) = definite_verdict
+                    && candidate_witnessed
+                {
+                    detail.push_str(&format!(
+                        "; violation independently proved by definite rows (definite lower bound >= {definite_value})"
+                    ));
+                } else if withheld_may {
+                    detail.push_str(
+                        "; verdict withheld because evidence is only may under the policy on-unknown verdict",
+                    );
+                }
+                let representative = tuple.and_then(|tuple| {
+                    if !candidate_witnessed {
+                        None
+                    } else if tuple_witnessed {
+                        Some(format!("{:?} = {:?}", grouped.layout, tuple.values))
+                    } else if let Some(DefiniteLowerBoundVerdict::Violated(definite_value)) =
+                        definite_verdict
+                    {
+                        let mut values = tuple.values.clone();
+                        values[value_index] = Some(RowScalar::Integer(definite_value));
+                        Some(format!(
+                            "{:?} = {:?} (aggregate {} is a definite lower bound >= {definite_value})",
+                            grouped.layout, values, assertion.aggregate
+                        ))
+                    } else {
+                        None
+                    }
+                });
                 observations.push(ReplayObservation {
                     label: format!("group:{}:{}", relation.name, assertion.aggregate),
                     outcome,
-                    actual: format!("assertion {}; group key {key:?}; aggregate {actual:?}; cardinality {:?}; outcome describes whether a violation is established", assertion.id, assertion.cardinality),
+                    actual: detail,
                     reasons,
-                    representative: tuple.filter(|tuple| tuple.witness_sound).map(|tuple| format!("{:?} = {:?}", grouped.layout, tuple.values)),
+                    representative,
                 });
             }
         }
@@ -416,7 +500,7 @@ fn replay_chain(
                 unknown_inputs: left.unknown_inputs,
                 file_partitioned: None,
                 _memory_reservation: MemoryReservation::empty(),
-                aggregate_contributors: None,
+                aggregate_evidence: None,
             };
             let mut joined = evaluate_join(
                 plan,
@@ -546,6 +630,7 @@ mod tests {
             cancellation: None,
             file_inputs: None,
             owner_proof: None,
+            may_evidence: MayEvidencePolicy::WithholdAsObligation,
         };
         let seed = ReplayInput {
             rows: vec![argument("left", "candidate", 0, None, false)],

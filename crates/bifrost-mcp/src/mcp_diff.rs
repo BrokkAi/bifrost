@@ -24,22 +24,26 @@ pub(crate) fn diff_tool_descriptors() -> Vec<Value> {
                 "additionalProperties": false
             }),
         ),
-        tool_descriptor(
-            "analyze_diff",
-            "Compare Git endpoints and return changed files with insertion/deletion counts, edited/introduced/deleted/moved/resignatured symbols, import changes, dependencies and callsite truncation notices. Symbols carry is_test (null when test classification was unavailable; see call_analysis/incompleteness); edited records name both endpoints and touched old/new lines. Edited/moved records carry added_calls/removed_calls, introduced records calls, and deleted records called. Unattributed edges have no patch-symbol caller. call_edges defaults to changed_lines: resolve reference start lines changed on each side, not whole-caller relationships. Unchanged sites and import-only rebinding outside those lines are omitted. An addition needs a complete base scope; a removal needs a complete target scope. Exact selected deltas refuse ambiguous attribution and uncertain moved correspondence. changed_files retains full-file inventory and incumbent best-effort deltas, including renamed preimage comparisons. omit skips call analysis and leaves its arrays empty; import_changes remains available. call_analysis reports scope, complete/incomplete/omitted status and endpoint reasons. Completeness applies only to the requested inventory. Explicit endpoints accept commits or trees; commit resolution wins. With neither endpoint, compare the merge base of HEAD and the default branch against the live worktree (origin/HEAD selects that branch, falling back to HEAD). With target alone, compare a commit against its first parent; a tree target requires base. Labels are full commit hashes or tree:<oid>. Immutable endpoint comparisons ignore the live worktree, index and .gitattributes. Snapshot-only objects require host configuration --diff-snapshot-object-dir; the tool accepts no object-store path.",
-            endpoint_schema(json!({
-                "include_tests": {
-                    "type": "boolean",
-                    "default": true,
-                    "description": "Include symbols and call edges from detected test files."
-                },
-                "call_edges": {
-                    "type": "string",
-                    "enum": ["changed_lines", "changed_files", "omit"],
-                    "default": "changed_lines",
-                    "description": "Call-edge inventory: selected changed reference start lines, all declarations in changed files, or omitted."
-                }
-            })),
+        crate::mcp_common::readiness_exempt_when_arg_equals(
+            tool_descriptor(
+                "analyze_diff",
+                "Compare Git endpoints and return changed files with insertion/deletion counts, edited/introduced/deleted/moved/resignatured symbols, import changes, dependencies and callsite truncation notices. Symbols carry is_test (null when test classification was unavailable; see call_analysis/incompleteness); edited records name both endpoints and touched old/new lines. Edited/moved records carry added_calls/removed_calls, introduced records calls, and deleted records called. Unattributed edges have no patch-symbol caller. call_edges defaults to changed_lines: resolve reference start lines changed on each side, not whole-caller relationships. Unchanged sites and import-only rebinding outside those lines are omitted. An addition needs a complete base scope; a removal needs a complete target scope. Exact selected deltas refuse ambiguous attribution and uncertain moved correspondence. changed_files retains full-file inventory and incumbent best-effort deltas, including renamed preimage comparisons. omit skips call analysis and leaves its arrays empty; import_changes remains available. call_analysis reports scope, complete/incomplete/omitted status and endpoint reasons. Completeness applies only to the requested inventory. Explicit endpoints accept commits or trees; commit resolution wins. With neither endpoint, compare the merge base of HEAD and the default branch against the live worktree (origin/HEAD selects that branch, falling back to HEAD). With target alone, compare a commit against its first parent; a tree target requires base. Labels are full commit hashes or tree:<oid>. Immutable endpoint comparisons ignore the live worktree, index and .gitattributes. Snapshot-only objects require host configuration --diff-snapshot-object-dir; the tool accepts no object-store path.",
+                endpoint_schema(json!({
+                    "include_tests": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include symbols and call edges from detected test files."
+                    },
+                    "call_edges": {
+                        "type": "string",
+                        "enum": ["changed_lines", "changed_files", "omit"],
+                        "default": "changed_lines",
+                        "description": "Call-edge inventory: selected changed reference start lines, all declarations in changed files, or omitted."
+                    }
+                })),
+            ),
+            "call_edges",
+            "omit",
         ),
         tool_descriptor(
             "blast_radius",

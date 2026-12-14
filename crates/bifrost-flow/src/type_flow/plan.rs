@@ -853,6 +853,13 @@ fn guard_transfers(
     guard_bindings: &HashMap<DurableProcedureKey, GuardBindings>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<ValueFlowEdgeKillSpec>, TypeFlowPlanError> {
+    let poll_cancellation = || {
+        if cancellation.is_cancelled() {
+            Err(TypeFlowPlanError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
     let mut sources_by_class = HashMap::<ClassIdentity, Vec<ValueFlowSourceId>>::default();
     // Every source the domain could not name. A verdict classifies a class
     // against the guard's predicate, and an Unknown has no hierarchy to test,
@@ -885,11 +892,13 @@ fn guard_transfers(
     };
     let mut cfg_budget = CfgAlgorithmBudget::default();
     for procedure in procedures {
+        poll_cancellation()?;
         let Some(bindings) = guard_bindings.get(&procedure.durable_key()) else {
             continue;
         };
         let mut joins = None;
         for (guard_index, guard) in procedure.semantics().guard_facts().iter().enumerate() {
+            poll_cancellation()?;
             if (sources_by_class.is_empty() && unknown_sources.is_empty())
                 || (guard.true_edge.is_none() && guard.false_edge.is_none())
             {
@@ -917,13 +926,15 @@ fn guard_transfers(
                     continue;
                 }
                 GuardPredicate::Opaque { .. } => {
-                    match adapter.call_guard_narrowing(
+                    let outcome = adapter.call_guard_narrowing(
                         workspace,
                         procedure,
                         guard,
                         &classes,
                         &member_lookup,
-                    ) {
+                    );
+                    poll_cancellation()?;
+                    match outcome {
                         CallGuardOutcome::NoConstraint => continue,
                         CallGuardOutcome::Narrowed { value, verdicts } => (
                             bindings.binding_at_point(guard.point, value),
@@ -1026,9 +1037,19 @@ fn guard_transfers(
                 continue;
             };
             let carrier = binding_carrier(procedure, binding);
-            let verdicts = call_verdicts.unwrap_or_else(|| {
-                adapter.narrowing_verdicts(workspace, procedure, guard, &classes, &member_lookup)
-            });
+            let verdicts = if let Some(verdicts) = call_verdicts {
+                verdicts
+            } else {
+                let verdicts = adapter.narrowing_verdicts(
+                    workspace,
+                    procedure,
+                    guard,
+                    &classes,
+                    &member_lookup,
+                );
+                poll_cancellation()?;
+                verdicts
+            };
             assert_eq!(
                 verdicts.len(),
                 classes.len(),
@@ -1055,9 +1076,12 @@ fn guard_transfers(
             // with no atoms and the remainder is carried through unchanged.
             let proved_seed = if unknown_sources.is_empty() && replacement_inputs.is_none() {
                 ClassSeed::NotApplicable
+            } else if let Some(target) = predicate_target {
+                target
             } else {
-                predicate_target
-                    .unwrap_or_else(|| adapter.guard_proves_classes(workspace, procedure, guard))
+                let seed = adapter.guard_proves_classes(workspace, procedure, guard);
+                poll_cancellation()?;
+                seed
             };
             let proved_has_open_bound = class_seed_has_open_bound(&proved_seed);
             let proved = proved_seed.into_atoms().collect::<Vec<_>>();
@@ -1290,6 +1314,7 @@ fn guard_transfers(
             }
         }
         for call in procedure.semantics().call_sites() {
+            poll_cancellation()?;
             let Some(normal) = call.normal_continuation.target() else {
                 continue;
             };
@@ -1308,7 +1333,9 @@ fn guard_transfers(
             }) {
                 continue;
             }
-            for constraint in adapter.normal_return_type_constraints(workspace, procedure, call) {
+            let constraints = adapter.normal_return_type_constraints(workspace, procedure, call);
+            poll_cancellation()?;
+            for constraint in constraints {
                 if constraint.provenance.ambiguous
                     || constraint.provenance.completeness
                         != crate::analyzer::semantic_model::SemanticModelCompleteness::Complete
@@ -1321,9 +1348,9 @@ fn guard_transfers(
                 };
                 let mut dropped = Vec::new();
                 for (atom, atom_sources) in &sources_by_class {
-                    if adapter.instance_of_verdict(workspace, atom, &constraint.classes)
-                        == NarrowingVerdict::Drop
-                    {
+                    let verdict = adapter.instance_of_verdict(workspace, atom, &constraint.classes);
+                    poll_cancellation()?;
+                    if verdict == NarrowingVerdict::Drop {
                         dropped.extend(atom_sources.iter().copied());
                     }
                 }
@@ -1351,6 +1378,7 @@ fn guard_transfers(
             }
         }
     }
+    poll_cancellation()?;
     Ok(kills)
 }
 
@@ -2260,6 +2288,97 @@ impl TypeFlowPlan {
                 &closed_loads,
             );
             field_refinements.extend(fields.into_iter().map(|field| (procedure.clone(), field)));
+        }
+        // Seed open returns once before guard transfers. Field refinement
+        // copies these unconditional sources and does not re-create them.
+        for procedure in &closure.procedures {
+            let Some(bindings) = guard_bindings.get(&procedure.durable_key()) else {
+                continue;
+            };
+            for call in procedure.semantics().call_sites() {
+                #[cfg(test)]
+                let outcome = if tests::cancel_before_open_return_probe(cancellation) {
+                    brokk_bifrost_analysis::analyzer::semantic::type_flow::OpenReturnSubjects::Cancelled
+                } else {
+                    let result = adapter.normal_return_open_subjects(
+                        workspace,
+                        procedure,
+                        call,
+                        cancellation,
+                    );
+                    if tests::cancel_after_open_return_probe(cancellation) {
+                        brokk_bifrost_analysis::analyzer::semantic::type_flow::OpenReturnSubjects::Cancelled
+                    } else {
+                        result
+                    }
+                };
+                #[cfg(not(test))]
+                let outcome =
+                    adapter.normal_return_open_subjects(workspace, procedure, call, cancellation);
+                let subjects = match outcome {
+                    brokk_bifrost_analysis::analyzer::semantic::type_flow::OpenReturnSubjects::Ready(subjects)
+                    | brokk_bifrost_analysis::analyzer::semantic::type_flow::OpenReturnSubjects::Stopped(subjects, _) => subjects,
+                    brokk_bifrost_analysis::analyzer::semantic::type_flow::OpenReturnSubjects::Cancelled => return Err(TypeFlowPlanError::Cancelled),
+                };
+                if subjects.is_empty() {
+                    continue;
+                }
+                let Some(normal) = call.normal_continuation.target() else {
+                    continue;
+                };
+                let point = procedure
+                    .semantics()
+                    .point(normal)
+                    .expect("a normal continuation is retained");
+                if !point.events.iter().all(|event| {
+                    matches!(event.effect, SemanticEffect::CallContinuation {
+                    call_site, kind: crate::analyzer::semantic::CallContinuationKind::Normal,
+                } if call_site == call.id)
+                }) {
+                    continue;
+                }
+                let mut seen_bindings = HashSet::default();
+                for subject in subjects {
+                    let Some(binding) = bindings.binding_at_point(normal, subject) else {
+                        continue;
+                    };
+                    if !seen_bindings.insert(binding) {
+                        continue;
+                    }
+                    let carrier = binding_carrier(procedure, binding);
+                    let point = procedure
+                        .point_handle(normal)
+                        .expect("the continuation is live");
+                    let atom = ClassAtom::Unknown(UnknownReason::UnmodeledPredicate);
+                    let site = source_site(
+                        workspace,
+                        procedure,
+                        mapping_span(procedure, call.source),
+                        SourceSiteKind::ConditionalNarrowingGuard,
+                    )
+                    .expect("a workspace call retains its source file");
+                    let key = tables.content_keyed_event_key(
+                        &point,
+                        b"normal-return-open",
+                        SourceSiteKind::ConditionalNarrowingGuard,
+                        &atom,
+                        &carrier,
+                        procedure.semantics().locator(),
+                    );
+                    tables.sources.push((
+                        ValueFlowSourceSpec::new(
+                            key,
+                            point,
+                            ValueFlowObservationPhase::AfterEffects,
+                            carrier,
+                            ProofStatus::Proven,
+                            EvidenceCompleteness::Complete,
+                        ),
+                        atom.clone(),
+                        site,
+                    ));
+                }
+            }
         }
         let edge_kills = guard_transfers(
             workspace,
@@ -4457,6 +4576,183 @@ mod tests {
     use crate::analyzer::semantic::{SemanticWork, StableDigest};
     use brokk_bifrost_test_macros::hardwon;
 
+    thread_local! {
+        static CANCEL_OPEN_RETURN_AFTER_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static CANCEL_OPEN_RETURN_BEFORE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static OPEN_RETURN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn cancel_before_open_return_probe(cancellation: &CancellationToken) -> bool {
+        if CANCEL_OPEN_RETURN_BEFORE_PROBE.get() {
+            OPEN_RETURN_PROBES.set(OPEN_RETURN_PROBES.get() + 1);
+            cancellation.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn cancel_after_open_return_probe(cancellation: &CancellationToken) -> bool {
+        if CANCEL_OPEN_RETURN_AFTER_PROBE.get() {
+            OPEN_RETURN_PROBES.set(OPEN_RETURN_PROBES.get() + 1);
+            cancellation.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[test]
+    #[hardwon("#21006: cancellation during an open-return probe could publish a partial plan")]
+    fn cancellation_during_open_return_pass_does_not_produce_plan() {
+        use crate::analyzer::semantic::{SemanticRequest, type_flow_adapter};
+        use crate::analyzer::{AnalyzerConfig, Language};
+        use crate::inline_project::InlineTestProject;
+        use crate::value_flow::ValueFlowCache;
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "def root(x):\n    first(x)\n    second(x)\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("app.py"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("fixture materializes")
+            .available_value()
+            .cloned()
+            .expect("artifact");
+        let root = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("root")
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .expect("root");
+        let adapter = type_flow_adapter(Language::Python).expect("Python adapter");
+        let field_slots = FieldSlotIndex::build(&workspace, adapter, &mut budget, &cancellation)
+            .expect("field slots");
+        let provider = WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default());
+        OPEN_RETURN_PROBES.set(0);
+        CANCEL_OPEN_RETURN_AFTER_PROBE.set(true);
+        let result = TypeFlowPlan::build(
+            &workspace,
+            adapter,
+            &field_slots,
+            &root,
+            &provider,
+            ClosureLimits { max_procedures: 16 },
+            &mut budget,
+            &cancellation,
+            &mut ProcedureRefinements::default(),
+        );
+        CANCEL_OPEN_RETURN_AFTER_PROBE.set(false);
+        assert_eq!(OPEN_RETURN_PROBES.get(), 1, "the first call was visited");
+        assert!(
+            matches!(result, Err(TypeFlowPlanError::Cancelled)),
+            "no plan must be produced"
+        );
+    }
+
+    fn assert_single_open_return_probe_cancellation(empty_probe: bool) {
+        use crate::analyzer::semantic::{SemanticRequest, type_flow_adapter};
+        use crate::analyzer::{AnalyzerConfig, Language};
+        use crate::inline_project::InlineTestProject;
+        use crate::value_flow::ValueFlowCache;
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "def root(x):\n    first(x)\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("app.py"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("fixture materializes")
+            .available_value()
+            .cloned()
+            .expect("artifact");
+        let root = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("root")
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .expect("root");
+        assert_eq!(root.semantics().call_sites().len(), 1);
+        assert!(root.semantics().guard_facts().is_empty());
+        let adapter = type_flow_adapter(Language::Python).expect("Python adapter");
+        let cancelled_probe = CancellationToken::default();
+        cancelled_probe.cancel();
+        assert!(matches!(
+            adapter.normal_return_open_subjects(
+                &workspace,
+                &root,
+                &root.semantics().call_sites()[0],
+                &cancelled_probe,
+            ),
+            brokk_bifrost_analysis::analyzer::semantic::type_flow::OpenReturnSubjects::Cancelled
+        ));
+        let field_slots = FieldSlotIndex::build(&workspace, adapter, &mut budget, &cancellation)
+            .expect("field slots");
+        let provider = WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default());
+        OPEN_RETURN_PROBES.set(0);
+        CANCEL_OPEN_RETURN_BEFORE_PROBE.set(empty_probe);
+        CANCEL_OPEN_RETURN_AFTER_PROBE.set(!empty_probe);
+        let result = TypeFlowPlan::build(
+            &workspace,
+            adapter,
+            &field_slots,
+            &root,
+            &provider,
+            ClosureLimits { max_procedures: 16 },
+            &mut budget,
+            &cancellation,
+            &mut ProcedureRefinements::default(),
+        );
+        CANCEL_OPEN_RETURN_BEFORE_PROBE.set(false);
+        CANCEL_OPEN_RETURN_AFTER_PROBE.set(false);
+        assert_eq!(OPEN_RETURN_PROBES.get(), 1, "the only probe was visited");
+        assert!(
+            matches!(result, Err(TypeFlowPlanError::Cancelled)),
+            "no plan must be produced"
+        );
+    }
+
+    #[test]
+    #[hardwon("#21006: cancellation during an open-return probe could publish a partial plan")]
+    fn single_open_return_probe_cancellation_does_not_produce_plan() {
+        assert_single_open_return_probe_cancellation(false);
+    }
+
+    #[test]
+    #[hardwon("#21006: cancellation during an open-return probe could publish a partial plan")]
+    fn empty_cancelled_open_return_probe_does_not_produce_plan() {
+        assert_single_open_return_probe_cancellation(true);
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct TestRefinement(usize);
 
@@ -5224,5 +5520,309 @@ mod tests {
             call.entered.push(callee);
             assert_eq!(uncovered_reason(Some(&call)), expected, "{name}");
         }
+    }
+
+    struct CancelAfterReturnConstraints {
+        inner: &'static dyn TypeFlowAdapter,
+        cancellation: CancellationToken,
+        cancel: std::sync::atomic::AtomicBool,
+        called: std::sync::atomic::AtomicBool,
+        instance_of_called: std::sync::atomic::AtomicBool,
+        return_empty_on_cancel: bool,
+        constraint_class: ClassIdentity,
+    }
+
+    impl TypeFlowAdapter for CancelAfterReturnConstraints {
+        fn language(&self) -> crate::analyzer::Language {
+            self.inner.language()
+        }
+
+        fn semantics_version(&self) -> crate::analyzer::semantic::AdapterSemanticsVersion {
+            self.inner.semantics_version()
+        }
+
+        fn constructed_class(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            procedure: &ProcedureHandle,
+            call: &SemanticCallSite,
+        ) -> ClassSeed {
+            self.inner.constructed_class(workspace, procedure, call)
+        }
+
+        fn constant_class(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            procedure: &ProcedureHandle,
+            value: &crate::analyzer::semantic::SemanticValue,
+        ) -> ClassSeed {
+            self.inner.constant_class(workspace, procedure, value)
+        }
+
+        fn allocation_class(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            procedure: &ProcedureHandle,
+            allocation: &crate::analyzer::semantic::AllocationSite,
+        ) -> ClassSeed {
+            self.inner
+                .allocation_class(workspace, procedure, allocation)
+        }
+
+        fn declared_parameter_class(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            procedure: &ProcedureHandle,
+            ordinal: u32,
+        ) -> ClassSeed {
+            self.inner
+                .declared_parameter_class(workspace, procedure, ordinal)
+        }
+
+        fn accessed_member(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            procedure: &ProcedureHandle,
+            site: crate::analyzer::semantic::MemberAccessQuery<'_>,
+        ) -> Option<Box<str>> {
+            self.inner.accessed_member(workspace, procedure, site)
+        }
+
+        fn member_lookup(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            kind: crate::analyzer::semantic::MemberAccessKind,
+            class: &ClassIdentity,
+            member: &str,
+        ) -> crate::analyzer::semantic::MemberLookup {
+            self.inner.member_lookup(workspace, kind, class, member)
+        }
+
+        fn normal_return_type_constraints(
+            &self,
+            workspace: &WorkspaceAnalyzer,
+            procedure: &ProcedureHandle,
+            call: &SemanticCallSite,
+        ) -> Vec<crate::analyzer::semantic::NormalReturnTypeConstraint> {
+            let Some(subject) = call.arguments.first().map(|argument| argument.value) else {
+                return self
+                    .inner
+                    .normal_return_type_constraints(workspace, procedure, call);
+            };
+            self.called
+                .store(true, std::sync::atomic::Ordering::Release);
+            let cancel = self.cancel.load(std::sync::atomic::Ordering::Acquire);
+            if cancel {
+                self.cancellation.cancel();
+            }
+            if cancel && self.return_empty_on_cancel {
+                return Vec::new();
+            }
+            vec![crate::analyzer::semantic::NormalReturnTypeConstraint {
+                subject,
+                classes: vec![self.constraint_class.clone()].into_boxed_slice(),
+                provenance: crate::analyzer::semantic_model::SemanticModelProvenance {
+                    extraction: None,
+                    active_model_set_hash: "1".repeat(64),
+                    pack_digest: "2".repeat(64),
+                    pack_id: "test-return-contract".to_owned(),
+                    pack_version: "0.0.0".to_owned(),
+                    producer: "type-flow-test".to_owned(),
+                    producer_version: "1".to_owned(),
+                    record_id: "test-return-contract".to_owned(),
+                    rule_id: None,
+                    origin:
+                        crate::analyzer::semantic_model::SemanticModelOriginKind::DeclarativeModel,
+                    activation:
+                        crate::analyzer::semantic_model::SemanticModelActivationProvenance {
+                            approximate: false,
+                            approximation: None,
+                            status: "active".to_owned(),
+                            reason: "test contract".to_owned(),
+                            source_kind: "test".to_owned(),
+                            source_id: "test-return-contract".to_owned(),
+                            matched_evidence:
+                                crate::analyzer::semantic_model::SemanticModelMatchedEvidence {
+                                    language: "python".to_owned(),
+                                    ecosystem: "python".to_owned(),
+                                    package: None,
+                                    module: None,
+                                    toolchain: None,
+                                    target: None,
+                                    configuration: None,
+                                    artifact_sha256: None,
+                                },
+                        },
+                    proof: crate::analyzer::semantic_model::SemanticModelProof::PackFact,
+                    completeness:
+                        crate::analyzer::semantic_model::SemanticModelCompleteness::Complete,
+                    ambiguous: false,
+                },
+            }]
+        }
+
+        fn instance_of_verdict(
+            &self,
+            _workspace: &WorkspaceAnalyzer,
+            _atom: &ClassIdentity,
+            _classes: &[ClassIdentity],
+        ) -> crate::analyzer::semantic::NarrowingVerdict {
+            self.instance_of_called
+                .store(true, std::sync::atomic::Ordering::Release);
+            crate::analyzer::semantic::NarrowingVerdict::Drop
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21340: cancellation inside return constraints must be observed before consuming them"
+    )]
+    fn plan_build_observes_cancellation_after_return_constraints() {
+        use crate::analyzer::semantic::{SemanticRequest, type_flow_adapter};
+        use crate::analyzer::{AnalyzerConfig, Language};
+        use crate::inline_project::InlineTestProject;
+        use crate::value_flow::ValueFlowCache;
+        use std::sync::atomic::Ordering;
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file(
+                "app.py",
+                "class Known:\n    pass\ndef identity(value):\n    return value\ndef caller():\n    value = Known()\n    return identity(value)\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let inner =
+            type_flow_adapter(Language::Python).expect("Python registers a type-flow adapter");
+        let cancellation = CancellationToken::default();
+        let mut materialization_budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("app.py"),
+                &mut SemanticRequest::new(&mut materialization_budget, &cancellation),
+            )
+            .expect("fixture semantics materialize")
+            .available_value()
+            .cloned()
+            .expect("fixture semantics remain available");
+        let root = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("caller")
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .expect("fixture declares caller");
+        let mut field_budget = SemanticBudget::default();
+        let field_slots =
+            FieldSlotIndex::build(&workspace, inner, &mut field_budget, &cancellation)
+                .expect("fixture field slots build");
+        let provider = WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default());
+        let build = |adapter: &dyn TypeFlowAdapter, token: &CancellationToken| {
+            TypeFlowPlan::build(
+                &workspace,
+                adapter,
+                &field_slots,
+                &root,
+                &provider,
+                ClosureLimits { max_procedures: 16 },
+                &mut SemanticBudget::default(),
+                token,
+                &mut ProcedureRefinements::default(),
+            )
+        };
+
+        for return_empty_on_cancel in [true, false] {
+            let cancelled_token = CancellationToken::default();
+            let cancelling = CancelAfterReturnConstraints {
+                inner,
+                cancellation: cancelled_token.clone(),
+                cancel: std::sync::atomic::AtomicBool::new(true),
+                called: std::sync::atomic::AtomicBool::new(false),
+                instance_of_called: std::sync::atomic::AtomicBool::new(false),
+                return_empty_on_cancel,
+                constraint_class: ClassIdentity::Intrinsic {
+                    qualified_name: "test.Contract".into(),
+                },
+            };
+            assert!(matches!(
+                build(&cancelling, &cancelled_token),
+                Err(TypeFlowPlanError::Cancelled)
+            ));
+            assert!(cancelling.called.load(Ordering::Acquire));
+            assert!(!cancelling.instance_of_called.load(Ordering::Acquire));
+        }
+
+        let control_token = CancellationToken::default();
+        let control = CancelAfterReturnConstraints {
+            inner,
+            cancellation: control_token.clone(),
+            cancel: std::sync::atomic::AtomicBool::new(false),
+            called: std::sync::atomic::AtomicBool::new(false),
+            instance_of_called: std::sync::atomic::AtomicBool::new(false),
+            return_empty_on_cancel: false,
+            constraint_class: ClassIdentity::Intrinsic {
+                qualified_name: "test.Contract".into(),
+            },
+        };
+        let mut uncancelled = build(&control, &control_token).expect("control plan builds");
+        assert!(control.called.load(Ordering::Acquire));
+        assert!(control.instance_of_called.load(Ordering::Acquire));
+        assert!(
+            uncancelled.value_flow().has_edge_kills(),
+            "the uncancelled control applies the normal-return constraint kill"
+        );
+        assert_eq!(
+            uncancelled,
+            build(&control, &control_token).expect("repeated control plan builds"),
+            "uncancelled constraints produce an identical plan"
+        );
+
+        let mut semantic_budget = SemanticBudget::default();
+        let mut solver_budget = crate::dataflow::SolverBudget::default();
+        let mut request = crate::dataflow::DataflowRequest::new(&mut solver_budget, &control_token);
+        let icfg_provider = crate::analyzer::semantic::WorkspaceIcfgProvider::new(&workspace);
+        let preliminary = crate::value_flow::solve_value_flow_with_summaries(
+            &root,
+            &icfg_provider,
+            uncancelled.value_flow(),
+            &mut semantic_budget,
+            &mut request,
+        )
+        .expect("preliminary plan solve succeeds");
+        let evidence = DefinitionSources::new(
+            &preliminary,
+            uncancelled.source_refinement_points(),
+            &mut semantic_budget,
+            &control_token,
+        )
+        .expect("preliminary source evidence builds");
+        let before_refinement = uncancelled.clone();
+        control.called.store(false, Ordering::Release);
+        control.instance_of_called.store(false, Ordering::Release);
+        control.cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            uncancelled.refine_sources(
+                &workspace,
+                &control,
+                &field_slots,
+                &evidence,
+                &mut semantic_budget,
+                &control_token,
+            ),
+            Err(TypeFlowPlanError::Cancelled)
+        ));
+        assert!(control.called.load(Ordering::Acquire));
+        assert!(!control.instance_of_called.load(Ordering::Acquire));
+        assert_eq!(
+            uncancelled, before_refinement,
+            "cancelled source refinement does not publish partial plan state"
+        );
     }
 }

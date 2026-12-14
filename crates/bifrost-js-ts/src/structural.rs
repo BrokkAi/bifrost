@@ -1,5 +1,7 @@
 //! Shared JavaScript/TypeScript structural specs for `query_code`.
 
+use brokk_bifrost_core::analyzer::tree_walk::has_recovery_ancestor;
+
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     CalleeSpineStep, attach_positional_argument_roles, attach_role_with_derived_name,
@@ -39,10 +41,10 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    EmbeddedLeafFact, LoopChildFrequency, RoleSink, StructuralSpec,
+    CollectionCoverage, CollectionElement, EmbeddedLeafFact, LoopChildFrequency, RoleSink,
+    StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
-use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
 use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
 
@@ -157,16 +159,6 @@ pub fn js_ts_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite 
     site
 }
 
-fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.is_error() || parent.is_missing() {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
 /// One source-snapshot index of exact JavaScript/TypeScript call spans.
 #[derive(Debug, Clone)]
 pub struct JsTsCallResultUseIndex {
@@ -175,16 +167,10 @@ pub struct JsTsCallResultUseIndex {
 
 impl JsTsCallResultUseIndex {
     pub fn new(root: Node<'_>, source: &str) -> Self {
-        let mut sites = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "call_expression" {
-                sites.push(js_ts_call_result_use(node, source));
-            }
-            push_named_children_reversed(node, &mut stack);
-        }
         Self {
-            inner: CallResultUseIndex::new(sites),
+            inner: CallResultUseIndex::from_tree(root, |node| {
+                (node.kind() == "call_expression").then(|| js_ts_call_result_use(node, source))
+            }),
         }
     }
 
@@ -1666,63 +1652,44 @@ fn js_ts_assignment_operator(assignment: Node<'_>) -> Option<Node<'_>> {
 /// pairs, spreads, shorthand properties, and object methods all count toward
 /// the literal's element count.
 fn attach_collection_elements(sink: &mut RoleSink<'_>, literal: Node<'_>) {
-    if literal.kind() != "object" {
-        // Arrays and other origins are not certified as complete. Keep the
-        // indexed edge walk so a sparse array with no entries skips its commas.
-        sink.record_role_coverage(
-            Role::Element,
-            RoleCoverage::Incomplete(RoleCoverageGaps::new(RoleCoverageGap::UnsupportedOrigin)),
-            None,
-        );
-        for index in 0..literal.named_child_count() {
-            let child = literal
-                .named_child(index)
-                .expect("named child index in bounds");
-            if child.kind() == "comment" {
-                continue;
-            }
-            if !sink.should_continue() {
-                return;
-            }
-            attach_role_with_derived_name(sink, Role::Element, child, expression_name_node);
-        }
-        return;
-    }
-
-    let mut coverage = RoleCoverage::Complete;
-    if literal.has_error() {
-        coverage.add_gap(RoleCoverageGap::Recovery);
-    }
-    let mut cursor = literal.walk();
-    for child in literal.named_children(&mut cursor) {
-        if child.kind() == "comment" {
-            continue;
-        }
-        if !sink.should_continue() {
-            return;
-        }
-        let plain = child.kind() == "pair"
-            && child.child_by_field_name("key").is_some_and(|key| {
-                let spelling = match key.kind() {
-                    "property_identifier" => node_text(key, sink.source()),
-                    "string" => unquoted_string_span(key)
-                        .and_then(|span| sink.source().get(span.start_byte..span.end_byte)),
-                    // A canonical integer's raw span is its property name.
-                    "number" => {
-                        return node_text(key, sink.source())
-                            .is_some_and(js_ts_numeric_key_is_canonical);
-                    }
-                    _ => None,
-                };
-                spelling.is_some_and(|s| !s.contains('\\') && s != "__proto__")
-            });
-        if !plain {
-            coverage.add_gap(RoleCoverageGap::UnrepresentedChild);
-        }
-        attach_role_with_derived_name(sink, Role::Element, child, expression_name_node);
-    }
+    let object = literal.kind() == "object";
+    let policy = if object {
+        CollectionCoverage::After(RoleCoverage::Complete)
+    } else {
+        CollectionCoverage::Before(RoleCoverage::Incomplete(RoleCoverageGaps::new(
+            RoleCoverageGap::UnsupportedOrigin,
+        )))
+    };
     // Certifying shorthand, methods, accessors, decoded keys and list matching is deferred.
-    sink.record_role_coverage(Role::Element, coverage, Some(literal));
+    sink.collection_elements(
+        literal,
+        policy,
+        |child| child.kind() == "comment",
+        |child, source| {
+            let plain = !object
+                || (child.kind() == "pair"
+                    && child.child_by_field_name("key").is_some_and(|key| {
+                        let spelling = match key.kind() {
+                            "property_identifier" => node_text(key, source),
+                            "string" => unquoted_string_span(key)
+                                .and_then(|span| source.get(span.start_byte..span.end_byte)),
+                            // A canonical integer's raw span is its property name.
+                            "number" => {
+                                return node_text(key, source)
+                                    .is_some_and(js_ts_numeric_key_is_canonical);
+                            }
+                            _ => None,
+                        };
+                        spelling.is_some_and(|s| !s.contains('\\') && s != "__proto__")
+                    }));
+            if plain {
+                CollectionElement::Include(child)
+            } else {
+                CollectionElement::IncludeWithGap(child, RoleCoverageGap::UnrepresentedChild)
+            }
+        },
+        expression_name_node,
+    );
 }
 
 #[cfg(test)]
@@ -2042,6 +2009,7 @@ mod assignment_grammar_tests {
 #[cfg(test)]
 mod lexical_grammar_tests {
     use super::*;
+    use brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed;
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
@@ -2438,6 +2406,24 @@ mod element_coverage_budget_tests {
                     )),
                 ),
                 (
+                    "const x = [1,,2];",
+                    "array",
+                    2,
+                    2,
+                    RoleCoverage::Incomplete(RoleCoverageGaps::new(
+                        RoleCoverageGap::UnsupportedOrigin,
+                    )),
+                ),
+                (
+                    "const x = [,,,,];",
+                    "array",
+                    0,
+                    0,
+                    RoleCoverage::Incomplete(RoleCoverageGaps::new(
+                        RoleCoverageGap::UnsupportedOrigin,
+                    )),
+                ),
+                (
                     "const x = [/* c */];",
                     "array",
                     0,
@@ -2479,6 +2465,21 @@ mod element_coverage_budget_tests {
                 let (_, _, roles, _, coverage, stop) = sink.into_parts();
                 assert_eq!(stop, None, "{source}");
                 assert_eq!(roles.len(), count, "{source}");
+                if source == "const x = [1,,2];" {
+                    use brokk_bifrost_core::analyzer::structural::spec::PendingRoleTargetKind;
+                    let expected: Vec<_> =
+                        brokk_bifrost_core::analyzer::tree_walk::named_children_iter(literal)
+                            .map(|child| child.id())
+                            .collect();
+                    let actual: Vec<_> = roles
+                        .iter()
+                        .map(|role| match role.target {
+                            PendingRoleTargetKind::Node(id) => id,
+                            _ => panic!("array element must target a node"),
+                        })
+                        .collect();
+                    assert_eq!(actual, expected);
+                }
                 assert_eq!(coverage.len(), 1, "{source}");
                 assert_eq!(coverage[0].0, Role::Element, "{source}");
                 assert_eq!(coverage[0].1, expected, "{source}");

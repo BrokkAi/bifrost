@@ -395,6 +395,9 @@ impl<'a> DerivedProducts<'a> {
     pub(super) fn source(&self) -> &SourcePublicationWitness {
         self.source
     }
+    pub(super) fn has_resolution(&self) -> bool {
+        self.resolution.is_some()
+    }
 
     pub(super) fn replacement(&self, tx: &Transaction<'_>) -> Result<DerivedReplacement> {
         self.source.validate(tx)?;
@@ -656,7 +659,7 @@ fn prepared_resolution_grouping_cost(
     let surface = item
         .inner_ref()
         .downcast_ref::<super::prepared_blob::PreparedResolutionPayload>()
-        .map_or_else(PersistedMutationCost::default, |(resolution, state)| {
+        .map_or_else(PersistedMutationCost::default, |(resolution, state, _)| {
             surface_relations::prepared_surface_cost_for_bundle(lang, resolution, state)
         });
     resolution_grouping_cost(
@@ -810,11 +813,14 @@ fn publish_resolution_batch_conn(
     if cancellation.is_cancelled() {
         return Ok(vec![Outcome::Cancelled; total]);
     }
+    let epochs = super::writer::rust_resolution_epoch_for_connection(conn);
     let result = resolution::with_resolution_progress_handler(conn, cancellation, |conn| {
+        let mut _rust_write = Vec::new();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut interner = resolution::IdentityInterner::default();
         let mut surfaces = surface_relations::SurfaceBatch::default();
         let mut outcomes = Vec::with_capacity(total);
+        let mut rust_oids = Vec::new();
         for (source, prepared) in batch {
             if cancellation.is_cancelled() {
                 return Ok(vec![Outcome::Cancelled; total]);
@@ -828,7 +834,7 @@ fn publish_resolution_batch_conn(
                 .into_inner()
                 .downcast::<super::prepared_blob::PreparedResolutionPayload>()
                 .map_err(|_| StoreError::corrupt("resolution rows came from another store"))?;
-            let (resolution, state) = *payload;
+            let (resolution, state, unit_identities_digest) = *payload;
             match source.validate(&tx) {
                 Ok(()) => {}
                 Err(error) if error.is_stale_resolution() => {
@@ -840,6 +846,76 @@ fn publish_resolution_batch_conn(
             if !source_format_matches_tx(&tx, source.blob_id(), resolution.semantic_language())? {
                 outcomes.push(Outcome::StaleSource);
                 continue;
+            }
+            let mut hasher = super::prepared_blob::PreparedUnitIdentityHasher::new();
+            let mut statement = tx.prepare_cached("SELECT unit_key, kind, short_name, identifier, content_qualifier, exact_fqn, signature, synthetic, fq_anchor_kind, fq_anchor_pop, fq_segment_count, fq_package_tail_segments, in_declarations FROM code_units WHERE blob_id = ?1 ORDER BY unit_key")?;
+            let mut segments = tx.prepare_cached("SELECT unit_key, seg_ordinal, seg_kind, segment FROM code_unit_fq_segments WHERE blob_id = ?1 ORDER BY unit_key, seg_ordinal")?;
+            let mut rows = statement.query([source.blob_id()])?;
+            let mut segment_rows = segments.query([source.blob_id()])?;
+            while let Some(row) = rows.next()? {
+                if cancellation.is_cancelled() {
+                    return Ok(vec![Outcome::Cancelled; total]);
+                }
+                let value = |column| -> Result<&str> {
+                    row.get_ref(column)?.as_str().map_err(|error| {
+                        StoreError::corrupt(format!("invalid code unit identity text: {error}"))
+                    })
+                };
+                let optional = |column| -> Result<Option<&str>> {
+                    match row.get_ref(column)? {
+                        rusqlite::types::ValueRef::Null => Ok(None),
+                        _ => Ok(Some(value(column)?)),
+                    }
+                };
+                let key: i64 = row.get(0)?;
+                let count: i64 = row.get(10)?;
+                if count < 0 {
+                    return Err(StoreError::corrupt("negative unit segment count"));
+                }
+                hasher.push(super::prepared_blob::PreparedUnitIdentity {
+                    key,
+                    kind: row.get(1)?,
+                    short_name: value(2)?,
+                    identifier: value(3)?,
+                    content_qualifier: value(4)?,
+                    exact_fqn: optional(5)?,
+                    signature: optional(6)?,
+                    synthetic: row.get(7)?,
+                    anchor_kind: optional(8)?,
+                    anchor_pop: row.get(9)?,
+                    package_tail_segments: row.get(11)?,
+                    in_declarations: row.get(12)?,
+                    segment_count: count,
+                });
+                for _ in 0..count {
+                    let segment = segment_rows
+                        .next()?
+                        .ok_or_else(|| StoreError::corrupt("missing code unit FQ segment"))?;
+                    if segment.get::<_, i64>(0)? != key {
+                        return Err(StoreError::corrupt("misaligned code unit FQ segment"));
+                    }
+                    let kind = segment
+                        .get_ref(2)?
+                        .as_str()
+                        .map_err(|e| StoreError::corrupt(e.to_string()))?;
+                    let text = segment
+                        .get_ref(3)?
+                        .as_str()
+                        .map_err(|e| StoreError::corrupt(e.to_string()))?;
+                    hasher.segment(segment.get(1)?, kind, text);
+                }
+            }
+            if segment_rows.next()?.is_some() {
+                return Err(StoreError::corrupt("unexpected code unit FQ segment"));
+            }
+            drop(segment_rows);
+            drop(segments);
+            drop(rows);
+            drop(statement);
+            if hasher.finish() != unit_identities_digest {
+                return Err(StoreError::corrupt(
+                    "prepared resolution unit identities differ from persisted code units",
+                ));
             }
             let active: Option<String> = tx
                 .prepare_cached(
@@ -874,6 +950,18 @@ fn publish_resolution_batch_conn(
                     source.blob_id(),
                     &source.key().lang,
                 )?;
+                if source.key().lang == "rust"
+                    && (missing_surface || current.is_none())
+                    && let Some(epochs) = &epochs
+                {
+                    _rust_write.push(super::writer::enter_rust_blob_write_guard(
+                        &tx,
+                        epochs,
+                        &[source.key().oid.to_string()],
+                        None,
+                        super::writer::UnreferencedRustBlobGuard::Global,
+                    )?);
+                }
                 let repaired_surface = if missing_surface {
                     let (digest, cost) = surfaces.ensure_tx(
                         &tx,
@@ -897,12 +985,28 @@ fn publish_resolution_batch_conn(
                     &source.key().lang,
                     source.blob_id(),
                 )?;
+                if (repaired_surface || repaired_extent || repaired_cost)
+                    && source.key().lang == "rust"
+                {
+                    rust_oids.push(source.key().oid.to_string());
+                }
                 outcomes.push(if repaired_surface || repaired_extent || repaired_cost {
                     Outcome::Published
                 } else {
                     Outcome::UnchangedComplete
                 });
                 continue;
+            }
+            if source.key().lang == "rust"
+                && let Some(epochs) = &epochs
+            {
+                _rust_write.push(super::writer::enter_rust_blob_write_guard(
+                    &tx,
+                    epochs,
+                    &[source.key().oid.to_string()],
+                    None,
+                    super::writer::UnreferencedRustBlobGuard::Global,
+                )?);
             }
             match products.replace_resolution_rows(&tx, &mut interner, cancellation) {
                 Ok(()) => {}
@@ -940,8 +1044,15 @@ fn publish_resolution_batch_conn(
                 &source.key().lang,
                 source.blob_id(),
             )?;
+            if source.key().lang == "rust" {
+                rust_oids.push(source.key().oid.to_string());
+            }
             outcomes.push(Outcome::Published);
         }
+        if cancellation.is_cancelled() {
+            return Ok(vec![Outcome::Cancelled; total]);
+        }
+        super::source_publication::invalidate_rust_head_attempts(&tx, &rust_oids)?;
         if cancellation.is_cancelled() {
             return Ok(vec![Outcome::Cancelled; total]);
         }
@@ -997,7 +1108,11 @@ mod tests {
         assert!(surface.logical_rows > 0 && surface.payload_bytes > 0);
         let rows = PreparedResolutionRows::new(
             blob.key.clone(),
-            (blob.resolution.unwrap(), blob.state),
+            (
+                blob.resolution.unwrap(),
+                blob.state,
+                super::super::prepared_blob::PreparedUnitIdentityHasher::new().finish(),
+            ),
             1,
             1,
         );
@@ -1016,6 +1131,240 @@ mod tests {
         };
         assert!(!resolution_batch_accepts(limits, 1, cost, cost));
     }
+    #[test]
+    fn resolution_rejects_mismatched_prepared_unit_keys() {
+        for mode in 0..6 {
+            let same_key = mode != 0;
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let mut blob = super::super::tests::empty_publication(Oid::zero(), "java");
+            Arc::get_mut(&mut blob.state).unwrap().source_facts =
+                Some(super::super::structural_format_isolation_tests::empty_facts(0));
+            blob.source_facts_version = Some(
+                brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                    Language::Java,
+                )
+                .facts_version,
+            );
+            let resolution = blob.resolution.take().unwrap();
+            blob.logical_rows -= resolution.logical_rows();
+            blob.payload_bytes -= resolution.payload_bytes();
+            blob.mutation_logical_rows = blob.logical_rows;
+            blob.mutation_payload_bytes = blob.payload_bytes;
+            let key = blob.key.clone();
+            let state = Arc::clone(&blob.state);
+            store
+                .ensure_resolution_producer_epoch_value(
+                    "java",
+                    Language::Java,
+                    resolution.producer_epoch(),
+                )
+                .unwrap();
+            let (written, _) =
+                store.persist_prepared_blob_rows(vec![blob], PersistBatchTargets::PRODUCTION);
+            assert!(written[0].error.is_none());
+            let witness = store
+                .source_publications(std::slice::from_ref(&key))
+                .unwrap()
+                .pop()
+                .unwrap()
+                .1;
+            if same_key {
+                store.conn.execute(move |conn| {
+                let _fixture = super::super::sealed_families::Fixture::new(conn);
+                let inserted = conn.execute("INSERT INTO code_units(blob_id,lang,unit_key,kind,short_name,identifier,content_qualifier,synthetic,is_type_alias,in_declarations,in_definition_lookup) SELECT id,'java',0,0,'persisted','persisted','',0,0,1,1 FROM blobs WHERE lang='java'", []).unwrap();
+                assert_eq!(inserted, 1);
+                let keys = conn.prepare("SELECT unit_key FROM code_units ORDER BY unit_key").unwrap().query_map([], |row| row.get::<_, i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                assert_eq!(keys, vec![0]);
+                if mode == 4 { conn.execute("UPDATE code_units SET fq_package_tail_segments=0 WHERE unit_key=0", []).unwrap(); }
+                if mode == 2 {
+                    conn.execute("UPDATE code_units SET fq_segment_count=1 WHERE unit_key=0", []).unwrap();
+                    conn.execute("INSERT INTO code_unit_fq_segments(blob_id,lang,unit_key,seg_ordinal,seg_kind,segment) SELECT blob_id,lang,unit_key,0,'type','actual' FROM code_units WHERE unit_key=0", []).unwrap();
+                }
+            });
+            }
+            let mut hasher = super::super::prepared_blob::PreparedUnitIdentityHasher::new();
+            hasher.push(super::super::prepared_blob::PreparedUnitIdentity {
+                key: if same_key { 0 } else { 999 },
+                kind: 0,
+                short_name: if mode >= 2 { "persisted" } else { "different" },
+                identifier: if mode >= 2 { "persisted" } else { "different" },
+                content_qualifier: "",
+                signature: None,
+                synthetic: 0,
+                exact_fqn: None,
+                anchor_kind: if mode == 3 { Some("package") } else { None },
+                anchor_pop: if mode == 3 { Some(0) } else { None },
+                package_tail_segments: if mode == 4 { Some(1) } else { None },
+                in_declarations: if mode == 5 { 0 } else { 1 },
+                segment_count: if mode == 2 { 1 } else { 0 },
+            });
+            if mode == 2 {
+                hasher.segment(0, "type", "different");
+            }
+            let prepared =
+                PreparedResolutionRows::new(key, (resolution, state, hasher.finish()), 0, 0);
+            let error = store
+                .publish_prepared_resolutions(
+                    vec![(witness, prepared)],
+                    &CancellationToken::default(),
+                    PersistBatchTargets::PRODUCTION,
+                )
+                .unwrap_err();
+            assert!(error.is_corrupt(), "{error:?}");
+            store.conn.execute(|conn| {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM resolution_fragment_interiors",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0);
+                for table in [
+                    "resolution_semantic_sites",
+                    "resolution_definition_unit_crosswalks",
+                ] {
+                    let count: i64 = conn
+                        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap();
+                    assert_eq!(count, 0, "{table}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: a seeded carried summary must invalidate its sibling epoch when the original member is republished"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "inspect seeded fixture mounts and placement revocation"
+    )]
+    fn seeded_carried_summary_derived_repair_advances_sibling_epoch() {
+        use brokk_bifrost_store_api::snapshot::{SeedWorkspaceEpochs, SeedWorkspaceOutcome};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "seed-carried")
+            .unwrap();
+        let resolution = resolution::PreparedResolutionBundle::new(
+            Language::Rust,
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Vec::new(),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let producer = resolution.producer_epoch().to_owned();
+        store
+            .ensure_resolution_producer_epoch_value(
+                "rust",
+                Language::Rust,
+                resolution.producer_epoch(),
+            )
+            .unwrap();
+        let oid =
+            super::super::rust_crates::tests::publish_member_with_source(&store, generation, "");
+        let blob = super::super::tests::empty_publication(oid, "rust");
+        let key = blob.key.clone();
+        let state = Arc::clone(&blob.state);
+        let witness = store
+            .source_publications(std::slice::from_ref(&key))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        let id = witness.blob_id();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("UPDATE resolution_fragment_interiors SET publication_state='building' WHERE blob_id=?1", [id]).unwrap();
+        });
+        let original = super::WorkspaceId("a".repeat(64));
+        let sibling = super::WorkspaceId("b".repeat(64));
+        let mounted = Oid::hash_object(git2::ObjectType::Blob, b"replacement").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &original,
+                "rust",
+                generation,
+                &[super::WorkspaceFileRow {
+                    rel_path: "src/lib.rs".into(),
+                    blob_oid: mounted,
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let ws = original.as_str().to_owned();
+        let rev = snapshot.revision;
+        let generation_value = generation.0;
+        store.conn.execute_fixture(move |conn| {
+            conn.execute_batch("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,zeroblob(32),'complete');").unwrap();
+            conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,?1,'src/lib.rs','declared')", [id]).unwrap();
+            conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,zeroblob(32),?3,1)", params![ws,generation_value,rev]).unwrap();
+        });
+        let sources = WorkspaceSnapshots::from_iter([("rust".to_owned(), snapshot)]);
+        let epochs = [SeedWorkspaceEpochs {
+            lang: "rust".into(),
+            analysis: "seed-carried".into(),
+            resolution: producer,
+            semantic_ir: None,
+        }];
+        let SeedWorkspaceOutcome::Seeded {
+            snapshots,
+            pin: _pin,
+        } = store.seed_workspace(&sources, &sibling, &epochs).unwrap()
+        else {
+            panic!("seed was refused");
+        };
+        let seeded = &snapshots["rust"];
+        let sibling_id = sibling.as_str().to_owned();
+        let seeded_gen = seeded.generation.0;
+        let seeded_rev = seeded.revision;
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("INSERT INTO rust_placement_root_route_publications VALUES(?1,'rust',?2,?3,0,zeroblob(32),zeroblob(32),1)", params![sibling_id, seeded_gen, seeded_rev]).unwrap();
+        });
+        assert!(store.read_conn().unwrap().query_row("SELECT NOT EXISTS(SELECT 1 FROM workspace_file_versions WHERE workspace_id=?1 AND blob_oid=?2)", params![sibling.as_str(), oid.to_string()], |row| row.get::<_, bool>(0)).unwrap());
+        let before = store
+            .rust_resolution_write_epoch_for_workspace(&sibling)
+            .unwrap();
+        let rows = PreparedResolutionRows::new(
+            key,
+            (
+                resolution,
+                state,
+                super::super::prepared_blob::PreparedUnitIdentityHasher::new().finish(),
+            ),
+            0,
+            0,
+        );
+        let result = store
+            .publish_prepared_resolutions(
+                vec![(witness, rows)],
+                &CancellationToken::default(),
+                PersistBatchTargets::PRODUCTION,
+            )
+            .unwrap();
+        assert_eq!(result, vec![ResolutionPublicationOutcome::Published]);
+        assert_ne!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling),
+            Some(before)
+        );
+        assert!(!store.read_conn().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM rust_placement_root_route_publications WHERE workspace_id=?1)", [sibling.as_str()], |row| row.get::<_, bool>(0)).unwrap());
+    }
+
     #[test]
     fn source_only_blob_publishes_and_reuses_a_resolution() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
@@ -1055,7 +1404,16 @@ mod tests {
         assert_eq!(witness, witness.clone().with_source_bytes(None));
         let rows = resolution.logical_rows();
         let bytes = resolution.payload_bytes();
-        let prepared = PreparedResolutionRows::new(key, (resolution, state), rows, bytes);
+        let prepared = PreparedResolutionRows::new(
+            key,
+            (
+                resolution,
+                state,
+                super::super::prepared_blob::PreparedUnitIdentityHasher::new().finish(),
+            ),
+            rows,
+            bytes,
+        );
         assert_eq!(
             store
                 .publish_prepared_resolutions(
@@ -1137,7 +1495,16 @@ mod tests {
             .1;
         let rows = resolution.logical_rows();
         let bytes = resolution.payload_bytes();
-        let prepared = PreparedResolutionRows::new(key.clone(), (resolution, state), rows, bytes);
+        let prepared = PreparedResolutionRows::new(
+            key.clone(),
+            (
+                resolution,
+                state,
+                super::super::prepared_blob::PreparedUnitIdentityHasher::new().finish(),
+            ),
+            rows,
+            bytes,
+        );
         assert_eq!(
             store
                 .publish_prepared_resolutions(

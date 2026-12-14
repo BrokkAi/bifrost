@@ -41,3 +41,6 @@
 # #19040: rederive Java partial flows after handler origin validation parity
 19040-java-handler-origin-validation
 19158-paren-unwrap-skip-comment-extras
+20269-java-program-point-ast-identity
+20642-java-implicit-close-convention-reference
+20613-java-record-header-member-inventory

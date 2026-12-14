@@ -1370,6 +1370,67 @@ mod boundary_evidence_tests {
         }
     }
 
+    #[test]
+    #[hardwon(
+        "#5956: native Scala must keep imported extension calls Incomplete while given-extension discovery is unavailable"
+    )]
+    fn scala_imported_extension_call_on_memberless_jar_owner_stays_incomplete() {
+        let jars = tempfile::tempdir().expect("jar dir");
+        let memberless = jars.path().join("memberless.jar");
+        write_memberless_probe_class_jar(&memberless);
+        let source = concat!(
+            "package app\n",
+            "import com.example.probe.*\n",
+            "object RegistrySyntaxProvider {\n",
+            "  trait RegistrySyntax {\n",
+            "    extension (registry: Registry) def register(value: String): Unit = ()\n",
+            "  }\n",
+            "  given RegistrySyntax = new RegistrySyntax {}\n",
+            "}\n",
+            "import RegistrySyntaxProvider.given\n",
+            "class Caller {\n",
+            "  def run(registry: Registry): Unit = registry.register(\"x\")\n",
+            "}\n",
+        );
+        let fixture =
+            BoundaryFixture::with_config(Language::Scala, "app/Caller.scala", source, |_| {
+                jvm_config_with_artifact_jar(Some(memberless))
+            });
+        let (answer, _) = fixture.trace("register(\"x\")");
+        if std::env::var_os("BIFROST_TRIAL_NATIVE_SCALA").is_some() {
+            assert_eq!(
+                answer.status,
+                DefinitionLookupStatus::Incomplete,
+                "native Scala cannot choose an imported given extension: {answer:?}"
+            );
+            assert!(
+                answer.diagnostics.iter().any(|diagnostic| diagnostic
+                    .message
+                    .contains("scala-given-extension-discovery-unavailable")),
+                "the incomplete result must retain the given-extension discovery reason: {answer:?}"
+            );
+        } else {
+            assert_eq!(
+                answer.status,
+                DefinitionLookupStatus::NoDefinition,
+                "the default route currently reports no definition for the imported Scala extension call: {answer:?}"
+            );
+            assert!(
+                answer
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.kind == "unsupported_scala_receiver"),
+                "the default route's unresolved Scala receiver is recorded: {answer:?}"
+            );
+            // The default assertions above ran in this process; the native
+            // route is exercised in a child with the selector set.
+            assert!(super::super::run_in_selector_child(
+                "BIFROST_TRIAL_NATIVE_SCALA",
+                "engine_tests::jvm_analyzer_usages_get_definition_trace_boundary_evidence_tests::boundary_evidence_tests::scala_imported_extension_call_on_memberless_jar_owner_stays_incomplete",
+            ));
+        }
+    }
+
     /// The pack half of the same claim, once per language (#2287): an activated
     /// declaration-facts pack and no artifact anywhere on disk.
     ///

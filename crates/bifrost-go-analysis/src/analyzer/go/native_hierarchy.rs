@@ -39,6 +39,152 @@ use brokk_bifrost_core::analyzer::usages::resolution_session::{
 use brokk_bifrost_core::cancellation::CancellationToken;
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::TypeHierarchyProvider;
+    use brokk_bifrost_core::analyzer::model::Language;
+
+    #[test]
+    fn publication_after_reused_summary_and_disabled_route() {
+        const CHILD: &str = "BIFROST_G4_PUBLICATION_CHILD";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let trial = mode == "on";
+            let fixture = InlineTestProject::with_language(Language::Go)
+                .file("go.mod", "module example.test/g4\n\ngo 1.22\n")
+                .file(
+                    "types.go",
+                    "package g4\ntype T struct{}\nfunc (T) M() {}\ntype I interface { M() }\n",
+                )
+                .build();
+            let go = GoAnalyzer::new(fixture.project_dyn());
+            super::super::persist_live_go_sources_for_test(&go);
+            let snapshot = go.selected_snapshot_for_test().expect("snapshot");
+            let base = go.native_context_base_profile().expect("base profile");
+            let store_api = go.inner.analyzer_store();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                store_api.as_ref(),
+            );
+            let contexts = store_api
+                .go_contexts_for_file(&snapshot, &base, "types.go")
+                .expect("contexts");
+            assert!(!contexts.is_empty());
+            let token = CancellationToken::new();
+            let mut reused = 0;
+            for (context, profile) in contexts {
+                let report = store
+                .reconcile_unit_summaries_batch(
+                    &snapshot,
+                    brokk_bifrost_analysis::analyzer::store::go_unit_summaries::GoUnitSummaries {
+                        context_id: context.context_id,
+                        profile,
+                    },
+                    &token,
+                )
+                .expect("repeat reconciliation");
+                assert_eq!(report.derived, 0, "repeat must not derive a summary");
+                assert_eq!(
+                    report.certificate_checks, 0,
+                    "reuse must go through the batch lookup"
+                );
+                reused += report.unchanged;
+            }
+            assert!(reused > 0, "the repeated summary must be reused");
+            let root = go
+                .declarations(&fixture.file("types.go"))
+                .into_iter()
+                .find(|unit| unit.identifier() == "T")
+                .expect("type T");
+            let before = store.go_hierarchy_writer_jobs_for_test();
+            let mut ran = false;
+            go.with_hierarchy_query(&mut |query| {
+                ran = true;
+                let _answer = query.direct_ancestors(&root);
+            });
+            assert!(ran);
+            let after = store.go_hierarchy_writer_jobs_for_test();
+            assert_eq!(after - before, usize::from(trial));
+            go.with_hierarchy_query(&mut |query| {
+                let _answer = query.direct_ancestors(&root);
+            });
+            assert_eq!(store.go_hierarchy_writer_jobs_for_test(), after);
+        } else {
+            for trial in [true, false] {
+                let mut child =
+                    std::process::Command::new(std::env::current_exe().expect("test executable"));
+                child.args(["--exact", "analyzer::go::native_hierarchy::publication_tests::publication_after_reused_summary_and_disabled_route", "--nocapture"]);
+                if trial {
+                    child
+                        .env(CHILD, "on")
+                        .env("BIFROST_TRIAL_NATIVE_GO_HIERARCHY", "1");
+                } else {
+                    child
+                        .env(CHILD, "off")
+                        .env_remove("BIFROST_TRIAL_NATIVE_GO_HIERARCHY");
+                }
+                let status = child.status().expect("selector child");
+                assert!(
+                    status.success(),
+                    "selector child trial={trial} failed: {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (assertions about published surface rows); must not produce answers"
+    )]
+    fn cancellation_after_publication_returns_stopped() {
+        const CHILD: &str = "BIFROST_G4_CANCEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "analyzer::go::native_hierarchy::publication_tests::cancellation_after_publication_returns_stopped", "--nocapture"])
+                .env(CHILD, "1")
+                .env("BIFROST_TRIAL_NATIVE_GO_HIERARCHY", "1")
+                .status().unwrap();
+            assert!(status.success());
+        } else {
+            let fixture = InlineTestProject::with_language(Language::Go)
+                .file("go.mod", "module example.test/cancel\n\ngo 1.22\n")
+                .file("a.go", "package cancel\ntype A struct{}\n")
+                .file("b.go", "package cancel\ntype B struct{}\n")
+                .build();
+            let go = GoAnalyzer::new(fixture.project_dyn());
+            super::super::persist_live_go_sources_for_test(&go);
+            let root = go
+                .declarations(&fixture.file("a.go"))
+                .into_iter()
+                .find(|unit| unit.identifier() == "A")
+                .unwrap();
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                go.inner.analyzer_store().as_ref(),
+            );
+            brokk_bifrost_analysis::analyzer::store::surface_relations::cancel_go_hierarchy_after_first_commit_for_test();
+            let mut answer = None;
+            go.with_hierarchy_query(&mut |query| answer = Some(query.direct_ancestors(&root)));
+            assert!(answer.unwrap().open.iter().any(|reason| matches!(
+                reason,
+                HierarchyOpenReason::MemberFamily(MemberFamilyReason::HierarchyTruncated)
+            )));
+            let conn = store.read_conn().unwrap();
+            let digest = brokk_bifrost_analysis::analyzer::store::surface_relations::list_digest(
+                brokk_bifrost_analysis::analyzer::store::surface_relations::GO_HIERARCHY_RELATIONS,
+            );
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM surface_sets WHERE list_digest=?1",
+                    [digest.as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "the first blob commits before cancellation");
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 mod forward_scan_probe {
     use std::cell::Cell;
@@ -469,6 +615,11 @@ impl NativeQuery<'_, '_> {
         Ok(units)
     }
 }
+// The trial path returns every satisfied interface as a direct ancestor: the
+// transitive reduction to direct-only edges is deferred to the summary work, so
+// transitive interface ancestors are currently unpruned.
+// Struct-embedding edges likewise remain published until the summary: an
+// embedded struct is still reported as a supertype or subtype on this path.
 impl HierarchyQuery for NativeQuery<'_, '_> {
     fn direct_ancestors(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
         if self.token.is_cancelled() {
@@ -627,6 +778,19 @@ fn with_open_query<T>(
                 return Err(OpenFailure::Unavailable(reason));
             }
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if std::env::var_os("BIFROST_TRIAL_NATIVE_GO_HIERARCHY").is_some()
+            && let Some(store) = go.inner.analyzer_store().as_store_any().and_then(|store| {
+                store
+                    .downcast_ref::<brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore>(
+                    )
+            })
+        {
+            let publication = store.ensure_go_hierarchy_sets(&snapshots["go"], &token)?;
+            if publication.cancelled {
+                return Err(OpenFailure::Cancelled);
+            }
+        }
         let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
         let services =
             brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(go);

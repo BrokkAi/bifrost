@@ -30,7 +30,7 @@ impl KotlinAnalyzer {
         token: QueryToken<'_>,
         file: &ProjectFile,
         raw_name: &str,
-    ) -> Option<CodeUnit> {
+    ) -> Result<Option<CodeUnit>, brokk_bifrost_jvm::ExternalDataStop> {
         resolve_kotlin_type_name_in_file(self, token, file, raw_name)
     }
 
@@ -41,7 +41,7 @@ impl KotlinAnalyzer {
         token: QueryToken<'_>,
         file: &ProjectFile,
         raw_name: &str,
-    ) -> bool {
+    ) -> Result<bool, brokk_bifrost_jvm::ExternalDataStop> {
         kotlin_type_name_is_known_in_file(self, token, file, raw_name)
     }
 }

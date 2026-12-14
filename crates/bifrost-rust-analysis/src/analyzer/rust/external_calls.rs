@@ -3495,6 +3495,7 @@ mod probe_completion_tests {
             .unwrap();
         // A saved root binder edit re-lists and re-derives this generation.
         let analyzer = base.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let selected = answer(&analyzer);
         assert_eq!(
             selected,

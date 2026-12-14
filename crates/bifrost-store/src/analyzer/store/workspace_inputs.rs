@@ -32,7 +32,11 @@ pub use brokk_bifrost_resolution::workspace_inputs::{
 };
 pub(super) trait WorkspaceConfigurationInputStorage {
     fn row(&self) -> WorkspaceInputRow<'_>;
-    fn retain(&self, tx: &Transaction<'_>) -> Result<()>;
+    #[must_use = "hold the returned Rust write guard until after the transaction commits"]
+    fn retain(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> Result<Option<super::writer::RustResolutionWriteGuard>>;
 }
 impl WorkspaceConfigurationInputStorage for WorkspaceConfigurationInput {
     fn row(&self) -> WorkspaceInputRow<'_> {
@@ -45,7 +49,10 @@ impl WorkspaceConfigurationInputStorage for WorkspaceConfigurationInput {
         }
     }
 
-    fn retain(&self, tx: &Transaction<'_>) -> Result<()> {
+    fn retain(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> Result<Option<super::writer::RustResolutionWriteGuard>> {
         retain_configuration_inputs(tx, &[self])
     }
 }
@@ -55,15 +62,16 @@ impl WorkspaceConfigurationInputStorage for WorkspaceConfigurationInput {
 /// Statements follow the store's batched-insert shape: rows go out in the
 /// fixed `row_batch` arities, bounded by the shared writer byte target, with
 /// each prepared statement reused across chunks.
+#[must_use = "hold the returned Rust write guard until after the transaction commits"]
 pub(super) fn retain_configuration_inputs(
     tx: &Transaction<'_>,
     inputs: &[&WorkspaceConfigurationInput],
-) -> Result<()> {
+) -> Result<Option<super::writer::RustResolutionWriteGuard>> {
     use super::WRITER_JSON_ARRAY_BATCH_TARGET_BYTES as MAX_BYTES;
     use super::row_batch::ROWS_PER_STATEMENT;
 
     if inputs.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let input_oids: Vec<String> = inputs.iter().map(|i| i.content_oid().to_string()).collect();
     let mut unique = Vec::new();
@@ -82,6 +90,18 @@ pub(super) fn retain_configuration_inputs(
     for chunk in unique.chunks(ROWS_PER_STATEMENT[0]) {
         collect_computed_rust_manifest_set_digests_for_blobs(tx, chunk, &mut affected)?;
     }
+
+    let rust_write = if !affected.is_empty()
+        && let Some(epochs) = super::writer::rust_resolution_epoch_for_connection(tx)
+    {
+        let ids: Vec<WorkspaceId> = affected
+            .iter()
+            .map(|(workspace_id, _, _)| WorkspaceId(workspace_id.clone()))
+            .collect();
+        Some(epochs.enter_workspaces(&ids))
+    } else {
+        None
+    };
 
     let completed = super::row_batch::insert_typed_rows_iter_bounded(
         tx,
@@ -161,7 +181,7 @@ pub(super) fn retain_configuration_inputs(
     verify(start..inputs.len())?;
 
     recompute_rust_manifest_set_digests(tx, &affected.into_iter().collect::<Vec<_>>())?;
-    Ok(())
+    Ok(rust_write)
 }
 
 /// Reserved provider-owned input, published from verified runtime evidence.
@@ -1408,18 +1428,30 @@ pub(super) fn open_workspace_revision(
         generation,
         head,
     )?;
-    tx.execute(
-        "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
+    let insert_revision = || {
+        tx.prepare_cached(
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
          VALUES(?1, ?2, ?3, ?4)",
-        params![workspace_id.as_str(), lang, generation.0, revision],
-    )?;
-    tx.execute(
-        "INSERT INTO workspace_heads(workspace_id, lang, generation, revision)
+        )?
+        .execute(params![workspace_id.as_str(), lang, generation.0, revision])
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::with_workspace_revision_prepare_audit_scope(insert_revision)?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    insert_revision()?;
+    let insert_head = || {
+        tx.prepare_cached(
+            "INSERT INTO workspace_heads(workspace_id, lang, generation, revision)
          VALUES(?1, ?2, ?3, ?4)
          ON CONFLICT(workspace_id, lang, generation)
          DO UPDATE SET revision = excluded.revision",
-        params![workspace_id.as_str(), lang, generation.0, revision],
-    )?;
+        )?
+        .execute(params![workspace_id.as_str(), lang, generation.0, revision])
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::with_workspace_revision_prepare_audit_scope(insert_head)?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    insert_head()?;
     Ok(revision)
 }
 
@@ -1527,17 +1559,9 @@ pub(super) fn publish_workspace_input_changes(
         }
         _ => {
             let revision = open_workspace_revision(tx, workspace_id, lang, generation, head)?;
-            if lang == "rust" {
-                super::rust_placement_root_routes::revoke_from(
-                    tx,
-                    &WorkspaceSnapshotId {
-                        workspace_id: workspace_id.clone(),
-                        lang: lang.to_owned(),
-                        generation,
-                        revision,
-                    },
-                )?;
-            }
+            // The new revision exceeds every live revision. Placement
+            // publications reference those revisions, so none can exist at
+            // or after this newly allocated revision.
             super::versioned_relation::close_open_intervals_in_tx(
                 tx,
                 "workspace_file_versions",
@@ -1546,39 +1570,48 @@ pub(super) fn publish_workspace_input_changes(
                 revision,
             )?;
             {
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO workspace_file_versions(
+                let mut insert_files = || -> Result<()> {
+                    let mut insert = tx.prepare_cached(
+                        "INSERT INTO workspace_file_versions(
                    workspace_id, lang, generation, input_kind, rel_path, blob_oid,
                    projection_digest, valid_from, file_present, decision_digest, assignment_digest
                  ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                )?;
-                for (kind, row) in replacements {
-                    if row.csharp_decision.is_some() {
-                        assert!(
-                            lang == "csharp" && *kind == WorkspaceInputKind::Source,
-                            "only C# source file versions carry decisions"
-                        );
+                    )?;
+                    for (kind, row) in replacements {
+                        if row.csharp_decision.is_some() {
+                            assert!(
+                                lang == "csharp" && *kind == WorkspaceInputKind::Source,
+                                "only C# source file versions carry decisions"
+                            );
+                        }
+                        insert.execute(params![
+                            workspace_id.as_str(),
+                            lang,
+                            generation.0,
+                            kind.label(),
+                            row.relative_path,
+                            row.content_oid.to_string(),
+                            row.projection_digest,
+                            revision,
+                            row.file_present,
+                            row.csharp_decision
+                                .as_ref()
+                                .map(|d| d.decision_digest.as_slice()),
+                            row.csharp_decision
+                                .as_ref()
+                                .map(|d| d.assignment_digest.as_slice()),
+                        ])?;
+                        let file_version_id = tx.last_insert_rowid();
+                        inserted.insert((*kind, row.relative_path.to_owned()), file_version_id);
                     }
-                    insert.execute(params![
-                        workspace_id.as_str(),
-                        lang,
-                        generation.0,
-                        kind.label(),
-                        row.relative_path,
-                        row.content_oid.to_string(),
-                        row.projection_digest,
-                        revision,
-                        row.file_present,
-                        row.csharp_decision
-                            .as_ref()
-                            .map(|d| d.decision_digest.as_slice()),
-                        row.csharp_decision
-                            .as_ref()
-                            .map(|d| d.assignment_digest.as_slice()),
-                    ])?;
-                    let file_version_id = tx.last_insert_rowid();
-                    inserted.insert((*kind, row.relative_path.to_owned()), file_version_id);
-                }
+                    Ok(())
+                };
+                #[cfg(any(test, feature = "test-support"))]
+                super::test_support::with_workspace_file_version_prepare_audit_scope(
+                    &mut insert_files,
+                )?;
+                #[cfg(not(any(test, feature = "test-support")))]
+                insert_files()?;
             }
             {
                 let mut close = tx.prepare_cached(
@@ -1638,6 +1671,7 @@ pub(super) fn publish_workspace_input_changes(
     super::dependency_file_evidence::publish_with_acquired(tx, &snapshot, effective_acquired)?;
     let candidate_owner = super::candidate_isolation::candidate_fence_on_writer(tx, workspace_id);
     if lang == "rust"
+        && head.is_some()
         && candidate_owner.is_none()
         && previous_acquired_effect
             != super::rust_acquired_cargo_config::selected(
@@ -3145,7 +3179,13 @@ mod rust_manifest_set_tests {
             std::slice::from_ref(&root_toml),
         );
 
-        // Publish a .rs-only edit -> O(1) copy, digest identical, epoch = 0.
+        let s1_epoch = store.execute_selection_publication({
+            let s1 = snap1.clone();
+            move |conn| selection_epoch(conn, &s1)
+        });
+        assert_eq!(s1_epoch, 2); // Source and configuration inserts.
+
+        // Publish a .rs-only edit with an O(1) manifest-set copy.
         let src2 = WorkspaceFileRow {
             rel_path: "src/lib.rs".to_owned(),
             blob_oid: blob(b"pub fn v2() {}"),
@@ -3162,8 +3202,9 @@ mod rust_manifest_set_tests {
                     read_rust_snapshot_manifest_set_digest(conn, &s1).unwrap(),
                     read_rust_snapshot_manifest_set_digest(conn, &s2).unwrap()
                 );
-                assert_eq!(selection_epoch(conn, &s1), 0);
-                assert_eq!(selection_epoch(conn, &s2), 0);
+                assert_eq!(selection_epoch(conn, &s1), s1_epoch);
+                // One close and one replacement insert; the manifest copy adds zero.
+                assert_eq!(selection_epoch(conn, &s2), 2);
             }
         });
 
@@ -3188,6 +3229,7 @@ mod rust_manifest_set_tests {
         });
         assert!(snap3.revision > snap2.revision);
         store.execute_selection_publication({
+            let s1 = snap1.clone();
             let s2 = snap2.clone();
             let s3 = snap3.clone();
             move |conn| {
@@ -3195,6 +3237,8 @@ mod rust_manifest_set_tests {
                     read_rust_snapshot_manifest_set_digest(conn, &s2).unwrap(),
                     read_rust_snapshot_manifest_set_digest(conn, &s3).unwrap()
                 );
+                assert_eq!(selection_epoch(conn, &s1), s1_epoch);
+                assert_eq!(selection_epoch(conn, &s2), 2);
                 assert_eq!(selection_epoch(conn, &s3), 0);
             }
         });
@@ -3207,6 +3251,7 @@ mod rust_manifest_set_tests {
 
         let store = AnalyzerStore::open_ephemeral().unwrap();
         store.execute_selection_publication(|conn| {
+            let mut _rust_guards = Vec::new();
             let tx = conn.unchecked_transaction().unwrap();
             let inputs: Vec<_> = (0..250)
                 .map(|i| cfg_input(&format!("{i}.toml"), format!("content-{i}").as_bytes()))
@@ -3221,9 +3266,11 @@ mod rust_manifest_set_tests {
                     }
                 }),
             );
-            retain_configuration_inputs(&tx, &[]).unwrap();
+            _rust_guards.push(retain_configuration_inputs(&tx, &[]).unwrap());
             assert!(seen.lock().unwrap().is_empty());
-            retain_configuration_inputs(&tx, &inputs.iter().collect::<Vec<_>>()).unwrap();
+            _rust_guards.push(
+                retain_configuration_inputs(&tx, &inputs.iter().collect::<Vec<_>>()).unwrap(),
+            );
             let statements = std::mem::take(&mut *seen.lock().unwrap());
             let direct: Vec<_> = statements.iter().filter(|s| !s.starts_with("--")).collect();
             // Fixed-arity batches, not one statement per input: 4 lookups of at
@@ -3250,6 +3297,7 @@ mod rust_manifest_set_tests {
         const MIB: usize = 1 << 20;
         let store = AnalyzerStore::open_ephemeral().unwrap();
         store.execute_selection_publication(|conn| {
+            let mut _rust_guards = Vec::new();
             let tx = conn.unchecked_transaction().unwrap();
             // 3 MiB + 3 MiB exceed the 4 MiB budget; the 5 MiB input exceeds it
             // alone; the two small inputs share one chunk.
@@ -3274,7 +3322,9 @@ mod rust_manifest_set_tests {
                     }
                 }),
             );
-            retain_configuration_inputs(&tx, &inputs.iter().collect::<Vec<_>>()).unwrap();
+            _rust_guards.push(
+                retain_configuration_inputs(&tx, &inputs.iter().collect::<Vec<_>>()).unwrap(),
+            );
             drop(listener);
             let statements = std::mem::take(&mut *seen.lock().unwrap());
             let count = |prefix: &str| statements.iter().filter(|s| s.starts_with(prefix)).count();
@@ -3299,15 +3349,16 @@ mod rust_manifest_set_tests {
     fn batched_configuration_retention_edges() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         store.execute_selection_publication(|conn| {
+            let mut _rust_guards = Vec::new();
             let tx = conn.unchecked_transaction().unwrap();
-            retain_configuration_inputs(&tx, &[]).unwrap();
+            _rust_guards.push(retain_configuration_inputs(&tx, &[]).unwrap());
             let inputs: Vec<_> = (0..405)
                 .map(|i| cfg_input(&format!("{i}.toml"), format!("content-{i}").as_bytes()))
                 .collect();
             let mut refs: Vec<_> = inputs.iter().collect();
             refs.push(&inputs[0]);
-            retain_configuration_inputs(&tx, &refs).unwrap();
-            retain_configuration_inputs(&tx, &refs).unwrap();
+            _rust_guards.push(retain_configuration_inputs(&tx, &refs).unwrap());
+            _rust_guards.push(retain_configuration_inputs(&tx, &refs).unwrap());
             let count: i64 = tx
                 .query_row("SELECT count(*) FROM workspace_input_sources", [], |r| {
                     r.get(0)
@@ -3316,7 +3367,9 @@ mod rust_manifest_set_tests {
             assert_eq!(count, 405);
             let mut bad = cfg_input("bad.toml", b"content-0");
             bad.source_bytes = b"conflict".to_vec().into_boxed_slice();
-            let err = retain_configuration_inputs(&tx, &[&inputs[0], &bad]).unwrap_err();
+            let err = retain_configuration_inputs(&tx, &[&inputs[0], &bad])
+                .err()
+                .unwrap();
             assert!(err.to_string().contains("bad.toml"));
             tx.rollback().unwrap();
         });
@@ -3344,18 +3397,19 @@ mod rust_manifest_set_tests {
         // trigger on the same computed digest.
         let snap = sync_rust(&store, &workspace, &rows, &[]);
         store.execute_selection_publication(move |conn| {
+            let mut _rust_guards = Vec::new();
             let tx = conn.unchecked_transaction().unwrap();
             assert!(matches!(
                 read_rust_snapshot_manifest_set_digest(&tx, &snap).unwrap(),
                 RetainedManifestSet::Recorded(_)
             ));
             tx.execute_batch("SAVEPOINT compare").unwrap();
-            a.retain(&tx).unwrap();
-            b.retain(&tx).unwrap();
+            _rust_guards.push(a.retain(&tx).unwrap());
+            _rust_guards.push(b.retain(&tx).unwrap());
             let individual = read_rust_snapshot_manifest_set_digest(&tx, &snap).unwrap();
             tx.execute_batch("ROLLBACK TO compare; RELEASE compare")
                 .unwrap();
-            retain_configuration_inputs(&tx, &[&a, &b]).unwrap();
+            _rust_guards.push(retain_configuration_inputs(&tx, &[&a, &b]).unwrap());
             let batched = read_rust_snapshot_manifest_set_digest(&tx, &snap).unwrap();
             assert_eq!(individual, batched);
             assert_eq!(
@@ -3364,6 +3418,93 @@ mod rust_manifest_set_tests {
             );
             tx.rollback().unwrap();
         });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: retaining a sibling's manifest must invalidate only affected Rust workspace epochs"
+    )]
+    fn cross_workspace_manifest_retention_advances_only_affected_rust_epoch() {
+        for retaining_language in ["rust", "python"] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let a = ws_id("retained-manifest-a");
+            let b = ws_id("retained-manifest-b");
+            let c = ws_id("retained-manifest-c");
+            let bytes = b"[package]\nname='retained-a'\n";
+            let row = |contents: &[u8]| WorkspaceFileRow {
+                rel_path: "Cargo.toml".into(),
+                blob_oid: blob(contents),
+                decision: None,
+            };
+            let snapshot_a = sync_rust(&store, &a, &[row(bytes)], &[]);
+            let _snapshot_c =
+                sync_rust(&store, &c, &[row(b"[package]\nname='unrelated-c'\n")], &[]);
+            let before_digest = store.execute_selection_publication({
+                let snapshot = snapshot_a.clone();
+                move |conn| read_rust_snapshot_manifest_set_digest(conn, &snapshot).unwrap()
+            });
+            assert!(matches!(before_digest, RetainedManifestSet::Recorded(_)));
+            let a_before = store.rust_resolution_write_epoch_for_workspace(&a).unwrap();
+            let c_before = store.rust_resolution_write_epoch_for_workspace(&c).unwrap();
+            let input = cfg_input("retained.toml", bytes);
+            store
+                .sync_workspace_inputs_for_workspace(
+                    &b,
+                    retaining_language,
+                    GenerationId::BOOTSTRAP,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    std::slice::from_ref(&input),
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let after_digest = store.execute_selection_publication({
+                let snapshot = snapshot_a.clone();
+                move |conn| read_rust_snapshot_manifest_set_digest(conn, &snapshot).unwrap()
+            });
+            assert_ne!(before_digest, after_digest, "{retaining_language}");
+            let a_after = store.rust_resolution_write_epoch_for_workspace(&a).unwrap();
+            assert!(
+                a_after > a_before,
+                "{retaining_language}: {a_before} -> {a_after}"
+            );
+            assert_eq!(
+                store.rust_resolution_write_epoch_for_workspace(&c),
+                Some(c_before),
+                "{retaining_language}"
+            );
+            store
+                .sync_workspace_inputs_for_workspace(
+                    &b,
+                    "python",
+                    GenerationId::BOOTSTRAP,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[input],
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                store.rust_resolution_write_epoch_for_workspace(&a),
+                Some(a_after),
+                "repeat: {retaining_language}"
+            );
+            assert_eq!(
+                store.rust_resolution_write_epoch_for_workspace(&c),
+                Some(c_before),
+                "repeat: {retaining_language}"
+            );
+        }
     }
 
     #[test]
@@ -3390,8 +3531,9 @@ mod rust_manifest_set_tests {
 
         // Retain the exact same blob_oid without opening a new revision.
         store.execute_selection_publication(move |conn| {
+            let mut _rust_guards = Vec::new();
             let tx = conn.unchecked_transaction().unwrap();
-            cfg_input("Cargo.toml", manifest_bytes).retain(&tx).unwrap();
+            _rust_guards.push(cfg_input("Cargo.toml", manifest_bytes).retain(&tx).unwrap());
             tx.commit().unwrap();
         });
 
@@ -3416,6 +3558,11 @@ mod rust_manifest_set_tests {
         let workspace = ws_id("fail-closed-triggers");
         let root_toml = cfg_input("Cargo.toml", b"[package]\nname = \"trig\"\n");
         let snap = sync_rust(&store, &workspace, &[], std::slice::from_ref(&root_toml));
+        let before_epoch = store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| selection_epoch(conn, &s)
+        });
+        assert_eq!(before_epoch, 1);
 
         // 1. definition_inventory_state-only update MUST NOT invalidate or bump epoch.
         store.execute_selection_publication({
@@ -3435,7 +3582,7 @@ mod rust_manifest_set_tests {
                     read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
                     RetainedManifestSet::Recorded(_)
                 ));
-                assert_eq!(selection_epoch(conn, &s), 0);
+                assert_eq!(selection_epoch(conn, &s), before_epoch);
             }
         });
 
@@ -3453,7 +3600,7 @@ mod rust_manifest_set_tests {
                     read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
                     RetainedManifestSet::Unavailable
                 );
-                assert!(selection_epoch(conn, &s) > 0);
+                assert!(selection_epoch(conn, &s) > before_epoch);
             }
         });
 
@@ -3676,15 +3823,18 @@ mod rust_manifest_set_tests {
 
                 // Retaining a blob already in the stale mirror must NOT promote the
                 // already-`never_computed` digest back to `computed`.
+                let mut _rust_guards = Vec::new();
                 let tx = conn.unchecked_transaction().unwrap();
-                retain_configuration_inputs(
-                    &tx,
-                    &[
-                        &cfg_input("Cargo.toml", manifest_bytes),
-                        &cfg_input("other.toml", b"new"),
-                    ],
-                )
-                .unwrap();
+                _rust_guards.push(
+                    retain_configuration_inputs(
+                        &tx,
+                        &[
+                            &cfg_input("Cargo.toml", manifest_bytes),
+                            &cfg_input("other.toml", b"new"),
+                        ],
+                    )
+                    .unwrap(),
+                );
                 tx.commit().unwrap();
                 assert_eq!(
                     read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
@@ -3741,6 +3891,19 @@ pub(super) mod projection_incarnation_tests {
             ));
         }
         Ok(())
+    }
+
+    pub(in crate::analyzer::store) fn arm_publication_hook(
+        boundary: PublicationBoundary,
+        hook: impl FnOnce() + 'static,
+    ) {
+        BEFORE_PUBLICATION.with(|slot| {
+            assert!(
+                slot.borrow_mut()
+                    .replace((boundary, Box::new(hook)))
+                    .is_none()
+            )
+        });
     }
 
     pub(in crate::analyzer::store) fn before_crate_publication(boundary: PublicationBoundary) {
@@ -4125,6 +4288,7 @@ pub(super) mod projection_incarnation_tests {
                 incarnation,
                 &changed_paths,
                 None,
+                &crate::CancellationToken::default(),
             )
             .expect_err("a staged path delta cannot reconcile a replacement projection");
         assert!(error.is_stale_generation(), "{error:?}");
@@ -5189,8 +5353,12 @@ pub(super) mod projection_incarnation_tests {
         let incarnation = store
             .capture_workspace_projection_incarnation(&snapshot)
             .unwrap();
-        let result =
-            store.reconcile_rust_crates_unless_current_with_probe(&snapshot, incarnation, None);
+        let result = store.reconcile_rust_crates_unless_current_with_probe(
+            &snapshot,
+            incarnation,
+            None,
+            &crate::CancellationToken::default(),
+        );
         assert!(
             BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
             "warm reconcile failed before reaching the summary hook: {result:?}"

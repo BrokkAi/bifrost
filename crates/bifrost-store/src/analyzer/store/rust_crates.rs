@@ -47,9 +47,10 @@ use brokk_bifrost_rust::selected_context::{
     rust_manifest_partial_scope,
 };
 
-use git2::Oid;
+#[cfg(test)]
+use brokk_bifrost_test_macros::hardwon;
 
-use rayon::prelude::*;
+use git2::Oid;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -71,7 +72,47 @@ use super::WorkspaceSnapshotId;
 use super::WorkspaceSnapshots;
 use super::require_workspace_projection_incarnation;
 
-use crate::analyzer::pool_memo::install_on_dedicated_build_pool;
+#[cfg(test)]
+thread_local! { static FAIL_WARM_RECOVERY_FOR_TEST: std::cell::Cell<Option<brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause>> = const { std::cell::Cell::new(None) }; }
+
+fn report_allows_head_summary_attempt(
+    report: &super::unit_summaries::UnitSummaryReconciliation,
+) -> bool {
+    report.rust_attempt_is_terminal()
+}
+
+fn normalize_rust_reconcile_outcome(
+    result: Result<super::unit_summaries::UnitSummaryReconciliation>,
+    cancellation: &crate::CancellationToken,
+) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+    match result {
+        Ok(mut report) if cancellation.is_cancelled() => {
+            report.cancelled = true;
+            Ok(report)
+        }
+        Ok(report) => Ok(report),
+        Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+            Ok(super::unit_summaries::UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+static CANCEL_ATTEMPT_WRITER_FOR_TEST: Mutex<Option<(WorkspaceId, crate::CancellationToken)>> =
+    Mutex::new(None);
+#[cfg(test)]
+static FORCE_SCOPED_FALLBACK_FOR_TEST: Mutex<Option<WorkspaceId>> = Mutex::new(None);
+#[cfg(test)]
+static CANCEL_FALLBACK_MANIFEST_FOR_TEST: Mutex<Option<(WorkspaceId, crate::CancellationToken)>> =
+    Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    static ARM_FALLBACK_CANCELLATION_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CargoDiscoveryPhase {
@@ -202,7 +243,6 @@ fn stage_module_walk_admitted<'a>(
     conn: &Connection,
     decisions: impl IntoIterator<Item = (i64, i64, &'a str)>,
 ) -> Result<()> {
-    conn.execute_batch(MODULE_WALK_ADMITTED_SCHEMA)?;
     clear_module_walk_admitted(conn)?;
     conn.execute_batch("SAVEPOINT rust_module_walk_admitted_stage")?;
     let mut savepoint = ModuleWalkStageSavepoint { conn, active: true };
@@ -247,6 +287,7 @@ impl Drop for ModuleWalkStageSavepoint<'_> {
 
 #[cfg(test)]
 fn stage_module_walk_fixture(conn: &Connection, admitted: &str) -> Result<()> {
+    conn.execute_batch(MODULE_WALK_ADMITTED_SCHEMA)?;
     let decisions: Vec<serde_json::Value> = serde_json::from_str(admitted).unwrap();
     stage_module_walk_admitted(
         conn,
@@ -394,6 +435,20 @@ static DERIVATION_IDENTITY_OVERRIDE: std::sync::Mutex<Option<[u8; 32]>> =
     std::sync::Mutex::new(None);
 
 #[cfg(any(test, feature = "test-support"))]
+static DERIVATION_IDENTITY_OVERRIDE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn derivation_identity_override_generation() -> u64 {
+    DERIVATION_IDENTITY_OVERRIDE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(super) const fn derivation_identity_override_generation() -> u64 {
+    0
+}
+
+#[cfg(any(test, feature = "test-support"))]
 static FORCED_INPUT_OVERRIDE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
 #[cfg(any(test, feature = "test-support"))]
@@ -490,8 +545,308 @@ pub struct RustContentConsumerQueryEvent {
     pub missing_frontiers_scanned: bool,
 }
 
+fn rust_readiness_damage_in(
+    proof: &RustProofSnapshot<'_>,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<bool> {
+    let conn = &proof.transaction;
+    let damaged = conn
+        .prepare_cached(concat!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM main.rust_resolution_unit_summary_versions AS rv
+                 JOIN main.resolution_unit_summary_versions AS v
+                   ON v.workspace_id=rv.workspace_id AND v.lang=rv.lang
+                  AND v.generation=rv.generation AND v.unit_key=rv.unit_key
+                  AND v.profile_digest=rv.profile_digest AND v.valid_from=rv.valid_from
+                  AND v.summary_id=rv.summary_id
+                 JOIN main.resolution_unit_summaries AS candidate
+                   ON candidate.summary_id=rv.summary_id
+                 WHERE rv.workspace_id=?1 AND rv.lang='rust' AND rv.generation=?2
+                   AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)
+                   AND NOT (",
+            super::unit_summaries::summary_intact!(),
+            "))",
+        ))?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.0,
+                snapshot.revision
+            ],
+            |row| row.get(0),
+        )?;
+    Ok(damaged)
+}
+
+fn rust_pending_paths_force_reconcile(paths: &[String]) -> bool {
+    paths.iter().any(|path| {
+        let file = Path::new(path);
+        (file
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == ".cargo")
+            && file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("config")))
+            || is_ignore_rule_file_path(path)
+    })
+}
+
+fn rust_pending_paths_reconcile_in(conn: &Connection, changed_paths: &[String]) -> Result<bool> {
+    if rust_pending_paths_force_reconcile(changed_paths) {
+        return Ok(true);
+    }
+    let paths = serde_json::to_string(
+        &changed_paths
+            .iter()
+            .map(|path| brokk_bifrost_rust::cargo_routes::rust_case_fold_key(path))
+            .collect::<Vec<_>>(),
+    )
+    .expect("folded paths serialize");
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM json_each(?1) paths
+         WHERE EXISTS(SELECT 1 FROM main.resolution_unit_summary_input_files input
+           INDEXED BY resolution_unit_summary_input_files_path
+           WHERE input.rel_path=paths.value AND input.source_role='path_probe')
+            OR EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_path_probes probe
+           WHERE probe.probe_key=paths.value))",
+        )?
+        .query_row([paths], |row| row.get(0))?)
+}
+
+#[cfg(test)]
+thread_local! { static OFFLINE_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn rust_non_rs_probes_in(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    roster: super::RustRosterState,
+    non_rs_probe: NonRsModuleProbe<'_>,
+    cancellation: Option<&crate::CancellationToken>,
+) -> Result<(HashSet<CrateKey>, Vec<String>, bool)> {
+    use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
+    if roster != super::RustRosterState::CertifiedComplete {
+        return Ok((HashSet::new(), Vec::new(), true));
+    }
+    let mut stmt = conn.prepare_cached(SQL_LIVE_PARTIAL_NON_RS_PROBED_CRATE_KEYS)?;
+    let mut by_crate: HashMap<CrateKey, (String, Vec<String>)> = HashMap::new();
+    for row in stmt.query_map(
+        params![snapshot.workspace_id.as_str(), snapshot.generation.0],
+        |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )? {
+        if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+            return Ok((HashSet::new(), Vec::new(), true));
+        }
+        let (raw_key, scope, probe_key) = row?;
+        let crate_key = crate_key_from_row(raw_key)?;
+        by_crate
+            .entry(crate_key)
+            .or_insert_with(|| (scope, Vec::new()))
+            .1
+            .push(probe_key);
+    }
+    let mut invalidated_crates = HashSet::new();
+    let mut invalidated_paths = Vec::new();
+    for (crate_key, (scope, probe_keys)) in by_crate {
+        if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+            return Ok((HashSet::new(), Vec::new(), true));
+        }
+        match scope.as_str() {
+            "manifest" => {
+                for probe_key in &probe_keys {
+                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                        return Ok((HashSet::new(), Vec::new(), true));
+                    }
+                    let absence = non_rs_probe(Path::new(probe_key));
+                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                        return Ok((HashSet::new(), Vec::new(), true));
+                    }
+                    if absence != ProjectPathAbsence::ProvenAbsent {
+                        invalidated_crates.insert(crate_key);
+                        invalidated_paths.push(probe_key.clone());
+                        break;
+                    }
+                }
+            }
+            "global" if !probe_keys.is_empty() => {
+                let mut all_absent = true;
+                for probe_key in &probe_keys {
+                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                        return Ok((HashSet::new(), Vec::new(), true));
+                    }
+                    let absence = non_rs_probe(Path::new(probe_key));
+                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                        return Ok((HashSet::new(), Vec::new(), true));
+                    }
+                    if absence != ProjectPathAbsence::ProvenAbsent {
+                        all_absent = false;
+                        break;
+                    }
+                }
+                if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                    return Ok((HashSet::new(), Vec::new(), true));
+                }
+                if all_absent {
+                    invalidated_crates.insert(crate_key);
+                    invalidated_paths.push(probe_keys[0].clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((invalidated_crates, invalidated_paths, false))
+}
+
+impl AnalyzerStore {
+    pub fn with_rust_readiness_snapshot(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &crate::CancellationToken,
+        action: &mut dyn FnMut(
+            &mut dyn brokk_bifrost_resolution::store_api::RustReadinessSnapshot,
+        ) -> Result<bool>,
+    ) -> Result<bool> {
+        assert_eq!(snapshot.lang, "rust");
+        let factory = self.rust_connection_factory();
+        let dedicated = factory.open_with_cancellation(Some(cancellation))?;
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+        #[cfg(any(test, feature = "test-support"))]
+        let readiness_trace = self.readers.readiness_trace.lock().unwrap().clone();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(trace) = &readiness_trace {
+            trace.events.lock().unwrap().push("lease".to_owned());
+        }
+        let pin = factory.pin_revisions(&snapshots)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let (baseline, _listener) = {
+            use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+            let baseline = self.readiness_connection_counts();
+            let listener = readiness_trace.as_ref().map(|events| {
+                let events = std::sync::Arc::clone(events);
+                attach_listener(
+                    &dedicated.conn,
+                    std::sync::Arc::new(move |event| {
+                        if let ListenerEvent::Statement { sql, .. } = event {
+                            let sql = sql.unwrap_or("<unknown>");
+                            events.events.lock().unwrap().push(format!("proof:{sql}"));
+                            if let Some(hook) = &events.proof_hook {
+                                hook(sql);
+                            }
+                        }
+                    }),
+                )
+            });
+            (baseline, listener)
+        };
+        let mut proof = RustProofSnapshot::new(&dedicated, pin, &snapshots)?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            proof.trace = readiness_trace.clone();
+        }
+        let result = action(&mut proof);
+        drop(proof);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(trace) = readiness_trace {
+            let after = self.readiness_connection_counts();
+            trace.events.lock().unwrap().push(format!(
+                "window:{}:{}",
+                after.0 - baseline.0,
+                after.1 - baseline.1
+            ));
+        }
+        result
+    }
+
+    pub fn rust_pending_paths_readiness(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        paths: &[String],
+        cancellation: &crate::CancellationToken,
+    ) -> Result<bool> {
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+        let conn = self
+            .cancellable_general_read_conn(cancellation)?
+            .ok_or_else(|| StoreError::cancelled("waiting for a Rust readiness reader"))?;
+        let _pin = self.pin_revisions_on_reader(&snapshots, &conn)?;
+        assert!(
+            conn.is_autocommit(),
+            "pending path lookup requires autocommit"
+        );
+        rust_pending_paths_reconcile_in(&conn, paths)
+    }
+
+    pub fn rust_pending_paths_force_reconcile(&self, paths: &[String]) -> bool {
+        rust_pending_paths_force_reconcile(paths)
+    }
+
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "checks selected Rust roster during non-answer readiness verification"
+    )]
+    pub fn rust_selected_summaries_unpublished(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<bool> {
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+        let conn = self.read_conn_for_workspace(&snapshots)?;
+        Ok(super::rust_roster_state(&conn, snapshot)? == super::RustRosterState::Unpublished)
+    }
+    /// Conservative indexed preflight for non-Rust changes, including retained
+    /// historical probes. False positives only cause a scoped reconcile.
+    #[doc(hidden)]
+    pub fn rust_non_rs_changes_need_reconcile(&self, changed_paths: &[String]) -> Result<bool> {
+        if rust_pending_paths_force_reconcile(changed_paths) {
+            return Ok(true);
+        }
+        if changed_paths.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.checkout_read_conn()?;
+        rust_pending_paths_reconcile_in(&conn, changed_paths)
+    }
+    /// Read-only authority for a Rust head after a reconciliation attempt.
+    #[doc(hidden)]
+    pub fn rust_resolution_context_ready(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
+        assert_eq!(snapshot.lang, "rust");
+        let mut conn = self.checkout_read_conn()?;
+        assert!(
+            conn.is_autocommit(),
+            "Rust readiness requires an unpinned connection"
+        );
+        let tx = conn.transaction()?;
+        let ready = package_routes::current_publication_finished(&tx, snapshot)?.is_some()
+            && matches!(
+                super::rust_feature_projections::certificate(&tx, snapshot)?,
+                super::rust_feature_projections::RustFeatureCertificate::Current(_)
+                    | super::rust_feature_projections::RustFeatureCertificate::NoSelectedUnits
+            )
+            && !super::resolution_publication::rust_head_needs_summaries_read_only(&tx, snapshot)?
+                .0;
+        tx.commit()?;
+        Ok(ready)
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl AnalyzerStore {
+    #[doc(hidden)]
+    pub fn fail_next_rust_step_c_inputs_for_test(&self, key: CrateKey) {
+        let mut failure = self.cache_budget.rust_step_c_failure.lock().unwrap();
+        assert!(
+            failure.replace(key).is_none(),
+            "Step C failure already armed"
+        );
+    }
+
     #[doc(hidden)]
     pub fn observe_rust_content_consumer_queries_for_test(&self) {
         self.cache_budget
@@ -549,9 +904,13 @@ fn compose_derivation_identity(rules: [u8; 32]) -> [u8; 32] {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_derivation_identity(version: Option<[u8; 32]>) {
-    *DERIVATION_IDENTITY_OVERRIDE
+    let mut current = DERIVATION_IDENTITY_OVERRIDE
         .lock()
-        .expect("derivation version override lock") = version;
+        .expect("derivation version override lock");
+    if *current != version {
+        *current = version;
+        DERIVATION_IDENTITY_OVERRIDE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -628,18 +987,19 @@ const WAVE_UNIT_SQL: &str = "SELECT wave.unit_id, wave.forced, targets.admission
                                 JOIN temp.rust_schedule_wave AS wave USING(unit_id)
                                 JOIN temp.rust_schedule_targets AS targets USING(unit_id)
                                 WHERE ordered.ordinal = ?1";
+#[cfg(any(test, feature = "test-support"))]
 const LIVE_AVAILABILITY_SQL: &str =
     "/* debug-only */ SELECT 1 FROM temp.rust_schedule_live WHERE crate_key = ?1";
-const LIVE_DIRECT_SELECTION_SQL: &str =
-    "SELECT unit_id,summary_id FROM temp.rust_schedule_live WHERE crate_key = ?1";
 // Both topology derivation and narrow verification use this exact forcing
 // rule. A cyclic component cannot observe a peer's carried publication.
+#[cfg(any(test, feature = "test-support"))]
 const RUST_VISIBLE_TOPOLOGY_PREDICATE: &str = "NOT EXISTS (
  SELECT 1 FROM temp.rust_schedule_targets AS own
  JOIN temp.unit_schedule_components AS component ON component.unit_id=own.unit_id AND component.cyclic=1
  JOIN temp.unit_schedule_components AS peer ON peer.component_id=component.component_id
  JOIN temp.rust_schedule_targets AS dependency ON dependency.unit_id=peer.unit_id
  WHERE own.crate_key=?1 AND dependency.crate_key=live.crate_key)";
+#[cfg(any(test, feature = "test-support"))]
 static RUST_VISIBLE_TOPOLOGIES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT live.crate_key,live.unit_id,live.summary_id FROM temp.rust_schedule_live live WHERE {RUST_VISIBLE_TOPOLOGY_PREDICATE}"
@@ -1457,7 +1817,7 @@ impl S1InteriorIdentity {
     }
 }
 
-struct AttestedS1Frontier {
+pub(super) struct AttestedS1Frontier {
     interior: S1InteriorIdentity,
     content: derivation::TopologyDigest,
     reads: Vec<derivation::TopologyRead>,
@@ -1474,6 +1834,8 @@ struct AttestedS1Frontier {
 pub enum S1Event {
     ExporterStarted(CrateKey),
     SummaryDeriveStarted(CrateKey),
+    #[cfg(test)]
+    StagedSummaryConsumed(CrateKey),
     Hit(CrateKey),
     Refused(CrateKey),
     ReplayRefused(CrateKey),
@@ -1573,11 +1935,1870 @@ fn cargo_and_detached_units_share_stable_pass_handles() {
     );
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static NATIVE_DERIVE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct NativeDeriveScope;
+#[cfg(any(test, feature = "test-support"))]
+impl NativeDeriveScope {
+    fn enter() -> Self {
+        NATIVE_DERIVE_ACTIVE.with(|active| assert!(!active.replace(true)));
+        Self
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for NativeDeriveScope {
+    fn drop(&mut self) {
+        NATIVE_DERIVE_ACTIVE.with(|active| active.set(false));
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn assert_not_inside_native_derive() {
+    NATIVE_DERIVE_ACTIVE
+        .with(|active| assert!(!active.get(), "native Rust worker submitted a writer job"));
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#11173: native waves retained an unbounded number of ready stage files"
+)]
+fn ready_snapshot_cache_bounds_files_and_window_units() {
+    super::unit_summaries::batch_turn_tests::check_snapshot_window_bounds();
+}
+
 struct DerivedCrate {
     outcome: S1WaveOutcome,
     key: CrateKey,
     pass_unit_id: PassUnitId,
     content_witness: [u8; 32],
+    stage: Option<std::sync::Arc<super::rust_unit_summaries::staged::UnitStageSnapshot>>,
+}
+
+pub(super) fn combined_stage_bytes(
+    stage: Option<&super::rust_unit_summaries::staged::UnitStageSnapshot>,
+) -> usize {
+    stage.map_or(0, |stage| stage.unaccounted_bytes())
+}
+
+struct NativePublication {
+    snapshot: WorkspaceSnapshotId,
+    key: CrateKey,
+    pass_unit_id: PassUnitId,
+    target: RustCrateTarget,
+    active: package_routes::ActiveAttempt,
+    publication_epoch: String,
+    publication_cache: super::cache_budget::StoreCacheBudget,
+    publication_cancellation: crate::CancellationToken,
+    source_publication_reads: BTreeMap<i64, Option<String>>,
+    walk: BudgetedValue<PreparedModuleWalk>,
+    declared_state: declared_inputs::WalkState,
+    declared_probes: Option<declared_inputs::Probes>,
+    declared_placed: BTreeSet<(String, i64)>,
+    walk_evidence: Option<
+        Option<(
+            super::rust_unit_summaries::walk_receipt::WalkEvidence,
+            walk_evidence::EnumScopes,
+        )>,
+    >,
+    outcome: S1WaveOutcome,
+    raw_digest: [u8; 32],
+    digest: derivation::TopologyDigest,
+    global_proof: Option<(i64, Box<super::rust_frontier_evidence::FrontierCandidate>)>,
+    foreign_content: Option<Vec<derivation::foreign_capture::WitnessEvidence>>,
+    foreign_content_charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
+    stage: Option<std::sync::Arc<super::rust_unit_summaries::staged::UnitStageSnapshot>>,
+    summary_header: Option<super::rust_unit_summaries::NativeSummaryHeader>,
+    #[cfg(any(test, feature = "test-support"))]
+    counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+enum NativeOutcome {
+    Attested(NativePublication),
+    Produced(NativePublication),
+}
+
+struct FrozenRustWave {
+    path: PathBuf,
+    slots: BTreeMap<CrateKey, (i64, super::rust_unit_summaries::LiveSummarySlot)>,
+    cyclic_components: HashMap<CrateKey, i64>,
+    units: std::sync::Arc<HashMap<CrateKey, super::rust_unit_summaries::RustFrozenUnit>>,
+    view: super::unit_summaries::PreWaveView,
+    summary_epoch: String,
+    _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+impl FrozenRustWave {
+    fn selection<'a>(
+        &'a self,
+        key: &CrateKey,
+        overrides: Option<&'a derivation::NativeSlotOverrides>,
+        scheduled: &'a HashSet<CrateKey>,
+    ) -> derivation::FrozenNativeSelection<'a> {
+        derivation::FrozenNativeSelection::new(
+            &self.slots,
+            overrides,
+            self.cyclic_components
+                .get(key)
+                .copied()
+                .map(|id| (id, &self.cyclic_components)),
+            scheduled,
+        )
+    }
+}
+
+fn account_wave_outputs(
+    ordered: &[(i64, CrateKey)],
+    outputs: &[(CrateKey, i64)],
+    failed: &HashSet<i64>,
+    failures: &[(String, String)],
+) -> Result<()> {
+    let selected: HashMap<_, _> = ordered.iter().map(|(id, key)| (*key, *id)).collect();
+    assert_eq!(
+        selected.len(),
+        ordered.len(),
+        "duplicate selected crate key"
+    );
+    let mut seen = HashSet::new();
+    for (key, id) in outputs {
+        assert!(seen.insert(*key), "duplicate wave output: {key:?}");
+        assert_eq!(
+            selected.get(key),
+            Some(id),
+            "unexpected wave output: {key:?}, {id}"
+        );
+    }
+    let mut missing = Vec::new();
+    for (id, key) in ordered {
+        if !seen.contains(key) {
+            assert!(
+                failed.contains(id),
+                "wave output missing without refusal: {key:?}, {id}"
+            );
+            missing.push((*id, *key));
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(StoreError::new(format!(
+            "Rust wave units failed before recording output: missing={missing:?} failures={failures:?}"
+        )))
+    }
+}
+
+#[test]
+fn wave_output_accounting_reports_failed_missing_units() {
+    let key = [7; 32];
+    let failures = vec![("provider label".to_owned(), "extraction failed".to_owned())];
+    let error = account_wave_outputs(&[(42, key)], &[], &HashSet::from([42]), &failures)
+        .expect_err("recorded failure must return a typed error");
+    assert_eq!(error.kind(), super::StoreErrorKind::Generic);
+    let message = error.to_string();
+    assert!(
+        message.contains("42") && message.contains("extraction failed"),
+        "{message}"
+    );
+    assert!(
+        std::panic::catch_unwind(|| account_wave_outputs(
+            &[(42, key)],
+            &[],
+            &HashSet::new(),
+            &failures
+        ))
+        .is_err()
+    );
+    assert!(account_wave_outputs(&[(42, key)], &[(key, 42)], &HashSet::new(), &[]).is_ok());
+}
+
+#[test]
+fn combined_handoff_replaces_retry_and_preserves_produced_owner() {
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let conn = store.conn.lock().unwrap();
+    super::unit_summaries::initialize_staging(&conn).unwrap();
+    super::rust_unit_summaries::prepare_feature_stage(&conn, None).unwrap();
+    let snapshot = WorkspaceSnapshotId {
+        workspace_id: super::WorkspaceId("a".repeat(64)),
+        lang: "rust".into(),
+        generation: GenerationId::from_persisted(0),
+        revision: 1,
+    };
+    let cancellation = crate::CancellationToken::default();
+    let guard = std::sync::Arc::new(
+        store
+            .summary_pass_gate
+            .acquire(&cancellation)
+            .unwrap()
+            .unwrap(),
+    );
+    let mut state = super::unit_summaries::begin_prepared_pass(
+        &conn,
+        &snapshot,
+        &super::rust_unit_summaries::RustUnitSummaries,
+        guard,
+    )
+    .unwrap();
+    let schedule_conn = Connection::open_in_memory().unwrap();
+    schedule_conn
+        .execute_batch(RUST_SCHEDULE_SCHEMA_SQL)
+        .unwrap();
+    let schedule = std::sync::Arc::new(Mutex::new(schedule_conn));
+    let mut context = RustCombinedPassContext {
+        schedule: Some(schedule.clone()),
+        ..Default::default()
+    };
+    let key = [1; 32];
+    super::rust_unit_summaries::attach_selections(
+        &conn,
+        &[super::rust_unit_summaries::SummarySelection {
+            key,
+            pass_unit_id: PassUnitId(7),
+            detached_label: Some("fixture".into()),
+            selected_digest: None,
+            content_witness: Some([2; 32]),
+        }],
+    )
+    .unwrap();
+    for (attested, witness) in [(false, [2; 32]), (true, [3; 32])] {
+        if attested {
+            schedule
+                .lock()
+                .unwrap()
+                .execute("UPDATE temp.rust_schedule_outputs SET summary_id=12", [])
+                .unwrap();
+            context.unadmitted.insert(key);
+        }
+        record_combined_handoff(
+            &mut context,
+            &mut state.report,
+            key,
+            7,
+            witness,
+            attested,
+            vec![(7, key)],
+        )
+        .unwrap();
+    }
+    let schedule_conn = schedule.lock().unwrap();
+    let row: (Option<i64>, Vec<u8>) = schedule_conn
+        .query_row(
+            "SELECT summary_id,content_witness FROM temp.rust_schedule_outputs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (None, vec![3; 32]));
+    assert_eq!(context.topologies, BTreeSet::from([7]));
+    assert_eq!(context.attached, BTreeMap::from([(key, 7)]));
+    assert!(context.unadmitted.is_empty());
+    assert!(state.report.rust_produced_owners.contains(&key));
+    assert!(!state.report.rust_topology_reuse_owners.contains(&key));
+}
+
+#[test]
+fn combined_after_commit_upserts_repeated_handoff() {
+    use super::unit_summaries::BatchSummaryLanguage;
+    let (store, snapshot) = tests::cancellation_boundary_fixture("a");
+    let active = claim_active_attempt_for_test(&store, &snapshot).unwrap();
+    let conn = store.conn.lock().unwrap();
+    super::unit_summaries::initialize_staging(&conn).unwrap();
+    super::rust_unit_summaries::prepare_feature_stage(&conn, None).unwrap();
+    let cancellation = crate::CancellationToken::default();
+    let guard = std::sync::Arc::new(
+        store
+            .summary_pass_gate
+            .acquire(&cancellation)
+            .unwrap()
+            .unwrap(),
+    );
+    let mut state = super::unit_summaries::begin_prepared_pass(
+        &conn,
+        &snapshot,
+        &super::rust_unit_summaries::RustUnitSummaries,
+        guard,
+    )
+    .unwrap();
+    let cache = store
+        .cache_budget
+        .for_rust_request_with_memory(store.retention_budget(), std::sync::Arc::default());
+    let statements = store.statement_counter();
+    let schedule_conn = Connection::open_in_memory().unwrap();
+    schedule_conn
+        .execute_batch(RUST_SCHEDULE_SCHEMA_SQL)
+        .unwrap();
+    let schedule = std::sync::Arc::new(Mutex::new(schedule_conn));
+    let mut context = RustCombinedPassContext {
+        schedule: Some(schedule.clone()),
+        ..Default::default()
+    };
+    let key = [1; 32];
+    super::rust_unit_summaries::attach_selections(
+        &conn,
+        &[super::rust_unit_summaries::SummarySelection {
+            key,
+            pass_unit_id: PassUnitId(7),
+            detached_label: Some("fixture".into()),
+            selected_digest: None,
+            content_witness: Some([2; 32]),
+        }],
+    )
+    .unwrap();
+    for witness in [[2; 32], [3; 32]] {
+        let native = NativeOutcome::Produced(NativePublication {
+            snapshot: snapshot.clone(),
+            key,
+            pass_unit_id: PassUnitId(7),
+            target: RustCrateTarget {
+                manifest_path: "crate/Cargo.toml".into(),
+                root_path: "crate/src/lib.rs".into(),
+                root_unavailable: None,
+                kind: RustCallerTargetKind::Library,
+                target_name: "fixture".into(),
+                name: "fixture".into(),
+                edition: RustCargoEdition::Rust2021,
+                cfg_atoms: Default::default(),
+                features: Default::default(),
+                features_complete: true,
+                feature_projection: Vec::new(),
+                configuration_directory: PathBuf::new(),
+                compile: RustCompileContext::Unavailable,
+                dependencies: Vec::new(),
+                dropped_dev_dependencies: Vec::new(),
+                inventory_complete: true,
+                inventory_error: None,
+                extern_prelude_open: false,
+            },
+            active,
+            publication_epoch: "test".into(),
+            publication_cache: cache.clone(),
+            publication_cancellation: Default::default(),
+            source_publication_reads: BTreeMap::new(),
+            walk: BudgetedValue::request_only(PreparedModuleWalk {
+                rows: Vec::new(),
+                gates: Vec::new(),
+                enum_claims: Vec::new(),
+                rejected_paths: BTreeMap::new(),
+                occurrences: None,
+            }),
+            declared_state: declared_inputs::WalkState {
+                forced: false,
+                unbounded: false,
+                capped: false,
+            },
+            declared_probes: None,
+            declared_placed: BTreeSet::new(),
+            walk_evidence: None,
+            outcome: S1WaveOutcome::StagedExport(witness, Vec::new()),
+            raw_digest: [0; 32],
+            digest: derivation::TopologyDigest(witness),
+            global_proof: None,
+            foreign_content: None,
+            foreign_content_charge: None,
+            stage: None,
+            summary_header: None,
+            counter: None,
+        });
+        let mut publish = super::unit_summaries::AttestedPublishContext {
+            state: &mut state,
+            snapshot: &snapshot,
+            cancellation: &cancellation,
+            statements: &statements,
+        };
+        super::rust_unit_summaries::RustBatchUnitSummaries
+            .after_combined_commit(
+                &mut publish,
+                &conn,
+                &mut context,
+                RustCombinedTail {
+                    attached: vec![(7, key)],
+                },
+                RustCombinedPayload {
+                    native: Some(native),
+                    witness: None,
+                    prefetch_error: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let schedule = schedule.lock().unwrap();
+    let (count, witness): (i64, Vec<u8>) = schedule
+        .query_row(
+            "SELECT count(*),content_witness FROM temp.rust_schedule_outputs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(witness, vec![3; 32]);
+}
+
+#[cfg(test)]
+fn retry_overlay_fixture(
+    count: u8,
+) -> (
+    Connection,
+    WorkspaceSnapshotId,
+    RustCombinedPassContext,
+    super::unit_summaries::StatementCounter,
+) {
+    use super::rust_unit_summaries::RustFrozenUnit;
+    let mut conn = Connection::open_in_memory().unwrap();
+    brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+    conn.execute_batch(super::rust_unit_summaries::STAGE_SCHEMA_SQL)
+        .unwrap();
+    for id in 1..=count {
+        conn.prepare_cached("INSERT INTO temp.rust_unit_summary_units(unit_id,crate_key,label,selected_unit_id,pending) VALUES(?1,?2,'fixture',?1,0)").unwrap().execute(params![id, [id; 32].as_slice()]).unwrap();
+    }
+    let snapshot = WorkspaceSnapshotId {
+        workspace_id: super::WorkspaceId("a".repeat(64)),
+        lang: "rust".into(),
+        generation: GenerationId::from_persisted(0),
+        revision: 10,
+    };
+    let consumer = [2; 32];
+    let unit = RustFrozenUnit {
+        unit_id: 2,
+        label: "consumer".into(),
+        feature_digest: None,
+        topology: super::unit_summaries::FrozenRustTopologySelection {
+            pending: true,
+            selected_unit_id: None,
+            carried_summary_id: None,
+        },
+    };
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(u64::MAX);
+    let wave = std::sync::Arc::new(FrozenRustWave {
+        path: PathBuf::new(),
+        slots: BTreeMap::new(),
+        cyclic_components: HashMap::new(),
+        units: std::sync::Arc::new(HashMap::from([(consumer, unit)])),
+        view: Default::default(),
+        summary_epoch: "epoch-1".into(),
+        _charge: Default::default(),
+    });
+    let schedule = std::sync::Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+    schedule
+        .lock()
+        .unwrap()
+        .execute_batch(RUST_SCHEDULE_SCHEMA_SQL)
+        .unwrap();
+    let context = RustCombinedPassContext {
+        wave: Some(wave),
+        schedule: Some(schedule),
+        ordered_keys: Some(
+            brokk_bifrost_core::retention_budget::Accounted::charged_required_with_bytes(
+                &budget,
+                HashMap::from([(2, (consumer, false))]),
+                0,
+            ),
+        ),
+        retry_owner: Some(budget),
+        ..Default::default()
+    };
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    *store.crate_statement_counter.lock().unwrap() = Some(std::sync::Arc::default());
+    let counter = store.statement_counter();
+    (conn, snapshot, context, counter)
+}
+
+#[test]
+fn budget_deferred_extraction_reads_no_wave_outputs() {
+    use super::unit_summaries::BatchSummaryLanguage;
+    let (conn, snapshot, context, counter) = retry_overlay_fixture(2);
+    let language = super::rust_unit_summaries::RustBatchUnitSummaries;
+    let schedule = context.schedule.as_ref().unwrap().lock().unwrap();
+    schedule
+        .execute(
+            "INSERT INTO temp.rust_schedule_outputs VALUES(?1,1,NULL,zeroblob(32))",
+            [[1u8; 32].as_slice()],
+        )
+        .unwrap();
+    drop(schedule);
+    let base = context.wave.as_ref().unwrap();
+    let first = language
+        .extract_worker_input(&context, &conn, &snapshot, "epoch-1", &base.view, true, 2)
+        .unwrap();
+    let _count = super::unit_summaries::StatementCount::register(&conn, &counter);
+    let _schedule_count = {
+        let schedule = context.schedule.as_ref().unwrap().lock().unwrap();
+        super::unit_summaries::StatementCount::register(&schedule, &counter)
+    };
+    let before = counter.count();
+    let second = language
+        .extract_worker_input(&context, &conn, &snapshot, "epoch-1", &base.view, true, 2)
+        .unwrap();
+    assert_eq!(
+        counter.count() - before,
+        0,
+        "first attempt must not read summary or scheduler outputs"
+    );
+    assert!(second.input.retry_wave_outputs.is_none());
+    assert!(std::sync::Arc::ptr_eq(
+        &first.input.wave,
+        &second.input.wave
+    ));
+}
+
+#[test]
+fn retry_output_snapshot_is_one_statement() {
+    use super::unit_summaries::BatchSummaryLanguage;
+    let run = |count| {
+        let (conn, snapshot, context, counter) = retry_overlay_fixture(count);
+        let schedule = context.schedule.as_ref().unwrap().clone();
+        {
+            let schedule = schedule.lock().unwrap();
+            let mut insert = schedule
+                .prepare_cached(
+                    "INSERT INTO temp.rust_schedule_outputs VALUES(?1,?2,NULL,zeroblob(32))",
+                )
+                .unwrap();
+            for id in 1..=count {
+                insert
+                    .execute(params![[id; 32].as_slice(), i64::from(id)])
+                    .unwrap();
+            }
+        }
+        let listener = {
+            let schedule = schedule.lock().unwrap();
+            super::unit_summaries::StatementCount::register(&schedule, &counter)
+        };
+        let before = counter.count();
+        let view = &context.wave.as_ref().unwrap().view;
+        let input = super::rust_unit_summaries::RustBatchUnitSummaries
+            .extract_worker_input(&context, &conn, &snapshot, "epoch-1", view, false, 2)
+            .unwrap();
+        assert_eq!(
+            input.input.retry_wave_outputs.as_ref().unwrap().len(),
+            usize::from(count - 1)
+        );
+        let statements = counter.count() - before;
+        drop(listener);
+        statements
+    };
+    // One complete output-table snapshot per retry, independent of output-row count.
+    let stmts_2 = run(2);
+    let stmts_20 = run(20);
+    assert_eq!(stmts_2, 1);
+    assert_eq!(stmts_2, stmts_20);
+    println!("retry statement counts: stmts_2={stmts_2}, stmts_20={stmts_20}");
+
+    let (conn, snapshot, mut context, counter) = retry_overlay_fixture(2);
+    let schedule = context.schedule.as_ref().unwrap().clone();
+    {
+        let schedule = schedule.lock().unwrap();
+        schedule
+            .prepare_cached("INSERT INTO temp.rust_schedule_outputs VALUES(?1,1,NULL,zeroblob(32))")
+            .unwrap()
+            .execute([[1u8; 32].as_slice()])
+            .unwrap();
+    }
+    context.ordered_keys = Some(
+        brokk_bifrost_core::retention_budget::Accounted::charged_required_with_bytes(
+            context.retry_owner.as_ref().unwrap(),
+            HashMap::from([(2, ([2; 32], true))]),
+            0,
+        ),
+    );
+    let listener = {
+        let schedule = schedule.lock().unwrap();
+        super::unit_summaries::StatementCount::register(&schedule, &counter)
+    };
+    let before = counter.count();
+    let view = &context.wave.as_ref().unwrap().view;
+    let input = super::rust_unit_summaries::RustBatchUnitSummaries
+        .extract_worker_input(&context, &conn, &snapshot, "epoch-1", view, false, 2)
+        .unwrap();
+    assert_eq!(
+        counter.count() - before,
+        0,
+        "forced retry must not read scheduler outputs"
+    );
+    assert!(input.input.retry_wave_outputs.is_none());
+    drop(listener);
+}
+
+#[test]
+#[hardwon(
+    "#11173: a retry's slot map reached later first attempts and missed output rows that skipped bookkeeping"
+)]
+fn retry_reads_all_outputs_except_own_without_dirty_keys() {
+    use super::rust_unit_summaries::{LiveSummarySlot, RustBatchUnitSummaries};
+    use super::unit_summaries::BatchSummaryLanguage;
+    let (conn, snapshot, context, counter) = retry_overlay_fixture(3);
+    {
+        let schedule = context.schedule.as_ref().unwrap().lock().unwrap();
+        let mut insert = schedule
+            .prepare_cached(
+                "INSERT INTO temp.rust_schedule_outputs VALUES(?1,?2,NULL,zeroblob(32))",
+            )
+            .unwrap();
+        for id in 1..=3 {
+            insert
+                .execute(params![[id as u8; 32].as_slice(), id])
+                .unwrap();
+        }
+    }
+    let view = &context.wave.as_ref().unwrap().view;
+    let retry = RustBatchUnitSummaries
+        .extract_worker_input(&context, &conn, &snapshot, "epoch-1", view, false, 2)
+        .unwrap();
+    let slots = retry.input.retry_wave_outputs.as_ref().unwrap();
+    assert_eq!(
+        slots.get(&[1; 32]),
+        Some(&Some((1, LiveSummarySlot::Unavailable)))
+    );
+    assert_eq!(
+        slots.get(&[3; 32]),
+        Some(&Some((3, LiveSummarySlot::Unavailable)))
+    );
+    assert!(!slots.contains_key(&[2; 32]));
+    let _listener = {
+        let schedule = context.schedule.as_ref().unwrap().lock().unwrap();
+        super::unit_summaries::StatementCount::register(&schedule, &counter)
+    };
+    let before = counter.count();
+    let first = RustBatchUnitSummaries
+        .extract_worker_input(&context, &conn, &snapshot, "epoch-1", view, true, 2)
+        .unwrap();
+    assert_eq!(
+        counter.count() - before,
+        0,
+        "first attempt must not read scheduler outputs"
+    );
+    assert!(first.input.retry_wave_outputs.is_none());
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "fdbd4fe82445: retry turned a pending dependency's Missing slot into Unavailable"
+)]
+fn retry_preserves_pending_slot_and_transfers_moved_output() {
+    use super::rust_unit_summaries::{LiveSummarySlot, RustBatchUnitSummaries};
+    use super::unit_summaries::BatchSummaryLanguage;
+    let (conn, snapshot, context, _) = retry_overlay_fixture(3);
+    let pending = [1; 32];
+    let moved = [3; 32];
+    let scheduled = HashSet::new();
+    let wave = context.wave.as_ref().unwrap().clone();
+    // Both attempts use prepare_selected_s1 to derive unsupported_manifest
+    // and its dependency availability; probe_rust_crate_s1_on_connection then
+    // hashes that input with SelectedS1Context::legacy_raw_digest. This small
+    // scheduler fixture lacks the crate and source facts those functions need.
+    let first = wave.selection(&moved, None, &scheduled).slot(&pending);
+    assert_eq!(first, LiveSummarySlot::Missing);
+    {
+        let schedule = context.schedule.as_ref().unwrap().lock().unwrap();
+        schedule
+            .execute(
+                "INSERT INTO temp.rust_schedule_outputs VALUES(?1,3,201,zeroblob(32))",
+                [moved.as_slice()],
+            )
+            .unwrap();
+    }
+    let input = RustBatchUnitSummaries
+        .extract_worker_input(&context, &conn, &snapshot, "epoch-1", &wave.view, false, 2)
+        .unwrap();
+    let overrides = input.input.retry_wave_outputs.as_ref().unwrap();
+    let retry = wave.selection(&moved, Some(overrides), &scheduled);
+    assert_eq!(retry.slot(&pending), first);
+    assert!(!overrides.contains_key(&pending));
+    let moved_slot = retry.slot(&moved);
+    assert_eq!(moved_slot, LiveSummarySlot::Admitted(201));
+    let schedule = context.schedule.as_ref().unwrap().lock().unwrap();
+    schedule.execute_batch(&format!("INSERT INTO temp.rust_schedule_live(crate_key,unit_id,summary_id) SELECT crate_key,unit_id,summary_id FROM ({WAVE_OUTPUT_ROWS}) WHERE true ON CONFLICT(crate_key) DO UPDATE SET unit_id=excluded.unit_id,summary_id=excluded.summary_id;")).unwrap();
+    let row = schedule
+        .query_row(
+            "SELECT unit_id,summary_id FROM temp.rust_schedule_live WHERE crate_key=?1",
+            [moved.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        derivation::native_slot_row(Some(row)).unwrap().1,
+        moved_slot
+    );
+}
+
+struct RustS1Probe {
+    context: SelectedS1Context,
+    raw_digest: [u8; 32],
+    current: Option<(i64, Vec<u8>, derivation::TopologyDigest)>,
+    global_current: Option<(i64, Vec<u8>, derivation::TopologyDigest)>,
+    lookup: S1Lookup,
+    forced_summary_products: bool,
+    walk_evidence: Option<
+        std::result::Result<
+            super::rust_unit_summaries::walk_receipt::WalkEvidence,
+            super::rust_unit_summaries::walk_receipt::WalkEvidenceRefusal,
+        >,
+    >,
+    enum_census: Option<
+        std::result::Result<
+            walk_evidence::EnumScopes,
+            super::rust_unit_summaries::walk_receipt::WalkEvidenceRefusal,
+        >,
+    >,
+}
+
+struct CombinedNativeOutcome {
+    native: NativeOutcome,
+    summary: Option<super::unit_summaries::RustPrefetchedSummary>,
+}
+
+#[doc(hidden)]
+pub struct RustCombinedWorkerEnv<'env> {
+    store: &'env AnalyzerStore,
+    connections: &'env RequestCrateConnections,
+    snapshots: &'env WorkspaceSnapshots,
+    active: package_routes::ActiveAttempt,
+    epoch: &'env str,
+    scheduled: &'env HashSet<CrateKey>,
+    force_exports: &'env BTreeSet<CrateKey>,
+    naming: &'env brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
+    selected: &'env declared_inputs::SelectedDeclarations<'env>,
+    broad_targets: &'env HashMap<PathBuf, bool>,
+    partial_scopes: &'env HashMap<PathBuf, ManifestPartialScope>,
+    cancellation: &'env crate::CancellationToken,
+    budget: &'env super::cache_budget::StoreCacheBudget,
+    module_walks: &'env ModuleWalkMemo,
+    required_products: &'env HashSet<CrateKey>,
+    non_rs_probe: Option<NonRsModuleProbe<'env>>,
+    carried_context: &'env brokk_bifrost_core::analyzer::carried_context::CarriedContext,
+}
+
+/// Holds no per-retry state; a retry's view is built at extraction.
+#[derive(Default)]
+pub(super) struct RustCombinedPassContext {
+    wave: Option<std::sync::Arc<FrozenRustWave>>,
+    ordered_keys:
+        Option<brokk_bifrost_core::retention_budget::Accounted<HashMap<i64, (CrateKey, bool)>>>,
+    schedule: Option<std::sync::Arc<Mutex<Connection>>>,
+    failures: std::sync::Arc<Mutex<BTreeMap<CrateKey, StoreError>>>,
+    pub(super) topologies: BTreeSet<i64>,
+    attached: BTreeMap<CrateKey, i64>,
+    pub(super) unadmitted: BTreeSet<CrateKey>,
+    retry_owner: Option<brokk_bifrost_core::retention_budget::RetentionBudget>,
+}
+
+pub(super) struct RustCombinedInput {
+    wave: std::sync::Arc<FrozenRustWave>,
+    forced: bool,
+    /// Present only on stale-retry turns.
+    retry_wave_outputs: Option<derivation::NativeSlotOverrides>,
+    _retry_wave_outputs_charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
+    schedule: std::sync::Arc<Mutex<Connection>>,
+    failures: std::sync::Arc<Mutex<BTreeMap<CrateKey, StoreError>>>,
+}
+
+#[derive(Default)]
+pub(super) struct RustCombinedPayload {
+    native: Option<NativeOutcome>,
+    witness: Option<super::unit_summaries::CombinedTopologyWitness>,
+    prefetch_error: Option<StoreError>,
+}
+
+pub(super) struct RustCombinedTail {
+    attached: Vec<(i64, CrateKey)>,
+}
+
+pub(super) enum RustCombinedAttested {
+    Attested {
+        key: CrateKey,
+        hit: AttestedS1Frontier,
+    },
+    WriterSummary {
+        key: CrateKey,
+        witness: super::unit_summaries::CombinedTopologyWitness,
+        error: StoreError,
+    },
+}
+
+// Shared by the set-based transfer and keyed retry projection.
+const WAVE_OUTPUT_ROWS: &str =
+    "SELECT crate_key,unit_id,summary_id FROM temp.rust_schedule_outputs";
+
+fn record_combined_handoff(
+    context: &mut RustCombinedPassContext,
+    report: &mut super::unit_summaries::UnitSummaryReconciliation,
+    key: CrateKey,
+    unit_id: i64,
+    content_witness: [u8; 32],
+    attested: bool,
+    attached: Vec<(i64, CrateKey)>,
+) -> Result<()> {
+    context.schedule.as_ref().expect("combined schedule").lock().unwrap().prepare_cached("INSERT INTO temp.rust_schedule_outputs(crate_key,unit_id,summary_id,content_witness) VALUES(?1,?2,NULL,?3) ON CONFLICT(crate_key) DO UPDATE SET unit_id=excluded.unit_id,summary_id=NULL,content_witness=excluded.content_witness")?.execute(params![key.as_slice(), unit_id, content_witness])?;
+    context.topologies.insert(unit_id);
+    context
+        .attached
+        .extend(attached.into_iter().map(|(id, key)| (key, id)));
+    context.unadmitted.remove(&key);
+    if attested {
+        if !report.rust_produced_owners.contains(&key) {
+            report.rust_topology_reuse_owners.insert(key);
+        }
+    } else {
+        report.rust_produced_owners.insert(key);
+        report.rust_topology_reuse_owners.remove(&key);
+    }
+    Ok(())
+}
+
+impl super::unit_summaries::BatchSummaryLanguage
+    for super::rust_unit_summaries::RustBatchUnitSummaries
+{
+    type WorkerInput = RustCombinedInput;
+    type WorkerEnv<'env> = RustCombinedWorkerEnv<'env>;
+    type PassContext = RustCombinedPassContext;
+    type TurnPayload = RustCombinedPayload;
+    type CommitTail = RustCombinedTail;
+    type AttestedToken = RustCombinedAttested;
+
+    fn worker_read_mode(&self) -> super::unit_summaries::WorkerReadMode {
+        super::unit_summaries::WorkerReadMode::LanguageManaged
+    }
+    fn max_window_units(&self) -> Option<usize> {
+        super::unit_summaries::BatchSummaryLanguage::max_window_units(
+            &super::rust_unit_summaries::RustUnitSummaries,
+        )
+    }
+    fn extract_worker_input(
+        &self,
+        context: &Self::PassContext,
+        _conn: &Connection,
+        _snapshot: &WorkspaceSnapshotId,
+        _epoch: &str,
+        _view: &super::unit_summaries::PreWaveView,
+        reuse: bool,
+        unit_id: i64,
+    ) -> Result<super::unit_summaries::PreparedWorkerInput<Self::WorkerInput>> {
+        let (key, forced) = *context
+            .ordered_keys
+            .as_ref()
+            .expect("combined ordered keys")
+            .get(&unit_id)
+            .expect("scheduled unit has a key");
+        let unit = context
+            .wave
+            .as_ref()
+            .expect("combined wave")
+            .units
+            .get(&key)
+            .expect("scheduled unit is frozen");
+        assert_eq!(
+            unit.unit_id, unit_id,
+            "frozen unit keeps its scheduled handle"
+        );
+        let label = unit.label.clone();
+        // First attempts in every window of a wave see the frozen wave. A
+        // retry sees the frozen wave overlaid with every output row this wave
+        // has written so far, except its own unit's row: the rows the post-wave
+        // transfer will write. A withdrawal takes effect at the wave boundary.
+        // A forced wave is one component: cyclic peers are hidden from each
+        // other, and a non-cyclic component has only its own excluded row.
+        // Forced retries therefore read none of those outputs.
+        let (retry_wave_outputs, retry_wave_outputs_charge) = if reuse || forced {
+            (None, None)
+        } else {
+            let schedule = context
+                .schedule
+                .as_ref()
+                .expect("combined schedule")
+                .lock()
+                .unwrap();
+            let mut statement = schedule.prepare_cached(&format!(
+                "SELECT crate_key,unit_id,summary_id FROM ({WAVE_OUTPUT_ROWS}) WHERE crate_key != ?1"
+            ))?;
+            let rows = statement.query_map([key.as_slice()], |row| {
+                Ok((
+                    row.get::<_, CrateKey>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            let mut slots = derivation::NativeSlotOverrides::new();
+            for row in rows {
+                let (output_key, unit_id, summary_id) = row?;
+                slots.insert(
+                    output_key,
+                    derivation::native_slot_row(Some((unit_id, summary_id))),
+                );
+            }
+            let bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+                slots.capacity(),
+                std::mem::size_of::<(
+                    CrateKey,
+                    Option<(i64, super::rust_unit_summaries::LiveSummarySlot)>,
+                )>(),
+            );
+            let charge = brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                context.retry_owner.as_ref().expect("combined retry budget"),
+                bytes,
+            );
+            (Some(slots), Some(charge))
+        };
+        let unit = super::unit_summaries::UnitInputs {
+            unit_id,
+            unit_key: key,
+            label,
+            members: Vec::new(),
+            input_files: Vec::new(),
+            reads: Vec::new(),
+            dependencies: Vec::new(),
+            dependency_names: Vec::new(),
+            containers: Vec::new(),
+            placements: Vec::new(),
+        };
+        Ok(super::unit_summaries::PreparedWorkerInput {
+            unit,
+            member_inputs: Vec::new(),
+            reusable: None,
+            charge: None,
+            topology_reads: None,
+            topology_selections: None,
+            input: RustCombinedInput {
+                wave: context.wave.as_ref().expect("combined wave").clone(),
+                forced,
+                retry_wave_outputs,
+                _retry_wave_outputs_charge: retry_wave_outputs_charge,
+                schedule: context
+                    .schedule
+                    .as_ref()
+                    .expect("combined schedule")
+                    .clone(),
+                failures: context.failures.clone(),
+            },
+        })
+    }
+    fn derive_batch(
+        &self,
+        _input: &super::unit_summaries::PreparedWorkerInput<Self::WorkerInput>,
+        _reader: &mut super::unit_summaries::SnapshotForeignReader<'_>,
+    ) -> Result<(super::unit_summaries::UnitOutputs, Self::TurnPayload)> {
+        unreachable!("Rust combined derivation owns its connection")
+    }
+    fn derive_batch_managed(
+        &self,
+        env: &Self::WorkerEnv<'_>,
+        mut input: super::unit_summaries::PreparedWorkerInput<Self::WorkerInput>,
+        view: &super::unit_summaries::PreWaveView,
+    ) -> super::unit_summaries::ManagedDeriveOutcome<Self::TurnPayload> {
+        use super::unit_summaries::{ManagedDeriveOutcome, WindowOutcome};
+        let id = input.unit.unit_id;
+        let key = input.unit.unit_key;
+        let result = env.carried_context.run(|| {
+            (|| -> Result<CombinedNativeOutcome> {
+                let item = {
+                    let schedule = input.input.schedule.lock().unwrap();
+                    read_staged_crate(&schedule, id, input.input.forced)?
+                };
+                env.store.derive_combined_rust_crate_outcome(
+                    env.connections,
+                    &item,
+                    PassUnitId(id),
+                    env.snapshots,
+                    env.active,
+                    env.epoch,
+                    env.scheduled,
+                    env.force_exports.contains(&key),
+                    env.naming,
+                    env.selected,
+                    env.broad_targets
+                        .get(&item.target.manifest_path)
+                        .copied()
+                        .unwrap_or(false),
+                    env.partial_scopes
+                        .get(&item.target.manifest_path)
+                        .unwrap_or(&ManifestPartialScope::Global),
+                    env.cancellation,
+                    env.budget,
+                    env.module_walks,
+                    env.required_products.contains(&key),
+                    env.non_rs_probe,
+                    &input.input.wave,
+                    input.input.retry_wave_outputs.as_ref(),
+                    view,
+                )
+            })()
+        });
+        let combined = match result {
+            Ok(result) => result,
+            Err(error) => {
+                input.input.failures.lock().unwrap().insert(key, error);
+                return ManagedDeriveOutcome(WindowOutcome::Skipped);
+            }
+        };
+        let witness = match &combined.native {
+            NativeOutcome::Produced(publication) => {
+                let reads = match &publication.outcome {
+                    S1WaveOutcome::StagedExport(_, reads) | S1WaveOutcome::Refused(_, _, reads) => {
+                        reads.clone()
+                    }
+                    S1WaveOutcome::Attested(_) => unreachable!("produced outcome"),
+                };
+                Some(super::unit_summaries::CombinedTopologyWitness(
+                    super::unit_summaries::RustTopologyWitness::Produced(reads),
+                ))
+            }
+            NativeOutcome::Attested(_) => None,
+        };
+        let mut payload = RustCombinedPayload {
+            native: Some(combined.native),
+            witness,
+            prefetch_error: None,
+        };
+        let mut retry_keys = Vec::new();
+        let prefetched = match combined.summary {
+            Some(summary) => match summary.result {
+                Ok(staged) => Some((staged, summary.retry_keys)),
+                Err(error) => {
+                    payload.prefetch_error = Some(error);
+                    retry_keys = summary.retry_keys;
+                    None
+                }
+            },
+            None => None,
+        };
+        if prefetched.is_none() {
+            let reads = match &payload
+                .native
+                .as_ref()
+                .expect("combined native")
+                .publication_ref()
+                .outcome
+            {
+                S1WaveOutcome::Attested(hit) => &hit.reads,
+                S1WaveOutcome::StagedExport(_, reads) | S1WaveOutcome::Refused(_, _, reads) => {
+                    reads
+                }
+            };
+            retry_keys.extend(reads.iter().map(|read| read.unit_key));
+            retry_keys.sort_unstable();
+            retry_keys.dedup();
+        }
+        let staged = match prefetched {
+            Some((staged, retry_keys)) => super::unit_summaries::StagedWorker {
+                charge: staged.charge,
+                output_charge: staged.output_charge,
+                payload_charge: None,
+                unit_id: staged.unit_id,
+                unit_key: staged.unit_key,
+                outputs: staged.outputs,
+                recorded: staged.recorded,
+                lookup_digest: staged.lookup_digest,
+                retry_keys,
+                payload,
+            },
+            None => super::unit_summaries::StagedWorker {
+                charge: input.charge.take(),
+                output_charge: None,
+                payload_charge: None,
+                unit_id: id,
+                unit_key: key,
+                outputs: super::unit_summaries::UnitOutputs {
+                    exports: Vec::new(),
+                    imports: Vec::new(),
+                    gaps: Vec::new(),
+                    complete: false,
+                    rust_attestation: None,
+                    public_surface_digest: None,
+                    derived_rows: None,
+                },
+                recorded: Default::default(),
+                lookup_digest: [0; 32],
+                retry_keys,
+                payload,
+            },
+        };
+        ManagedDeriveOutcome(WindowOutcome::Staged(Box::new(staged)))
+    }
+    fn payload_bytes(&self, payload: &Self::TurnPayload) -> usize {
+        let Some(native) = &payload.native else {
+            return 0;
+        };
+        let publication = match native {
+            NativeOutcome::Produced(publication) | NativeOutcome::Attested(publication) => {
+                publication
+            }
+        };
+        std::mem::size_of::<NativePublication>()
+            + combined_stage_bytes(publication.stage.as_deref())
+            + payload
+                .witness
+                .as_ref()
+                .map_or(0, |w| std::mem::size_of_val(w.0.reads()))
+    }
+    fn combined_kind<'a>(
+        &self,
+        payload: &'a Self::TurnPayload,
+    ) -> super::unit_summaries::CombinedKind<'a> {
+        match payload.native.as_ref() {
+            Some(NativeOutcome::Produced(_)) if payload.prefetch_error.is_none() => {
+                super::unit_summaries::CombinedKind::Produced {
+                    witness: payload.witness.as_ref(),
+                }
+            }
+            Some(NativeOutcome::Produced(_) | NativeOutcome::Attested(_)) => {
+                super::unit_summaries::CombinedKind::NativeThenWriterPublish
+            }
+            None => super::unit_summaries::CombinedKind::None,
+        }
+    }
+    fn prepare_combined_commit(
+        &self,
+        conn: &Connection,
+        payload: &Self::TurnPayload,
+    ) -> Result<Option<brokk_bifrost_core::profiling::Scope>> {
+        if let Some(native) = payload.native.as_ref() {
+            let timing = AnalyzerStore::start_native_publication_profiling(native);
+            // The batch writer already owns the statement counter on this connection.
+            AnalyzerStore::prepare_native_stage(
+                conn,
+                native,
+                #[cfg(any(test, feature = "test-support"))]
+                None,
+            )?;
+            Ok(Some(timing))
+        } else {
+            Ok(None)
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn before_commit_combined(&self, store: &AnalyzerStore, payload: &Self::TurnPayload) {
+        let publication = match payload.native.as_ref().expect("combined native") {
+            NativeOutcome::Produced(p) | NativeOutcome::Attested(p) => p,
+        };
+        #[cfg(test)]
+        if publication.target.kind == RustCallerTargetKind::Detached {
+            super::workspace_inputs::projection_incarnation_tests::before_crate_publication(super::workspace_inputs::projection_incarnation_tests::PublicationBoundary::Detached);
+        }
+        if let (Some(path), Some((frontier_id, _))) = (&store.db_path, &publication.global_proof) {
+            frontier_publication_test_hook::run(path, &publication.key, *frontier_id);
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn before_combined_summary_publish(
+        &self,
+        _store: &AnalyzerStore,
+        _snapshot: &WorkspaceSnapshotId,
+    ) {
+        #[cfg(feature = "test-support")]
+        if let Some(observe) = BEFORE_SUMMARY_WAVE.with(|slot| slot.borrow_mut().take()) {
+            observe(_store, _snapshot);
+        }
+        #[cfg(test)]
+        super::workspace_inputs::projection_incarnation_tests::before_crate_publication(super::workspace_inputs::projection_incarnation_tests::PublicationBoundary::SummaryStaged);
+    }
+    fn commit_combined(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        ctx: &mut Self::PassContext,
+        payload: &mut Self::TurnPayload,
+    ) -> Result<super::unit_summaries::CombinedCommitResult<Self::CommitTail>> {
+        let outcome = payload.native.as_mut().expect("combined native");
+        let key = outcome.publication_ref().key;
+        // The batch writer already owns the statement counter on this connection.
+        if let Err(error) = AnalyzerStore::commit_fenced_native_outcome_in_tx(
+            tx,
+            outcome,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        ) {
+            ctx.failures.lock().unwrap().entry(key).or_insert(error);
+            return Ok(super::unit_summaries::CombinedCommitResult::rolled_back());
+        }
+        let publication = outcome.publication_ref();
+        let digest = match &publication.outcome {
+            S1WaveOutcome::StagedExport(digest, _) | S1WaveOutcome::Refused(_, digest, _) => {
+                *digest
+            }
+            S1WaveOutcome::Attested(hit) => hit.content.0,
+        };
+        let selection = super::rust_unit_summaries::SummarySelection {
+            key,
+            pass_unit_id: publication.pass_unit_id,
+            detached_label: None,
+            selected_digest: None,
+            content_witness: Some(digest),
+        };
+        let attached =
+            super::rust_unit_summaries::attach_selections(tx, std::slice::from_ref(&selection))?;
+        Ok(super::unit_summaries::CombinedCommitResult {
+            decision: super::unit_summaries::CombinedCommitDecision::Commit,
+            tail: Some(RustCombinedTail { attached }),
+        })
+    }
+    fn after_combined_commit(
+        &self,
+        publish: &mut super::unit_summaries::AttestedPublishContext<'_>,
+        conn: &Connection,
+        context: &mut Self::PassContext,
+        tail: Self::CommitTail,
+        payload: Self::TurnPayload,
+        summary_error: Option<StoreError>,
+        timing: Option<brokk_bifrost_core::profiling::Scope>,
+    ) -> Result<Option<Self::AttestedToken>> {
+        let derived = AnalyzerStore::finish_native_commit_post_tx(
+            payload.native.expect("combined native"),
+            timing,
+        );
+        let _stage = derived.stage;
+        let (refusal, native_attested) = match derived.outcome {
+            S1WaveOutcome::StagedExport(_, _) => (None, None),
+            S1WaveOutcome::Refused(reason, _, _) => (Some(reason), None),
+            S1WaveOutcome::Attested(hit) => (
+                None,
+                Some(RustCombinedAttested::Attested {
+                    key: derived.key,
+                    hit,
+                }),
+            ),
+        };
+        let is_attested = native_attested.is_some();
+        let attested = match summary_error.or(payload.prefetch_error) {
+            Some(error) => Some(RustCombinedAttested::WriterSummary {
+                key: derived.key,
+                witness: payload.witness.expect("produced topology witness"),
+                error,
+            }),
+            None => native_attested,
+        };
+        let state = &mut publish.state;
+        record_combined_handoff(
+            context,
+            &mut state.report,
+            derived.key,
+            derived.pass_unit_id.0,
+            derived.content_witness,
+            is_attested,
+            tail.attached,
+        )?;
+        if let Some(reason) = refusal {
+            crate::profiling::note_with(|| {
+                format!(
+                    "rust_crates.s1_reuse_refused unit={:?} reason={reason:?}",
+                    derived.key
+                )
+            });
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(budget) = &state.witness_budget {
+                budget
+                    .rust_s1_events
+                    .lock()
+                    .unwrap()
+                    .push(S1Event::Refused(derived.key));
+            }
+        }
+        if !is_attested {
+            state.invalidate_scheduled_units(conn, &[derived.pass_unit_id.0])?;
+        }
+        super::rust_unit_summaries::note_attempted(conn, &[derived.pass_unit_id.0])?;
+        Ok(attested)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn check_forced_refusal_after_combined_commit(
+        &self,
+        publish: &mut super::unit_summaries::AttestedPublishContext<'_>,
+        context: &mut Self::PassContext,
+        key: [u8; 32],
+    ) -> super::unit_summaries::CombinedPostCommitAction {
+        use super::unit_summaries::CombinedPostCommitAction;
+        if take_forced_summary_failure(&key) {
+            let label = format!(
+                "rust unit {}",
+                brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&key)
+            );
+            publish
+                .state
+                .report
+                .failed
+                .push((label.clone(), "fixture forced summary failure".to_owned()));
+            publish.state.report.failed_causes.push((
+                label,
+                brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause::FixpointExhausted,
+            ));
+            publish.state.report.failed_unit_keys.push(key);
+            context.unadmitted.insert(key);
+            CombinedPostCommitAction::Refused
+        } else {
+            CombinedPostCommitAction::Continue
+        }
+    }
+    fn publish_attested(
+        &self,
+        publish: &mut super::unit_summaries::AttestedPublishContext<'_>,
+        conn: &mut Connection,
+        context: &mut Self::PassContext,
+        unit_id: i64,
+        token: Self::AttestedToken,
+    ) -> Result<super::unit_summaries::AttestedPublishOutcome> {
+        let state = &mut publish.state;
+        state
+            .fence
+            .require_current(conn, publish.snapshot)
+            .map_err(|error| error.context("Rust summary wave"))?;
+        let key = match &token {
+            RustCombinedAttested::Attested { key, .. }
+            | RustCombinedAttested::WriterSummary { key, .. } => *key,
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if take_forced_summary_failure(&key) {
+            let label = format!(
+                "rust unit {}",
+                brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&key)
+            );
+            state
+                .report
+                .failed
+                .push((label.clone(), "fixture forced summary failure".to_owned()));
+            state.report.failed_causes.push((
+                label,
+                brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause::FixpointExhausted,
+            ));
+            state.report.failed_unit_keys.push(key);
+            context.unadmitted.insert(key);
+            return Ok(super::unit_summaries::AttestedPublishOutcome(
+                super::unit_summaries::AttestedResult::Published(None),
+            ));
+        }
+        let hit = match token {
+            RustCombinedAttested::Attested { hit, .. } => hit,
+            RustCombinedAttested::WriterSummary { witness, error, .. } => {
+                if error.is_busy() || error.is_cancelled() {
+                    return Err(error);
+                }
+                if !error.is_stale_resolution() {
+                    let label: String = conn
+                        .prepare_cached(
+                            "SELECT label FROM temp.rust_unit_summary_units WHERE unit_id=?1",
+                        )?
+                        .query_row([unit_id], |row| row.get(0))?;
+                    let cause = if error.is_missing_required_source_facts() {
+                        super::unit_summaries::UnitSummaryFailureCause::MissingRequiredSourceFacts
+                    } else {
+                        super::unit_summaries::UnitSummaryFailureCause::Other(error.kind)
+                    };
+                    state.failed_units.insert(unit_id);
+                    state.report.failed_unit_keys.push(key);
+                    state.report.failed_causes.push((label.clone(), cause));
+                    state.report.failed.push((label, error.to_string()));
+                    context.unadmitted.insert(key);
+                    return Ok(super::unit_summaries::AttestedPublishOutcome(
+                        super::unit_summaries::AttestedResult::Published(None),
+                    ));
+                }
+                state.topology_reads.insert(key, witness.0);
+                let previous_update = state.scheduler_updates.insert(key, false);
+                let failures = state.report.failed.len();
+                let result = (|| {
+                    if !state.needs_topology.is_empty()
+                        && super::unit_summaries::has_pending_rust_dependency(conn, unit_id)?
+                    {
+                        conn.prepare_cached(
+                            "UPDATE temp.rust_unit_summary_units SET attempted=0 WHERE unit_id=?1",
+                        )?
+                        .execute([unit_id])?;
+                        return Ok(super::unit_summaries::Published::deferred());
+                    }
+                    state.publish_scheduled_unit(
+                        conn,
+                        publish.snapshot,
+                        &super::rust_unit_summaries::RustUnitSummaries,
+                        publish.cancellation,
+                        publish.statements,
+                        unit_id,
+                    )
+                })();
+                state.topology_reads.remove(&key);
+                if result.is_err() {
+                    match previous_update {
+                        Some(value) => {
+                            state.scheduler_updates.insert(key, value);
+                        }
+                        None => {
+                            state.scheduler_updates.remove(&key);
+                        }
+                    }
+                } else if state.needs_topology.contains(&key)
+                    || state.report.failed.len() != failures
+                {
+                    context.unadmitted.insert(key);
+                }
+                return match result {
+                    Err(error) if error.is_stale_resolution() => {
+                        Ok(super::unit_summaries::AttestedPublishOutcome(
+                            super::unit_summaries::AttestedResult::Stale,
+                        ))
+                    }
+                    other => other.map(|published| {
+                        super::unit_summaries::AttestedPublishOutcome(
+                            super::unit_summaries::AttestedResult::Published(Some(published)),
+                        )
+                    }),
+                };
+            }
+        };
+        state.topology_reads.insert(
+            key,
+            super::unit_summaries::RustTopologyWitness::S1Verified(hit.reads),
+        );
+        let previous_update = state.scheduler_updates.get(&key).copied();
+        let failures = state.report.failed.len();
+        let backfill = hit.receipt_absent.then_some(hit.interior.summary_id);
+        let result = (|| {
+            super::rust_unit_summaries::stage_exact_carried(
+                conn,
+                publish.snapshot,
+                unit_id,
+                Some(hit.interior.summary_id),
+                hit.interior.source_frontier,
+            )?;
+            state.publish_attested_s1(
+                conn,
+                publish.snapshot,
+                self,
+                publish.cancellation,
+                publish.statements,
+                unit_id,
+                hit.interior,
+            )
+        })();
+        state.topology_reads.remove(&key);
+        if result.is_err() {
+            match previous_update {
+                Some(value) => {
+                    state.scheduler_updates.insert(key, value);
+                }
+                None => {
+                    state.scheduler_updates.remove(&key);
+                }
+            }
+        }
+        let published = result?;
+        if state.needs_topology.contains(&key) {
+            state.s1_replay_refusals.insert(key);
+        }
+        if state.needs_topology.contains(&key) || state.report.failed.len() != failures {
+            context.unadmitted.insert(key);
+        }
+        if let Some(attested) = backfill {
+            let accepted = !state.needs_topology.contains(&key)
+                && !state.report.cancelled
+                && state.report.failed.len() == failures;
+            let backfill = super::rust_unit_summaries::walk_receipt::backfill_receipt(
+                conn,
+                publish.snapshot,
+                &key,
+                attested,
+                accepted,
+                publish.cancellation,
+                state.fence,
+            )?;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(budget) = &state.witness_budget {
+                use super::rust_unit_summaries::walk_receipt::Backfill;
+                let event = match backfill {
+                    Backfill::Written => Some(S1Event::ReceiptBackfilled(key)),
+                    Backfill::Skipped => Some(S1Event::ReceiptBackfillSkipped(key)),
+                    Backfill::Dropped => None,
+                };
+                budget.rust_s1_events.lock().unwrap().extend(event);
+            }
+            crate::profiling::note_with(|| {
+                format!(
+                    "rust_crates.walk_receipt_backfill unit={:?} outcome={backfill:?}",
+                    key
+                )
+            });
+        }
+        Ok(super::unit_summaries::AttestedPublishOutcome(
+            super::unit_summaries::AttestedResult::Published(Some(published)),
+        ))
+    }
+}
+
+struct CombinedSummaryWave {
+    previous: Vec<(CrateKey, Option<Vec<u8>>)>,
+    topologies: Vec<i64>,
+    attached: Vec<(i64, CrateKey)>,
+    unadmitted: BTreeSet<CrateKey>,
+}
+
+impl NativeOutcome {
+    fn publication(self) -> NativePublication {
+        match self {
+            Self::Attested(value) | Self::Produced(value) => value,
+        }
+    }
+    fn publication_ref(&self) -> &NativePublication {
+        match self {
+            Self::Attested(value) | Self::Produced(value) => value,
+        }
+    }
+    fn publication_mut(&mut self) -> &mut NativePublication {
+        match self {
+            Self::Attested(value) | Self::Produced(value) => value,
+        }
+    }
+}
+
+/// Preserve the wave's failure ordering after every completed worker has
+/// reached its fenced publication attempt.
+fn native_wave_error(failures: Vec<StoreError>) -> Option<StoreError> {
+    let non_cancelled: Vec<_> = failures
+        .into_iter()
+        .filter(|error| !error.is_cancelled())
+        .collect();
+    if non_cancelled.is_empty() {
+        return None;
+    }
+    let message = format!("crate derivation wave failed: {non_cancelled:?}");
+    Some(
+        if non_cancelled
+            .iter()
+            .any(|error| error.kind() == super::StoreErrorKind::RustDerivationVerifyMismatch)
+        {
+            StoreError::rust_derivation_verify_mismatch(message)
+        } else if non_cancelled.iter().any(StoreError::is_stale_generation) {
+            StoreError::stale_generation(message)
+        } else if non_cancelled
+            .iter()
+            .any(StoreError::is_missing_required_source_facts)
+        {
+            StoreError::missing_required_source_facts(message)
+        } else {
+            StoreError::new(message)
+        },
+    )
+}
+
+/// Combine native sibling failures with the batch summary window result under
+/// one total priority order: `RustDerivationVerifyMismatch` > `StaleGeneration`
+/// then `missing_required_source_facts`, then any other non-cancellation kind (keeping
+/// `result`'s typed `StoreError` via `.context(...)` when it matches or beats
+/// native failures so sibling details stay in the message). Sets
+/// `report.cancelled` and returns `Ok(true)` only when at least one
+/// cancellation occurred and neither side has a non-cancellation error; returns
+/// `Ok(false)` only when neither side failed.
+pub(super) fn resolve_combined_wave_outcome(
+    failures: BTreeMap<CrateKey, StoreError>,
+    result: Result<()>,
+    report: &mut super::unit_summaries::UnitSummaryReconciliation,
+) -> Result<bool> {
+    let rank = |error: &StoreError| -> u8 {
+        if error.kind() == super::StoreErrorKind::RustDerivationVerifyMismatch {
+            3
+        } else if error.is_stale_generation() {
+            2
+        } else if error.is_missing_required_source_facts() {
+            1
+        } else {
+            0
+        }
+    };
+    let mut had_cancelled = false;
+    let mut non_cancelled = Vec::new();
+    for error in failures.into_values() {
+        if error.is_cancelled() {
+            had_cancelled = true;
+        } else {
+            non_cancelled.push(error);
+        }
+    }
+    let window_error = match result {
+        Ok(()) => None,
+        Err(error) if error.is_cancelled() => {
+            had_cancelled = true;
+            None
+        }
+        Err(error) => Some(error),
+    };
+    match (non_cancelled.iter().map(rank).max(), window_error) {
+        (None, None) if had_cancelled => {
+            report.cancelled = true;
+            Ok(true)
+        }
+        (None, None) => Ok(false),
+        (None, Some(error)) => Err(error),
+        (Some(_), None) => Err(native_wave_error(non_cancelled).expect("non-empty wave failures")),
+        (Some(native_rank), Some(error)) if rank(&error) >= native_rank => {
+            Err(error.context(format!("crate derivation wave failed: {non_cancelled:?}")))
+        }
+        (Some(_), Some(error)) => {
+            non_cancelled.push(error);
+            Err(native_wave_error(non_cancelled).expect("non-empty wave failures"))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn claim_active_attempt_for_test(
+    store: &AnalyzerStore,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<package_routes::ActiveAttempt> {
+    let incarnation = store.capture_workspace_projection_incarnation(snapshot)?;
+    let snapshot = snapshot.clone();
+    store.execute_selection_publication(move |conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let base = package_routes::PublicationBase::capture(
+            &tx,
+            &snapshot,
+            &CrateReconcileScope::Everything,
+        )?;
+        let _owner =
+            super::sealed_families::Scope::new(&tx, super::sealed_families::Owner::CrateTopology);
+        let attempt = base.claim(&tx, &snapshot, incarnation)?;
+        drop(_owner);
+        tx.commit()?;
+        Ok(attempt)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn native_wave_preserves_error_priority_and_all_cancelled() {
+    let cancelled = || StoreError::cancelled("cancelled");
+    let generic = || StoreError::new("generic");
+    let missing = || StoreError::missing_required_source_facts("missing");
+    let stale = || StoreError::stale_generation("stale");
+    let mismatch = || StoreError::rust_derivation_verify_mismatch("mismatch");
+    assert!(native_wave_error(vec![cancelled(), cancelled()]).is_none());
+    let mut report = super::unit_summaries::UnitSummaryReconciliation::default();
+    assert!(
+        resolve_combined_wave_outcome(
+            BTreeMap::from([([1; 32], cancelled()), ([2; 32], cancelled())]),
+            Ok(()),
+            &mut report
+        )
+        .unwrap()
+    );
+    assert!(report.cancelled);
+    report.cancelled = false;
+    assert!(
+        resolve_combined_wave_outcome(
+            BTreeMap::from([([1; 32], cancelled())]),
+            Err(missing()),
+            &mut report
+        )
+        .unwrap_err()
+        .is_missing_required_source_facts()
+    );
+    // Named baseline regression rows with literal expectations (36c293f15763:7624, :7646, :7697):
+    // round 2 (cancellation-only wave -> report.cancelled, Ok(true)) is pinned above/below;
+    // round 3 (standalone typed summary window errors retain exact StoreErrorKind):
+    for expected_kind in [
+        super::StoreErrorKind::Busy,
+        super::StoreErrorKind::StaleResolution,
+    ] {
+        let mut window_err = StoreError::new("window-typed");
+        window_err.kind = expected_kind;
+        let mut r3_report = super::unit_summaries::UnitSummaryReconciliation::default();
+        let actual =
+            resolve_combined_wave_outcome(BTreeMap::new(), Err(window_err), &mut r3_report)
+                .unwrap_err();
+        assert_eq!(actual.kind(), expected_kind);
+        assert!(!r3_report.cancelled);
+    }
+    // round 4 (native missing_required_source_facts + fence StaleGeneration -> StaleGeneration):
+    {
+        let mut r4_report = super::unit_summaries::UnitSummaryReconciliation::default();
+        let actual = resolve_combined_wave_outcome(
+            BTreeMap::from([([1; 32], missing())]),
+            Err(stale()),
+            &mut r4_report,
+        )
+        .unwrap_err();
+        assert_eq!(actual.kind(), super::StoreErrorKind::StaleGeneration);
+        assert!(!r4_report.cancelled);
+    }
+    // Restored baseline expectation (native missing_required_source_facts + window mismatch):
+    assert_eq!(
+        resolve_combined_wave_outcome(
+            BTreeMap::from([([1; 32], missing())]),
+            Err(mismatch()),
+            &mut report
+        )
+        .unwrap_err()
+        .kind(),
+        super::StoreErrorKind::RustDerivationVerifyMismatch
+    );
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WaveCase {
+        None,
+        Cancelled,
+        Generic,
+        Busy,
+        StaleResolution,
+        Corrupt,
+        SqliteInterrupted,
+        ResourceBound,
+        Missing,
+        CorruptMissing,
+        StaleGeneration,
+        Mismatch,
+    }
+    impl WaveCase {
+        const ALL: [Self; 12] = [
+            Self::None,
+            Self::Cancelled,
+            Self::Generic,
+            Self::Busy,
+            Self::StaleResolution,
+            Self::Corrupt,
+            Self::SqliteInterrupted,
+            Self::ResourceBound,
+            Self::Missing,
+            Self::CorruptMissing,
+            Self::StaleGeneration,
+            Self::Mismatch,
+        ];
+        fn build(self, label: &str) -> Option<StoreError> {
+            use super::StoreErrorKind;
+            let mut error = StoreError::new(label);
+            match self {
+                Self::None => return None,
+                Self::Cancelled => error.kind = StoreErrorKind::Cancelled,
+                Self::Generic => {}
+                Self::Busy => error.kind = StoreErrorKind::Busy,
+                Self::StaleResolution => error.kind = StoreErrorKind::StaleResolution,
+                Self::Corrupt => error.kind = StoreErrorKind::Corrupt,
+                Self::SqliteInterrupted => error.kind = StoreErrorKind::SqliteInterrupted,
+                Self::ResourceBound => error.kind = StoreErrorKind::ResourceBound,
+                Self::Missing => error.missing_required_source_facts = true,
+                Self::CorruptMissing => {
+                    error.kind = StoreErrorKind::Corrupt;
+                    error.missing_required_source_facts = true;
+                }
+                Self::StaleGeneration => error.kind = StoreErrorKind::StaleGeneration,
+                Self::Mismatch => error.kind = StoreErrorKind::RustDerivationVerifyMismatch,
+            }
+            Some(error)
+        }
+        fn rank(self) -> Option<u8> {
+            match self {
+                Self::None | Self::Cancelled => None,
+                Self::Generic
+                | Self::Busy
+                | Self::StaleResolution
+                | Self::Corrupt
+                | Self::SqliteInterrupted
+                | Self::ResourceBound => Some(0),
+                Self::Missing | Self::CorruptMissing => Some(1),
+                Self::StaleGeneration => Some(2),
+                Self::Mismatch => Some(3),
+            }
+        }
+        fn expected_native(self) -> (super::StoreErrorKind, bool) {
+            use super::StoreErrorKind;
+            match self {
+                Self::Mismatch => (StoreErrorKind::RustDerivationVerifyMismatch, false),
+                Self::StaleGeneration => (StoreErrorKind::StaleGeneration, false),
+                Self::Missing | Self::CorruptMissing => (StoreErrorKind::Generic, true),
+                _ => (StoreErrorKind::Generic, false),
+            }
+        }
+    }
+    for extra_cancelled in [false, true] {
+        for native_case in WaveCase::ALL {
+            for window_case in WaveCase::ALL {
+                let mut map = BTreeMap::new();
+                if let Some(error) = native_case.build("native-err") {
+                    map.insert([1; 32], error);
+                }
+                if extra_cancelled {
+                    map.insert([2; 32], cancelled());
+                }
+                let result = match window_case.build("window-err") {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+                let mut cell_report = super::unit_summaries::UnitSummaryReconciliation::default();
+                let outcome = resolve_combined_wave_outcome(map, result, &mut cell_report);
+                let any_cancelled = extra_cancelled
+                    || native_case == WaveCase::Cancelled
+                    || window_case == WaveCase::Cancelled;
+                match (native_case.rank(), window_case.rank()) {
+                    (None, None) => {
+                        assert_eq!(
+                            outcome.unwrap(),
+                            any_cancelled,
+                            "extra={extra_cancelled} native={native_case:?} window={window_case:?}"
+                        );
+                        assert_eq!(cell_report.cancelled, any_cancelled);
+                    }
+                    (Some(_), None) => {
+                        let error = outcome.unwrap_err();
+                        assert!(!cell_report.cancelled);
+                        assert_eq!(
+                            (error.kind(), error.is_missing_required_source_facts()),
+                            native_case.expected_native(),
+                            "extra={extra_cancelled} native={native_case:?} window={window_case:?}"
+                        );
+                        assert!(error.to_string().contains("native-err"));
+                    }
+                    (None, Some(_)) => {
+                        let expected = window_case.build("window-err").unwrap();
+                        let error = outcome.unwrap_err();
+                        assert!(!cell_report.cancelled);
+                        assert_eq!(
+                            (error.kind(), error.is_missing_required_source_facts()),
+                            (expected.kind(), expected.is_missing_required_source_facts()),
+                            "extra={extra_cancelled} native={native_case:?} window={window_case:?}"
+                        );
+                        assert!(error.to_string().contains("window-err"));
+                    }
+                    (Some(nr), Some(wr)) => {
+                        let error = outcome.unwrap_err();
+                        assert!(!cell_report.cancelled);
+                        let expected = if wr >= nr {
+                            let win = window_case.build("window-err").unwrap();
+                            (win.kind(), win.is_missing_required_source_facts())
+                        } else {
+                            native_case.expected_native()
+                        };
+                        assert_eq!(
+                            (error.kind(), error.is_missing_required_source_facts()),
+                            expected,
+                            "extra={extra_cancelled} native={native_case:?} window={window_case:?}"
+                        );
+                        let text = error.to_string();
+                        assert!(text.contains("native-err") && text.contains("window-err"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(resolve_combined_wave_outcome(BTreeMap::new(), Err(cancelled()), &mut report).unwrap());
+    assert!(report.cancelled);
+    assert!(
+        native_wave_error(vec![generic(), missing()])
+            .unwrap()
+            .is_missing_required_source_facts()
+    );
+    assert!(
+        native_wave_error(vec![missing(), stale()])
+            .unwrap()
+            .is_stale_generation()
+    );
+    assert_eq!(
+        native_wave_error(vec![stale(), mismatch()]).unwrap().kind(),
+        super::StoreErrorKind::RustDerivationVerifyMismatch
+    );
+    let failures: BTreeMap<CrateKey, StoreError> = [
+        ([2; 32], StoreError::new("second")),
+        ([1; 32], StoreError::new("first")),
+        ([3; 32], cancelled()),
+    ]
+    .into_iter()
+    .collect();
+    let message = format!(
+        "{}",
+        resolve_combined_wave_outcome(failures, Ok(()), &mut report).unwrap_err()
+    );
+    assert!(message.find("first").unwrap() < message.find("second").unwrap());
 }
 
 type SummaryLanguage =
@@ -2227,9 +4448,10 @@ struct ItemMacroDecision {
     kind: ItemMacroDecisionKind,
 }
 
-// Pass-owned inputs only: selected source snapshots and cfg are immutable during
-// reconciliation. Foreign selections are deliberately NOT retained here; every
-// retry derives and validates a fresh foreign-read witness.
+// Selected path rows are pinned by the revision, but blob admission can advance
+// concurrently during reconciliation. Publication revalidates every walked path
+// against current rows and fails closed if source facts moved. Foreign selections
+// are not retained; retries derive and validate a fresh foreign-read witness.
 struct PreparedModuleWalk {
     rows: Vec<WalkRow>,
     gates: Vec<ItemMacroDecision>,
@@ -2479,8 +4701,14 @@ fn debug_assert_live_summary_invariant(schedule: &Connection) {
     let _ = schedule;
 }
 
-fn summary_availability_moved(prior: Option<i64>, admitted: Option<i64>) -> bool {
-    prior.is_none() && admitted.is_some()
+fn summary_availability_moved(
+    prior: super::rust_unit_summaries::LiveSummarySlot,
+    admitted: Option<i64>,
+) -> bool {
+    !matches!(
+        prior,
+        super::rust_unit_summaries::LiveSummarySlot::Admitted(_)
+    ) && admitted.is_some()
 }
 
 /// Record the barrier's admitted publications on the scheduler connection:
@@ -2505,13 +4733,14 @@ fn apply_barrier_summary_ids(schedule: &Connection, summary_ids: &SchedulerSlots
     Ok(())
 }
 
-/// The summary id this pass last advertised for each unit, `None` when the
-/// unit was never available in this pass. Read from the scheduler connection,
-/// which owns `temp.rust_schedule_prior`.
+/// The summary this pass last advertised for each requested unit. Each
+/// requested unit appears in the map: `Admitted` when its row names a summary,
+/// `Unavailable` when it names none, and `Missing` when no row exists. Read from
+/// the scheduler connection, which owns `temp.rust_schedule_prior`.
 fn prior_summaries(
     schedule: &Connection,
     keys: &[CrateKey],
-) -> Result<BTreeMap<CrateKey, Option<i64>>> {
+) -> Result<BTreeMap<CrateKey, super::rust_unit_summaries::LiveSummarySlot>> {
     let encoded = serde_json::to_string(
         &keys
             .iter()
@@ -2521,20 +4750,61 @@ fn prior_summaries(
     .expect("prior summary keys serialize");
     let mut prior = keys
         .iter()
-        .map(|key| (*key, None))
+        .map(|key| (*key, super::rust_unit_summaries::LiveSummarySlot::Missing))
         .collect::<BTreeMap<_, _>>();
     let mut statement = schedule.prepare_cached(
-        "SELECT unhex(requested.value), recorded.summary_id
+        "SELECT unhex(requested.value), recorded.crate_key IS NOT NULL, recorded.summary_id
          FROM json_each(?1) AS requested
          LEFT JOIN temp.rust_schedule_prior AS recorded ON recorded.crate_key=unhex(requested.value)",
     )?;
     for row in statement.query_map([encoded], |row| {
-        Ok((row.get::<_, CrateKey>(0)?, row.get::<_, Option<i64>>(1)?))
+        Ok((
+            row.get::<_, CrateKey>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+        ))
     })? {
-        let (key, summary) = row?;
-        prior.insert(key, summary);
+        let (key, present, summary) = row?;
+        if present {
+            let slot = match summary {
+                Some(summary_id) => {
+                    super::rust_unit_summaries::LiveSummarySlot::Admitted(summary_id)
+                }
+                None => super::rust_unit_summaries::LiveSummarySlot::Unavailable,
+            };
+            debug_assert_ne!(slot, super::rust_unit_summaries::LiveSummarySlot::Missing);
+            prior.insert(key, slot);
+        }
     }
     Ok(prior)
+}
+
+/// Stream the scheduler's live summary slots without materializing a second
+/// full-roster map. The iterator yields one entry per live row, `Admitted`
+/// or `Unavailable` and never `Missing`; a key it never yields is `Missing`.
+/// PR-C2b replaces this adapter with the shared driver's typed selection.
+fn with_live_summary_selection<T>(
+    schedule: &Connection,
+    f: impl FnOnce(
+        &mut dyn Iterator<Item = Result<(CrateKey, super::rust_unit_summaries::LiveSummarySlot)>>,
+    ) -> Result<T>,
+) -> Result<T> {
+    let mut staged =
+        schedule.prepare_cached("SELECT crate_key, summary_id FROM temp.rust_schedule_live")?;
+    let mut rows = staged
+        .query_map([], |row| {
+            let summary_id: Option<i64> = row.get(1)?;
+            let slot = match summary_id {
+                Some(summary_id) => {
+                    super::rust_unit_summaries::LiveSummarySlot::Admitted(summary_id)
+                }
+                None => super::rust_unit_summaries::LiveSummarySlot::Unavailable,
+            };
+            debug_assert_ne!(slot, super::rust_unit_summaries::LiveSummarySlot::Missing);
+            Ok((row.get::<_, CrateKey>(0)?, slot))
+        })?
+        .map(|row| row.map_err(StoreError::from));
+    f(&mut rows)
 }
 
 /// The publication each output of a settled summary barrier admitted, read on
@@ -2787,6 +5057,93 @@ struct SummaryBarrier {
     fresh_carried: Option<FreshCarriedSummaries>,
 }
 
+/// The keyed scheduler surface for Rust content reverification. Every method
+/// answers only for the requested keys, so verifying a narrow consumer set
+/// never scans or clones the workspace roster. PR-C2b replaces this adapter
+/// with the shared driver's typed selection.
+trait RustReverificationSchedule {
+    fn selections(&self, keys: &BTreeSet<String>) -> Result<Vec<(CrateKey, ReverificationUnit)>>;
+    fn detached_keys(&self, keys: &[String]) -> Result<BTreeSet<CrateKey>>;
+    /// Apply the verifier's returned detached enqueue and live withdrawals.
+    fn apply_content_delta(
+        &self,
+        detached: &[(CrateKey, String)],
+        withdrawn_live: &[CrateKey],
+    ) -> Result<()>;
+}
+
+/// The legacy scheduler adapter over this pass's private TEMP tables.
+struct LegacyRustReverificationSchedule<'a> {
+    schedule: &'a Connection,
+}
+
+impl RustReverificationSchedule for LegacyRustReverificationSchedule<'_> {
+    fn selections(&self, keys: &BTreeSet<String>) -> Result<Vec<(CrateKey, ReverificationUnit)>> {
+        let encoded = serde_json::to_string(keys).expect("unit keys serialize");
+        let mut selections = self.schedule.prepare_cached(
+            "SELECT unhex(requested.value), live.unit_id, live.summary_id, target.pending,
+                    component.component_id
+             FROM json_each(?1) AS requested
+             LEFT JOIN temp.rust_schedule_live AS live ON live.crate_key=unhex(requested.value)
+             LEFT JOIN temp.rust_schedule_targets AS target ON target.crate_key=unhex(requested.value)
+             LEFT JOIN temp.unit_schedule_components AS component ON component.unit_id=target.unit_id
+               AND component.cyclic=1",
+        )?;
+        selections
+            .query_map([encoded], |row| {
+                Ok((
+                    row.get(0)?,
+                    ReverificationUnit {
+                        topology: row.get(1)?,
+                        summary: row.get(2)?,
+                        pending: row.get(3)?,
+                        cyclic: row.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
+    }
+
+    fn detached_keys(&self, keys: &[String]) -> Result<BTreeSet<CrateKey>> {
+        self.schedule
+            .prepare_cached(
+                "SELECT handles.crate_key FROM temp.rust_schedule_detached detached
+                 JOIN temp.rust_schedule_unit_handles handles ON handles.unit_id=detached.unit_id
+                 WHERE handles.crate_key IN (SELECT unhex(value) FROM json_each(?1))",
+            )?
+            .query_map(
+                [serde_json::to_string(keys).expect("retirement candidate keys serialize")],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
+    }
+
+    fn apply_content_delta(
+        &self,
+        detached: &[(CrateKey, String)],
+        withdrawn_live: &[CrateKey],
+    ) -> Result<()> {
+        if detached.is_empty() && withdrawn_live.is_empty() {
+            return Ok(());
+        }
+        let mut insert = self.schedule.prepare_cached(
+            "INSERT OR IGNORE INTO temp.rust_schedule_content_detached VALUES(?1,?2)",
+        )?;
+        for (key, path) in detached {
+            insert.execute(params![key.as_slice(), path])?;
+        }
+        let mut delete = self
+            .schedule
+            .prepare_cached("DELETE FROM temp.rust_schedule_live WHERE crate_key=?1")?;
+        for key in withdrawn_live {
+            delete.execute([key.as_slice()])?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct ReverificationSelections {
     units: BTreeMap<CrateKey, ReverificationUnit>,
@@ -2803,7 +5160,7 @@ struct ReverificationUnit {
 impl ReverificationSelections {
     fn extend(
         &mut self,
-        schedule: &Connection,
+        schedule: &dyn RustReverificationSchedule,
         source: &Connection,
         snapshot: &WorkspaceSnapshotId,
         owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
@@ -2818,40 +5175,20 @@ impl ReverificationSelections {
         if missing.is_empty() {
             return Ok(());
         }
-        let encoded = serde_json::to_string(&missing).expect("unit keys serialize");
-        let mut selections = schedule.prepare_cached(
-            "SELECT unhex(requested.value), live.unit_id, live.summary_id, target.pending,
-                    component.component_id
-             FROM json_each(?1) AS requested
-             LEFT JOIN temp.rust_schedule_live AS live ON live.crate_key=unhex(requested.value)
-             LEFT JOIN temp.rust_schedule_targets AS target ON target.crate_key=unhex(requested.value)
-             LEFT JOIN temp.unit_schedule_components AS component ON component.unit_id=target.unit_id
-               AND component.cyclic=1",
-        )?;
-        let mut rows = selections.query([encoded])?;
         let mut missing_selected = Vec::new();
-        while let Some(row) = rows.next()? {
-            let unit: CrateKey = row.get(0)?;
-            let topology: Option<i64> = row.get(1)?;
-            let summary: Option<i64> = row.get(2)?;
-            if let Some(summary) = summary
+        for (unit, selection) in schedule.selections(&missing)? {
+            if let Some(summary) = selection.summary
                 && !self.identities.contains_key(&summary)
             {
                 missing_selected.push((
                     unit,
-                    topology.expect("a live summary has a compatibility topology"),
+                    selection
+                        .topology
+                        .expect("a live summary has a compatibility topology"),
                     Some(summary),
                 ));
             }
-            self.units.insert(
-                unit,
-                ReverificationUnit {
-                    topology,
-                    summary,
-                    pending: row.get(3)?,
-                    cyclic: row.get(4)?,
-                },
-            );
+            self.units.insert(unit, selection);
         }
 
         if !missing_selected.is_empty() {
@@ -2901,9 +5238,67 @@ struct MissingFrontierCensus {
     scanned: bool,
 }
 
+#[derive(Default)]
 struct ContentConsumerVerification {
     moved: Vec<(CrateKey, &'static str)>,
     proofs: BTreeMap<CrateKey, Vec<derivation::TopologyRead>>,
+    /// Detached owners to route through the existing walk, in candidate order.
+    detached: Vec<(CrateKey, String)>,
+    /// Live selections withdrawn for those detached owners, in candidate order.
+    withdrawn_live: Vec<CrateKey>,
+}
+
+enum ScopedBasePin {
+    SameRevision,
+    Pinned(#[allow(dead_code)] super::RevisionPin),
+    Retired,
+}
+
+impl AnalyzerStore {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: revision lease admission is not an answer read"
+    )]
+    fn pin_scoped_previous_revision(
+        &self,
+        previous: &WorkspaceSnapshotId,
+        current: &WorkspaceSnapshotId,
+    ) -> Result<ScopedBasePin> {
+        if previous.revision == current.revision {
+            return Ok(ScopedBasePin::SameRevision);
+        }
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".to_owned(), previous.clone())]);
+        let pin = match self.pin_revisions(&snapshots) {
+            Ok(pin) => pin,
+            Err(error) if error.is_revision_retired() => {
+                crate::profiling::note_with(|| {
+                    format!(
+                        "rust_crates.reconcile: retired base revision {}",
+                        previous.revision
+                    )
+                });
+                return Ok(ScopedBasePin::Retired);
+            }
+            Err(error) => return Err(error),
+        };
+        if self.leases.is_none() {
+            let live: bool = self
+                .read_conn()?
+                .prepare_cached(package_routes::BASE_REVISION_LIVE_SQL)?
+                .query_row(
+                    params![
+                        previous.workspace_id.as_str(),
+                        previous.generation.0,
+                        previous.revision
+                    ],
+                    |row| row.get(0),
+                )?;
+            if !live {
+                return Ok(ScopedBasePin::Retired);
+            }
+        }
+        Ok(ScopedBasePin::Pinned(pin))
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2989,7 +5384,7 @@ impl AnalyzerStore {
     fn reverify_rust_content_consumers(
         &self,
         snapshots: &WorkspaceSnapshots,
-        schedule: &Connection,
+        schedule: &dyn RustReverificationSchedule,
         changed: &[CrateKey],
         fresh_carried: &str,
         census: &mut MissingFrontierCensus,
@@ -2998,14 +5393,12 @@ impl AnalyzerStore {
         request_connections: &RequestCrateConnections,
     ) -> Result<ContentConsumerVerification> {
         if changed.is_empty() {
-            return Ok(ContentConsumerVerification {
-                moved: Vec::new(),
-                proofs: BTreeMap::new(),
-            });
+            return Ok(ContentConsumerVerification::default());
         }
         let snapshot = &snapshots["rust"];
-        let (dedicated, baseline) = request_connections.acquire(self)?;
-        let snapshot_tx = dedicated.begin_pinned_snapshot_and_select(self, snapshots)?;
+        let factory = self.rust_connection_factory();
+        let (dedicated, baseline) = request_connections.acquire(&factory)?;
+        let snapshot_tx = dedicated.begin_pinned_snapshot_and_select(&factory, snapshots)?;
         let verification = (|| -> Result<ContentConsumerVerification> {
             let source = &dedicated.conn;
             let encoded = serde_json::to_string(
@@ -3078,10 +5471,7 @@ impl AnalyzerStore {
                     });
             }
             if candidates.is_empty() {
-                return Ok(ContentConsumerVerification {
-                    moved: Vec::new(),
-                    proofs: BTreeMap::new(),
-                });
+                return Ok(ContentConsumerVerification::default());
             }
             let mut selections = ReverificationSelections::default();
             selections.extend(
@@ -3130,18 +5520,7 @@ impl AnalyzerStore {
                 let retiring = if retirement_candidates.is_empty() {
                     BTreeSet::new()
                 } else {
-                    schedule
-                        .prepare_cached(
-                            "SELECT handles.crate_key FROM temp.rust_schedule_detached detached
-                             JOIN temp.rust_schedule_unit_handles handles ON handles.unit_id=detached.unit_id
-                             WHERE handles.crate_key IN (SELECT unhex(value) FROM json_each(?1))",
-                        )?
-                        .query_map(
-                            [serde_json::to_string(&retirement_candidates)
-                                .expect("retirement candidate keys serialize")],
-                            |row| row.get::<_, CrateKey>(0),
-                        )?
-                        .collect::<rusqlite::Result<BTreeSet<_>>>()?
+                    schedule.detached_keys(&retirement_candidates)?
                 };
                 (owners, retiring)
             };
@@ -3151,6 +5530,8 @@ impl AnalyzerStore {
             let changes = derivation::foreign_capture::SummaryChangeMemo::new(&budget.owner);
             let mut proofs = BTreeMap::new();
             let mut moved = Vec::new();
+            let mut detached = Vec::new();
+            let mut withdrawn_live = Vec::new();
             for consumer in candidates {
                 match selections.units[&consumer].pending {
                     Some(true) => continue, // Already unsettled under the existing gate.
@@ -3164,14 +5545,13 @@ impl AnalyzerStore {
                         if kind == "detached" {
                             // Route this owner through the existing detached walk.
                             // Cache eviction must never disguise an unknown reader.
-                            schedule.prepare_cached("INSERT OR IGNORE INTO temp.rust_schedule_content_detached VALUES(?1,?2)")?.execute(params![consumer.as_slice(), path])?;
+                            // The caller applies this delta under the same
+                            // schedule boundary it already holds.
+                            detached.push((consumer, path.clone()));
                             // Candidate selections were read as a batch, so
-                            // later consumers still see this provider's pre-wave state.
-                            schedule
-                                .prepare_cached(
-                                    "DELETE FROM temp.rust_schedule_live WHERE crate_key=?1",
-                                )?
-                                .execute([consumer.as_slice()])?;
+                            // later consumers still see this provider's pre-wave
+                            // state; the withdrawal is deferred with the enqueue.
+                            withdrawn_live.push(consumer);
                             continue;
                         }
                         if retiring.contains(&consumer) {
@@ -3269,7 +5649,12 @@ impl AnalyzerStore {
                     }
                 }
             }
-            Ok(ContentConsumerVerification { moved, proofs })
+            Ok(ContentConsumerVerification {
+                moved,
+                proofs,
+                detached,
+                withdrawn_live,
+            })
         })()?;
         drop(snapshot_tx);
         if let Some((dedicated, baseline)) = dedicated.finish_read(baseline)? {
@@ -3282,6 +5667,33 @@ impl AnalyzerStore {
     }
 }
 
+/// Owned factory for dedicated Rust derivation connections. It shares the
+/// owning store's single reader pool and single lease registry through
+/// `Arc`, so a derivation connection and its revision pin never borrow the
+/// store. The factory carries no store reference.
+#[derive(Clone)]
+pub(super) struct RustConnectionFactory {
+    pub(super) readers: std::sync::Arc<super::ReaderPool>,
+    pub(super) leases: Option<std::sync::Arc<brokk_bifrost_core::cache_leases::LeaseRegistry>>,
+    pub(super) db_path: Option<PathBuf>,
+    pub(super) retiring_probe: std::sync::Arc<Mutex<Option<Connection>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) workspace_selection_counters: std::sync::Arc<super::WorkspaceSelectionCounters>,
+}
+
+impl AnalyzerStore {
+    pub(super) fn rust_connection_factory(&self) -> RustConnectionFactory {
+        RustConnectionFactory {
+            readers: std::sync::Arc::clone(&self.readers),
+            leases: self.leases.clone(),
+            db_path: self.db_path.clone(),
+            retiring_probe: std::sync::Arc::clone(&self.retiring_probe),
+            #[cfg(any(test, feature = "test-support"))]
+            workspace_selection_counters: std::sync::Arc::clone(&self.workspace_selection_counters),
+        }
+    }
+}
+
 /// Private RAII owner for one Rust crate derivation pass's dedicated
 /// read-only-main, writable-TEMP connection.
 ///
@@ -3289,10 +5701,175 @@ impl AnalyzerStore {
 /// against `ReaderPool` concurrency without touching any pooled reader or
 /// its #13416 selection memo. Pinned snapshots and permits end before
 /// publication. Only proved-empty connections survive until the end of this pass.
-struct DedicatedCrateDerivationConnection<'a> {
+struct DedicatedCrateDerivationConnection {
     conn: Connection,
+    revisions_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    units_were_filled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Dropped after `conn` so SQLite closes before releasing the slot.
-    _permit: Option<super::ReaderConcurrencyPermit<'a>>,
+    _permit: Option<super::ReaderConcurrencyPermit>,
+}
+
+/// Readiness inputs are restricted to this connection and this snapshot.
+struct RustProofSnapshot<'a> {
+    transaction: rusqlite::Transaction<'a>,
+    _revision_pin: super::RevisionPin,
+    snapshots: &'a WorkspaceSnapshots,
+    units_filled: bool,
+    roster_state: Option<super::RustRosterState>,
+    #[cfg(any(test, feature = "test-support"))]
+    trace: Option<std::sync::Arc<super::ReadinessTrace>>,
+}
+
+impl<'a> RustProofSnapshot<'a> {
+    fn new(
+        dedicated: &'a DedicatedCrateDerivationConnection,
+        pin: super::RevisionPin,
+        snapshots: &'a WorkspaceSnapshots,
+    ) -> Result<Self> {
+        let conn = &dedicated.conn;
+        assert!(
+            conn.is_autocommit(),
+            "Rust readiness requires an unpinned connection"
+        );
+        // Mixed readiness inputs use one proof snapshot. A warm pending-path-only check uses one autocommit query on a pooled reader under the revision lease between witness reads; the lease can refuse but cannot certify.
+        // Head and non-head readiness is certified by the snapshot proof under (D, E). Staged-candidate readiness is not certified by this PR or by master: it is an optimistic statement that the holding flight finished its work, and correctness rests on read-time stops (#21249).
+        // The lease is verified before BEGIN and held until after ROLLBACK. Its
+        // check verifies a lock: what it establishes remains true until release,
+        // and it can only refuse the decision.
+        let transaction = conn.unchecked_transaction()?;
+        transaction
+            .prepare_cached("SELECT 1 FROM main.sqlite_schema LIMIT 1")?
+            .query_row([], |_| Ok(()))
+            .optional()?;
+        Ok(Self {
+            transaction,
+            _revision_pin: pin,
+            snapshots,
+            units_filled: false,
+            roster_state: None,
+            #[cfg(any(test, feature = "test-support"))]
+            trace: None,
+        })
+    }
+
+    fn roster_state(&mut self) -> Result<super::RustRosterState> {
+        if let Some(state) = self.roster_state {
+            return Ok(state);
+        }
+        self.fill_units()?;
+        let state = super::rust_roster_state(&self.transaction, &self.snapshots["rust"])?;
+        self.roster_state = Some(state);
+        Ok(state)
+    }
+
+    fn fill_units(&mut self) -> Result<()> {
+        if !self.units_filled {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(trace) = &self.trace {
+                trace
+                    .events
+                    .lock()
+                    .unwrap()
+                    .push("selection-setup:start".to_owned());
+            }
+            super::ensure_revisioned_workspace_views(&self.transaction)?;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(trace) = &self.trace {
+                trace
+                    .events
+                    .lock()
+                    .unwrap()
+                    .push("selection-setup:end".to_owned());
+            }
+            AnalyzerStore::apply_workspace_revisions_in_tx(&self.transaction, self.snapshots)?;
+            AnalyzerStore::apply_rust_unit_selection_in_tx(
+                &self.transaction,
+                None,
+                self.snapshots,
+            )?;
+            #[cfg(any(test, feature = "test-support"))]
+            super::RUST_READINESS_ROSTER_FILLS.with(|count| count.set(count.get() + 1));
+            self.units_filled = true;
+        }
+        Ok(())
+    }
+}
+
+impl brokk_bifrost_resolution::store_api::RustReadinessSnapshot for RustProofSnapshot<'_> {
+    fn head_ready(&mut self) -> Result<bool> {
+        let snapshot = &self.snapshots["rust"];
+        let conn = &self.transaction;
+        Ok(
+            package_routes::current_publication_finished(conn, snapshot)?.is_some()
+                && matches!(
+                    super::rust_feature_projections::certificate(conn, snapshot)?,
+                    super::rust_feature_projections::RustFeatureCertificate::Current(_)
+                        | super::rust_feature_projections::RustFeatureCertificate::NoSelectedUnits
+                )
+                && !super::resolution_publication::rust_head_needs_summaries_read_only(
+                    conn, snapshot,
+                )?
+                .0,
+        )
+    }
+
+    fn distinct_from_head(&mut self) -> Result<Option<bool>> {
+        let snapshot = &self.snapshots["rust"];
+        let langs = ["rust".to_owned()];
+        let generations = langs
+            .iter()
+            .map(|lang| {
+                Ok((
+                    lang.clone(),
+                    super::current_generation_conn(&self.transaction, lang)?,
+                ))
+            })
+            .collect::<Result<crate::hash::HashMap<_, _>>>()?;
+        let heads = super::workspace_snapshots_conn(
+            &self.transaction,
+            &snapshot.workspace_id,
+            &langs,
+            &generations,
+            None,
+        )?;
+        match heads.get("rust") {
+            Some(head)
+                if AnalyzerStore::rust_head_manifest_set_needs_seed(&self.transaction, head)? =>
+            {
+                Ok(None)
+            }
+            Some(head) => Ok(Some(head != snapshot)),
+            None => Ok(None),
+        }
+    }
+
+    fn roster_unpublished(&mut self) -> Result<bool> {
+        Ok(self.roster_state()? == super::RustRosterState::Unpublished)
+    }
+
+    fn damaged(&mut self) -> Result<bool> {
+        rust_readiness_damage_in(self, &self.snapshots["rust"])
+    }
+
+    fn non_rs_probes_changed(
+        &mut self,
+        probe: NonRsModuleProbe<'_>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<bool> {
+        let roster = self.roster_state()?;
+        let (changed, _, unknown) = rust_non_rs_probes_in(
+            &self.transaction,
+            &self.snapshots["rust"],
+            roster,
+            probe,
+            Some(cancellation),
+        )?;
+        Ok(unknown || !changed.is_empty())
+    }
+
+    fn pending_paths_need_reconcile(&mut self, paths: &[String]) -> Result<bool> {
+        rust_pending_paths_reconcile_in(&self.transaction, paths)
+    }
 }
 
 /// One pass keeps its revision lease until its physical read transaction
@@ -3300,31 +5877,98 @@ struct DedicatedCrateDerivationConnection<'a> {
 struct CrateDerivationSnapshot<'a> {
     _transaction: rusqlite::Transaction<'a>,
     _revision_pin: super::RevisionPin,
+    units_filled: bool,
+    revisions_only: &'a std::sync::atomic::AtomicBool,
+    units_were_filled: &'a std::sync::atomic::AtomicBool,
 }
 
-impl<'a> DedicatedCrateDerivationConnection<'a> {
-    fn open(store: &'a AnalyzerStore) -> Result<Self> {
-        let permit = store.readers.acquire_concurrency_permit();
-        let conn = crate::cache_db::open_readonly_temp_connection(&store.readers.source)
+#[derive(Clone, Copy)]
+struct UnitsSelectedConnection<'a>(&'a Connection);
+
+impl std::ops::Deref for UnitsSelectedConnection<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0
+    }
+}
+
+impl Drop for CrateDerivationSnapshot<'_> {
+    fn drop(&mut self) {
+        self.revisions_only
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl RustConnectionFactory {
+    fn open(&self) -> Result<DedicatedCrateDerivationConnection> {
+        self.open_with_cancellation(None)
+    }
+
+    fn open_with_cancellation(
+        &self,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Result<DedicatedCrateDerivationConnection> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.readers
+            .readiness_dedicated_opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let permit = match cancellation {
+            Some(cancellation) => self
+                .readers
+                .acquire_concurrency_permit_cancellable(cancellation)
+                .ok_or_else(|| StoreError::cancelled("waiting for a Rust readiness reader"))?,
+            None => self.readers.acquire_concurrency_permit(),
+        };
+        let conn = crate::cache_db::open_readonly_temp_connection(&self.readers.source)
             .map_err(StoreError::new)?;
         super::resolution_lexical::register_resolution_identity_functions(&conn)?;
         register_point_export_functions(&conn)?;
+        super::rust_unit_summaries::register_digest_functions(&conn)?;
         conn.pragma_update(
             None,
             "mmap_size",
             crate::cache_db::DERIVATION_MMAP_SIZE_BYTES,
         )?;
-        Ok(Self {
+        let revisions_only = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guarded = std::sync::Arc::clone(&revisions_only);
+        super::connection_authorizer::install_permanent_guard(&conn, move |ctx| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            if guarded.load(std::sync::atomic::Ordering::Acquire)
+                && let AuthAction::Read { table_name, .. } = ctx.action
+                && [
+                    "selected_rust_unit_closure",
+                    "selected_rust_unit_summaries",
+                    "selected_rust_unverified_summaries",
+                    "selected_rust_missing_summaries",
+                    "selected_rust_roster_state",
+                    "selected_rust_roster_bindings",
+                ]
+                .contains(&table_name)
+            {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        })?;
+        Ok(DedicatedCrateDerivationConnection {
             conn,
+            revisions_only,
+            units_were_filled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _permit: Some(permit),
         })
+    }
+}
+
+impl DedicatedCrateDerivationConnection {
+    fn open(factory: &RustConnectionFactory) -> Result<Self> {
+        factory.open()
     }
 
     /// Single TEMP-schema setup boundary for the pass (create, clear, and
     /// future #13024 validation).
-    fn prepare_pass_temp(&self, _store: &AnalyzerStore) -> Result<()> {
+    fn prepare_pass_temp(&self, _factory: &RustConnectionFactory) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
-        _store
+        _factory
             .workspace_selection_counters
             .view_creations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3338,6 +5982,8 @@ impl<'a> DedicatedCrateDerivationConnection<'a> {
              DELETE FROM temp.rust_schedule_known;",
         )?;
         self.conn.execute_batch(MODULE_WALK_ADMITTED_SCHEMA)?;
+        self.conn
+            .execute_batch(derivation::source_declaration_scopes_schema_sql())?;
         Ok(())
     }
 
@@ -3354,12 +6000,35 @@ impl<'a> DedicatedCrateDerivationConnection<'a> {
 
     fn begin_pinned_snapshot_and_select(
         &self,
-        store: &AnalyzerStore,
+        factory: &RustConnectionFactory,
         snapshots: &WorkspaceSnapshots,
     ) -> Result<CrateDerivationSnapshot<'_>> {
+        let mut snapshot = self.begin_pinned_snapshot_and_select_revisions(factory, snapshots)?;
+        snapshot.fill_units(snapshots)?;
+        Ok(snapshot)
+    }
+
+    fn begin_pinned_snapshot_and_select_revisions(
+        &self,
+        factory: &RustConnectionFactory,
+        snapshots: &WorkspaceSnapshots,
+    ) -> Result<CrateDerivationSnapshot<'_>> {
+        // Statements prepared while units were filled must be authorized again
+        // before a later revisions-only transaction can use them.
+        if self
+            .units_were_filled
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.conn.flush_prepared_statement_cache();
+            #[cfg(any(test, feature = "test-support"))]
+            factory
+                .workspace_selection_counters
+                .rust_pinned_flushes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // This connection bypasses ReaderGuard's selection funnel. Publish
         // and verify its lease before the first main-database snapshot read.
-        let revision_pin = store.pin_revisions(snapshots)?;
+        let revision_pin = factory.pin_revisions(snapshots)?;
         let tx = self.conn.unchecked_transaction()?;
         // Force an initial read on `main` so SQLite acquires one physical
         // WAL snapshot before materializing selection and holds it through
@@ -3368,24 +6037,62 @@ impl<'a> DedicatedCrateDerivationConnection<'a> {
             .query_row([], |_| Ok(()))
             .optional()?;
         #[cfg(any(test, feature = "test-support"))]
-        store
+        factory
             .workspace_selection_counters
             .selection_writes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        store.apply_workspace_selection_in_tx(&tx, None, snapshots)?;
+        AnalyzerStore::apply_workspace_revisions_in_tx(&tx, snapshots)?;
+        self.revisions_only
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(CrateDerivationSnapshot {
             _transaction: tx,
             _revision_pin: revision_pin,
+            units_filled: false,
+            revisions_only: &self.revisions_only,
+            units_were_filled: &self.units_were_filled,
         })
+    }
+}
+
+impl CrateDerivationSnapshot<'_> {
+    fn fill_units(&mut self, snapshots: &WorkspaceSnapshots) -> Result<()> {
+        self.revisions_only
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Err(error) =
+            AnalyzerStore::apply_rust_unit_selection_in_tx(&self._transaction, None, snapshots)
+        {
+            self.revisions_only
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(error);
+        }
+        self.units_filled = true;
+        self.units_were_filled
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn connection_with_units(&self) -> UnitsSelectedConnection<'_> {
+        assert!(
+            self.units_filled,
+            "Rust unit selection must be filled before reading it"
+        );
+        UnitsSelectedConnection(&self._transaction)
     }
 }
 
 // Request-owned dedicated connections, with worker-local preference and an
 // idle handoff to follow-up verification. Never retained across requests or
 // inserted in the ordinary reader pool.
+type IdleCrateConnection = (
+    Connection,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    CrateTempBaseline,
+);
+
 #[derive(Default)]
 struct RequestCrateConnections {
-    idle: Mutex<HashMap<std::thread::ThreadId, (Connection, CrateTempBaseline)>>,
+    idle: Mutex<HashMap<std::thread::ThreadId, IdleCrateConnection>>,
 }
 
 // Both clear and proof SQL are compiled from this one inventory immediately
@@ -3436,6 +6143,14 @@ impl CrateTempBaseline {
         if !conn.is_autocommit() {
             return Ok(false);
         }
+        // The prepared TEMP schema has main and temp only; do not pool an
+        // attached stage or any other additional database.
+        // SAFETY: conn is uniquely borrowed and live; we only test the result
+        // for null. SQLite compacts slots on DETACH, so slot 2 exists iff an
+        // additional database is attached beyond main and temp.
+        if unsafe { !rusqlite::ffi::sqlite3_db_name(conn.handle(), 2).is_null() } {
+            return Ok(false);
+        }
         let _classifier = brokk_bifrost_core::attribution::classifier_statements();
         Ok(conn
             .prepare_cached(&self.proof_sql)?
@@ -3444,10 +6159,10 @@ impl CrateTempBaseline {
 }
 
 impl RequestCrateConnections {
-    fn acquire<'a>(
+    fn acquire(
         &self,
-        store: &'a AnalyzerStore,
-    ) -> Result<(DedicatedCrateDerivationConnection<'a>, CrateTempBaseline)> {
+        factory: &RustConnectionFactory,
+    ) -> Result<(DedicatedCrateDerivationConnection, CrateTempBaseline)> {
         let idle = {
             let mut idle = self.idle.lock().unwrap();
             let worker = std::thread::current().id();
@@ -3460,35 +6175,41 @@ impl RequestCrateConnections {
             };
             slot.and_then(|slot| idle.remove(&slot))
         };
-        if let Some((conn, baseline)) = idle {
-            let permit = store.readers.acquire_concurrency_permit();
+        if let Some((conn, revisions_only, units_were_filled, baseline)) = idle {
+            let permit = factory.readers.acquire_concurrency_permit();
             let dedicated = DedicatedCrateDerivationConnection {
                 conn,
+                revisions_only,
+                units_were_filled,
                 _permit: Some(permit),
             };
             baseline.clear(&dedicated.conn)?;
             crate::profiling::note("rust_crates.derivation_connection_reuse");
             Ok((dedicated, baseline))
         } else {
-            let dedicated = DedicatedCrateDerivationConnection::open(store)?;
-            dedicated.prepare_pass_temp(store)?;
+            let dedicated = DedicatedCrateDerivationConnection::open(factory)?;
+            dedicated.prepare_pass_temp(factory)?;
             let baseline = CrateTempBaseline::capture(&dedicated.conn)?;
             Ok((dedicated, baseline))
         }
     }
 
-    fn recycle(
-        &self,
-        dedicated: DedicatedCrateDerivationConnection<'_>,
-        baseline: CrateTempBaseline,
-    ) {
+    fn recycle(&self, dedicated: DedicatedCrateDerivationConnection, baseline: CrateTempBaseline) {
         assert!(dedicated._permit.is_none());
-        let DedicatedCrateDerivationConnection { conn, _permit } = dedicated;
+        let DedicatedCrateDerivationConnection {
+            conn,
+            revisions_only,
+            units_were_filled,
+            _permit,
+        } = dedicated;
         assert!(
             self.idle
                 .lock()
                 .unwrap()
-                .insert(std::thread::current().id(), (conn, baseline))
+                .insert(
+                    std::thread::current().id(),
+                    (conn, revisions_only, units_were_filled, baseline)
+                )
                 .is_none()
         );
     }
@@ -3719,11 +6440,14 @@ impl AnalyzerStore {
         active: Option<package_routes::ActiveAttempt>,
         discovery_complete: bool,
         failures: Vec<RosterFailure>,
+        cancellation: &crate::CancellationToken,
         read_roster: impl FnOnce() -> Result<(ManifestBindingRoster, T)> + Send + 'static,
     ) -> Result<T> {
         let snapshot = snapshot.clone();
+        let cancellation = cancellation.clone();
         self.execute_selection_publication(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if cancellation.is_cancelled() { return Err(StoreError::cancelled("Rust manifest binding publication cancelled")); }
             if let Some(active) = active {
                 active.require_current(&tx, &snapshot)?;
             }
@@ -3740,6 +6464,13 @@ impl AnalyzerStore {
             }
             super::require_current_generation(&tx, "rust", snapshot.generation)?;
             let (roster, staged) = read_roster()?;
+            #[cfg(test)]
+            {
+                let mut hook = CANCEL_FALLBACK_MANIFEST_FOR_TEST.lock().unwrap();
+                if hook.as_ref().is_some_and(|(workspace, _)| *workspace == snapshot.workspace_id)
+                    && let Some((_, token)) = hook.take() { token.cancel(); }
+            }
+            if cancellation.is_cancelled() { return Err(StoreError::cancelled("Rust manifest binding publication cancelled")); }
             let detached = matches!(&roster, ManifestBindingRoster::Detached(_));
             let mut roster: BTreeMap<_, _> = match roster {
                 ManifestBindingRoster::Cargo(rows) => rows,
@@ -3824,6 +6555,7 @@ impl AnalyzerStore {
                     discovery_complete,
                     &failures,
                 )?;
+                if cancellation.is_cancelled() { return Err(StoreError::cancelled("Rust manifest binding publication cancelled")); }
                 tx.commit()?;
                 return Ok(staged);
             }
@@ -3874,14 +6606,14 @@ impl AnalyzerStore {
                         .expect("a staged manifest binding records eligibility"),
                 )
             }).collect();
-            super::row_batch::insert_typed_rows(
+            if !super::row_batch::insert_typed_rows(
                 &tx,
                 "INSERT INTO rust_unit_manifest_bindings
                     (workspace_id, lang, generation, unit_key, valid_from, manifest_file_version_id, eligible) VALUES",
                 "(?, 'rust', ?, ?, ?, ?, ?)",
                 &rows,
-                &crate::CancellationToken::default(),
-            )?;
+                &cancellation,
+            )? { return Err(StoreError::cancelled("Rust manifest binding publication cancelled")); }
             if bindings_changed || !rows.is_empty() {
                 // The intervals are shared by producers. Same-revision
                 // receipts for the old roster no longer certify these rows.
@@ -3916,6 +6648,7 @@ impl AnalyzerStore {
                 discovery_complete,
                 &failures,
             )?;
+            if cancellation.is_cancelled() { return Err(StoreError::cancelled("Rust manifest binding publication cancelled")); }
             tx.commit()?;
             Ok(staged)
         })
@@ -4043,60 +6776,14 @@ impl AnalyzerStore {
         &self,
         snapshot: &WorkspaceSnapshotId,
         non_rs_probe: NonRsModuleProbe<'_>,
+        cancellation: Option<&crate::CancellationToken>,
     ) -> Result<(HashSet<CrateKey>, Vec<String>, bool)> {
-        use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
+        #[cfg(test)]
+        OFFLINE_PROBE_CALLS.with(|count| count.set(count.get() + 1));
         let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
         let conn = self.read_conn_for_workspace(&snapshots)?;
-
-        if super::rust_roster_state(&conn, snapshot)? != super::RustRosterState::CertifiedComplete {
-            return Ok((HashSet::new(), Vec::new(), true));
-        }
-        let mut stmt = conn.prepare_cached(SQL_LIVE_PARTIAL_NON_RS_PROBED_CRATE_KEYS)?;
-        let mut by_crate: HashMap<CrateKey, (String, Vec<String>)> = HashMap::new();
-        for row in stmt.query_map(
-            params![snapshot.workspace_id.as_str(), snapshot.generation.0],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )? {
-            let (raw_key, scope, probe_key) = row?;
-            let crate_key = crate_key_from_row(raw_key)?;
-            by_crate
-                .entry(crate_key)
-                .or_insert_with(|| (scope, Vec::new()))
-                .1
-                .push(probe_key);
-        }
-        let mut invalidated_crates = HashSet::new();
-        let mut invalidated_paths = Vec::new();
-        for (crate_key, (scope, probe_keys)) in by_crate {
-            match scope.as_str() {
-                "manifest" => {
-                    for probe_key in &probe_keys {
-                        if non_rs_probe(Path::new(probe_key)) != ProjectPathAbsence::ProvenAbsent {
-                            invalidated_crates.insert(crate_key);
-                            invalidated_paths.push(probe_key.clone());
-                            break;
-                        }
-                    }
-                }
-                "global"
-                    if !probe_keys.is_empty()
-                        && probe_keys.iter().all(|probe_key| {
-                            non_rs_probe(Path::new(probe_key)) == ProjectPathAbsence::ProvenAbsent
-                        }) =>
-                {
-                    invalidated_crates.insert(crate_key);
-                    invalidated_paths.push(probe_keys[0].clone());
-                }
-                _ => {}
-            }
-        }
-        Ok((invalidated_crates, invalidated_paths, false))
+        let roster = super::rust_roster_state(&conn, snapshot)?;
+        rust_non_rs_probes_in(&conn, snapshot, roster, non_rs_probe, cancellation)
     }
 }
 
@@ -4105,9 +6792,10 @@ impl AnalyzerStore {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn take_rust_root_route_measurements_for_test(&self) -> Vec<([u8; 32], String)> {
-        self.conn.execute(|_| {
-            super::rust_placement_root_routes::take_rust_root_route_measurements_for_test()
-        })
+        super::rust_placement_root_routes::take_rust_root_route_measurements_for_test(
+            self.conn.conn_key(),
+            self.lifetime(),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4180,6 +6868,7 @@ impl AnalyzerStore {
             incarnation,
             CrateReconcileScope::Everything,
             non_rs_probe,
+            &crate::CancellationToken::default(),
         )
     }
 
@@ -4198,21 +6887,104 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
         let incarnation = self.capture_workspace_projection_incarnation(snapshot)?;
-        self.reconcile_rust_crates_unless_current_with_probe(snapshot, incarnation, None)
+        self.reconcile_rust_crates_unless_current_with_probe(
+            snapshot,
+            incarnation,
+            None,
+            &crate::CancellationToken::default(),
+        )
+    }
+
+    fn finish_rust_reconciliation(
+        mut report: super::unit_summaries::UnitSummaryReconciliation,
+        cancellation: &crate::CancellationToken,
+    ) -> super::unit_summaries::UnitSummaryReconciliation {
+        if cancellation.is_cancelled() {
+            report.cancelled = true;
+        }
+        report
     }
 
     #[doc(hidden)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
     pub fn reconcile_rust_crates_unless_current_with_probe(
         &self,
         snapshot: &WorkspaceSnapshotId,
         incarnation: WorkspaceProjectionIncarnation,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        self.reconcile_rust_crates_unless_current_with_probe_and_changes(
+            snapshot,
+            incarnation,
+            non_rs_probe,
+            true,
+            &[],
+            false,
+            cancellation,
+        )
+    }
+
+    #[doc(hidden)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bounded non-Rust change overflow requires conservative reconciliation"
+    )]
+    pub fn reconcile_rust_crates_unless_current_with_probe_and_changes(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        check_offline_non_rs_probes: bool,
+        extra_changed_paths: &[String],
+        non_rs_overflow: bool,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        if cancellation.is_cancelled() {
+            return Ok(Self::finish_rust_reconciliation(
+                Default::default(),
+                cancellation,
+            ));
+        }
+        self.reconcile_rust_crates_unless_current_with_probe_body(
+            snapshot,
+            incarnation,
+            non_rs_probe,
+            check_offline_non_rs_probes,
+            extra_changed_paths,
+            non_rs_overflow,
+            cancellation,
+        )
+        .map(|report| Self::finish_rust_reconciliation(report, cancellation))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bounded non-Rust change overflow requires conservative reconciliation"
+    )]
+    fn reconcile_rust_crates_unless_current_with_probe_body(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        check_offline_non_rs_probes: bool,
+        extra_changed_paths: &[String],
+        non_rs_overflow: bool,
+        cancellation: &crate::CancellationToken,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
         assert_eq!(snapshot.lang, "rust");
+        if non_rs_overflow {
+            return self.reconcile_rust_crates_in_scope(
+                snapshot,
+                incarnation,
+                CrateReconcileScope::Everything,
+                non_rs_probe,
+                cancellation,
+            );
+        }
         let current = {
             let conn = self.read_conn()?;
             require_workspace_projection_incarnation(&conn, snapshot, incarnation)?;
@@ -4230,7 +7002,7 @@ impl AnalyzerStore {
             feature_certificate,
             Some(super::rust_feature_projections::RustFeatureCertificate::Invalid)
         ) {
-            return self.recover_rust_unit_summaries(snapshot, incarnation);
+            return self.recover_rust_unit_summaries(snapshot, incarnation, cancellation);
         }
         let feature_current = matches!(
             feature_certificate,
@@ -4240,29 +7012,45 @@ impl AnalyzerStore {
             )
         );
         if feature_current {
-            if let Some(probe) = non_rs_probe {
-                let (invalidated, _, unknown) =
-                    self.invalidated_non_rs_probed_crates(snapshot, probe)?;
+            let mut changed_paths = extra_changed_paths.to_vec();
+            let mut invalidated = Default::default();
+            if check_offline_non_rs_probes && let Some(probe) = non_rs_probe {
+                let (offline_invalidated, invalidated_paths, unknown) =
+                    self.invalidated_non_rs_probed_crates(snapshot, probe, None)?;
                 if unknown {
                     return self.reconcile_rust_crates_in_scope(
                         snapshot,
                         incarnation,
                         CrateReconcileScope::Everything,
                         non_rs_probe,
+                        cancellation,
                     );
                 }
-                if !invalidated.is_empty() {
-                    return self.reconcile_rust_crates_in_scope(
-                        snapshot,
-                        incarnation,
-                        CrateReconcileScope::Reached {
-                            crates: invalidated,
-                            from_revision: snapshot.revision,
-                            created: Vec::new(),
-                        },
-                        non_rs_probe,
-                    );
-                }
+                invalidated = offline_invalidated;
+                changed_paths.extend(invalidated_paths);
+            }
+            if !extra_changed_paths.is_empty() {
+                return self.reconcile_rust_crates_after_changes_with_probe(
+                    snapshot,
+                    snapshot,
+                    incarnation,
+                    &changed_paths,
+                    non_rs_probe,
+                    cancellation,
+                );
+            }
+            if !invalidated.is_empty() {
+                return self.reconcile_rust_crates_in_scope(
+                    snapshot,
+                    incarnation,
+                    CrateReconcileScope::Reached {
+                        crates: invalidated,
+                        from_revision: snapshot.revision,
+                        created: Vec::new(),
+                    },
+                    non_rs_probe,
+                    cancellation,
+                );
             }
             crate::profiling::note_with(|| {
                 format!(
@@ -4270,7 +7058,7 @@ impl AnalyzerStore {
                     snapshot.generation.0, snapshot.revision
                 )
             });
-            return self.recover_rust_unit_summaries(snapshot, incarnation);
+            return self.recover_rust_unit_summaries(snapshot, incarnation, cancellation);
         }
         // The marker names the last complete pass under this derivation
         // version. The paths the revision log changed since then reach the
@@ -4294,6 +7082,7 @@ impl AnalyzerStore {
                 incarnation,
                 CrateReconcileScope::Everything,
                 non_rs_probe,
+                cancellation,
             );
         };
         if previous_revision >= snapshot.revision {
@@ -4308,6 +7097,7 @@ impl AnalyzerStore {
                 incarnation,
                 CrateReconcileScope::Everything,
                 non_rs_probe,
+                cancellation,
             );
         }
         // A revision can differ from the marker's by its listing certificate
@@ -4320,6 +7110,16 @@ impl AnalyzerStore {
             generation: snapshot.generation,
             revision: previous_revision,
         };
+        let _previous_pin = self.pin_scoped_previous_revision(&previous, snapshot)?;
+        if matches!(_previous_pin, ScopedBasePin::Retired) {
+            return self.reconcile_rust_crates_in_scope(
+                snapshot,
+                incarnation,
+                CrateReconcileScope::Everything,
+                non_rs_probe,
+                cancellation,
+            );
+        }
         // The scoped admission applies the same equality in the writer
         // transaction and is authoritative; this early exit only skips deriving
         // a scope that the admission would refuse.
@@ -4340,11 +7140,11 @@ impl AnalyzerStore {
                 incarnation,
                 CrateReconcileScope::Everything,
                 non_rs_probe,
+                cancellation,
             );
         }
-        // Revision rows of the current generation are never pruned: cache_gc
-        // reclaims only whole stale generations. So the range read below
-        // is complete, and no fallback is needed for an incomplete set.
+        // The previous pin and live snapshot prevent GC from pruning file
+        // versions active at either endpoint, so the range covers every change.
         let mut changed_paths = self
             .read_conn()?
             .prepare_cached(SQL_WORKSPACE_FILE_CHANGES_BETWEEN)?
@@ -4358,15 +7158,17 @@ impl AnalyzerStore {
                 |row| row.get::<_, String>(0),
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        if let Some(probe) = non_rs_probe {
+        changed_paths.extend_from_slice(extra_changed_paths);
+        if check_offline_non_rs_probes && let Some(probe) = non_rs_probe {
             let (_, invalidated_paths, unknown) =
-                self.invalidated_non_rs_probed_crates(&previous, probe)?;
+                self.invalidated_non_rs_probed_crates(&previous, probe, None)?;
             if unknown {
                 return self.reconcile_rust_crates_in_scope(
                     snapshot,
                     incarnation,
                     CrateReconcileScope::Everything,
                     non_rs_probe,
+                    cancellation,
                 );
             }
             changed_paths.extend(invalidated_paths);
@@ -4377,6 +7179,7 @@ impl AnalyzerStore {
             incarnation,
             &changed_paths,
             non_rs_probe,
+            cancellation,
         )
     }
 
@@ -4391,7 +7194,11 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
         let incarnation = self.capture_workspace_projection_incarnation(snapshot)?;
-        self.recover_rust_unit_summaries(snapshot, incarnation)
+        self.recover_rust_unit_summaries(
+            snapshot,
+            incarnation,
+            &crate::CancellationToken::default(),
+        )
     }
 
     #[expect(
@@ -4402,11 +7209,22 @@ impl AnalyzerStore {
         &self,
         snapshot: &WorkspaceSnapshotId,
         incarnation: WorkspaceProjectionIncarnation,
+        cancellation: &crate::CancellationToken,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        let _rust_write = self.enter_rust_resolution_write_for_workspace(&snapshot.workspace_id);
+        if cancellation.is_cancelled() {
+            return Ok(super::unit_summaries::UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
         if !self.candidate_context_is_reversible(snapshot)? {
             // A fully accepted predecessor is usable without opportunistic
             // repairs. The candidate has no revision to own those writes.
-            return Ok(Default::default());
+            return Ok(Self::finish_rust_reconciliation(
+                Default::default(),
+                cancellation,
+            ));
         }
         {
             use super::unit_summaries::UnitSummaryLanguage as _;
@@ -4441,14 +7259,41 @@ impl AnalyzerStore {
                         |row| row.get::<_, bool>(0),
                     )?
             {
-                return Ok(super::unit_summaries::UnitSummaryReconciliation::default());
+                return Ok(Self::finish_rust_reconciliation(
+                    Default::default(),
+                    cancellation,
+                ));
             }
         }
-        let report = self.reconcile_unit_summaries_in_projection(
+        if cancellation.is_cancelled() {
+            return Ok(Self::finish_rust_reconciliation(
+                Default::default(),
+                cancellation,
+            ));
+        }
+        let observed = self.head_parsed_seq_for(snapshot, incarnation)?;
+        let mut report = normalize_rust_reconcile_outcome(
+            self.reconcile_unit_summaries_in_projection(
+                snapshot,
+                incarnation,
+                super::rust_unit_summaries::RustUnitSummaries,
+                cancellation,
+            ),
+            cancellation,
+        )?;
+        #[cfg(test)]
+        if let Some(cause) = FAIL_WARM_RECOVERY_FOR_TEST.with(|flag| flag.take()) {
+            report
+                .failed
+                .push(("fixture".into(), "injected failure".into()));
+            report.failed_causes.push(("fixture".into(), cause));
+        }
+        self.finalize_head_summary_attempt(
             snapshot,
             incarnation,
-            super::rust_unit_summaries::RustUnitSummaries,
-            &crate::CancellationToken::default(),
+            observed,
+            &mut report,
+            cancellation,
         )?;
         crate::profiling::note_with(|| format!("rust_unit_summaries.reconcile: {report:?}"));
         #[cfg(any(test, feature = "test-support"))]
@@ -4526,6 +7371,7 @@ impl AnalyzerStore {
             incarnation,
             changed_paths,
             None,
+            &crate::CancellationToken::default(),
         )
     }
 
@@ -4541,9 +7387,26 @@ impl AnalyzerStore {
         incarnation: WorkspaceProjectionIncarnation,
         changed_paths: &[String],
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &crate::CancellationToken,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        if cancellation.is_cancelled() {
+            return Ok(super::unit_summaries::UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
         assert_eq!(snapshot.lang, "rust");
         assert_eq!(previous.workspace_id, snapshot.workspace_id);
+        let _previous_pin = self.pin_scoped_previous_revision(previous, snapshot)?;
+        if matches!(_previous_pin, ScopedBasePin::Retired) {
+            return self.reconcile_rust_crates_in_scope(
+                snapshot,
+                incarnation,
+                CrateReconcileScope::Everything,
+                non_rs_probe,
+                cancellation,
+            );
+        }
         let admitted = {
             let conn = self.read_conn()?;
             require_workspace_projection_incarnation(&conn, snapshot, incarnation)?;
@@ -4561,10 +7424,24 @@ impl AnalyzerStore {
                 incarnation,
                 CrateReconcileScope::Everything,
                 non_rs_probe,
+                cancellation,
             );
         }
+        if cancellation.is_cancelled() {
+            return Ok(Self::finish_rust_reconciliation(
+                Default::default(),
+                cancellation,
+            ));
+        }
         let scope = self.rust_crate_reconcile_scope(snapshot, previous.revision, changed_paths)?;
-        self.reconcile_rust_crates_in_scope(snapshot, incarnation, scope, non_rs_probe)
+        self.reconcile_rust_crates_in_scope(
+            snapshot,
+            incarnation,
+            scope,
+            non_rs_probe,
+            cancellation,
+        )
+        .map(|report| Self::finish_rust_reconciliation(report, cancellation))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4575,7 +7452,13 @@ impl AnalyzerStore {
         scope: CrateReconcileScope,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
         let incarnation = self.capture_workspace_projection_incarnation(snapshot)?;
-        self.reconcile_rust_crates_in_scope(snapshot, incarnation, scope, None)
+        self.reconcile_rust_crates_in_scope(
+            snapshot,
+            incarnation,
+            scope,
+            None,
+            &crate::CancellationToken::default(),
+        )
     }
 
     /// A scoped reconcile under the caller's token, so a test can cancel the
@@ -4641,7 +7524,8 @@ impl AnalyzerStore {
                 return Ok(false);
             }
         }
-        let (invalidated, _, unknown) = self.invalidated_non_rs_probed_crates(snapshot, probe)?;
+        let (invalidated, _, unknown) =
+            self.invalidated_non_rs_probed_crates(snapshot, probe, None)?;
         Ok(!unknown
             && invalidated.is_empty()
             && matches!(
@@ -4663,6 +7547,14 @@ impl AnalyzerStore {
         from_revision: i64,
         changed_paths: &[String],
     ) -> Result<CrateReconcileScope> {
+        let previous = WorkspaceSnapshotId {
+            revision: from_revision,
+            ..snapshot.clone()
+        };
+        let _previous_pin = self.pin_scoped_previous_revision(&previous, snapshot)?;
+        if matches!(_previous_pin, ScopedBasePin::Retired) {
+            return Ok(CrateReconcileScope::Everything);
+        }
         // The legacy `.cargo/config` has no extension.
         if changed_paths
             .iter()
@@ -4695,10 +7587,6 @@ impl AnalyzerStore {
         }
         let snapshots = WorkspaceSnapshots::from_iter([("rust".to_string(), snapshot.clone())]);
         let conn = self.read_conn_for_workspace(&snapshots)?;
-        let previous = WorkspaceSnapshotId {
-            revision: from_revision,
-            ..snapshot.clone()
-        };
         let Some(roster) = super::rust_feature_projections::selected_roster(&conn, &previous)?
         else {
             // An uncertified inventory cannot prove that a changed path has no owner.
@@ -4885,23 +7773,36 @@ impl AnalyzerStore {
         incarnation: WorkspaceProjectionIncarnation,
         scope: CrateReconcileScope,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &crate::CancellationToken,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        let _rust_write = self.enter_rust_resolution_write_for_workspace(&snapshot.workspace_id);
+        if cancellation.is_cancelled() {
+            return Ok(super::unit_summaries::UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
         if !self.candidate_context_is_reversible(snapshot)? {
             return Err(StoreError::stale_generation(
                 "Rust reconciliation requires a new candidate revision",
             ));
         }
-        let head_parsed_seq = if matches!(scope, CrateReconcileScope::Everything) {
-            self.head_parsed_seq_for(snapshot)?
-        } else {
-            None
-        };
-        let outcome =
-            self.reconcile_rust_crates_in_scope_body(snapshot, incarnation, scope, non_rs_probe);
-        if outcome.is_ok()
-            && let Some(observed) = head_parsed_seq
-        {
-            self.record_head_summary_attempt(snapshot, observed)?;
+        let head_parsed_seq = self.head_parsed_seq_for(snapshot, incarnation)?;
+        let mut outcome = self.reconcile_rust_crates_in_scope_body(
+            snapshot,
+            incarnation,
+            scope,
+            non_rs_probe,
+            cancellation,
+        );
+        if let Ok(report) = &mut outcome {
+            self.finalize_head_summary_attempt(
+                snapshot,
+                incarnation,
+                head_parsed_seq,
+                report,
+                cancellation,
+            )?;
         }
         #[cfg(any(test, feature = "test-support"))]
         if outcome.is_ok() {
@@ -4911,39 +7812,92 @@ impl AnalyzerStore {
         outcome
     }
 
+    fn finalize_head_summary_attempt(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        observed: Option<(i64, String)>,
+        report: &mut super::unit_summaries::UnitSummaryReconciliation,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<()> {
+        if cancellation.is_cancelled() {
+            report.cancelled = true;
+        }
+        if report_allows_head_summary_attempt(report)
+            && let Some(observed) = observed
+            && !self.record_head_summary_attempt(snapshot, incarnation, observed, cancellation)?
+        {
+            report.cancelled = true;
+        }
+        Ok(())
+    }
+
     /// The parsed-content sequence of the reconciliation row, when the row is
     /// this exact revision. A historical pass has no head row to record.
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); the recording decision must not produce answers"
     )]
-    fn head_parsed_seq_for(&self, snapshot: &WorkspaceSnapshotId) -> Result<Option<i64>> {
+    fn head_parsed_seq_for(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+    ) -> Result<Option<(i64, String)>> {
         let conn = self.read_conn()?;
-        Ok(conn
+        require_workspace_projection_incarnation(&conn, snapshot, incarnation)?;
+        let recorded = conn
             .prepare_cached(
-                "SELECT head_parsed_seq FROM main.rust_crate_reconciliations
-                 WHERE workspace_id=?1 AND generation=?2 AND revision=?3",
+                "SELECT COALESCE(r.head_parsed_seq, 0), r.summary_attempted_revision,
+                        r.summary_attempted_derivation_identity, r.summary_attempted_seq,
+                        (SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+                 FROM (SELECT 1) AS singleton
+                 LEFT JOIN main.rust_crate_reconciliations AS r
+                   ON r.workspace_id=?1 AND r.generation=?2",
             )?
-            .query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.0,
-                    snapshot.revision
-                ],
-                |row| row.get(0),
-            )
-            .optional()?)
+            .query_row(params![snapshot.workspace_id.as_str(), snapshot.generation.0], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?, row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?))
+            })?;
+        let (seq, revision, attempted_identity, attempted_seq, epoch) = recorded;
+        Ok(epoch.and_then(|epoch| {
+            let identity = super::resolution_publication::rust_summary_attempt_identity(
+                &derivation_identity(),
+                &epoch,
+            );
+            let current = revision == Some(snapshot.revision)
+                && attempted_identity.as_deref() == Some(identity.as_slice())
+                && attempted_seq == Some(seq);
+            (!current).then_some((seq, epoch))
+        }))
     }
 
     /// Exercise the same capture and conditional record as a full pass.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
     pub fn record_head_summary_attempt_for_test(
         &self,
         snapshot: &WorkspaceSnapshotId,
         observed_parsed_seq: i64,
     ) -> Result<()> {
-        self.record_head_summary_attempt(snapshot, observed_parsed_seq)
+        let conn = self.read_conn()?;
+        let incarnation =
+            super::workspace_inputs::capture_workspace_projection_incarnation(&conn, snapshot)?;
+        let epoch = super::resolution_publication::active_rust_producer_epoch(&conn)?;
+        drop(conn);
+        if let Some(epoch) = epoch {
+            self.record_head_summary_attempt(
+                snapshot,
+                incarnation,
+                (observed_parsed_seq, epoch),
+                &crate::CancellationToken::default(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Record a completed full summary pass for `head`. The update requires the
@@ -4952,27 +7906,59 @@ impl AnalyzerStore {
     fn record_head_summary_attempt(
         &self,
         snapshot: &WorkspaceSnapshotId,
-        observed_parsed_seq: i64,
-    ) -> Result<()> {
+        incarnation: WorkspaceProjectionIncarnation,
+        observed: (i64, String),
+        cancellation: &crate::CancellationToken,
+    ) -> Result<bool> {
+        let cancellation = cancellation.clone();
         let snapshot = snapshot.clone();
-        let identity = derivation_identity();
+        let (observed_parsed_seq, epoch) = observed;
+        let identity = super::resolution_publication::rust_summary_attempt_identity(
+            &derivation_identity(),
+            &epoch,
+        );
         self.execute_selection_publication(move |conn| {
-            conn.prepare_cached(
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            #[cfg(test)]
+            {
+                let mut hook = CANCEL_ATTEMPT_WRITER_FOR_TEST.lock().unwrap();
+                if hook
+                    .as_ref()
+                    .is_some_and(|(workspace, _)| *workspace == snapshot.workspace_id)
+                    && let Some((_, token)) = hook.take()
+                {
+                    token.cancel();
+                }
+            }
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            require_workspace_projection_incarnation(&tx, &snapshot, incarnation)?;
+            tx.prepare_cached(
                 "UPDATE main.rust_crate_reconciliations
                  SET summary_attempted_revision=?3,
                      summary_attempted_derivation_identity=?4,
                      summary_attempted_seq=head_parsed_seq
                  WHERE workspace_id=?1 AND generation=?2 AND revision=?3
-                   AND head_parsed_seq=?5",
+                   AND head_parsed_seq=?5
+                   AND EXISTS(SELECT 1 FROM main.resolution_producer_epochs WHERE lang='rust' AND producer_epoch=?6)",
             )?
             .execute(params![
                 snapshot.workspace_id.as_str(),
                 snapshot.generation.0,
                 snapshot.revision,
                 identity.as_slice(),
-                observed_parsed_seq
+                observed_parsed_seq,
+                epoch
             ])?;
-            Ok(())
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            tx.commit()?;
+            Ok(true)
         })
     }
 
@@ -4982,13 +7968,14 @@ impl AnalyzerStore {
         incarnation: WorkspaceProjectionIncarnation,
         scope: CrateReconcileScope,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &crate::CancellationToken,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
         self.reconcile_rust_crates_with_language(
             snapshot,
             incarnation,
             scope,
             Box::new(super::rust_unit_summaries::RustUnitSummaries),
-            crate::CancellationToken::default(),
+            cancellation.clone(),
             Default::default(),
             HashSet::new(),
             non_rs_probe,
@@ -5006,7 +7993,13 @@ impl AnalyzerStore {
         scope: CrateReconcileScope,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
         let incarnation = self.capture_workspace_projection_incarnation(snapshot)?;
-        self.reconcile_rust_crates_in_scope_body(snapshot, incarnation, scope, None)
+        self.reconcile_rust_crates_in_scope_body(
+            snapshot,
+            incarnation,
+            scope,
+            None,
+            &crate::CancellationToken::default(),
+        )
     }
 
     #[expect(
@@ -5022,6 +8015,7 @@ impl AnalyzerStore {
         requested: RustSummaryTopology,
         report: super::unit_summaries::UnitSummaryReconciliation,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        let _rust_write = self.enter_rust_resolution_write_for_workspace(&snapshot.workspace_id);
         let required_summary_products: HashSet<CrateKey> = match &requested {
             RustSummaryTopology::Discover => HashSet::new(),
             RustSummaryTopology::Units(requested) => requested.iter().copied().collect(),
@@ -5073,6 +8067,10 @@ impl AnalyzerStore {
         required_summary_products: HashSet<CrateKey>,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
     ) -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+        assert!(
+            language.rust_batch_worker().is_some(),
+            "Rust topology-owned summary reconciliation requires RustUnitSummaries"
+        );
         #[cfg(any(test, feature = "test-support"))]
         if FAIL_NEXT_RECONCILE_AS_STALE.with(|pending| pending.replace(false)) {
             return Err(StoreError::stale_generation(
@@ -5122,25 +8120,31 @@ impl AnalyzerStore {
                     non_rs_probe,
                 )
             };
-            match reconcile(scope, report, required_summary_products.clone()) {
-                Ok(ControlFlow::Continue(report)) => Ok(report),
-                Ok(ControlFlow::Break(mut report)) if cancellation.is_cancelled() => {
-                    report.cancelled = true;
-                    Ok(report)
+            let run = || -> Result<super::unit_summaries::UnitSummaryReconciliation> {
+                match reconcile(scope, report, required_summary_products.clone())? {
+                    ControlFlow::Continue(report) => Ok(report),
+                    ControlFlow::Break(report) if cancellation.is_cancelled() => Ok(report),
+                    ControlFlow::Break(report) => {
+                        #[cfg(test)]
+                        if ARM_FALLBACK_CANCELLATION_FOR_TEST.with(|slot| slot.replace(false)) {
+                            *CANCEL_FALLBACK_MANIFEST_FOR_TEST.lock().unwrap() =
+                                Some((snapshot.workspace_id.clone(), cancellation.clone()));
+                        }
+                        match reconcile(
+                            CrateReconcileScope::Everything,
+                            report,
+                            required_summary_products,
+                        )? {
+                            ControlFlow::Continue(report) => Ok(report),
+                            ControlFlow::Break(report) if cancellation.is_cancelled() => Ok(report),
+                            ControlFlow::Break(_) => {
+                                unreachable!("a full Rust pass has no carried inputs to hydrate")
+                            }
+                        }
+                    }
                 }
-                Ok(ControlFlow::Break(report)) => reconcile(
-                    CrateReconcileScope::Everything,
-                    report,
-                    required_summary_products,
-                )
-                .map(|outcome| {
-                    let ControlFlow::Continue(report) = outcome else {
-                        unreachable!("a full Rust pass has no carried inputs to hydrate");
-                    };
-                    report
-                }),
-                Err(error) => Err(error),
-            }
+            };
+            normalize_rust_reconcile_outcome(run(), &cancellation)
         }));
         // The outer span includes the writer-queue wait; the inner one only the job.
         let cleanup_timing = crate::profiling::scope("rust_crates.summary_cleanup");
@@ -5225,7 +8229,7 @@ impl AnalyzerStore {
             super::unit_summaries::UnitSummaryReconciliation,
         >,
     > {
-        let request_connections = RequestCrateConnections::default();
+        let request_connections = std::sync::Arc::new(RequestCrateConnections::default());
         let carried_context =
             brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
         assert_eq!(snapshot.lang, "rust");
@@ -5235,6 +8239,20 @@ impl AnalyzerStore {
             let conn = self.read_conn_for_workspace(&snapshots)?;
             super::rust_placement_root_routes::revision_incarnation(&conn, snapshot)?
         };
+        let mut scope = scope;
+        let mut previous_pin = None;
+        if let CrateReconcileScope::Reached { from_revision, .. } = &scope {
+            let previous = WorkspaceSnapshotId {
+                revision: *from_revision,
+                ..snapshot.clone()
+            };
+            let pin = self.pin_scoped_previous_revision(&previous, snapshot)?;
+            if matches!(pin, ScopedBasePin::Retired) {
+                scope = CrateReconcileScope::Everything;
+            } else {
+                previous_pin = Some(pin);
+            }
+        }
         // Preserve the requested base even if another admission check later
         // chooses a full pass: its uncertified receipts still require global
         // path recovery.
@@ -5335,6 +8353,9 @@ impl AnalyzerStore {
                 Ok::<_, StoreError>((base, active, scope, incomplete_previous))
             })?
         };
+        if matches!(scope, CrateReconcileScope::Everything) {
+            drop(previous_pin.take());
+        }
         if matches!(scope, CrateReconcileScope::Reached { .. }) {
             self.relink_meaning_preserving_manifests(snapshot, active)?;
         }
@@ -5736,9 +8757,12 @@ impl AnalyzerStore {
                     CargoInventoryErrorCategory::MissingSource => {
                         RosterFailure::manifest(&error.path, "missing_source")
                     }
-                    CargoInventoryErrorCategory::Configuration => {
-                        RosterFailure::global("configuration")
-                    }
+                    // Configuration cannot add or remove manifests, targets or
+                    // sources. Its deterministic gaps stay with the per-unit
+                    // activation proof instead of globalizing the roster
+                    // (#19912). The receipt also skips these errors when it
+                    // decides membership completeness below.
+                    CargoInventoryErrorCategory::Configuration => continue,
                     CargoInventoryErrorCategory::TargetInventory => {
                         RosterFailure::global("target_inventory")
                     }
@@ -5879,12 +8903,16 @@ impl AnalyzerStore {
         // STAGED_TARGET_SQL reads the same exact manifest ID. This receipt
         // certifies only the discovered Cargo roster and manifest bindings.
         // Ownership claims and topology workers can still fail.
-        let cargo_discovery_complete = roster_inputs_complete && inventory_errors.is_empty();
+        let cargo_discovery_complete = roster_inputs_complete
+            && !inventory_errors
+                .iter()
+                .any(|error| error.category.affects_roster_membership());
         let schedule = self.publish_manifest_bindings(
             snapshot,
             Some(active),
             cargo_discovery_complete,
             cargo_failures.clone(),
+            &cancellation,
             move || {
                 let mut roster = BTreeMap::new();
                 for (eligible, sql) in [
@@ -6441,13 +9469,20 @@ impl AnalyzerStore {
         request_budget
             .rust_scheduled_unit_rows
             .fetch_add(scheduled.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let schedule = Mutex::new(schedule);
+        let schedule = std::sync::Arc::new(Mutex::new(schedule));
         let mut forced_cycles = Vec::new();
         let mut forced_unavailable = Vec::new();
         let mut derived_count = 0;
         drop(previous_roster_charge);
         let mut force_exports = BTreeSet::new();
         let mut missing_frontier_census = MissingFrontierCensus::default();
+        let mut frozen_units: Option<
+            std::sync::Arc<HashMap<CrateKey, super::rust_unit_summaries::RustFrozenUnit>>,
+        > = None;
+        let mut frozen_units_charge = None;
+        let mut frozen_units_label_bytes = 0usize;
+        let mut frozen_units_bytes = None;
+        let mut dirty_frozen_units = Vec::new();
         loop {
             if cancellation.is_cancelled() {
                 summary_state.report.cancelled = true;
@@ -6463,6 +9498,18 @@ impl AnalyzerStore {
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))?
                 .map(|key| crate_key_from_row(key?))
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(units) = &frozen_units {
+                dirty_frozen_units.extend(
+                    pending_topologies
+                        .iter()
+                        .filter(|key| {
+                            units.get(*key).is_none_or(|unit| {
+                                !unit.topology.pending || unit.topology.carried_summary_id.is_some()
+                            })
+                        })
+                        .copied(),
+                );
+            }
             let no_pending: bool = schedule
                 .lock()
                 .unwrap()
@@ -6506,18 +9553,23 @@ impl AnalyzerStore {
                 Ok::<_, StoreError>(summary_state)
             })?;
             let live_refreshes = std::mem::take(&mut summary_state.live_refreshes);
+            dirty_frozen_units.extend(live_refreshes.keys().copied());
             if !live_refreshes.is_empty() {
                 apply_barrier_live_summary_ids(&schedule.lock().unwrap(), &live_refreshes)?;
             }
             if summary_state.report.cancelled {
                 return Ok(ControlFlow::Continue(summary_state.report));
             }
+            let deferred_pending: Vec<CrateKey> = std::mem::take(&mut summary_state.needs_topology)
+                .into_iter()
+                .collect();
             {
                 let conn = schedule.lock().unwrap();
                 // The shared verifier currently merges absent and failed witnesses.
                 // Preserve that uncertainty without acquiring or checking again.
                 force_exports.append(&mut summary_state.s1_replay_refusals);
-                for key in std::mem::take(&mut summary_state.needs_topology) {
+                for &key in &deferred_pending {
+                    dirty_frozen_units.push(key);
                     // An owner can become pending after the carried turn has
                     // inspected its proof. The new worker owns a fresh witness.
                     drop(summary_state.topology_reads.remove(&key));
@@ -6626,182 +9678,330 @@ impl AnalyzerStore {
                 conn.prepare_cached("SELECT count(*) FROM temp.rust_schedule_wave")?
                     .query_row([], |row| row.get::<_, usize>(0))?
             };
-            // Each worker loads one target and streams settled rows into its
-            // own TEMP schema. Results stay private until the whole wave ends.
-            let outcomes = Mutex::new(BTreeMap::new());
-            let failures = install_on_dedicated_build_pool(|| {
-                (1..=wave_count)
-                    .into_par_iter()
-                    .filter_map(|ordinal| {
-                        carried_context.run(|| {
-                            let derive =
-                                || -> Result<()> {
-                                    let (item, admission_reason, pass_unit_id) = {
-                                        let conn = schedule.lock().unwrap();
-                                        let (id, forced, reason) = conn
-                                            .prepare_cached(WAVE_UNIT_SQL)?
-                                            .query_row([ordinal as i64], |row| {
-                                                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?))
-                                            })?;
-                                        let item = read_staged_crate(&conn, id, forced)?;
-                                        let handle = PassUnitId(id);
-                                        #[cfg(debug_assertions)]
-                                        {
-                                            let mapped: i64 = conn.prepare_cached("SELECT unit_id FROM temp.rust_schedule_unit_handles WHERE crate_key=?1")?
-                                                .query_row([item.key.as_slice()], |row| row.get(0))?;
-                                            debug_assert_eq!(PassUnitId(mapped), handle);
-                                        }
-                                        (item, reason, handle)
-                                    };
-                                    crate::profiling::note_with(|| format!(
-                                        "rust_crates.admission unit={} name={} kind={} reason={admission_reason}",
-                                        brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&item.key),
-                                        item.target.name, target_kind(item.target.kind)
-                                    ));
-                                    let derived = self.derive_rust_crate(
-                                        &item,
-                                        pass_unit_id,
-                                        &snapshots,
-                                        active,
-                                        &epoch,
-                                        Some(&schedule),
-                                        &scheduled,
-                                        force_exports.contains(&item.key),
-                                        false,
-                                        &naming,
-                                        &selected_inputs,
-                                        broad_targets
-                                            .get(&item.target.manifest_path)
-                                            .copied()
-                                            .unwrap_or(false),
-                                        manifest_partial_scopes
-                                            .get(&item.target.manifest_path)
-                                            .unwrap_or(&ManifestPartialScope::Global),
-                                        &cancellation,
-                                        request_budget,
-                                        &module_walks,
-                                        &request_connections,
-                                        required_summary_products.contains(&item.key),
-                                        non_rs_probe,
-                                    )?;
-                                    debug_assert_eq!(derived.pass_unit_id, pass_unit_id);
-                                    outcomes
-                                        .lock()
-                                        .unwrap()
-                                        .insert(derived.key, derived.outcome);
-                                    schedule.lock().unwrap().prepare_cached(
-                                    "INSERT INTO temp.rust_schedule_outputs(crate_key,unit_id,summary_id,content_witness) VALUES(?1,?2,NULL,?3)"
-                                )?.execute(
-                                    params![
-                                        derived.key.as_slice(),
-                                        derived.pass_unit_id.0,
-                                        derived.content_witness
-                                    ],
-                                )?;
-                                    Ok(())
-                                };
-                            derive().err()
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            });
-            derived_count += wave_count;
-            if !failures.is_empty() {
-                let non_cancelled: Vec<_> = failures
-                    .into_iter()
-                    .filter(|error| !error.is_cancelled())
-                    .collect();
-                if non_cancelled.is_empty() {
-                    summary_state.report.cancelled = true;
-                    return Ok(ControlFlow::Continue(summary_state.report));
+            // Bound owned outcomes and open snapshots while retaining key order
+            // across the entire wave, including when an earlier chunk fails.
+            let mut ordered = {
+                let conn = schedule.lock().unwrap();
+                conn.prepare_cached("SELECT ordered.ordinal, targets.crate_key FROM temp.rust_schedule_wave_order ordered JOIN temp.rust_schedule_targets targets USING(unit_id) ORDER BY targets.crate_key")?
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, CrateKey>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            ordered.sort_unstable_by_key(|(_, key)| *key);
+            let (frozen_wave, mut combined_wave) = {
+                let frozen_snapshot = snapshot.clone();
+                let frozen_language = language.clone();
+                let frozen_keys = ordered.iter().map(|(_, key)| *key).collect::<Vec<_>>();
+                dirty_frozen_units.extend(summary_state.rust_batch_dirty.iter().copied());
+                dirty_frozen_units.extend(summary_state.scheduler_updates.keys().copied());
+                dirty_frozen_units.sort_unstable();
+                dirty_frozen_units.dedup();
+                let dirty = std::mem::take(&mut dirty_frozen_units);
+                let mut units = frozen_units.take();
+                let refreshed = units.is_none() || !dirty.is_empty();
+                let (next_state, view, path, units, label_bytes, summary_epoch, previous) = self
+                    .execute_selection_publication(move |conn| {
+                        let mut state = summary_state;
+                        state
+                            .fence
+                            .require_current(conn, &frozen_snapshot)
+                            .map_err(|error| error.context("Rust summary wave"))?;
+                        if !deferred_pending.is_empty() {
+                            super::rust_unit_summaries::note_pending(conn, &deferred_pending)?;
+                            state.rust_batch_dirty.extend(deferred_pending);
+                        }
+                        let producer = frozen_language.lock().unwrap();
+                        let mut previous = Vec::with_capacity(frozen_keys.len());
+                        for key in frozen_keys {
+                            state.retire_carried_topology_witness(&key);
+                            let interface = match state.report.interface_touched.get(&key) {
+                                Some(output) => output.clone(),
+                                None => super::unit_summaries::live_unit_interface(
+                                    conn,
+                                    &frozen_snapshot,
+                                    producer.as_ref(),
+                                    &key,
+                                )?,
+                            };
+                            previous.push((key, interface));
+                        }
+                        let summary_epoch = state.producer_epoch.clone().ok_or_else(|| {
+                            StoreError::corrupt("Rust batch summary has no producer epoch")
+                        })?;
+                        let (mut view, path) =
+                            super::unit_summaries::freeze_existing_rust_batch_view(
+                                conn,
+                                &frozen_snapshot,
+                                &mut state,
+                            )?;
+                        view.compact_into_frozen();
+                        state.rust_batch_view = Some(view.clone());
+                        if let Some(units) = &mut units {
+                            let units = std::sync::Arc::get_mut(units).expect(
+                                "retained frozen Rust units must be uniquely owned across waves",
+                            );
+                            super::rust_unit_summaries::refresh_native_units(
+                                conn,
+                                units,
+                                &mut frozen_units_label_bytes,
+                                &dirty,
+                            )?;
+                        } else {
+                            let (frozen, bytes) =
+                                super::rust_unit_summaries::freeze_native_units(conn)?;
+                            frozen_units_label_bytes = bytes;
+                            units = Some(std::sync::Arc::new(frozen));
+                        }
+                        let units = units.expect("frozen Rust units initialized");
+                        Ok::<_, StoreError>((
+                            state,
+                            view,
+                            path,
+                            units,
+                            frozen_units_label_bytes,
+                            summary_epoch,
+                            previous,
+                        ))
+                    })?;
+                summary_state = next_state;
+                frozen_units_label_bytes = label_bytes;
+                if refreshed {
+                    let units_bytes = units
+                        .capacity()
+                        .saturating_mul(
+                            std::mem::size_of::<(
+                                CrateKey,
+                                super::rust_unit_summaries::RustFrozenUnit,
+                            )>() + 16,
+                        )
+                        .saturating_add(frozen_units_label_bytes);
+                    if frozen_units_bytes != Some(units_bytes) {
+                        drop(frozen_units_charge.take());
+                        frozen_units_charge = Some(
+                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                        &request_budget.owner,
+                        units_bytes,
+                    ),
+                    );
+                        frozen_units_bytes = Some(units_bytes);
+                    }
                 }
-                let message = format!("crate derivation wave failed: {non_cancelled:?}");
-                return Err(
-                    if non_cancelled.iter().any(|error| {
-                        error.kind() == super::StoreErrorKind::RustDerivationVerifyMismatch
-                    }) {
-                        StoreError::rust_derivation_verify_mismatch(message)
-                    } else if non_cancelled.iter().any(StoreError::is_stale_generation) {
-                        StoreError::stale_generation(message)
-                    } else if non_cancelled
-                        .iter()
-                        .any(StoreError::is_missing_required_source_facts)
-                    {
-                        StoreError::missing_required_source_facts(message)
-                    } else {
-                        StoreError::new(message)
-                    },
+                frozen_units = Some(units.clone());
+                let combined_wave = CombinedSummaryWave {
+                    previous,
+                    topologies: Vec::new(),
+                    attached: Vec::new(),
+                    unadmitted: BTreeSet::new(),
+                };
+                let conn = schedule.lock().unwrap();
+                let slots = conn
+                    .prepare_cached(
+                        "SELECT crate_key,unit_id,summary_id FROM temp.rust_schedule_live",
+                    )?
+                    .query_map([], |row| {
+                        let entry = derivation::native_slot_row(Some((row.get(1)?, row.get(2)?)))
+                            .expect("live row is present");
+                        Ok((row.get::<_, CrateKey>(0)?, entry))
+                    })?
+                    .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+                debug_assert!(
+                    ordered.iter().all(|(_, key)| !slots.contains_key(key)),
+                    "a pending wave target must not have a frozen live slot"
+                );
+                let cyclic_components = conn.prepare_cached("SELECT targets.crate_key,components.component_id FROM temp.rust_schedule_targets targets JOIN temp.unit_schedule_components components USING(unit_id) WHERE components.cyclic=1")?
+                .query_map([], |row| Ok((row.get::<_, CrateKey>(0)?, row.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+                let bytes = slots.len().saturating_mul(128).saturating_add(
+                    cyclic_components
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(CrateKey, i64)>() + 16),
+                );
+                let charge =
+                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                        &request_budget.owner,
+                        bytes,
+                    );
+                let frozen_wave = std::sync::Arc::new(FrozenRustWave {
+                    path,
+                    slots,
+                    cyclic_components,
+                    units,
+                    view,
+                    summary_epoch,
+                    _charge: charge,
+                });
+                (frozen_wave, combined_wave)
+            };
+            let ordered_with_forced = {
+                let conn = schedule.lock().unwrap();
+                ordered
+                    .iter()
+                    .map(|(ordinal, key)| {
+                        // The private in-memory scheduler uses rusqlite 0.40.2's default 5s busy timeout,
+                        // with no interrupt, progress or custom busy handler and no competing connection.
+                        let (unit_id, forced) = conn
+                            .prepare_cached(WAVE_UNIT_SQL)?
+                            .query_row([ordinal], |row| {
+                                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+                            })?;
+                        Ok((unit_id, (*key, forced)))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let ordered_units: Vec<_> = ordered_with_forced
+                .iter()
+                .map(|(id, (key, _))| (*id, *key))
+                .collect();
+            let ordered_keys: HashMap<_, _> = ordered_with_forced.into_iter().collect();
+            assert_eq!(
+                ordered_keys.len(),
+                ordered_units.len(),
+                "scheduled handles are unique"
+            );
+            for (unit_id, key) in &ordered_units {
+                let unit = frozen_wave
+                    .units
+                    .get(key)
+                    .expect("scheduled unit is frozen");
+                assert_eq!(
+                    unit.unit_id, *unit_id,
+                    "frozen unit keeps its scheduled handle"
+                );
+            }
+            let ordered_keys_bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+                ordered_keys.capacity(),
+                std::mem::size_of::<(i64, (CrateKey, bool))>(),
+            );
+            let context = RustCombinedPassContext {
+                ordered_keys: Some(
+                    brokk_bifrost_core::retention_budget::Accounted::charged_required_with_bytes(
+                        &request_budget.owner,
+                        ordered_keys,
+                        ordered_keys_bytes,
+                    ),
+                ),
+                wave: Some(frozen_wave.clone()),
+                schedule: Some(schedule.clone()),
+                retry_owner: Some(request_budget.owner.clone()),
+                ..Default::default()
+            };
+            let env = RustCombinedWorkerEnv {
+                store: self,
+                connections: &request_connections,
+                snapshots: &snapshots,
+                active,
+                epoch: &epoch,
+                scheduled: &scheduled,
+                force_exports: &force_exports,
+                naming: &naming,
+                selected: &selected_inputs,
+                broad_targets: &broad_targets,
+                partial_scopes: &manifest_partial_scopes,
+                cancellation: &cancellation,
+                budget: request_budget,
+                module_walks: &module_walks,
+                required_products: &required_summary_products,
+                non_rs_probe,
+                carried_context: &carried_context,
+            };
+            let (next, context, result) = self.run_combined_rust_summary_window(
+                snapshot,
+                summary_state,
+                frozen_wave.view.clone(),
+                frozen_wave.path.clone(),
+                &ordered_units,
+                context,
+                &env,
+                &cancellation,
+            );
+            summary_state = next;
+            combined_wave.topologies.extend(context.topologies);
+            combined_wave
+                .attached
+                .extend(context.attached.into_iter().map(|(key, id)| (id, key)));
+            combined_wave.unadmitted.extend(context.unadmitted);
+            let failed_keys: HashSet<_> = summary_state
+                .report
+                .failed_unit_keys
+                .iter()
+                .copied()
+                .collect();
+            combined_wave
+                .unadmitted
+                .extend(ordered_units.iter().filter_map(|(unit_id, key)| {
+                    (summary_state.needs_topology.contains(key)
+                        || summary_state.failed_units.contains(unit_id)
+                        || failed_keys.contains(key))
+                    .then_some(*key)
+                }));
+            let failures = std::mem::take(&mut *context.failures.lock().unwrap());
+            if resolve_combined_wave_outcome(failures, result, &mut summary_state.report)? {
+                return Ok(ControlFlow::Continue(summary_state.report));
+            }
+            drop(frozen_wave);
+            derived_count += wave_count;
+            if summary_state.report.cancelled {
+                return Ok(ControlFlow::Continue(summary_state.report));
+            }
+            #[cfg(any(test, debug_assertions, feature = "test-support"))]
+            for (unit_id, key) in &ordered_units {
+                assert!(
+                    !summary_state.failed_units.contains(unit_id)
+                        || !summary_state.topology_reads.contains_key(key),
+                    "failed wave unit retains topology witness: {unit_id}, {key:?}"
                 );
             }
             let conn = schedule.lock().unwrap();
-            conn.execute_batch(
+            conn.execute_batch(&format!(
                 "DELETE FROM temp.rust_schedule_moved;
                 INSERT INTO temp.rust_schedule_live(crate_key,unit_id,summary_id)
-                SELECT outputs.crate_key,outputs.unit_id,outputs.summary_id
-                FROM temp.rust_schedule_outputs AS outputs
+                SELECT crate_key,unit_id,summary_id FROM ({WAVE_OUTPUT_ROWS})
                 WHERE true ON CONFLICT(crate_key) DO UPDATE SET unit_id=excluded.unit_id,
-                    summary_id=excluded.summary_id;",
-            )?;
+                    summary_id=excluded.summary_id;"
+            ))?;
             debug_assert_live_summary_invariant(&conn);
-            let mut outcomes = outcomes.into_inner().unwrap();
-            let outputs = conn.prepare_cached("SELECT outputs.crate_key,outputs.unit_id FROM temp.rust_schedule_outputs AS outputs
-                JOIN temp.rust_schedule_targets AS targets USING(crate_key) ORDER BY targets.unit_id")?
-                .query_map([], |row| Ok((row.get::<_, CrateKey>(0)?, row.get::<_, i64>(1)?)))?
-                .map(|row| {
-                    let (key, topology) = row?;
-                    Ok((key, topology, outcomes.remove(&key).expect("wave output has an outcome")))
-                }).collect::<rusqlite::Result<Vec<_>>>()?;
-            assert!(
-                outcomes.is_empty() && outputs.len() == wave_count,
-                "wave handoff mismatches selected inventory: expected {wave_count} outputs, got {}, unselected keys {:?}",
-                outputs.len(),
-                outcomes.keys().collect::<Vec<_>>(),
-            );
-            let pending = conn
+            let output_pairs = conn
                 .prepare_cached(
-                    "SELECT crate_key FROM temp.rust_schedule_targets WHERE pending = 1",
+                    "SELECT crate_key,unit_id FROM temp.rust_schedule_outputs ORDER BY unit_id",
                 )?
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-                .map(|key| crate_key_from_row(key?))
-                .collect::<Result<Vec<_>>>()?;
+                .query_map([], |row| {
+                    Ok((row.get::<_, CrateKey>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            dirty_frozen_units.extend(output_pairs.iter().map(|(key, _)| *key));
+            account_wave_outputs(
+                &ordered_units,
+                &output_pairs,
+                &summary_state.failed_units,
+                &summary_state.report.failed,
+            )?;
             let prior = if from_revision.is_some() {
                 prior_summaries(
                     &conn,
-                    &outputs.iter().map(|(key, _, _)| *key).collect::<Vec<_>>(),
+                    &output_pairs.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
                 )?
             } else {
                 BTreeMap::new()
             };
-            let outputs = outputs
-                .into_iter()
-                .map(|(key, pass_unit_id, outcome)| {
-                    (
-                        super::rust_unit_summaries::SummarySelection {
-                            key,
-                            pass_unit_id: PassUnitId(pass_unit_id),
-                            detached_label: None,
-                            selected_digest: None,
-                            content_witness: None,
-                        },
-                        outcome,
-                    )
-                })
-                .collect();
+            let barrier = self.finalize_rust_summary_barrier(
+                snapshot.clone(),
+                summary_state,
+                combined_wave.topologies,
+                combined_wave.previous,
+                combined_wave.attached,
+                output_pairs.iter().map(|(key, _)| *key).collect(),
+                combined_wave.unadmitted,
+                prior,
+                language.clone(),
+                cancellation.clone(),
+                self.statement_counter(),
+            )?;
             let SummaryBarrier {
                 state: next_state,
                 moved,
                 summary_ids,
                 live_summary_ids,
                 fresh_carried,
-            } = self.publish_rust_summary_barrier(
-                snapshot,
-                summary_state,
-                outputs,
-                pending,
-                prior,
-                language.clone(),
-                cancellation.clone(),
-            )?;
+            } = barrier;
             drop(frontier_wave);
             summary_state = next_state;
             apply_barrier_summary_ids(&conn, &summary_ids)?;
@@ -6819,15 +10019,13 @@ impl AnalyzerStore {
                     SELECT previous.crate_key,previous.content_witness FROM temp.rust_schedule_outputs outputs
                     JOIN temp.rust_schedule_previous previous USING(crate_key);")?;
                 let changed = changed_s1_capture_authorities(&conn)?;
-                let ContentConsumerVerification {
-                    moved: content_consumers,
-                    proofs: verified_carried,
-                } = match fresh_carried
+                let reverification_schedule = LegacyRustReverificationSchedule { schedule: &conn };
+                let verification = match fresh_carried
                     .expect("uncancelled barrier returns carried certificate")
                     .verify(&summary_state, |keys| {
                         self.reverify_rust_content_consumers(
                             &snapshots,
-                            &conn,
+                            &reverification_schedule,
                             &changed,
                             keys,
                             &mut missing_frontier_census,
@@ -6843,6 +10041,16 @@ impl AnalyzerStore {
                     }
                     Err(error) => return Err(error),
                 };
+                // Apply the verifier's detached enqueue and live withdrawals
+                // under the schedule boundary it already held. The next loop
+                // iteration's detached census observes the same rows.
+                reverification_schedule
+                    .apply_content_delta(&verification.detached, &verification.withdrawn_live)?;
+                let ContentConsumerVerification {
+                    moved: content_consumers,
+                    proofs: verified_carried,
+                    ..
+                } = verification;
                 // Transfer only to still-unattempted carried owners. The read-only
                 // verifier observed this pass's published wave selections. These
                 // records are attempt-local; replay validates them again before
@@ -6974,6 +10182,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             }
         }
         drop(waves_timing);
+        drop(frozen_units);
+        drop(frozen_units_charge);
         if summary_state.report.cancelled || cancellation.is_cancelled() {
             summary_state.report.cancelled = true;
             return Ok(ControlFlow::Continue(summary_state.report));
@@ -7564,6 +10774,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             Some(active),
             false,
             vec![RosterFailure::global("in_progress")],
+            &cancellation,
             move || Ok((ManifestBindingRoster::Detached(detached_keys), ())),
         )?;
         let detached_frontier_wave = request_budget.rust_staged_memory.frontier_wave();
@@ -7579,16 +10790,14 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 &cargo_manifests,
             );
             let pass_unit_id = schedule_pass_unit_id(&schedule.lock().unwrap(), &item.key)?;
-            let result = self.derive_rust_crate(
+            let native = self.derive_detached_rust_crate_outcome(
+                &request_connections,
                 item,
                 pass_unit_id,
                 &snapshots,
                 active,
                 &epoch,
-                None,
-                &HashSet::new(),
                 force_export,
-                false,
                 &naming,
                 &selected_inputs,
                 true,
@@ -7596,10 +10805,10 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 &cancellation,
                 request_budget,
                 &module_walks,
-                &request_connections,
                 require_summary_products,
                 non_rs_probe,
             )?;
+            let result = self.commit_native_outcome(native)?;
             debug_assert_eq!(result.pass_unit_id, pass_unit_id);
             derived_count += 1;
             schedule
@@ -7954,14 +11163,19 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             let selected = self.read_conn_for_workspace(&snapshots)?;
             let source = selected.unchecked_transaction()?;
             active.require_current(&source, &snapshot)?;
-            let (package_inputs, roster_complete) = target_map.finish_inputs(
-                &schedule.lock().unwrap(),
-                &source,
-                &snapshot,
-                &paths,
-                walk_inputs,
-                &witnesses,
-            )?;
+            let (package_inputs, roster_complete) = {
+                let schedule = schedule.lock().unwrap();
+                with_live_summary_selection(&schedule, |live| {
+                    target_map.finish_inputs(
+                        live,
+                        &source,
+                        &snapshot,
+                        &paths,
+                        walk_inputs,
+                        &witnesses,
+                    )
+                })?
+            };
             // Detached root membership also depends on the roots' own module
             // walks: a walk that cannot read a `#[path]` target hides that
             // module's claim and leaves the claimed file looking like a
@@ -8010,7 +11224,9 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             && roster_complete
             && package_topologies_complete
             && walks_complete
-            && inventory_errors.is_empty()
+            && !inventory_errors
+                .iter()
+                .any(|error| error.category.affects_roster_membership())
             && incomplete_detached.is_empty();
         let mut detached_failures = cargo_failures;
         if !detached_certificate_complete {
@@ -8162,8 +11378,18 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 counter,
                 Some(publication_memory.clone()),
             );
-            let schedule = schedule.into_inner().unwrap();
-            if !package_routes::summary_set_matches(&tx, &snapshot, &schedule)? {
+            let schedule = std::sync::Arc::try_unwrap(schedule).unwrap_or_else(|_| panic!("Rust schedule still shared at finalization")).into_inner().unwrap();
+            let summary_set_matches = with_live_summary_selection(&schedule, |live| {
+                package_routes::summary_set_matches(&tx, &snapshot, live)
+            })?;
+            #[cfg(test)]
+            let summary_set_matches = {
+                let mut hook = FORCE_SCOPED_FALLBACK_FOR_TEST.lock().unwrap();
+                let force = scoped_fallback && hook.as_ref() == Some(&snapshot.workspace_id);
+                if force { hook.take(); }
+                summary_set_matches && !force
+            };
+            if !summary_set_matches {
                 let stale = package_routes::PublicationBase::stale(&snapshot);
                 if !scoped_fallback {
                     return Err(stale);
@@ -8274,6 +11500,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             }
             tx.commit()?;
             if let Some(owner) = candidate_owner {
+                report.candidate_final_publication_staged = true;
                 let publication_snapshot = snapshot.clone();
                 let publication_cancellation = cancellation.clone();
                 let publication_retention = retention.clone();
@@ -8366,14 +11593,13 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn publish_rust_summary_barrier(
         &self,
         snapshot: &WorkspaceSnapshotId,
         mut state: super::unit_summaries::UnitSummaryPassState,
         outputs: Vec<(super::rust_unit_summaries::SummarySelection, S1WaveOutcome)>,
         pending: Vec<CrateKey>,
-        prior_summaries: BTreeMap<CrateKey, Option<i64>>,
+        prior_summaries: BTreeMap<CrateKey, super::rust_unit_summaries::LiveSummarySlot>,
         publication_language: SummaryLanguage,
         cancellation: crate::CancellationToken,
     ) -> Result<SummaryBarrier> {
@@ -8387,8 +11613,18 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         );
         let snapshot = snapshot.clone();
         let statements = self.statement_counter();
-        self.execute_selection_publication(move |conn| {
-            state.fence.require_current(conn, &snapshot)
+        let prepare_snapshot = snapshot.clone();
+        let prepare_statements = statements.clone();
+        let prepare_language = publication_language.clone();
+        let prepare_cancellation = cancellation.clone();
+        let prepared = self.execute_selection_publication(move |conn| -> Result<_> {
+            let snapshot = prepare_snapshot;
+            let statements = prepare_statements;
+            let publication_language = prepare_language;
+            let cancellation = prepare_cancellation;
+            state
+                .fence
+                .require_current(conn, &snapshot)
                 .map_err(|error| error.context("Rust summary wave"))?;
             let _trace = super::unit_summaries::StatementCount::register(conn, &statements);
             // Capture before any publication: a carried validation or a same-revision
@@ -8443,7 +11679,11 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         });
                         #[cfg(any(test, feature = "test-support"))]
                         if let Some(budget) = &state.witness_budget {
-                            budget.rust_s1_events.lock().unwrap().push(S1Event::Refused(unit));
+                            budget
+                                .rust_s1_events
+                                .lock()
+                                .unwrap()
+                                .push(S1Event::Refused(unit));
                         }
                         RustTopologyWitness::Produced(reads)
                     }
@@ -8463,7 +11703,10 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     RustTopologyWitness::S1Verified(_) => {
                         state.report.rust_topology_reuse_owners.insert(unit);
                     }
-                    RustTopologyWitness::CarriedSummary(_) | RustTopologyWitness::CarriedTopology(_) => unreachable!("only workers enter the output barrier"),
+                    RustTopologyWitness::CarriedSummary(_)
+                    | RustTopologyWitness::CarriedTopology(_) => {
+                        unreachable!("only workers enter the output barrier")
+                    }
                 }
                 assert!(
                     wave_topology_reads.insert(unit, reads).is_none(),
@@ -8480,20 +11723,25 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 &cancellation,
             )?;
             if state.report.cancelled {
-                return Ok(SummaryBarrier {
+                return Ok((
                     state,
-                    moved: Vec::new(),
-                    summary_ids: BTreeMap::new(),
-                    live_summary_ids: BTreeMap::new(),
-                    fresh_carried: None,
-                });
+                    topologies,
+                    previous,
+                    Vec::new(),
+                    Vec::new(),
+                    attestations,
+                    backfills,
+                    wave_topology_reads,
+                ));
             }
             // Attach the existing topology for attested units. Let the single
             // shared lookup decide whether they need ordinary invalidation.
-            let attached = super::rust_unit_summaries::attach_selections(conn, &selections)?;
+            let mut attached = super::rust_unit_summaries::attach_selections(conn, &selections)?;
+            attached.sort_unstable_by_key(|(_, key)| *key);
             let output_keys = attached.iter().map(|&(_, key)| key).collect::<Vec<_>>();
             let units = attached.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-            let scheduled = attached.iter()
+            let scheduled = attached
+                .iter()
                 .filter_map(|&(id, key)| (!attestations.contains_key(&key)).then_some(id))
                 .collect::<Vec<_>>();
             state.report.units = conn
@@ -8501,34 +11749,155 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 .query_row([], |row| row.get(0))?;
             state.invalidate_scheduled_units(conn, &scheduled)?;
             super::rust_unit_summaries::note_attempted(conn, &units)?;
-            let mut unadmitted = BTreeSet::new();
-            for &(id, key) in &attached {
-                if cancellation.is_cancelled() {
-                    state.report.cancelled = true;
-                    break;
+            Ok((
+                state,
+                topologies,
+                previous,
+                attached,
+                output_keys,
+                attestations,
+                backfills,
+                wave_topology_reads,
+            ))
+        })?;
+        let (
+            mut state,
+            topologies,
+            previous,
+            attached,
+            output_keys,
+            mut attestations,
+            mut backfills,
+            mut wave_topology_reads,
+        ) = prepared;
+        if state.report.cancelled {
+            return Ok(SummaryBarrier {
+                state,
+                moved: Vec::new(),
+                summary_ids: BTreeMap::new(),
+                live_summary_ids: BTreeMap::new(),
+                fresh_carried: None,
+            });
+        }
+        let mut unadmitted = BTreeSet::new();
+        let mut position = 0;
+        while position < attached.len() {
+            if cancellation.is_cancelled() {
+                state.report.cancelled = true;
+                break;
+            }
+            let (id, key) = attached[position];
+            if !attestations.contains_key(&key) {
+                let start = position;
+                while position < attached.len() && !attestations.contains_key(&attached[position].1)
+                {
+                    position += 1;
                 }
+                let group = attached[start..position].to_vec();
+                let prep_snapshot = snapshot.clone();
+                let prep_statements = statements.clone();
+                let prep_cancellation = cancellation.clone();
+                let (next_state, next_witnesses, next_unadmitted, ready, view) = self.execute_selection_publication(move |conn| -> Result<_> {
+                    let mut state = state;
+                    let mut witnesses = wave_topology_reads;
+                    #[cfg(any(test, feature = "test-support"))]
+                    let mut unadmitted = unadmitted;
+                    state.fence.require_current(conn, &prep_snapshot)?;
+                    let _trace = super::unit_summaries::StatementCount::register(conn, &prep_statements);
+                    let mut ready = Vec::new();
+                    for (id, key) in group {
+                        if prep_cancellation.is_cancelled() { state.report.cancelled = true; break; }
+                        #[cfg(any(test, feature = "test-support"))]
+                        if take_forced_summary_failure(&key) {
+                            let label = format!("rust unit {}", brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&key));
+                            state.report.failed.push((label.clone(), "fixture forced summary failure".to_owned()));
+                            state.report.failed_causes.push((label, brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause::FixpointExhausted));
+                            state.report.failed_unit_keys.push(key);
+                            unadmitted.insert(key);
+                            continue;
+                        }
+                        if let Some(reads) = witnesses.remove(&key) {
+                            assert!(state.topology_reads.insert(key, reads).is_none(), "a topology witness belongs to one pending publication attempt: {key:?}");
+                        }
+                        state.scheduler_updates.insert(key, false);
+                        if !state.needs_topology.is_empty() && super::unit_summaries::has_pending_rust_dependency(conn, id)? {
+                            conn.prepare_cached("UPDATE temp.rust_unit_summary_units SET attempted=0 WHERE unit_id=?1")?.execute([id])?;
+                            continue;
+                        }
+                        ready.push((id,key));
+                    }
+                    let view = if ready.is_empty() || state.report.cancelled { None } else { Some(super::unit_summaries::freeze_existing_rust_batch_view(conn, &prep_snapshot, &mut state)?) };
+                    Ok((state, witnesses, unadmitted, ready, view))
+                })?;
+                state = next_state;
+                wave_topology_reads = next_witnesses;
+                unadmitted = next_unadmitted;
+                if let Some((view, path)) = view {
+                    let (next_state, result) = self.run_existing_rust_summary_window(
+                        &snapshot,
+                        state,
+                        view,
+                        path,
+                        &ready,
+                        HashMap::new(),
+                        &cancellation,
+                    );
+                    state = next_state;
+                    for (_, key) in &ready {
+                        state.topology_reads.remove(key);
+                    }
+                    result?;
+                    for (_, key) in &ready {
+                        if state.needs_topology.contains(key)
+                            || state.report.failed_unit_keys.contains(key)
+                        {
+                            unadmitted.insert(*key);
+                        }
+                    }
+                }
+                continue;
+            }
+            position += 1;
+            let hit = attestations
+                .remove(&key)
+                .expect("a non-windowed unit is attested");
+            let witness = wave_topology_reads.remove(&key);
+            let backfill = backfills.remove(&key);
+            let turn_snapshot = snapshot.clone();
+            let turn_language = publication_language.clone();
+            let turn_statements = statements.clone();
+            let turn_cancellation = cancellation.clone();
+            let (next_state, next_unadmitted) = self.execute_selection_publication(move |conn| -> Result<_> {
+                let mut state = state;
+                let mut unadmitted = unadmitted;
+                let snapshot = turn_snapshot;
+                let statements = turn_statements;
+                let cancellation = turn_cancellation;
+                let producer = turn_language.lock().unwrap();
+                let language = producer.as_ref();
+                state.fence.require_current(conn, &snapshot)?;
+                let _trace = super::unit_summaries::StatementCount::register(conn, &statements);
                 #[cfg(any(test, feature = "test-support"))]
                 if take_forced_summary_failure(&key) {
                     // A real failed turn: the topology published, but no
                     // summary version opens at this revision. The settlement
                     // closes the unit's older version when the pass ends.
-                    state.report.failed.push((
-                        format!(
-                            "rust unit {}",
-                            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&key)
-                        ),
-                        "fixture forced summary failure".to_owned(),
-                    ));
-                    unadmitted.insert(key);
-                    continue;
-                }
-                if let Some(reads) = wave_topology_reads.remove(&key) {
-                    assert!(
-                        state.topology_reads.insert(key, reads).is_none(),
-                        "a topology witness belongs to one pending publication attempt: {key:?}"
+                    let label = format!(
+                        "rust unit {}",
+                        brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&key)
                     );
+                    state.report.failed.push((label.clone(), "fixture forced summary failure".to_owned()));
+                    state.report.failed_causes.push((label, brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause::FixpointExhausted));
+                    state.report.failed_unit_keys.push(key);
+                    unadmitted.insert(key);
+                    return Ok((state, unadmitted));
                 }
-                if let Some(hit) = attestations.remove(&key) {
+                if let Some(reads) = witness {
+                    assert!(state.topology_reads.insert(key, reads).is_none(), "a topology witness belongs to one pending publication attempt: {key:?}");
+                }
+                let mut backfills = BTreeMap::new();
+                if let Some(value) = backfill { backfills.insert(key, value); }
+                {
                     super::rust_unit_summaries::stage_exact_carried(
                         conn, &snapshot, id, Some(hit.summary_id), hit.source_frontier,
                     )?;
@@ -8537,10 +11906,10 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         conn, &snapshot, language, &cancellation, &statements, id, hit,
                     );
                     match publication {
-                        Ok(()) => {}
+                        Ok(_) => {}
                         Err(error) if error.is_cancelled() => {
                             state.report.cancelled = true;
-                            break;
+                            return Ok((state, unadmitted));
                         }
                         Err(error) => return Err(error),
                     }
@@ -8579,38 +11948,56 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                             format!("rust_crates.walk_receipt_backfill unit={key:?} outcome={backfill:?}")
                         });
                     }
-                } else {
-                    let failures = state.report.failed.len();
-                    let publication = state.publish_scheduled_unit(
-                        conn, &snapshot, language, &cancellation, &statements, id,
-                    );
-                    match publication {
-                        Ok(()) => {}
-                        Err(error) if error.is_cancelled() => {
-                            state.report.cancelled = true;
-                            break;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    if state.needs_topology.contains(&key)
-                        || state.report.failed.len() != failures
-                    {
-                        unadmitted.insert(key);
-                    }
                 }
-                if state.report.cancelled {
-                    break;
-                }
-            }
-            if state.report.cancelled {
-                return Ok(SummaryBarrier {
-                    state,
-                    moved: Vec::new(),
-                    summary_ids: BTreeMap::new(),
-                    live_summary_ids: BTreeMap::new(),
-                    fresh_carried: None,
-                });
-            }
+                Ok((state, unadmitted))
+            })?;
+            state = next_state;
+            unadmitted = next_unadmitted;
+        }
+        if state.report.cancelled {
+            return Ok(SummaryBarrier {
+                state,
+                moved: Vec::new(),
+                summary_ids: BTreeMap::new(),
+                live_summary_ids: BTreeMap::new(),
+                fresh_carried: None,
+            });
+        }
+        self.finalize_rust_summary_barrier(
+            snapshot,
+            state,
+            topologies,
+            previous,
+            attached,
+            output_keys,
+            unadmitted,
+            prior_summaries,
+            publication_language,
+            cancellation,
+            statements,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_rust_summary_barrier(
+        &self,
+        snapshot: WorkspaceSnapshotId,
+        mut state: super::unit_summaries::UnitSummaryPassState,
+        topologies: Vec<i64>,
+        previous: Vec<(CrateKey, Option<Vec<u8>>)>,
+        attached: Vec<(i64, CrateKey)>,
+        output_keys: Vec<CrateKey>,
+        unadmitted: BTreeSet<CrateKey>,
+        prior_summaries: BTreeMap<CrateKey, super::rust_unit_summaries::LiveSummarySlot>,
+        publication_language: SummaryLanguage,
+        cancellation: crate::CancellationToken,
+        statements: super::unit_summaries::StatementCounter,
+    ) -> Result<SummaryBarrier> {
+        self.execute_selection_publication(move |conn| {
+            state.fence.require_current(conn, &snapshot).map_err(|error| error.context("Rust summary wave"))?;
+            let _trace = super::unit_summaries::StatementCount::register(conn, &statements);
+            let producer = publication_language.lock().unwrap();
+            let language = producer.as_ref();
             super::rust_unit_summaries::repair_settled_versions(
                 conn,
                 &snapshot,
@@ -8683,7 +12070,10 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 moved_positions.entry(*key).or_insert(position);
             }
             for (key, prior) in prior_summaries {
-                if summary_availability_moved(prior, summary_ids.get(&key).copied().flatten().map(|slot| slot.summary_id)) {
+                if summary_availability_moved(
+                    prior,
+                    summary_ids.get(&key).copied().flatten().map(|slot| slot.summary_id),
+                ) {
                     if let Some(&position) = moved_positions.get(&key) {
                         moved[position].1 = "summary_available_dependent";
                     } else {
@@ -9464,6 +12854,17 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         conn: &Connection,
         root_path: String,
         cfg: &str,
+        observe: impl FnMut(&[WalkRow]),
+    ) -> Result<PreparedModuleWalk> {
+        conn.execute_batch(MODULE_WALK_ADMITTED_SCHEMA)?;
+        self.walk_crate_modules_prepared_observing(conn, root_path, cfg, observe)
+    }
+
+    fn walk_crate_modules_prepared_observing(
+        &self,
+        conn: &Connection,
+        root_path: String,
+        cfg: &str,
         mut observe: impl FnMut(&[WalkRow]),
     ) -> Result<PreparedModuleWalk> {
         let _admitted_guard = ModuleWalkAdmittedGuard(conn);
@@ -9574,7 +12975,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
     fn lookup_s1(
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
-        scheduled: &HashSet<CrateKey>,
+        selection: &derivation::FrozenNativeSelection<'_>,
         item: &PreparedCrate,
         selected_bindings: &S1SelectedBindings,
         selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
@@ -9704,7 +13105,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         };
         let verified = if global_frontier.is_some() {
             if let Some(acquired) = &acquired {
-                let mut select = |key| derivation::admit_foreign_unit(conn, scheduled, key);
+                let mut select = |key| derivation::NativeForeignSelection::admit(selection, key);
                 match derivation::verify_acquired_frontier_at(
                     conn,
                     budget,
@@ -9736,7 +13137,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 selected,
                 Some(&raw),
                 cancellation,
-                |key| derivation::admit_foreign_unit(conn, scheduled, key),
+                |key| derivation::NativeForeignSelection::admit(selection, key),
             )?
         };
         let Some(verified) = verified else {
@@ -9825,6 +13226,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         conn: &Connection,
         item: &PreparedCrate,
         snapshot: &WorkspaceSnapshotId,
+        selection: &derivation::FrozenNativeSelection<'_>,
         naming: &brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
         selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
         broad_target_complete: bool,
@@ -9854,7 +13256,12 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     target_kind(item.target.kind)
                 )
             });
-            let walk = self.walk_crate_modules(conn, stable_path(&item.target.root_path), &cfg)?;
+            let walk = self.walk_crate_modules_prepared_observing(
+                conn,
+                stable_path(&item.target.root_path),
+                &cfg,
+                |_| {},
+            )?;
             module_walks.0.insert(item.key, walk)
         };
         let rows = &walk.rows;
@@ -10134,16 +13541,11 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             .dependencies
             .iter()
             .filter_map(|(_, _, key)| *key)
-            .map(|key| {
-                conn.prepare_cached(LIVE_DIRECT_SELECTION_SQL)?
-                    .query_row([key.as_slice()], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-                    })
-                    .optional()
-                    .map(|selection| selection.map(|(_, summary)| (key, summary)))
+            .filter_map(|key| match selection.slot(&key) {
+                super::rust_unit_summaries::LiveSummarySlot::Missing => None,
+                slot => Some((key, slot.summary_id())),
             })
-            .filter_map(|selection| selection.transpose())
-            .collect::<rusqlite::Result<_>>()?;
+            .collect();
         let published: HashSet<String> = if live_direct.is_empty() {
             HashSet::new()
         } else {
@@ -10292,18 +13694,25 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         })
     }
 
+    /// Run one Rust crate derivation on a worker-owned pinned snapshot:
+    /// probe S1 attestation before reserving any stage, derive natively
+    /// into a lazily reserved stage, then run `after_native` on the worker
+    /// connection before rolling back and recycling the connection. The
+    /// closure returns its trace guards alongside its product; they drop
+    /// after `guard.finish()` and before `finish_read`, matching the
+    /// pre-extraction counting window. The `Option<T>` is `None` only on
+    /// the attested early return, where `after_native` never runs.
     #[allow(clippy::too_many_arguments)]
-    fn derive_rust_crate(
+    fn derive_rust_crate_on_pinned_connection<T, G>(
         &self,
+        request_connections: &RequestCrateConnections,
         item: &PreparedCrate,
         pass_unit_id: PassUnitId,
         snapshots: &WorkspaceSnapshots,
         active: package_routes::ActiveAttempt,
         epoch: &str,
-        schedule: Option<&Mutex<Connection>>,
-        scheduled: &HashSet<CrateKey>,
+        selection: &derivation::FrozenNativeSelection<'_>,
         force_export: bool,
-        skip_corrupt_frontier: bool,
         naming: &brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
         selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
         broad_target_complete: bool,
@@ -10311,68 +13720,436 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         cancellation: &crate::CancellationToken,
         budget: &super::cache_budget::StoreCacheBudget,
         module_walks: &ModuleWalkMemo,
-        request_connections: &RequestCrateConnections,
         require_summary_products: bool,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
-    ) -> Result<DerivedCrate> {
-        let _crate_timing = crate::profiling::scope_with(|| {
-            format!(
-                "rust_crates.crate name={} kind={} root={}",
-                item.target.name,
-                target_kind(item.target.kind),
-                stable_path(&item.target.root_path)
-            )
-        });
-        let (dedicated, baseline) = request_connections.acquire(self)?;
-        let snapshot_tx = dedicated.begin_pinned_snapshot_and_select(self, snapshots)?;
+        after_native: impl FnOnce(UnitsSelectedConnection<'_>, &mut NativeOutcome) -> Result<(T, G)>,
+    ) -> Result<(NativeOutcome, Option<T>)> {
+        // Declared before the connection so SQLite closes before stage removal
+        // if cleanup fails or the worker unwinds.
+        let mut reserved_stage;
+        let factory = self.rust_connection_factory();
+        let (dedicated, baseline) = request_connections.acquire(&factory)?;
         let conn = &dedicated.conn;
-        if let Some(schedule) = schedule {
-            let schedule = schedule.lock().unwrap();
-            let visible = schedule
-                .prepare_cached(RUST_VISIBLE_TOPOLOGIES_SQL.as_str())?
-                .query_map([item.key.as_slice()], |row| {
-                    Ok(serde_json::json!([
-                        brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
-                            &row.get::<_, [u8; 32]>(0)?
-                        ),
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<i64>>(2)?
-                    ]))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            conn.prepare_cached(
-                "INSERT INTO temp.rust_schedule_live(crate_key,unit_id,summary_id)
-                SELECT unhex(value->>0),value->>1,value->>2 FROM json_each(?1)",
-            )?
-            .execute([
-                serde_json::to_string(&visible).expect("visible topology selections serialize")
-            ])?;
-        }
-        // Run debug-only sanity checks before installing StatementTrace so
-        // neither they nor SQLite's internal `PRAGMA function_list`
-        // sub-statement inflate dev-profile production SQL work counters.
-        debug_assert!(
-            conn.prepare_cached(LIVE_AVAILABILITY_SQL)?
-                .query_row([item.key.as_slice()], |_| Ok(()))
-                .optional()?
-                .is_none(),
-            "a crate is published only after its own derivation returns"
-        );
-        debug_assert_crate_functions(conn);
-        // The module walk reads `rust_source_declaration_scopes` for enum
-        // claims, and this connection has not necessarily prepared it. Create
-        // the views before the trace so the dense-edit work counters stay put.
-        conn.execute_batch(derivation::source_declaration_scopes_schema_sql())?;
-        #[cfg(any(test, feature = "test-support"))]
-        let trace = StatementTrace::with_memory(
+        let language = super::rust_unit_summaries::RustUnitSummaries;
+        let guard = super::unit_summaries::WorkerConnectionGuard {
             conn,
-            self.crate_statement_counter.lock().unwrap().clone(),
-            Some(budget.rust_staged_memory.clone()),
+            language: &language,
+            active: true,
+        };
+        let mut snapshot =
+            dedicated.begin_pinned_snapshot_and_select_revisions(&factory, snapshots)?;
+        super::rust_unit_summaries::install_rust_worker_connection_hook(conn, false)?;
+        let mut probed = None;
+        #[cfg(any(test, feature = "test-support"))]
+        let authorizer_guard = {
+            use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+            conn.flush_prepared_statement_cache();
+            let guard = super::connection_authorizer::restore_guard_on_drop(conn);
+            super::connection_authorizer::compose_guard(conn, |ctx: AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = ctx.action
+                    && [
+                        "selected_rust_unit_closure",
+                        "selected_rust_unit_summaries",
+                        "selected_rust_unverified_summaries",
+                        "selected_rust_missing_summaries",
+                        "selected_rust_roster_state",
+                        "selected_rust_roster_bindings",
+                    ]
+                    .contains(&table_name)
+                {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            })?;
+            guard
+        };
+        if !force_export && !require_summary_products {
+            #[cfg(any(test, feature = "test-support"))]
+            factory
+                .workspace_selection_counters
+                .rust_pinned_probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let probe = {
+                #[cfg(any(test, feature = "test-support"))]
+                let _native_derive = NativeDeriveScope::enter();
+                #[cfg(any(test, feature = "test-support"))]
+                let _probe_trace = StatementTrace::with_memory(
+                    conn,
+                    self.crate_statement_counter.lock().unwrap().clone(),
+                    Some(budget.rust_staged_memory.clone()),
+                );
+                self.probe_rust_crate_s1_on_connection(
+                    conn,
+                    item,
+                    snapshots,
+                    epoch,
+                    selection,
+                    force_export,
+                    naming,
+                    selected_inputs,
+                    broad_target_complete,
+                    manifest_partial_scope,
+                    cancellation,
+                    budget,
+                    module_walks,
+                    require_summary_products,
+                    non_rs_probe,
+                )?
+            };
+            if matches!(probe.lookup, S1Lookup::Attested(_)) {
+                let native = self.derive_rust_crate_on_connection(
+                    conn,
+                    item,
+                    pass_unit_id,
+                    snapshots,
+                    active,
+                    epoch,
+                    selection,
+                    force_export,
+                    naming,
+                    selected_inputs,
+                    broad_target_complete,
+                    manifest_partial_scope,
+                    cancellation,
+                    budget,
+                    module_walks,
+                    require_summary_products,
+                    non_rs_probe,
+                    None,
+                    Some(probe),
+                )?;
+                debug_assert!(matches!(native, NativeOutcome::Attested(_)));
+                #[cfg(any(test, feature = "test-support"))]
+                drop(authorizer_guard);
+                conn.execute_batch("ROLLBACK")?;
+                drop(snapshot);
+                guard.finish()?;
+                #[cfg(any(test, feature = "test-support"))]
+                derivation::assert_native_temp_clean(conn)?;
+                if let Some((dedicated, baseline)) = dedicated.finish_read(baseline)? {
+                    request_connections.recycle(dedicated, baseline);
+                }
+                return Ok((native, None));
+            }
+            probed = Some(probe);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            drop(authorizer_guard);
+            // The worker hook guards derivation, not selection setup. Its
+            // temporary-table write restrictions must end before filling units.
+            super::connection_authorizer::clear_test_authorizer(conn)?;
+        }
+        snapshot.fill_units(snapshots)?;
+        #[cfg(any(test, feature = "test-support"))]
+        factory
+            .workspace_selection_counters
+            .rust_pinned_fills
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let filled_conn = snapshot.connection_with_units();
+        reserved_stage = Some(
+            super::rust_unit_summaries::staged::UnitStageSnapshot::reserve_empty(
+                conn,
+                budget,
+                cancellation,
+            )?,
         );
+        let stage = reserved_stage.as_mut().expect("reserved Rust stage");
+        #[cfg(any(test, feature = "test-support"))]
+        let batch_listener = self.batch_summary_listener.lock().unwrap().clone();
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            let _trace = batch_listener.clone().map(|listener| {
+                brokk_bifrost_core::cache_db::sql_profile::attach_listener(conn, listener)
+            });
+            stage.attach_empty_readonly_in_read_tx(conn)?;
+        }
+        super::rust_unit_summaries::install_rust_worker_connection_hook(conn, true)?;
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            conn.transaction_state(Some(super::rust_unit_summaries::staged::SCHEMA))?,
+            rusqlite::TransactionState::None
+        );
+        let probe = probed;
+        let mut native = self.derive_rust_crate_on_connection(
+            &filled_conn,
+            item,
+            pass_unit_id,
+            snapshots,
+            active,
+            epoch,
+            selection,
+            force_export,
+            naming,
+            selected_inputs,
+            broad_target_complete,
+            manifest_partial_scope,
+            cancellation,
+            budget,
+            module_walks,
+            require_summary_products,
+            non_rs_probe,
+            Some((stage, filled_conn)),
+            probe,
+        )?;
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            conn.transaction_state(Some(super::rust_unit_summaries::staged::SCHEMA))?,
+            rusqlite::TransactionState::None
+        );
+        let (phased, trace_guards) = after_native(filled_conn, &mut native)?;
+        conn.execute_batch("ROLLBACK")?;
+        drop(snapshot);
+        guard.finish()?;
+        drop(trace_guards);
+        #[cfg(any(test, feature = "test-support"))]
+        derivation::assert_native_temp_clean(conn)?;
+        if let Some((dedicated, baseline)) = dedicated.finish_read(baseline)? {
+            request_connections.recycle(dedicated, baseline);
+        }
+        if let NativeOutcome::Produced(publication) = &mut native {
+            debug_assert!(publication.stage.is_none());
+            publication.stage = Some(std::sync::Arc::new(
+                reserved_stage.take().expect("reserved Rust stage"),
+            ));
+        }
+        Ok((native, Some(phased)))
+    }
+
+    /// Run native and summary derivation on one worker-owned main snapshot.
+    #[allow(clippy::too_many_arguments)]
+    fn derive_combined_rust_crate_outcome(
+        &self,
+        request_connections: &RequestCrateConnections,
+        item: &PreparedCrate,
+        pass_unit_id: PassUnitId,
+        snapshots: &WorkspaceSnapshots,
+        active: package_routes::ActiveAttempt,
+        epoch: &str,
+        scheduled: &HashSet<CrateKey>,
+        force_export: bool,
+        naming: &brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
+        selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
+        broad_target_complete: bool,
+        manifest_partial_scope: &ManifestPartialScope,
+        cancellation: &crate::CancellationToken,
+        budget: &super::cache_budget::StoreCacheBudget,
+        module_walks: &ModuleWalkMemo,
+        require_summary_products: bool,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        wave: &FrozenRustWave,
+        overrides: Option<
+            &HashMap<CrateKey, Option<(i64, super::rust_unit_summaries::LiveSummarySlot)>>,
+        >,
+        view: &super::unit_summaries::PreWaveView,
+    ) -> Result<CombinedNativeOutcome> {
+        let selection = wave.selection(&item.key, overrides, scheduled);
+        #[cfg(any(test, feature = "test-support"))]
+        let batch_listener = self.batch_summary_listener.lock().unwrap().clone();
+        let (native, summary) = self.derive_rust_crate_on_pinned_connection(
+            request_connections,
+            item,
+            pass_unit_id,
+            snapshots,
+            active,
+            epoch,
+            &selection,
+            force_export,
+            naming,
+            selected_inputs,
+            broad_target_complete,
+            manifest_partial_scope,
+            cancellation,
+            budget,
+            module_walks,
+            require_summary_products,
+            non_rs_probe,
+            |units, native| {
+                let conn = &*units;
+                super::rust_unit_summaries::install_rust_summary_phase_guard(conn)?;
+                let statements = self.statement_counter();
+                let _statement_trace = matches!(native, NativeOutcome::Produced(_))
+                    .then(|| super::unit_summaries::StatementCount::register(conn, &statements));
+                #[cfg(any(test, feature = "test-support"))]
+                let _batch_trace = if matches!(native, NativeOutcome::Produced(_)) {
+                    batch_listener.map(|listener| {
+                        brokk_bifrost_core::cache_db::sql_profile::attach_listener(conn, listener)
+                    })
+                } else {
+                    None
+                };
+                let summary = if let NativeOutcome::Produced(publication) = &mut *native {
+                    let probes = declared_inputs::override_probes(
+                        publication
+                            .declared_probes
+                            .as_ref()
+                            .expect("native publication commits at most once")
+                            .clone(),
+                    );
+                    let declaration = declared_inputs::DeclarationRef {
+                        state: publication.declared_state,
+                        probes: &probes,
+                        placed: &publication.declared_placed,
+                    };
+                    let directory = stable_path(&item.target.configuration_directory);
+                    let input = super::rust_unit_summaries::NativeSummaryInputs {
+                        key: item.key,
+                        topology_digest: publication.digest.0,
+                        producer_epoch: &wave.summary_epoch,
+                        directory: &directory,
+                        declaration,
+                        selected: selected_inputs,
+                        units: &wave.units,
+                    };
+                    let reads = match &publication.outcome {
+                        S1WaveOutcome::StagedExport(_, reads)
+                        | S1WaveOutcome::Refused(_, _, reads) => reads.clone(),
+                        S1WaveOutcome::Attested(_) => {
+                            unreachable!("attested native outcome has no products")
+                        }
+                    };
+                    let selections = reads
+                        .iter()
+                        .map(|read| {
+                            use derivation::TopologyAvailability;
+                            match read.availability {
+                                TopologyAvailability::Absent => None,
+                                TopologyAvailability::Unavailable => {
+                                    Some(super::unit_summaries::FrozenRustTopologySelection {
+                                        pending: true,
+                                        selected_unit_id: None,
+                                        carried_summary_id: None,
+                                    })
+                                }
+                                TopologyAvailability::Present => {
+                                    Some(super::unit_summaries::FrozenRustTopologySelection {
+                                        pending: false,
+                                        selected_unit_id: read.selected,
+                                        carried_summary_id: read.summary,
+                                    })
+                                }
+                            }
+                        })
+                        .collect();
+                    Some(
+                        match super::rust_unit_summaries::native_summary_inputs(
+                            conn,
+                            &snapshots["rust"],
+                            &input,
+                        ) {
+                            Ok(unit) => super::unit_summaries::derive_native_rust_summary(
+                                conn,
+                                &snapshots["rust"],
+                                &wave.summary_epoch,
+                                view,
+                                unit,
+                                publication
+                                    .summary_header
+                                    .take()
+                                    .expect("produced native outcome has a summary header"),
+                                reads,
+                                selections,
+                                budget,
+                                cancellation,
+                            ),
+                            Err(error) => super::unit_summaries::RustPrefetchedSummary {
+                                result: Err(error),
+                                retry_keys: reads.iter().map(|read| read.unit_key).collect(),
+                            },
+                        },
+                    )
+                } else {
+                    None
+                };
+                #[cfg(any(test, feature = "test-support"))]
+                let trace_guards = (_statement_trace, _batch_trace);
+                #[cfg(not(any(test, feature = "test-support")))]
+                let trace_guards = (_statement_trace,);
+                Ok((summary, trace_guards))
+            },
+        )?;
+        Ok(CombinedNativeOutcome {
+            native,
+            summary: summary.flatten(),
+        })
+    }
+
+    /// Derive one detached root natively on a worker-owned pinned
+    /// snapshot. Detached targets observe no live slots, no scheduled
+    /// peers, and no cyclic component, and their summaries settle through
+    /// the barrier window, so no summary phase runs here.
+    #[allow(clippy::too_many_arguments)]
+    fn derive_detached_rust_crate_outcome(
+        &self,
+        request_connections: &RequestCrateConnections,
+        item: &PreparedCrate,
+        pass_unit_id: PassUnitId,
+        snapshots: &WorkspaceSnapshots,
+        active: package_routes::ActiveAttempt,
+        epoch: &str,
+        force_export: bool,
+        naming: &brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
+        selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
+        broad_target_complete: bool,
+        manifest_partial_scope: &ManifestPartialScope,
+        cancellation: &crate::CancellationToken,
+        budget: &super::cache_budget::StoreCacheBudget,
+        module_walks: &ModuleWalkMemo,
+        require_summary_products: bool,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+    ) -> Result<NativeOutcome> {
+        let slots: BTreeMap<CrateKey, (i64, super::rust_unit_summaries::LiveSummarySlot)> =
+            BTreeMap::new();
+        let scheduled: HashSet<CrateKey> = HashSet::new();
+        let selection = derivation::FrozenNativeSelection::new(&slots, None, None, &scheduled);
+        let (native, _) = self.derive_rust_crate_on_pinned_connection(
+            request_connections,
+            item,
+            pass_unit_id,
+            snapshots,
+            active,
+            epoch,
+            &selection,
+            force_export,
+            naming,
+            selected_inputs,
+            broad_target_complete,
+            manifest_partial_scope,
+            cancellation,
+            budget,
+            module_walks,
+            require_summary_products,
+            non_rs_probe,
+            |_, _| Ok(((), ())),
+        )?;
+        Ok(native)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_rust_crate_s1_on_connection(
+        &self,
+        conn: &Connection,
+        item: &PreparedCrate,
+        snapshots: &WorkspaceSnapshots,
+        epoch: &str,
+        selection: &derivation::FrozenNativeSelection<'_>,
+        force_export: bool,
+        naming: &brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
+        selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
+        broad_target_complete: bool,
+        manifest_partial_scope: &ManifestPartialScope,
+        cancellation: &crate::CancellationToken,
+        budget: &super::cache_budget::StoreCacheBudget,
+        module_walks: &ModuleWalkMemo,
+        require_summary_products: bool,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+    ) -> Result<RustS1Probe> {
         let context = self.prepare_selected_s1(
             conn,
             item,
             &snapshots["rust"],
+            selection,
             naming,
             selected_inputs,
             broad_target_complete,
@@ -10412,7 +14189,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             Self::lookup_s1(
                 conn,
                 &snapshots["rust"],
-                scheduled,
+                selection,
                 item,
                 &context.selected,
                 selected_inputs,
@@ -10467,7 +14244,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     let candidate = Self::lookup_s1(
                         conn,
                         &snapshots["rust"],
-                        scheduled,
+                        selection,
                         item,
                         &context.selected,
                         selected_inputs,
@@ -10502,7 +14279,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         };
         let forced_summary_products =
             require_summary_products && matches!(&lookup, S1Lookup::Attested(_));
-        let lookup = if forced_summary_products {
+        let mut lookup = if forced_summary_products {
             crate::profiling::note_with(|| {
                 format!(
                     "rust_crates.forced_summary_products unit={:?} name={:?}",
@@ -10512,6 +14289,135 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             S1Lookup::Miss
         } else {
             lookup
+        };
+        drop(frontier_timing);
+        let proof = &context.selected.proof;
+        let export = &context.selected.export;
+        let walk_evidence = match &lookup {
+            S1Lookup::Attested(hit) if !hit.receipt_absent => None,
+            _ => Some(walk_evidence::walk_evidence(
+                conn,
+                item,
+                &export.walk,
+                &context.inputs.dependency_availability,
+                broad_target_complete,
+                &proof.source_publication_reads,
+                selected_inputs,
+                proof.listing_failures.as_deref(),
+                &proof.naming_questions,
+            )?),
+        };
+        let mut enum_census = None;
+        if matches!(lookup, S1Lookup::Attested(_))
+            && let Some(Ok(evidence)) = &walk_evidence
+        {
+            enum_census = derivation::native_enum_scopes(
+                conn,
+                item,
+                &export.modules,
+                &export.gaps,
+                &export.walk.gates,
+                &snapshots["rust"],
+                self.retention_budget(),
+                cancellation,
+                evidence,
+            )?;
+            if enum_census.is_none() {
+                lookup = S1Lookup::Miss;
+                enum_census = Some(Err(super::rust_unit_summaries::walk_receipt::WalkEvidenceRefusal::MissingSurfaceMapping));
+            }
+        }
+        Ok(RustS1Probe {
+            context,
+            raw_digest,
+            current,
+            global_current,
+            lookup,
+            forced_summary_products,
+            walk_evidence,
+            enum_census,
+        })
+    }
+
+    /// Derive on the caller's pinned main snapshot without submitting a writer job.
+    #[allow(clippy::too_many_arguments)]
+    fn derive_rust_crate_on_connection(
+        &self,
+        conn: &Connection,
+        item: &PreparedCrate,
+        pass_unit_id: PassUnitId,
+        snapshots: &WorkspaceSnapshots,
+        active: package_routes::ActiveAttempt,
+        epoch: &str,
+        selection: &derivation::FrozenNativeSelection<'_>,
+        force_export: bool,
+        naming: &brokk_bifrost_rust::crate_naming::RustSelectedCargoNaming,
+        selected_inputs: &declared_inputs::SelectedDeclarations<'_>,
+        broad_target_complete: bool,
+        manifest_partial_scope: &ManifestPartialScope,
+        cancellation: &crate::CancellationToken,
+        budget: &super::cache_budget::StoreCacheBudget,
+        module_walks: &ModuleWalkMemo,
+        require_summary_products: bool,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        stage: Option<(
+            &mut super::rust_unit_summaries::staged::UnitStageSnapshot,
+            UnitsSelectedConnection<'_>,
+        )>,
+        probe: Option<RustS1Probe>,
+    ) -> Result<NativeOutcome> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _native_derive = NativeDeriveScope::enter();
+        let _crate_timing = crate::profiling::scope_with(|| {
+            format!(
+                "rust_crates.crate name={} kind={} root={}",
+                item.target.name,
+                target_kind(item.target.kind),
+                stable_path(&item.target.root_path)
+            )
+        });
+        // Run debug-only sanity checks before installing StatementTrace so
+        // neither they nor SQLite's internal `PRAGMA function_list`
+        // sub-statement inflate dev-profile production SQL work counters.
+        debug_assert!(
+            selection.slot(&item.key) == super::rust_unit_summaries::LiveSummarySlot::Missing,
+            "a crate is published only after its own derivation returns"
+        );
+        debug_assert_crate_functions(conn);
+        #[cfg(any(test, feature = "test-support"))]
+        let trace = StatementTrace::with_memory(
+            conn,
+            self.crate_statement_counter.lock().unwrap().clone(),
+            Some(budget.rust_staged_memory.clone()),
+        );
+        let RustS1Probe {
+            context,
+            raw_digest,
+            current,
+            global_current,
+            lookup,
+            forced_summary_products,
+            walk_evidence,
+            mut enum_census,
+        } = match probe {
+            Some(probe) => probe,
+            None => self.probe_rust_crate_s1_on_connection(
+                conn,
+                item,
+                snapshots,
+                epoch,
+                selection,
+                force_export,
+                naming,
+                selected_inputs,
+                broad_target_complete,
+                manifest_partial_scope,
+                cancellation,
+                budget,
+                module_walks,
+                require_summary_products,
+                non_rs_probe,
+            )?,
         };
         let declared_state = context.selected.declared_walk(item.forced);
         let declared_probes = context.selected.declared_probes();
@@ -10523,7 +14429,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     broad_complete,
                     broad_partial_scope,
                     workspace_root_dir,
-                    dependency_availability,
+                    dependency_availability: _,
                     naming_rows,
                     root_placed,
                     attributes,
@@ -10535,8 +14441,8 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                             walk_probes,
                             naming_probes,
                             source_publication_reads,
-                            listing_failures,
-                            naming_questions,
+                            listing_failures: _,
+                            naming_questions: _,
                         },
                     export:
                         S1ExportPayload {
@@ -10546,35 +14452,6 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         },
                 },
         } = context;
-        // An attested hit keeps its summary's receipt and reads nothing more.
-        // Every other attempt, and a hit whose summary lost its receipt, reads
-        // its evidence on the pinned reader before export; a refusal only
-        // stops it from sealing a new receipt.
-        drop(frontier_timing);
-        let walk_evidence_timing = crate::profiling::scope_with(|| {
-            format!(
-                "rust_inmem.walk_evidence name={} kind={}",
-                item.target.name,
-                target_kind(item.target.kind)
-            )
-        });
-        let walk_evidence = match &lookup {
-            S1Lookup::Attested(hit) if !hit.receipt_absent => None,
-            S1Lookup::Attested(_) | S1Lookup::Miss | S1Lookup::Refused(_) => {
-                Some(walk_evidence::walk_evidence(
-                    conn,
-                    item,
-                    &walk,
-                    &dependency_availability,
-                    broad_target_complete,
-                    &source_publication_reads,
-                    selected_inputs,
-                    listing_failures.as_deref(),
-                    &naming_questions,
-                )?)
-            }
-        };
-        drop(walk_evidence_timing);
         let gate_decisions = &walk.gates;
         let prelude = if !root_placed || attributes.iter().any(|name| name == "no_core") {
             "none"
@@ -10584,37 +14461,6 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             "std"
         };
         let witness_cpu = crate::profiling::enabled().then(crate::profiling::thread_cpu_time);
-        // Reuse needs a separate census; a fresh export already loaded it.
-        let mut enum_census = None;
-        let mut lookup = lookup;
-        if matches!(lookup, S1Lookup::Attested(_))
-            && let Some(Ok(evidence)) = &walk_evidence
-        {
-            let _timing = crate::profiling::scope_with(|| {
-                format!(
-                    "rust_inmem.native_enum_scopes name={} kind={}",
-                    item.target.name,
-                    target_kind(item.target.kind)
-                )
-            });
-            enum_census = derivation::native_enum_scopes(
-                conn,
-                item,
-                &modules,
-                &gaps,
-                gate_decisions,
-                &snapshots["rust"],
-                self.retention_budget(),
-                cancellation,
-                evidence,
-            )?;
-            if enum_census.is_none() {
-                lookup = S1Lookup::Miss;
-                enum_census = Some(Err(
-                    super::rust_unit_summaries::walk_receipt::WalkEvidenceRefusal::MissingSurfaceMapping,
-                ));
-            }
-        }
         let (digest, derived, mut outcome) = match lookup {
             S1Lookup::Attested(hit) => {
                 let (_, _, content_key) = global_current
@@ -10629,6 +14475,11 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 (content_key, None, S1WaveOutcome::Attested(hit))
             }
             miss => {
+                let conn = stage
+                    .as_ref()
+                    .expect("a miss requires a filled unit selection")
+                    .1;
+                let conn = &*conn;
                 let receipt_evidence = if enum_census.is_none() {
                     walk_evidence
                         .as_ref()
@@ -10650,7 +14501,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                         request: budget.rust_verification.clone(),
                         snapshot: &snapshots["rust"],
                         budget,
-                        scheduled,
+                        selection,
                         #[cfg(any(test, feature = "test-support"))]
                         publication_events: &budget.rust_publication_events,
                         #[cfg(any(test, feature = "test-support"))]
@@ -10673,7 +14524,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                             gaps: &gaps,
                             gate_decisions,
                             cfg: &cfg,
-                            scheduled,
+                            selection,
                             budget,
                             cancellation,
                         },
@@ -10735,6 +14586,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         };
         // The worker owns these rows. No worker TEMP table is read after cleanup.
         let mut derived = derived;
+        let mut summary_header = None;
         if let Some(derived) = &mut derived {
             use rusqlite::types::Value;
             let public_surface_digest = derived.surface_digest();
@@ -10844,6 +14696,13 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                     )
                 })
                 && !unplaced_module_gap;
+            summary_header = Some(super::rust_unit_summaries::NativeSummaryHeader {
+                pass_unit_id: pass_unit_id.0,
+                inventory_complete,
+                public_surface_digest,
+                broad_complete,
+                content_witness: digest.0,
+            });
             spool.append(
                 "context",
                 std::iter::once(Ok(vec![
@@ -10981,10 +14840,22 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             S1WaveOutcome::Attested(hit) => hit.global_proof.take(),
             _ => None,
         };
+        let produced = derived.is_some();
+        let created_stage = match (&derived, stage) {
+            (Some(derived), Some((stage, _units))) => {
+                stage.populate_from_owned_rows(&derived.products, budget, cancellation)?;
+                None
+            }
+            (Some(_), None) => {
+                unreachable!(
+                    "produced derivations always arrive with the reserved stage; only the attested early return passes no stage, and it produces no derived products"
+                )
+            }
+            (None, _) => None,
+        };
+        drop(derived);
         #[cfg(any(test, feature = "test-support"))]
         drop(trace);
-        drop(snapshot_tx);
-        let reusable = dedicated.finish_read(baseline)?;
         let snapshot = snapshots["rust"].clone();
         let key = item.key;
         let target = item.target.clone();
@@ -10999,202 +14870,377 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
         });
         #[cfg(any(test, feature = "test-support"))]
         let counter = self.crate_statement_counter.lock().unwrap().clone();
-        let publication_cache = budget.clone();
-        let publication_cancellation = cancellation.clone();
+        let publication = NativePublication {
+            snapshot,
+            key,
+            pass_unit_id,
+            target,
+            active,
+            publication_epoch,
+            publication_cache: budget.clone(),
+            publication_cancellation: cancellation.clone(),
+            source_publication_reads,
+            walk,
+            declared_state,
+            declared_probes: Some(declared_probes),
+            declared_placed,
+            walk_evidence,
+            outcome,
+            raw_digest,
+            digest,
+            global_proof,
+            foreign_content,
+            foreign_content_charge,
+            stage: created_stage,
+            summary_header,
+            #[cfg(any(test, feature = "test-support"))]
+            counter,
+        };
+        Ok(if produced {
+            NativeOutcome::Produced(publication)
+        } else {
+            NativeOutcome::Attested(publication)
+        })
+    }
+
+    fn commit_native_outcome(&self, native: NativeOutcome) -> Result<DerivedCrate> {
+        #[cfg(any(test, feature = "test-support"))]
+        let (NativeOutcome::Attested(publication) | NativeOutcome::Produced(publication)) = &native;
         #[cfg(test)]
-        if target.kind == RustCallerTargetKind::Detached {
+        if publication.target.kind == RustCallerTargetKind::Detached {
             super::workspace_inputs::projection_incarnation_tests::before_crate_publication(
                 super::workspace_inputs::projection_incarnation_tests::PublicationBoundary::Detached,
             );
         }
         #[cfg(any(test, feature = "test-support"))]
-        if let (Some(path), Some((frontier_id, _))) = (&self.db_path, &global_proof) {
-            frontier_publication_test_hook::run(path, &key, *frontier_id);
+        if let (Some(path), Some((frontier_id, _))) = (&self.db_path, &publication.global_proof) {
+            frontier_publication_test_hook::run(path, &publication.key, *frontier_id);
         }
-        let published = self.execute_selection_publication(move |conn| -> Result<std::result::Result<DerivedCrate, bool>> {
+        self.execute_selection_publication(move |conn| {
+            Self::commit_native_outcome_on_connection(conn, native)
+        })
+    }
+
+    /// Prepare product-bearing staging before the writer transaction.
+    fn prepare_native_stage(
+        conn: &Connection,
+        native: &NativeOutcome,
+        #[cfg(any(test, feature = "test-support"))] counter: Option<
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        >,
+    ) -> Result<()> {
+        let publication = native.publication_ref();
+        if publication.stage.is_some() {
+            // Only a product-bearing worker opens pass staging. ATTACH
+            // precedes the unit transaction and uses this request's token.
             #[cfg(any(test, feature = "test-support"))]
-            crate::profiling::note_with(|| format!("rust_crates.topology_writer_job unit={key:?}"));
-            let rows = &walk.rows;
-            let _timing = crate::profiling::scope_with(|| {
-                format!(
-                    "rust_crates.publication name={} kind={}",
-                    target.name,
-                    target_kind(target.kind)
-                )
-            });
-            if derived.is_some() {
-                // Only a product-bearing worker opens pass staging. ATTACH
-                // precedes the unit transaction and uses this request's token.
-                #[cfg(any(test, feature = "test-support"))]
-                let _trace = StatementTrace::with_memory(
-                    conn,
-                    counter.clone(),
-                    Some(publication_cache.rust_staged_memory.clone()),
-                );
-                let _staging_cancellation =
-                    super::rust_unit_summaries::staged::CancellationScope::enter(
-                        &publication_cancellation,
-                    );
-                super::rust_unit_summaries::staged::prepare(conn)?;
+            let _trace = StatementTrace::with_memory(
+                conn,
+                counter,
+                Some(publication.publication_cache.rust_staged_memory.clone()),
+            );
+            let _cancellation = super::rust_unit_summaries::staged::CancellationScope::enter(
+                &publication.publication_cancellation,
+            );
+            super::rust_unit_summaries::staged::prepare(conn)?;
+        }
+        Ok(())
+    }
+
+    /// The caller owns native outside the transaction scope, so dropping fields
+    /// including the stage, walk and evidence cannot occur before commit or
+    /// rollback, including on error or panic. This helper only borrows native
+    /// and is single-use because it consumes declared probes and the test counter.
+    fn commit_native_outcome_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        native: &mut NativeOutcome,
+    ) -> Result<()> {
+        let publication = native.publication_ref();
+        publication
+            .active
+            .require_current(tx, &publication.snapshot)?;
+        // The standalone native commit owns its statement counter.
+        #[cfg(any(test, feature = "test-support"))]
+        let counter = native.publication_mut().counter.take();
+        Self::commit_fenced_native_outcome_in_tx(
+            tx,
+            native,
+            #[cfg(any(test, feature = "test-support"))]
+            counter,
+        )
+    }
+
+    /// Caller checked ActiveAttempt::require_current inside tx and keeps native
+    /// owned outside tx. Single-use: declared probes and the test counter are consumed.
+    fn commit_fenced_native_outcome_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        native: &mut NativeOutcome,
+        #[cfg(any(test, feature = "test-support"))] counter: Option<
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        >,
+    ) -> Result<()> {
+        let NativePublication {
+            snapshot,
+            key,
+            publication_epoch,
+            publication_cache,
+            publication_cancellation,
+            source_publication_reads,
+            walk,
+            declared_state,
+            declared_probes,
+            declared_placed,
+            walk_evidence,
+            outcome,
+            digest,
+            stage,
+            ..
+        } = native.publication_mut();
+        assert!(
+            declared_probes.is_some(),
+            "native publication commits at most once"
+        );
+        let rows = &walk.rows;
+        for (blob, expected) in source_publication_reads.iter() {
+            let current = source_fact_publication(tx, *blob)?;
+            if &current != expected {
+                return Err(StoreError::missing_required_source_facts(format!(
+                    "Rust source fact publication changed during derivation: blob={blob}, expected={expected:?}, current={current:?}"
+                )));
             }
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            active.require_current(&tx, &snapshot)?;
-            for (blob,expected) in &source_publication_reads {
-                let current=source_fact_publication(&tx,*blob)?;
-                if &current!=expected {
-                    return Err(StoreError::missing_required_source_facts(format!("Rust source fact publication changed during derivation: blob={blob}, expected={expected:?}, current={current:?}")));
-                }
-            }
-            let admissions=rows.iter().filter_map(|row|row.path.as_ref().map(|path|(path,row.blob))).collect::<BTreeMap<_,_>>();
-            for (path,expected) in admissions {
-                let current=tx.prepare_cached("SELECT blobs.id FROM workspace_file_versions files
+        }
+        let admissions = rows
+            .iter()
+            .filter_map(|row| row.path.as_ref().map(|path| (path, row.blob)))
+            .collect::<BTreeMap<_, _>>();
+        for (path, expected) in admissions {
+            let current=tx.prepare_cached("SELECT blobs.id FROM workspace_file_versions files
                     LEFT JOIN blobs ON blobs.blob_oid=files.blob_oid AND blobs.lang='rust'
                         AND blobs.generation=files.generation AND blobs.parse_variant=x''
                     WHERE files.workspace_id=?1 AND files.lang='rust' AND files.input_kind='source' AND files.generation=?2
                         AND files.valid_from<=?3 AND (files.valid_until IS NULL OR ?3<files.valid_until)
                         AND COALESCE(files.file_present,1)=1 AND files.rel_path=?4")?
                     .query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision,path],|entry|entry.get::<_,Option<i64>>(0)).optional()?.flatten();
-                if current!=expected {
-                    return Err(StoreError::missing_required_source_facts(format!("Rust walk source admission changed during derivation: path={path}, expected={expected:?}, current={current:?}")));
-                }
+            if current != expected {
+                return Err(StoreError::missing_required_source_facts(format!(
+                    "Rust walk source admission changed during derivation: path={path}, expected={expected:?}, current={current:?}"
+                )));
             }
-            let _owner = super::sealed_families::Scope::new(
-                &tx,
-                super::sealed_families::Owner::CrateTopology,
-            );
-            #[cfg(any(test, feature = "test-support"))]
-            let trace = StatementTrace::with_memory(
-                &tx,
-                counter,
-                Some(publication_cache.rust_staged_memory.clone()),
-            );
-            if let Some(derived) = &derived {
-                derived.products.stage(
-                    &tx,
-                    &snapshot,
-                    &key,
-                    &raw_digest,
-                    &digest.0,
-                    &publication_cancellation,
-                )?;
-            }
-            let foreign_reads = match &outcome {
-                S1WaveOutcome::Attested(hit) => &hit.reads,
-                S1WaveOutcome::StagedExport(_, reads)
-                | S1WaveOutcome::Refused(_, _, reads) => reads,
+        }
+        let _owner =
+            super::sealed_families::Scope::new(tx, super::sealed_families::Owner::CrateTopology);
+        #[cfg(any(test, feature = "test-support"))]
+        let trace = StatementTrace::with_memory(
+            tx,
+            counter,
+            Some(publication_cache.rust_staged_memory.clone()),
+        );
+        if let Some(stage) = stage.as_ref() {
+            // The snapshot reader closes before the copy returns, including on error.
+            stage.copy_unit_into_staging(tx, key, publication_cache, publication_cancellation)?;
+        }
+        let corrupt_global_evidence = matches!(
+            &*outcome,
+            S1WaveOutcome::Refused(S1ReuseRefusal::CorruptGlobalEvidence, _, _)
+        );
+        if corrupt_global_evidence {
+            // Damaged metadata can hide a damaged shared reader set. The
+            // exporter could derive the same key and deduplicate onto it.
+            // Publish the products, but withdraw this optional proof.
+            tx.prepare_cached("DELETE FROM rust_content_frontiers WHERE workspace_id=?1 AND generation=?2 AND consumer_unit=?3 AND content_key=?4")?
+                .execute(params![snapshot.workspace_id.as_str(), snapshot.generation.0,
+                    key.as_slice(), digest.as_slice()])?;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        super::rust_unit_summaries::staged::note_temp_highwater(tx)?;
+        #[cfg(any(test, feature = "test-support"))]
+        drop(trace);
+        #[cfg(any(test, debug_assertions, feature = "test-support"))]
+        drop(_owner);
+        super::rust_unit_summaries::declared_inputs::stage(
+            tx,
+            key,
+            declared_inputs::WalkState {
+                forced: declared_state.forced,
+                unbounded: declared_state.unbounded,
+                capped: declared_state.capped,
+            },
+            declared_probes
+                .take()
+                .expect("native publication commits at most once"),
+        )?;
+        super::rust_unit_summaries::declared_inputs::stage_placed(tx, key, declared_placed)?;
+        if let Some(evidence) = walk_evidence.as_ref() {
+            let backfill_for = match &*outcome {
+                S1WaveOutcome::Attested(hit) => Some(hit.interior.summary_id),
+                _ => None,
             };
-            let corrupt_global_evidence = skip_corrupt_frontier || matches!(outcome,
-                S1WaveOutcome::Refused(S1ReuseRefusal::CorruptGlobalEvidence, _, _));
-            if corrupt_global_evidence {
-                // Damaged metadata can hide a damaged shared reader set. The
-                // exporter could derive the same key and deduplicate onto it.
-                // Publish the products, but withdraw this optional proof.
-                tx.prepare_cached("DELETE FROM rust_content_frontiers WHERE workspace_id=?1 AND generation=?2 AND consumer_unit=?3 AND content_key=?4")?
-                    .execute(params![snapshot.workspace_id.as_str(), snapshot.generation.0,
-                        key.as_slice(), digest.as_slice()])?;
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            super::rust_unit_summaries::staged::note_temp_highwater(&tx)?;
-            #[cfg(any(test, feature = "test-support"))]
-            drop(trace);
-            #[cfg(any(test, debug_assertions, feature = "test-support"))]
-            drop(_owner);
-            super::rust_unit_summaries::declared_inputs::stage(
-                &tx,
-                &key,
-                declared_state,
-                declared_probes,
+            super::rust_unit_summaries::walk_receipt::stage_walk_evidence(
+                tx,
+                key,
+                publication_epoch,
+                evidence
+                    .as_ref()
+                    .map(|(evidence, scopes)| (evidence, scopes.as_slice())),
+                backfill_for,
+                publication_cancellation,
             )?;
-            super::rust_unit_summaries::declared_inputs::stage_placed(&tx, &key, &declared_placed)?;
-            if let Some(evidence) = &walk_evidence {
-                let backfill_for = match &outcome {
-                    S1WaveOutcome::Attested(hit) => Some(hit.interior.summary_id),
-                    _ => None,
-                };
-                super::rust_unit_summaries::walk_receipt::stage_walk_evidence(
-                    &tx,
-                    &key,
-                    &publication_epoch,
-                    evidence
-                        .as_ref()
-                        .map(|(evidence, scopes)| (evidence, scopes.as_slice())),
-                    backfill_for,
-                    &publication_cancellation,
-                )?;
-            }
-            super::rust_unit_summaries::declared_inputs::note_worker_reads(&tx, &snapshot, &key)?;
-            tx.commit()?;
-            if global_proof.is_some() || corrupt_global_evidence {
-                // A previous workspace-local arena may describe an older
-                // retained frontier under this key; reload the copied one.
-                publication_cache.forget_rust_content_frontier(&snapshot, &key, &digest);
-            }
-            if let Some(witnesses) = foreign_content.filter(|_| !corrupt_global_evidence) {
-                use brokk_bifrost_core::allocation_size::allocation_size;
-                use brokk_bifrost_core::retention_budget::AllocationCharge;
-                let reads = foreign_reads.to_vec();
-                let reads_charge = AllocationCharge::acquire_required(
-                    &publication_cache.owner,
-                    allocation_size(reads.capacity() * std::mem::size_of::<derivation::TopologyRead>()
-                        + 16 * (std::mem::size_of::<super::rust_unit_summaries::staged::PendingFrontier>() + 32)),
-                );
-                publication_cache.rust_staged_memory.stage_frontier(key,
-                    super::rust_unit_summaries::staged::PendingFrontier::Produced(super::rust_unit_summaries::staged::PendingProducedFrontier {
+        }
+        super::rust_unit_summaries::declared_inputs::note_worker_reads(tx, snapshot, key)?;
+        Ok(())
+    }
+
+    /// Consumes the caller-owned native outcome only after tx.commit() returns.
+    fn finish_native_commit_post_tx(
+        native: NativeOutcome,
+        timing: Option<brokk_bifrost_core::profiling::Scope>,
+    ) -> DerivedCrate {
+        let produced = matches!(&native, NativeOutcome::Produced(_));
+        // Match baseline field order so values drop in its reverse declaration order.
+        let NativePublication {
+            snapshot,
+            key,
+            pass_unit_id,
+            target: _target,
+            active: _active,
+            publication_epoch: _publication_epoch,
+            publication_cache,
+            publication_cancellation: _publication_cancellation,
+            source_publication_reads: _source_publication_reads,
+            walk: _walk,
+            declared_state: _declared_state,
+            declared_probes,
+            declared_placed: _declared_placed,
+            walk_evidence: _walk_evidence,
+            outcome,
+            raw_digest,
+            digest,
+            global_proof,
+            foreign_content,
+            foreign_content_charge,
+            stage,
+            summary_header: _,
+            #[cfg(any(test, feature = "test-support"))]
+                counter: _,
+        } = native.publication();
+        assert!(
+            declared_probes.is_none(),
+            "finish_native_commit_post_tx requires a committed native outcome"
+        );
+        let corrupt_global_evidence = matches!(
+            outcome,
+            S1WaveOutcome::Refused(S1ReuseRefusal::CorruptGlobalEvidence, _, _)
+        );
+        let foreign_reads = match &outcome {
+            S1WaveOutcome::Attested(hit) => &hit.reads,
+            S1WaveOutcome::StagedExport(_, reads) | S1WaveOutcome::Refused(_, _, reads) => reads,
+        };
+        if produced || corrupt_global_evidence {
+            drop(publication_cache.rust_staged_memory.take_frontier(&key));
+        }
+        if global_proof.is_some() || corrupt_global_evidence {
+            // A previous workspace-local arena may describe an older
+            // retained frontier under this key; reload the copied one.
+            publication_cache.forget_rust_content_frontier(&snapshot, &key, &digest);
+        }
+        if let Some(witnesses) = foreign_content.filter(|_| !corrupt_global_evidence) {
+            drop(publication_cache.rust_staged_memory.take_frontier(&key));
+            use brokk_bifrost_core::allocation_size::allocation_size;
+            use brokk_bifrost_core::retention_budget::AllocationCharge;
+            let reads = foreign_reads.to_vec();
+            let reads_charge = AllocationCharge::acquire_required(
+                &publication_cache.owner,
+                allocation_size(
+                    reads.capacity() * std::mem::size_of::<derivation::TopologyRead>()
+                        + 16 * (std::mem::size_of::<
+                            super::rust_unit_summaries::staged::PendingFrontier,
+                        >() + 32),
+                ),
+            );
+            publication_cache.rust_staged_memory.stage_frontier(
+                key,
+                super::rust_unit_summaries::staged::PendingFrontier::Produced(
+                    super::rust_unit_summaries::staged::PendingProducedFrontier {
                         raw_input: raw_digest,
                         content_key: digest,
                         reads,
                         witnesses,
                         _witness_charge: foreign_content_charge.expect("worker witness is charged"),
                         _reads_charge: reads_charge,
-                    }));
-            }
-            if let Some((frontier_id, candidate)) = global_proof {
-                use brokk_bifrost_core::allocation_size::allocation_size;
-                use brokk_bifrost_core::retention_budget::AllocationCharge;
-                let reads = foreign_reads.to_vec();
-                let map_charge = AllocationCharge::acquire_required(&publication_cache.owner,
-                    allocation_size(reads.capacity() * std::mem::size_of::<derivation::TopologyRead>() + 16 * (std::mem::size_of::<super::rust_unit_summaries::staged::PendingFrontier>() + 32)));
-                publication_cache.rust_staged_memory.stage_frontier(key,
-                    super::rust_unit_summaries::staged::PendingFrontier::Global {
-                        raw_input: raw_digest, content_key: digest, frontier_id, reads, candidate, _map_charge: map_charge,
-                    });
-            }
-            Ok(Ok(DerivedCrate {
-                outcome,
-                key,
-                pass_unit_id,
-                content_witness: digest.0,
-            }))
-        })
-        .inspect(|_| {
-            if let Some((dedicated, baseline)) = reusable {
-                request_connections.recycle(dedicated, baseline);
-            }
-        })?;
-        match published {
-            Ok(published) => Ok(published),
-            Err(corrupt) => self.derive_rust_crate(
-                item,
-                pass_unit_id,
-                snapshots,
-                active,
-                epoch,
-                schedule,
-                scheduled,
-                true,
-                corrupt,
-                naming,
-                selected_inputs,
-                broad_target_complete,
-                manifest_partial_scope,
-                cancellation,
-                budget,
-                module_walks,
-                request_connections,
-                require_summary_products,
-                non_rs_probe,
-            ),
+                    },
+                ),
+            );
         }
+        if let Some((frontier_id, candidate)) = global_proof {
+            drop(publication_cache.rust_staged_memory.take_frontier(&key));
+            use brokk_bifrost_core::allocation_size::allocation_size;
+            use brokk_bifrost_core::retention_budget::AllocationCharge;
+            let reads = foreign_reads.to_vec();
+            let map_charge = AllocationCharge::acquire_required(
+                &publication_cache.owner,
+                allocation_size(
+                    reads.capacity() * std::mem::size_of::<derivation::TopologyRead>()
+                        + 16 * (std::mem::size_of::<
+                            super::rust_unit_summaries::staged::PendingFrontier,
+                        >() + 32),
+                ),
+            );
+            publication_cache.rust_staged_memory.stage_frontier(
+                key,
+                super::rust_unit_summaries::staged::PendingFrontier::Global {
+                    raw_input: raw_digest,
+                    content_key: digest,
+                    frontier_id,
+                    reads,
+                    candidate,
+                    _map_charge: map_charge,
+                },
+            );
+        }
+        drop(timing);
+        DerivedCrate {
+            outcome,
+            key,
+            pass_unit_id,
+            content_witness: digest.0,
+            stage,
+        }
+    }
+
+    fn start_native_publication_profiling(
+        native: &NativeOutcome,
+    ) -> brokk_bifrost_core::profiling::Scope {
+        let publication = native.publication_ref();
+        #[cfg(any(test, feature = "test-support"))]
+        crate::profiling::note_with(|| {
+            format!("rust_crates.topology_writer_job unit={:?}", publication.key)
+        });
+        crate::profiling::scope_with(|| {
+            format!(
+                "rust_crates.publication name={} kind={}",
+                publication.target.name,
+                target_kind(publication.target.kind)
+            )
+        })
+    }
+
+    /// Commit a native result using the caller's writer connection.
+    fn commit_native_outcome_on_connection(
+        conn: &mut Connection,
+        mut native: NativeOutcome,
+    ) -> Result<DerivedCrate> {
+        let timing = Self::start_native_publication_profiling(&native);
+        // The standalone native commit owns its statement counter.
+        Self::prepare_native_stage(
+            conn,
+            &native,
+            #[cfg(any(test, feature = "test-support"))]
+            native.publication_ref().counter.clone(),
+        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::commit_native_outcome_in_tx(&tx, &mut native)?;
+        tx.commit()?;
+        Ok(Self::finish_native_commit_post_tx(native, Some(timing)))
     }
 }
 
@@ -11750,6 +15796,16 @@ enum CargoInventoryErrorCategory {
     MissingSource,
     Configuration,
     TargetInventory,
+}
+
+impl CargoInventoryErrorCategory {
+    /// Whether this error can change which manifests, targets or sources
+    /// exist. Configuration changes cfg/rustflags/features activation, which
+    /// each unit reports through its own configuration proof, so it cannot
+    /// invalidate a membership roster (#19912).
+    fn affects_roster_membership(&self) -> bool {
+        !matches!(self, Self::Configuration)
+    }
 }
 
 #[derive(Debug)]
@@ -13153,7 +17209,7 @@ pub fn prepare_pin_context(conn: &Connection) -> Result<()> {
 mod walk_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#17224: newly available summaries must re-export already reached component peers"
@@ -13963,6 +18019,14 @@ mod tests {
 
     /// Publishes one empty Rust file as a complete source blob and returns its oid.
     fn publish_empty_member(store: &AnalyzerStore, generation: super::super::GenerationId) -> Oid {
+        publish_member_with_source(store, generation, "")
+    }
+
+    pub(in crate::analyzer::store) fn publish_member_with_source(
+        store: &AnalyzerStore,
+        generation: super::super::GenerationId,
+        source: &str,
+    ) -> Oid {
         use super::super::{
             resolution, sealed_families, source_facts, test_blob_file, test_blob_oid,
         };
@@ -14011,7 +18075,6 @@ mod tests {
                 )
             },
         };
-        let source = "";
         let oid = test_blob_oid(source);
         let mut parser = tree_sitter::Parser::new();
         parser
@@ -14097,6 +18160,19 @@ mod tests {
             let owner = RetentionBudget::for_test_capacity(capacity);
             let store =
                 AnalyzerStore::open_ephemeral_temp_file(&Default::default(), &owner).unwrap();
+            let worker_attaches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = worker_attaches.clone();
+            *store.batch_summary_listener.lock().unwrap() =
+                Some(std::sync::Arc::new(move |event| {
+                    if let brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement {
+                        sql: Some(sql),
+                        ..
+                    } = event
+                        && sql.starts_with("ATTACH DATABASE ?1 AS rust_summary_staging")
+                    {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }));
             let generation = store
                 .ensure_language_epoch_value("rust", "module-walk")
                 .unwrap();
@@ -14170,6 +18246,10 @@ mod tests {
                 panic!("a full Rust pass has no carried inputs to hydrate");
             };
             assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+            assert!(
+                worker_attaches.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                "Rust batch workers must attach unit stage snapshots"
+            );
             let fingerprints = store.conn.execute(|conn| {
                 conn.query_row(
                     "SELECT count(*) FROM resolution_unit_summary_input_files AS file
@@ -14215,7 +18295,8 @@ mod tests {
             (rows, stats.evictions)
         }
         let (roomy, roomy_evictions) = reconcile(64 * 1024 * 1024);
-        let (tight, tight_evictions) = reconcile(4 * 1024);
+        // Combined wave and snapshot use about 3.6 KiB; prepared input adds 2.3 KiB.
+        let (tight, tight_evictions) = reconcile(8 * 1024);
         assert_eq!(roomy_evictions, 0);
         assert!(tight_evictions > 0, "module walks must actually be evicted");
         assert_eq!(roomy, tight);
@@ -14234,6 +18315,18 @@ mod tests {
         }
         fn derivation_identity(&self) -> [u8; 32] {
             super::super::rust_unit_summaries::RustUnitSummaries.derivation_identity()
+        }
+        fn rust_batch_worker(
+            &self,
+        ) -> Option<super::super::rust_unit_summaries::RustUnitSummaries> {
+            Some(super::super::rust_unit_summaries::RustUnitSummaries)
+        }
+        fn profile_digest(&self) -> [u8; 32] {
+            assert!(
+                !self.panic.swap(false, std::sync::atomic::Ordering::SeqCst),
+                "injected panic after staging"
+            );
+            super::super::rust_unit_summaries::RustUnitSummaries.profile_digest()
         }
         fn retire_unsettled_on_cancel(&self) -> bool {
             super::super::rust_unit_summaries::RustUnitSummaries.retire_unsettled_on_cancel()
@@ -14323,6 +18416,298 @@ mod tests {
             super::super::rust_unit_summaries::RustUnitSummaries
                 .write_language_version(conn, snapshot, unit, summary_id)
         }
+    }
+
+    fn commit_failure_fixture() -> (AnalyzerStore, WorkspaceSnapshotId) {
+        use super::super::{WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId};
+        use crate::analyzer::Language;
+        let owner = RetentionBudget::for_test_capacity(64 * 1024 * 1024);
+        let store = AnalyzerStore::open_ephemeral_temp_file(&Default::default(), &owner).unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "module-walk")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let oid = publish_empty_member(&store, generation);
+        store
+            .conn
+            .execute(move |conn| -> Result<()> {
+                let blob = conn.query_row(
+                    "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust' AND generation=?2",
+                    params![oid.to_string(), generation.0],
+                    |row| row.get(0),
+                )?;
+                super::super::unit_summaries::member_surface_fingerprint(conn, "rust", blob)?;
+                Ok(())
+            })
+            .unwrap();
+        let files = [WorkspaceFileRow {
+            rel_path: "crate/src/lib.rs".into(),
+            blob_oid: oid,
+            decision: None,
+        }];
+        let config = [WorkspaceConfigurationInput::new(
+            "crate/Cargo.toml".into(),
+            b"[package]\nname = 'fixture'\nversion = '0.1.0'\n"
+                .to_vec()
+                .into_boxed_slice(),
+        )];
+        let snapshot = store
+            .sync_workspace_inputs_with_rust_listing(
+                &WorkspaceId("a".repeat(64)),
+                "rust",
+                generation,
+                &files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &config,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        (store, snapshot)
+    }
+
+    fn commit_failure_rows(store: &AnalyzerStore) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+        store
+            .conn
+            .execute(|conn| -> rusqlite::Result<_> {
+                [
+                    "resolution_unit_summaries",
+                    "resolution_unit_summary_containers",
+                    "resolution_unit_summary_versions",
+                    "rust_content_frontiers",
+                ]
+                .into_iter()
+                .map(|table| {
+                    let mut statement =
+                        conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1,2,3"))?;
+                    let columns = statement.column_count();
+                    statement
+                        .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())?
+                        .collect()
+                })
+                .collect()
+            })
+            .unwrap()
+    }
+
+    fn main_database_snapshot(store: &AnalyzerStore) -> BTreeMap<String, Vec<String>> {
+        store.conn.execute(|conn| -> rusqlite::Result<_> {
+            let tables = conn.prepare("SELECT name FROM main.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+                .query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut result = BTreeMap::new();
+            for table in tables {
+                let mut statement = conn.prepare(&format!("SELECT * FROM main.\"{}\"", table.replace('\"', "\"\"")))?;
+                let columns = statement.column_count();
+                let mut rows = statement.query_map([], |row| {
+                    let values = (0..columns).map(|i| row.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(format!("{values:?}"))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.sort_unstable();
+                result.insert(table, rows);
+            }
+            Ok(result)
+        }).unwrap()
+    }
+
+    #[test]
+    fn real_rust_combined_tx1_commit_failure_rolls_back_and_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (store, snapshot) = commit_failure_fixture();
+        let before = commit_failure_rows(&store);
+        let bytes = store.retention_budget().accounted_bytes();
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        let flag = fired.clone();
+        super::super::unit_summaries::combined_tx1_test_hook::arm(move |conn| {
+            conn.commit_hook(Some(move || {
+                flag.fetch_add(1, Ordering::SeqCst);
+                true
+            }))
+            .unwrap();
+        });
+        let result = store.reconcile_rust_crates(&snapshot);
+        let error = result.expect_err("tx1 COMMIT must fail");
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(!error.is_stale_resolution(), "{error:?}");
+        assert_eq!(commit_failure_rows(&store), before);
+        assert_eq!(store.retention_budget().accounted_bytes(), bytes);
+        store.reconcile_rust_crates(&snapshot).unwrap();
+        let (control, control_snapshot) = commit_failure_fixture();
+        control.reconcile_rust_crates(&control_snapshot).unwrap();
+        assert_eq!(commit_failure_rows(&store), commit_failure_rows(&control));
+    }
+
+    #[test]
+    fn real_rust_summary_tx2_commit_failure_recovers_in_new_pass() {
+        use super::super::workspace_inputs::projection_incarnation_tests::{
+            PublicationBoundary, arm_publication_hook,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (store, snapshot) = commit_failure_fixture();
+        let store = std::sync::Arc::new(store);
+        let bytes = store.retention_budget().accounted_bytes();
+        let before = commit_failure_rows(&store);
+        let main_before = main_database_snapshot(&store);
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        let summary_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let staged = std::sync::Arc::new(AtomicUsize::new(0));
+        let inserted = std::sync::Arc::new(AtomicUsize::new(0));
+        take_s1_events_for_test(&store);
+        let hook_store = store.clone();
+        let hook_fired = fired.clone();
+        let hook_staged = staged.clone();
+        let update_seen = summary_written.clone();
+        let insert_seen = inserted.clone();
+        let commit_seen = summary_written.clone();
+        arm_publication_hook(PublicationBoundary::SummaryStaged, move || {
+            hook_store
+                .conn
+                .execute(move |conn| -> rusqlite::Result<()> {
+                    let count: usize = conn.query_row(
+                        &super::super::rust_unit_summaries::staged::sql(
+                            "SELECT count(*) FROM $stage.attempts",
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    hook_staged.store(count, Ordering::SeqCst);
+                    conn.update_hook(Some(move |action, database: &str, table: &str, _rowid| {
+                        if database == "main" && table == "resolution_unit_summaries" {
+                            update_seen.store(true, Ordering::SeqCst);
+                            if action == rusqlite::hooks::Action::SQLITE_INSERT {
+                                insert_seen.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }))?;
+                    conn.commit_hook(Some(move || {
+                        if commit_seen.swap(false, Ordering::SeqCst) {
+                            hook_fired.fetch_add(1, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
+                    }))?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let result = store.reconcile_rust_crates(&snapshot);
+        store
+            .conn
+            .execute(|conn| -> rusqlite::Result<()> {
+                conn.commit_hook(None::<fn() -> bool>)?;
+                conn.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)?;
+                Ok(())
+            })
+            .unwrap();
+        let error = result.expect_err("summary COMMIT must fail");
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        let key: CrateKey = store
+            .conn
+            .execute(|conn| {
+                conn.query_row(
+                    "SELECT unit_key FROM rust_unit_manifest_bindings WHERE valid_until IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let events = take_s1_events_for_test(&store);
+        assert!(
+            events.contains(&S1Event::StagedSummaryConsumed(key)),
+            "expected staged summary consumed for fixture crate: {key:?}; events: {events:?}"
+        );
+        assert!(
+            inserted.load(Ordering::SeqCst) > 0,
+            "writer must insert the summary"
+        );
+        assert!(
+            staged.load(Ordering::SeqCst) > 0,
+            "tx1 products must be committed before tx2"
+        );
+        assert!(!error.is_stale_resolution(), "{error:?}");
+        // The corrupt-frontier refusal path may delete a main row during tx1;
+        // this fixture takes the ordinary produced path and does not enter it.
+        let main_after = main_database_snapshot(&store);
+        // Pass-setup bookkeeping, written before any tx1, left on error as
+        // at baseline: route claim (7f102ab:7553; baseline:6055-6063),
+        // manifest bindings and receipts (7f102ab:8111, 5638-5663,
+        // 5854-5895; baseline:6618, 4145-4170, 4361-4402), and the binding
+        // insert's workspace selection epoch trigger (migration 0596:17-28).
+        let changed: BTreeSet<_> = main_before
+            .keys()
+            .chain(main_after.keys())
+            .filter(|name| main_before.get(*name) != main_after.get(*name))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            changed,
+            BTreeSet::from([
+                "rust_package_route_active_attempts",
+                "rust_unit_manifest_binding_receipt_failures",
+                "rust_unit_manifest_binding_receipts",
+                "rust_unit_manifest_bindings",
+                "workspace_selection_epochs",
+            ])
+        );
+        let rows = commit_failure_rows(&store);
+        assert!(
+            rows[0].is_empty() && rows[2].is_empty(),
+            "failed tx2 published a summary: {rows:?}"
+        );
+        assert_eq!(
+            rows, before,
+            "tx1 has no durable main summary or frontier rows in this fixture"
+        );
+        assert_eq!(store.retention_budget().accounted_bytes(), bytes);
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        *store.crate_statement_counter.lock().unwrap() = Some(counter.clone());
+        take_s1_events_for_test(&store);
+        let repair = store
+            .reconcile_unit_summaries(
+                &snapshot,
+                super::super::rust_unit_summaries::RustUnitSummaries,
+                &crate::CancellationToken::default(),
+            )
+            .unwrap();
+        assert!(!repair.cancelled && repair.failed.is_empty(), "{repair:?}");
+        let repair_statements = counter.swap(0, Ordering::SeqCst);
+        let rows = commit_failure_rows(&store);
+        assert!(
+            !rows[0].is_empty() && !rows[2].is_empty(),
+            "summary-only repair must publish products: {rows:?}"
+        );
+        let repair_events = take_s1_events_for_test(&store);
+        assert!(
+            repair_events.contains(&S1Event::ExporterStarted(key)),
+            "repair did not derive fixture crate: {repair_events:?}"
+        );
+        let attested = store.reconcile_rust_crates(&snapshot).unwrap();
+        let hit_statements = counter.load(Ordering::SeqCst);
+        let events = take_s1_events_for_test(&store);
+        *store.crate_statement_counter.lock().unwrap() = None;
+        assert!(
+            !attested.cancelled && attested.failed.is_empty(),
+            "{attested:?}"
+        );
+        assert!(
+            events.contains(&S1Event::Hit(key)),
+            "next pass must attest fixture crate: {events:?}"
+        );
+        assert!(
+            hit_statements > 0 && hit_statements < repair_statements,
+            "attestation must use fewer statements than repair: {hit_statements}/{repair_statements}"
+        );
+        let (control, control_snapshot) = commit_failure_fixture();
+        control.reconcile_rust_crates(&control_snapshot).unwrap();
+        assert_eq!(commit_failure_rows(&store), commit_failure_rows(&control));
     }
 
     #[test]
@@ -14430,6 +18815,52 @@ mod tests {
     }
 
     #[test]
+    fn publish_manifest_bindings_cancelled_empty_roster_rolls_back() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let id = workspace.clone();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1),(?1,'rust',0,2)", [id.as_str()])?;
+            conn.execute("INSERT INTO workspace_heads VALUES(?1,'rust',0,2)", [id.as_str()])?;
+            Ok::<_, rusqlite::Error>(())
+        }).unwrap();
+        let first = WorkspaceSnapshotId {
+            workspace_id: workspace.clone(),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        };
+        let second = WorkspaceSnapshotId {
+            revision: 2,
+            ..first.clone()
+        };
+        let key = [1; 32];
+        store
+            .publish_manifest_bindings(
+                &first,
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                move || Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ())),
+            )
+            .unwrap();
+        let token = crate::CancellationToken::default();
+        let cancel_in_roster = token.clone();
+        let error = store
+            .publish_manifest_bindings(&second, None, true, Vec::new(), &token, move || {
+                cancel_in_roster.cancel();
+                Ok((ManifestBindingRoster::Detached(BTreeSet::new()), ()))
+            })
+            .unwrap_err();
+        assert!(error.is_cancelled(), "{error:?}");
+        store.conn.execute(move |conn| {
+            let (open, receipts): (i64, i64) = conn.query_row("SELECT (SELECT count(*) FROM rust_unit_manifest_bindings WHERE workspace_id=?1 AND valid_until IS NULL), (SELECT count(*) FROM rust_unit_manifest_binding_receipts WHERE workspace_id=?1 AND revision=2)", [workspace.as_str()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!((open, receipts), (1, 0));
+        });
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "c72fa8d28429: a staged detached binding could be published after its workspace revision was retired"
     )]
@@ -14460,9 +18891,14 @@ mod tests {
             .unwrap();
         });
         store
-            .publish_manifest_bindings(&snapshot, None, true, Vec::new(), move || {
-                Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ()))
-            })
+            .publish_manifest_bindings(
+                &snapshot,
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                move || Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ())),
+            )
             .unwrap();
         // The old teardown knows only the workspace parents.
         store
@@ -14473,9 +18909,14 @@ mod tests {
             .unwrap();
 
         let error = store
-            .publish_manifest_bindings(&snapshot, None, true, Vec::new(), move || {
-                Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ()))
-            })
+            .publish_manifest_bindings(
+                &snapshot,
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                move || Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ())),
+            )
             .unwrap_err();
         let error = error.to_string();
         assert!(
@@ -14530,9 +18971,14 @@ mod tests {
             ..snapshot
         };
         store
-            .publish_manifest_bindings(&recreated, None, true, Vec::new(), move || {
-                Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ()))
-            })
+            .publish_manifest_bindings(
+                &recreated,
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                move || Ok((ManifestBindingRoster::Detached(BTreeSet::from([key])), ())),
+            )
             .unwrap();
         let conn = store.conn.lock().unwrap();
         assert_eq!(
@@ -14583,42 +19029,66 @@ mod tests {
             .unwrap();
         });
         store
-            .publish_manifest_bindings(&snapshot(1), None, true, Vec::new(), || {
-                Ok((ManifestBindingRoster::Detached(BTreeSet::new()), ()))
-            })
+            .publish_manifest_bindings(
+                &snapshot(1),
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                || Ok((ManifestBindingRoster::Detached(BTreeSet::new()), ())),
+            )
             .unwrap();
         // Both passes reached Cargo and stopped there. The newer pass opened
         // a Cargo interval that the older detached pass must leave alone.
         for (revision, cargo_key) in [(2, [2; 32]), (3, [3; 32])] {
             store
-                .publish_manifest_bindings(&snapshot(revision), None, true, Vec::new(), move || {
-                    Ok((
-                        ManifestBindingRoster::Cargo(BTreeMap::from([(
-                            cargo_key,
-                            ManifestBinding {
-                                manifest_file_version_id: Some(1),
-                                eligible: Some(true),
-                            },
-                        )])),
-                        (),
-                    ))
-                })
+                .publish_manifest_bindings(
+                    &snapshot(revision),
+                    None,
+                    true,
+                    Vec::new(),
+                    &crate::CancellationToken::default(),
+                    move || {
+                        Ok((
+                            ManifestBindingRoster::Cargo(BTreeMap::from([(
+                                cargo_key,
+                                ManifestBinding {
+                                    manifest_file_version_id: Some(1),
+                                    eligible: Some(true),
+                                },
+                            )])),
+                            (),
+                        ))
+                    },
+                )
                 .unwrap();
         }
         let detached_key = [4; 32];
         store
-            .publish_manifest_bindings(&snapshot(2), None, true, Vec::new(), move || {
-                Ok((
-                    ManifestBindingRoster::Detached(BTreeSet::from([detached_key])),
-                    (),
-                ))
-            })
+            .publish_manifest_bindings(
+                &snapshot(2),
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                move || {
+                    Ok((
+                        ManifestBindingRoster::Detached(BTreeSet::from([detached_key])),
+                        (),
+                    ))
+                },
+            )
             .unwrap();
 
         store
-            .publish_manifest_bindings(&snapshot(2), None, true, Vec::new(), || {
-                Ok((ManifestBindingRoster::Detached(BTreeSet::new()), ()))
-            })
+            .publish_manifest_bindings(
+                &snapshot(2),
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                || Ok((ManifestBindingRoster::Detached(BTreeSet::new()), ())),
+            )
             .unwrap();
         {
             let conn = store.conn.lock().unwrap();
@@ -14636,12 +19106,19 @@ mod tests {
             );
         }
         store
-            .publish_manifest_bindings(&snapshot(2), None, true, Vec::new(), move || {
-                Ok((
-                    ManifestBindingRoster::Detached(BTreeSet::from([detached_key])),
-                    (),
-                ))
-            })
+            .publish_manifest_bindings(
+                &snapshot(2),
+                None,
+                true,
+                Vec::new(),
+                &crate::CancellationToken::default(),
+                move || {
+                    Ok((
+                        ManifestBindingRoster::Detached(BTreeSet::from([detached_key])),
+                        (),
+                    ))
+                },
+            )
             .unwrap();
 
         let conn = store.conn.lock().unwrap();
@@ -14723,18 +19200,25 @@ mod tests {
         });
         let publish = |eligible: bool| {
             store
-                .publish_manifest_bindings(&snapshot, None, true, Vec::new(), move || {
-                    Ok((
-                        ManifestBindingRoster::Cargo(BTreeMap::from([(
-                            key,
-                            ManifestBinding {
-                                manifest_file_version_id: Some(1),
-                                eligible: Some(eligible),
-                            },
-                        )])),
-                        (),
-                    ))
-                })
+                .publish_manifest_bindings(
+                    &snapshot,
+                    None,
+                    true,
+                    Vec::new(),
+                    &crate::CancellationToken::default(),
+                    move || {
+                        Ok((
+                            ManifestBindingRoster::Cargo(BTreeMap::from([(
+                                key,
+                                ManifestBinding {
+                                    manifest_file_version_id: Some(1),
+                                    eligible: Some(eligible),
+                                },
+                            )])),
+                            (),
+                        ))
+                    },
+                )
                 .unwrap();
         };
         publish(true);
@@ -14821,6 +19305,7 @@ mod tests {
                 None,
                 true,
                 Vec::new(),
+                &crate::CancellationToken::default(),
                 move || {
                     Ok((
                         ManifestBindingRoster::Cargo(BTreeMap::from([(
@@ -15128,6 +19613,89 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#3737: retired predecessor must fall back while a retired Rust head fails closed")]
+    fn retired_predecessor_reconciles_live_rust_head() {
+        for entry in 0..3 {
+            let temp = tempfile::tempdir().unwrap();
+            let store = AnalyzerStore::open_persistent(&temp.path().join("store.db")).unwrap();
+            let (store, first) = cancellation_boundary_fixture_with_store("a", store);
+            store.reconcile_rust_crates_unless_current(&first).unwrap();
+            let oid = publish_member_with_source(&store, first.generation, "// changed\n");
+            let files = [super::super::WorkspaceFileRow {
+                rel_path: "crate/src/lib.rs".into(),
+                blob_oid: oid,
+                decision: None,
+            }];
+            let config = [super::super::WorkspaceConfigurationInput::new(
+                "crate/Cargo.toml".into(),
+                b"[package]\nname='fixture'\nversion='0.1.0'\n"
+                    .to_vec()
+                    .into_boxed_slice(),
+            )];
+            let second = store
+                .sync_workspace_inputs_with_rust_listing(
+                    &first.workspace_id,
+                    "rust",
+                    first.generation,
+                    &files,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &config,
+                    &[],
+                    &[],
+                    &[],
+                    Some(crate::analyzer::store::RustListingInput::new(
+                        super::super::rust_source_listing_derivation_identity(),
+                        Vec::new(),
+                    )),
+                )
+                .unwrap();
+            assert!(second.revision > first.revision);
+            let retired = first.clone();
+            store.conn.execute_fixture(move |conn| {
+                conn.execute("UPDATE workspace_revisions SET retiring=2 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3", params![retired.workspace_id.as_str(), retired.generation.0, retired.revision]).unwrap();
+            });
+            let incarnation = store
+                .capture_workspace_projection_incarnation(&second)
+                .unwrap();
+            if entry == 2 {
+                assert!(matches!(
+                    store
+                        .rust_crate_reconcile_scope(&second, first.revision, &["src/lib.rs".into()])
+                        .unwrap(),
+                    CrateReconcileScope::Everything
+                ));
+            }
+            if entry == 1 {
+                store
+                    .reconcile_rust_crates_after_changes_with_probe(
+                        &first,
+                        &second,
+                        incarnation,
+                        &["src/lib.rs".into()],
+                        None,
+                        &crate::CancellationToken::default(),
+                    )
+                    .unwrap();
+            } else {
+                store.reconcile_rust_crates_unless_current(&second).unwrap();
+            }
+            assert!(store.rust_resolution_context_ready(&second).unwrap());
+            let retired = second.clone();
+            store.conn.execute_fixture(move |conn| {
+                conn.execute("UPDATE workspace_revisions SET retiring=2 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3", params![retired.workspace_id.as_str(), retired.generation.0, retired.revision]).unwrap();
+            });
+            let error = store
+                .reconcile_rust_crates_unless_current(&second)
+                .unwrap_err();
+            assert!(error.is_revision_retired(), "{error:?}");
+        }
+    }
+
+    #[test]
     #[hardwon("#9737: a reader held across reconciliation deadlocked a single-connection store")]
     fn changed_listing_certificate_reconciles_on_pooled_store() {
         // This regression now runs on the pooled store.
@@ -15313,6 +19881,680 @@ mod tests {
 
     #[test]
     #[hardwon(
+        "949de2d86398: commit_native_outcome_in_tx cloned and charged foreign_reads inside tx before finish_native_commit_post_tx cloned and charged a second live copy"
+    )]
+    fn native_frontier_reads_have_one_live_charge_after_commit() {
+        use super::super::{
+            rust_unit_summaries::staged::PendingFrontier, unit_summaries::ReadKind,
+        };
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+
+        let (store, snapshot) = cancellation_boundary_fixture("a");
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let owner = RetentionBudget::for_test_capacity(64 * 1024 * 1024);
+        let cache = super::super::cache_budget::StoreCacheBudget::new(&owner);
+        store.execute_selection_publication(move |conn| -> Result<()> {
+            super::super::rust_unit_summaries::declared_inputs::prepare(conn)?;
+            super::super::rust_unit_summaries::declared_inputs::select_paths(conn, &snapshot)?;
+            conn.execute_batch("DROP TABLE IF EXISTS temp.rust_discovery_features; CREATE TEMP TABLE rust_discovery_features(unit_key BLOB PRIMARY KEY, configuration_directory TEXT NOT NULL);")?;
+            let key = [42; 32];
+            conn.execute("INSERT INTO temp.rust_discovery_features VALUES(?1, '')", [key.as_slice()])?;
+            let base = package_routes::PublicationBase::capture(conn, &snapshot, &CrateReconcileScope::Everything)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let claim_scope = super::super::sealed_families::Scope::new(&tx, super::super::sealed_families::Owner::CrateTopology);
+            let active = base.claim(&tx, &snapshot, incarnation)?;
+            drop(claim_scope);
+            tx.commit()?;
+            let mut reads = Vec::with_capacity(32);
+            for n in 0..32 {
+                reads.push(derivation::TopologyRead { unit_key: [n; 32], selected: None, summary: None, availability: derivation::TopologyAvailability::Absent, kind: ReadKind::Absence });
+            }
+            assert_eq!(reads.capacity(), reads.len());
+            let reads_cap = reads.capacity();
+            let digest = derivation::TopologyDigest([7; 32]);
+            let mut native = NativeOutcome::Produced(NativePublication {
+                snapshot, key, pass_unit_id: PassUnitId(1),
+                target: RustCrateTarget {
+                    manifest_path: "crate/Cargo.toml".into(), root_path: "crate/src/lib.rs".into(), root_unavailable: None,
+                    kind: RustCallerTargetKind::Library, target_name: "fixture".into(), name: "fixture".into(), edition: RustCargoEdition::Rust2021,
+                    cfg_atoms: Default::default(), features: Default::default(), features_complete: true, feature_projection: Vec::new(),
+                    configuration_directory: PathBuf::new(), compile: RustCompileContext::Unavailable, dependencies: Vec::new(), dropped_dev_dependencies: Vec::new(),
+                    inventory_complete: true, inventory_error: None, extern_prelude_open: false,
+                },
+                active, publication_epoch: "test".into(), publication_cache: cache.clone(), publication_cancellation: Default::default(),
+                source_publication_reads: BTreeMap::new(),
+                walk: BudgetedValue::request_only(PreparedModuleWalk { rows: Vec::new(), gates: Vec::new(), enum_claims: Vec::new(), rejected_paths: BTreeMap::new(), occurrences: None }),
+                declared_state: declared_inputs::WalkState { forced: false, unbounded: false, capped: false }, declared_probes: Some(BTreeMap::new()), declared_placed: BTreeSet::new(), walk_evidence: None,
+                outcome: S1WaveOutcome::StagedExport(digest.0, reads), raw_digest: [8; 32], digest,
+                global_proof: None, foreign_content: Some(Vec::new()), foreign_content_charge: Some(AllocationCharge::acquire_required(&owner, 0)), stage: None, summary_header: None, counter: None,
+            });
+            owner.reset_accounted_peak();
+            let before = owner.accounted_bytes();
+            assert_eq!(owner.accounted_peak_bytes(), before);
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            AnalyzerStore::commit_native_outcome_in_tx(&tx, &mut native)?;
+            assert_eq!(owner.accounted_bytes(), before);
+            assert_eq!(owner.accounted_peak_bytes(), before);
+            tx.commit()?;
+            let derived = AnalyzerStore::finish_native_commit_post_tx(native, None);
+            let expected = allocation_size(reads_cap * std::mem::size_of::<derivation::TopologyRead>() + 16 * (std::mem::size_of::<PendingFrontier>() + 32)) as u64;
+            assert_eq!(owner.accounted_bytes(), before + expected);
+            assert_eq!(owner.accounted_peak_bytes(), before + expected);
+            eprintln!("frontier charges: before={before} in_tx={before} post={} peak={} expected={expected}", owner.accounted_bytes(), owner.accounted_peak_bytes());
+            assert!(matches!(cache.rust_staged_memory.take_frontier(&derived.key), Some(PendingFrontier::Produced(_))));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "d33cd24eb9d2: commit_native_outcome_in_tx took NativeOutcome by value and dropped UnitStageSnapshot before the caller rolled back tx on Err"
+    )]
+    fn native_snapshot_cleanup_follows_transaction_rollback() {
+        use super::super::rust_unit_summaries::staged::{
+            self, RustSummaryStagedProducts, UnitStageSnapshot, owned::OwnedRows,
+        };
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+
+        let (store, snapshot) = cancellation_boundary_fixture("a");
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let owner = RetentionBudget::for_test_capacity(64 * 1024 * 1024);
+        let cache = super::super::cache_budget::StoreCacheBudget::new(&owner);
+        store.execute_selection_publication(move |conn| -> Result<()> {
+            super::super::rust_unit_summaries::declared_inputs::prepare(conn)?;
+            super::super::rust_unit_summaries::declared_inputs::select_paths(conn, &snapshot)?;
+            conn.execute_batch("DROP TABLE IF EXISTS temp.rust_discovery_features; CREATE TEMP TABLE rust_discovery_features(unit_key BLOB PRIMARY KEY, configuration_directory TEXT NOT NULL);")?;
+            let key = [42; 32];
+            conn.execute("INSERT INTO temp.rust_discovery_features VALUES(?1, '')", [key.as_slice()])?;
+            let base = package_routes::PublicationBase::capture(conn, &snapshot, &CrateReconcileScope::Everything)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let claim_scope = super::super::sealed_families::Scope::new(&tx, super::super::sealed_families::Owner::CrateTopology);
+            let active = base.claim(&tx, &snapshot, incarnation)?;
+            drop(claim_scope);
+            tx.commit()?;
+            let before = owner.accounted_bytes();
+            let cancellation = crate::CancellationToken::default();
+            let spool = OwnedRows::create(conn, &cache, &cancellation)?;
+            spool.append("containers", [Ok(vec!["crate".to_string().into(), "module".to_string().into(), "source".to_string().into()])])?;
+            spool.seal()?;
+            let mut products = RustSummaryStagedProducts::with_spool(spool);
+            products.charge(&cache, &snapshot, key, [2; 32], [3; 32]);
+            let stage = UnitStageSnapshot::from_owned_rows(conn, &products, &cache, &cancellation)?;
+            drop(products);
+            let observer = Connection::open_in_memory()?;
+            stage.attach_readonly(&observer)?;
+            let path: String = observer.query_row("SELECT file FROM pragma_database_list WHERE name='rust_summary_staging'", [], |row| row.get(0))?;
+            let path = PathBuf::from(path);
+            assert!(path.exists());
+            let snapshot_rows: i64 = observer.query_row(&staged::sql("SELECT count(*) FROM $stage.containers WHERE unit_key=?1"), [key.as_slice()], |row| row.get(0))?;
+            assert_eq!(snapshot_rows, 1);
+            staged::detach_readonly_stage(&observer)?;
+            drop(observer);
+            staged::prepare(conn)?;
+            let before_rows: i64 = conn.query_row(&staged::sql("SELECT count(*) FROM $stage.containers"), [], |row| row.get(0))?;
+            assert_eq!(before_rows, 0);
+            conn.execute_batch("CREATE TEMP TRIGGER force_native_rollback BEFORE INSERT ON rust_summary_walk_inputs BEGIN SELECT CASE WHEN EXISTS(SELECT 1 FROM rust_summary_staging.rust_summary_stage_containers) THEN RAISE(ABORT, 'forced rollback after copy') ELSE RAISE(ABORT, 'snapshot copy missing') END; END;")?;
+            let reads = Vec::new();
+            let digest = derivation::TopologyDigest([7; 32]);
+            let native = NativeOutcome::Produced(NativePublication {
+                snapshot, key, pass_unit_id: PassUnitId(1),
+                target: RustCrateTarget {
+                    manifest_path: "crate/Cargo.toml".into(), root_path: "crate/src/lib.rs".into(), root_unavailable: None,
+                    kind: RustCallerTargetKind::Library, target_name: "fixture".into(), name: "fixture".into(), edition: RustCargoEdition::Rust2021,
+                    cfg_atoms: Default::default(), features: Default::default(), features_complete: true, feature_projection: Vec::new(),
+                    configuration_directory: PathBuf::new(), compile: RustCompileContext::Unavailable, dependencies: Vec::new(), dropped_dev_dependencies: Vec::new(),
+                    inventory_complete: true, inventory_error: None, extern_prelude_open: false,
+                },
+                active, publication_epoch: "test".into(), publication_cache: cache.clone(), publication_cancellation: Default::default(),
+                source_publication_reads: BTreeMap::new(),
+                walk: BudgetedValue::request_only(PreparedModuleWalk { rows: Vec::new(), gates: Vec::new(), enum_claims: Vec::new(), rejected_paths: BTreeMap::new(), occurrences: None }),
+                declared_state: declared_inputs::WalkState { forced: false, unbounded: false, capped: false }, declared_probes: Some(BTreeMap::new()), declared_placed: BTreeSet::new(), walk_evidence: None,
+                outcome: S1WaveOutcome::StagedExport(digest.0, reads), raw_digest: [8; 32], digest,
+                global_proof: None, foreign_content: Some(Vec::new()), foreign_content_charge: Some(AllocationCharge::acquire_required(&owner, 4096)), stage: Some(std::sync::Arc::new(stage)), summary_header: None, counter: None,
+            });
+            assert!(owner.accounted_bytes() >= before + 4096);
+            let rollback_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let snapshot_existed_at_rollback = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_fired = rollback_fired.clone();
+            let hook_existed = snapshot_existed_at_rollback.clone();
+            let hook_path = path.clone();
+            // SQLite calls this synchronously after rolling back its b-trees.
+            // Rusqlite discards callback panics, so assertions follow unregistration.
+            conn.rollback_hook(Some(move || {
+                hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                hook_existed.store(hook_path.exists(), std::sync::atomic::Ordering::SeqCst);
+            }))?;
+            // The caller owns native outside tx, so stage cleanup follows rollback.
+            let outcome = AnalyzerStore::commit_native_outcome_on_connection(conn, native);
+            conn.rollback_hook(None::<fn()>)?;
+            let error = match outcome {
+                Ok(_) => panic!("expected forced rollback"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("forced rollback after copy"), "{error:?}");
+            let fired = rollback_fired.load(std::sync::atomic::Ordering::SeqCst);
+            let existed = snapshot_existed_at_rollback.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(fired);
+            assert!(existed);
+            let remaining: i64 = conn.query_row(&staged::sql("SELECT count(*) FROM $stage.containers WHERE unit_key=?1"), [key.as_slice()], |row| row.get(0))?;
+            assert_eq!(remaining, 0);
+            for suffix in ["", "-journal", "-wal", "-shm", ".initial-build.holder", ".initial-build.holder.lock", ".initial-build.lock"] {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(suffix);
+                assert!(!PathBuf::from(name).exists());
+            }
+            assert_eq!(owner.accounted_bytes(), before);
+            eprintln!("rollback cleanup: fired={fired}, snapshot_existed_at_rollback={existed}, staged rows={remaining}, owner before={before}, after={}", owner.accounted_bytes());
+            Ok(())
+        }).unwrap();
+    }
+
+    pub(super) fn cancellation_boundary_fixture(
+        id: &str,
+    ) -> (AnalyzerStore, super::super::WorkspaceSnapshotId) {
+        cancellation_boundary_fixture_with_store(id, AnalyzerStore::open_ephemeral().unwrap())
+    }
+
+    fn cancellation_boundary_fixture_with_store(
+        id: &str,
+        store: AnalyzerStore,
+    ) -> (AnalyzerStore, super::super::WorkspaceSnapshotId) {
+        use super::super::{
+            RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId,
+            rust_source_listing_derivation_identity,
+        };
+        use crate::analyzer::Language;
+        let generation = store
+            .ensure_language_epoch_value("rust", "cancel-boundary")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let oid = publish_empty_member(&store, generation);
+        let mut files = vec![WorkspaceFileRow {
+            rel_path: "crate/src/lib.rs".into(),
+            blob_oid: oid,
+            decision: None,
+        }];
+        if id == "c" {
+            files.push(WorkspaceFileRow {
+                rel_path: "crate/src/other.rs".into(),
+                blob_oid: oid,
+                decision: None,
+            });
+            let missing = publish_member_with_source(&store, generation, "// missing\n");
+            files.push(WorkspaceFileRow {
+                rel_path: "missing/src/lib.rs".into(),
+                blob_oid: missing,
+                decision: None,
+            });
+        }
+        let mut configuration = vec![WorkspaceConfigurationInput::new(
+            "crate/Cargo.toml".into(),
+            b"[package]\nname='fixture'\nversion='0.1.0'\n"
+                .to_vec()
+                .into_boxed_slice(),
+        )];
+        if id == "c" {
+            configuration.push(WorkspaceConfigurationInput::new(
+                "missing/Cargo.toml".into(),
+                b"[package]\nname='missing'\nversion='0.1.0'\n"
+                    .to_vec()
+                    .into_boxed_slice(),
+            ));
+        }
+        let snapshot = store
+            .sync_workspace_inputs_with_rust_listing(
+                &WorkspaceId(id.repeat(64)),
+                "rust",
+                generation,
+                &files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &configuration,
+                &[],
+                &[],
+                &[],
+                Some(RustListingInput::new(
+                    rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
+        store
+            .reconcile_rust_crates_unless_current(&snapshot)
+            .unwrap();
+        store.conn.execute(|conn| conn.execute("UPDATE rust_crate_reconciliations SET summary_attempted_revision=NULL, summary_attempted_derivation_identity=NULL, summary_attempted_seq=NULL", []).unwrap());
+        (store, snapshot)
+    }
+
+    #[test]
+    #[hardwon(
+        "#21213: review r4: reconciliation probes rebuilt the Rust selection on a dedicated connection"
+    )]
+    fn offline_reconciliation_probe_reuses_warm_selection() {
+        let (store, snapshot) = cancellation_boundary_fixture("a");
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let probe =
+            |_: &Path| brokk_bifrost_core::analyzer::project::ProjectPathAbsence::ProvenAbsent;
+        let cancellation = crate::CancellationToken::new();
+        let run = || {
+            store
+                .reconcile_rust_crates_unless_current_with_probe_and_changes(
+                    &snapshot,
+                    incarnation,
+                    Some(&probe),
+                    true,
+                    &[],
+                    false,
+                    &cancellation,
+                )
+                .unwrap()
+        };
+        OFFLINE_PROBE_CALLS.with(|count| count.set(0));
+        let first = run();
+        assert!(!first.cancelled && first.failed.is_empty(), "{first:?}");
+        assert_eq!(OFFLINE_PROBE_CALLS.with(std::cell::Cell::get), 1);
+        let writes = store.workspace_selection_counts_for_test().1;
+        let (second, counts, _) = store.readiness_connection_counts_for_test(run, None);
+        assert!(!second.cancelled && second.failed.is_empty(), "{second:?}");
+        assert_eq!(OFFLINE_PROBE_CALLS.with(std::cell::Cell::get), 2);
+        assert_eq!(counts.2, 0, "no dedicated connection");
+        assert_eq!(
+            store.workspace_selection_counts_for_test().1,
+            writes,
+            "no selection rewrite"
+        );
+
+        let (result, _, events) = store.readiness_connection_counts_for_test(
+            || {
+                store.with_rust_readiness_snapshot(&snapshot, &cancellation, &mut |view| {
+                    assert!(!view.roster_unpublished()?);
+                    assert!(!view.non_rs_probes_changed(&probe, &cancellation)?);
+                    Ok(true)
+                })
+            },
+            None,
+        );
+        assert!(result.unwrap());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|sql| sql.starts_with("proof:")
+                    && sql.contains("SELECT count(*), min(discovery_complete)"))
+                .count(),
+            1,
+            "roster and non-Rust probes share one receipt read: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|sql| sql.starts_with("proof:") && sql.contains("broad_partial_scope")),
+            "the probe SQL ran: {events:?}"
+        );
+    }
+
+    fn assert_no_summary_attempt(store: &AnalyzerStore) {
+        let attempt: Option<i64> = store.conn.execute(|conn| {
+            conn.query_row(
+                "SELECT summary_attempted_seq FROM rust_crate_reconciliations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(attempt, None);
+    }
+
+    #[test]
+    fn failed_warm_recovery_keeps_head_eligible_for_retry() {
+        use super::*;
+        use brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause as Cause;
+        for (cause, expected_attempt) in [
+            (Cause::Other(super::super::StoreErrorKind::Busy), false),
+            (Cause::FixpointExhausted, true),
+        ] {
+            let (store, snapshot) = cancellation_boundary_fixture("d");
+            FAIL_WARM_RECOVERY_FOR_TEST.with(|flag| flag.set(Some(cause)));
+            let report = store
+                .recover_rust_unit_summaries(
+                    &snapshot,
+                    store
+                        .capture_workspace_projection_incarnation(&snapshot)
+                        .unwrap(),
+                    &crate::CancellationToken::default(),
+                )
+                .unwrap();
+            assert!(matches!(report.failed_causes.as_slice(), [(_, actual)] if *actual == cause));
+            let attempt: Option<i64> = store.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT summary_attempted_seq FROM rust_crate_reconciliations",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            });
+            if expected_attempt {
+                assert!(attempt.is_some());
+            } else {
+                assert_no_summary_attempt(&store);
+            }
+            // The injected failure is reported after a successful fixture
+            // recovery. Remove its summary crosswalk so readiness exercises
+            // the same missing-summary state as a real failed unit.
+            store.conn.execute(|conn| {
+                assert!(
+                    conn.execute("DELETE FROM rust_resolution_unit_summary_versions", [])
+                        .unwrap()
+                        > 0
+                );
+            });
+            assert_eq!(
+                store.rust_resolution_context_ready(&snapshot).unwrap(),
+                expected_attempt,
+                "a terminal failure is ready after its attempt is stamped: {cause:?}"
+            );
+            // Model the missing discovery receipt left by the injected per-unit failure.
+            store.conn.execute(|conn| {
+                conn.execute("DELETE FROM rust_unit_manifest_binding_receipts", [])
+                    .unwrap()
+            });
+            assert_eq!(
+                store.rust_head_needs_summaries_for_test(&snapshot).unwrap(),
+                !expected_attempt
+            );
+            assert!(
+                !store.rust_resolution_context_ready(&snapshot).unwrap(),
+                "a missing discovery certificate must always refuse readiness: {cause:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_attempt_requires_complete_failure_causes_and_allowlisted_kinds() {
+        use super::*;
+        use brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause as Cause;
+        let mut report = super::super::unit_summaries::UnitSummaryReconciliation::default();
+        assert!(report_allows_head_summary_attempt(&report));
+        report.failed.push(("unit".into(), "failure".into()));
+        assert!(!report_allows_head_summary_attempt(&report));
+        for (cause, allowed) in [
+            (Cause::FixpointExhausted, true),
+            (Cause::Other(super::super::StoreErrorKind::Corrupt), true),
+            (Cause::Other(super::super::StoreErrorKind::Generic), false),
+            (
+                Cause::Other(super::super::StoreErrorKind::ResourceBound),
+                false,
+            ),
+            (Cause::MissingRequiredSourceFacts, false),
+        ] {
+            report.failed_causes = vec![("unit".into(), cause)];
+            assert_eq!(
+                report_allows_head_summary_attempt(&report),
+                allowed,
+                "{cause:?}"
+            );
+        }
+        report.cancelled = true;
+        report.failed_causes = vec![("unit".into(), Cause::FixpointExhausted)];
+        assert!(!report_allows_head_summary_attempt(&report));
+    }
+
+    #[test]
+    fn rust_head_needs_summaries_detects_active_route_attempt() {
+        let (store, snapshot) = cancellation_boundary_fixture("9");
+        assert!(!store.rust_head_needs_summaries_for_test(&snapshot).unwrap());
+        let workspace_id = snapshot.workspace_id.as_str().to_owned();
+        let generation = snapshot.generation.0;
+        let revision = snapshot.revision;
+        store.conn.execute(move |conn| {
+            let _fixture = super::super::sealed_families::Fixture::new(conn);
+            conn.execute(
+                "INSERT INTO rust_package_route_active_attempts(workspace_id,generation,revision,incarnation,attempt_id)
+                 VALUES(?1,?2,?3,0,zeroblob(16))",
+                params![workspace_id, generation, revision],
+            )
+            .unwrap();
+        });
+        assert!(
+            store.rust_head_needs_summaries_for_test(&snapshot).unwrap(),
+            "active route attempt must bypass matching summary_attempted tuple"
+        );
+        let report = store
+            .reconcile_rust_crates_unless_current(&snapshot)
+            .unwrap();
+        assert!(!report.cancelled && report.failed.is_empty(), "{report:?}");
+        assert!(
+            !store.rust_head_needs_summaries_for_test(&snapshot).unwrap(),
+            "reconcile pass must clear the active route attempt"
+        );
+    }
+
+    #[test]
+    fn rust_resolution_readiness_statement_counts() {
+        use super::super::resolution_operation::selected_sql_trace::{
+            begin_production_general_sql_trace, finish_production_general_sql_trace,
+        };
+        let (store, snapshot) = cancellation_boundary_fixture("7");
+        let trace = begin_production_general_sql_trace(&store);
+        assert!(store.rust_resolution_context_ready(&snapshot).unwrap());
+        let miss = finish_production_general_sql_trace(&store);
+        drop(trace);
+        assert!(!store.rust_head_needs_summaries_for_test(&snapshot).unwrap());
+        let trace = begin_production_general_sql_trace(&store);
+        assert!(store.rust_resolution_context_ready(&snapshot).unwrap());
+        let hit = finish_production_general_sql_trace(&store);
+        drop(trace);
+        eprintln!(
+            "rust readiness fast-path miss: {} statements: {:?}",
+            miss.statement_count(),
+            miss.statements
+        );
+        eprintln!(
+            "rust readiness fast-path hit: {} statements: {:?}",
+            hit.statement_count(),
+            hit.statements
+        );
+        // BEGIN and COMMIT bracket the original four/three reads.
+        assert_eq!(miss.statement_count(), 6);
+        assert_eq!(hit.statement_count(), 5);
+    }
+
+    #[test]
+    fn stale_incarnation_refuses_summary_attempt_write() {
+        use super::super::{
+            RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow,
+            rust_source_listing_derivation_identity,
+        };
+        let (store, snapshot) = cancellation_boundary_fixture("8");
+        let stale_incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let workspace_id = snapshot.workspace_id.as_str().to_owned();
+        let generation = snapshot.generation.0;
+        let query_ws = workspace_id.clone();
+        let (seq, epoch): (i64, String) = store.conn.execute(move |conn| {
+            conn.query_row(
+                "SELECT r.head_parsed_seq,
+                        (SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+                 FROM main.rust_crate_reconciliations AS r
+                 WHERE r.workspace_id=?1 AND r.generation=?2",
+                params![query_ws, generation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        });
+        // Retire and recreate the same workspace projection at the same revision
+        // and parsed sequence (ABA), advancing only the projection incarnation.
+        store
+            .delete_workspace_projection(&snapshot.workspace_id)
+            .unwrap();
+        let reset_ws = workspace_id.clone();
+        store
+            .conn
+            .execute_fixture(move |conn| {
+                conn.execute(
+                    "DELETE FROM workspace_revision_high_water WHERE workspace_id=?1",
+                    [reset_ws.as_str()],
+                )
+            })
+            .unwrap();
+        let oid = super::super::test_blob_oid("");
+        let recreated = store
+            .sync_workspace_inputs_with_rust_listing(
+                &snapshot.workspace_id,
+                "rust",
+                snapshot.generation,
+                &[WorkspaceFileRow {
+                    rel_path: "crate/src/lib.rs".into(),
+                    blob_oid: oid,
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[WorkspaceConfigurationInput::new(
+                    "crate/Cargo.toml".into(),
+                    b"[package]\nname='fixture'\nversion='0.1.0'\n"
+                        .to_vec()
+                        .into_boxed_slice(),
+                )],
+                &[],
+                &[],
+                &[],
+                Some(RustListingInput::new(
+                    rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
+        assert_eq!(recreated, snapshot);
+        let new_incarnation = store
+            .capture_workspace_projection_incarnation(&recreated)
+            .unwrap();
+        assert_ne!(new_incarnation, stale_incarnation);
+        store
+            .reconcile_rust_crates_unless_current(&recreated)
+            .unwrap();
+        let clear_ws = workspace_id.clone();
+        let recreated_seq: i64 = store.conn.execute(move |conn| {
+            conn.execute(
+                "UPDATE rust_crate_reconciliations
+                 SET summary_attempted_revision=NULL,
+                     summary_attempted_derivation_identity=NULL,
+                     summary_attempted_seq=NULL
+                 WHERE workspace_id=?1 AND generation=?2",
+                params![clear_ws, generation],
+            )
+            .unwrap();
+            conn.query_row(
+                "SELECT head_parsed_seq FROM rust_crate_reconciliations
+                 WHERE workspace_id=?1 AND generation=?2",
+                params![clear_ws, generation],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(recreated_seq, seq);
+        let error = store
+            .record_head_summary_attempt(
+                &snapshot,
+                stale_incarnation,
+                (seq, epoch),
+                &crate::CancellationToken::default(),
+            )
+            .unwrap_err();
+        assert!(error.is_stale_generation(), "{error:?}");
+        let attempted: Option<i64> = store.conn.execute(move |conn| {
+            conn.query_row(
+                "SELECT summary_attempted_seq FROM rust_crate_reconciliations
+                 WHERE workspace_id=?1 AND generation=?2",
+                params![workspace_id, generation],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            attempted, None,
+            "stale incarnation must not stamp the replacement projection"
+        );
+    }
+
+    #[test]
+    fn queued_summary_attempt_writer_cancellation_skips_attempt() {
+        use super::*;
+        let (store, snapshot) = cancellation_boundary_fixture("e");
+        let token = crate::CancellationToken::default();
+        *CANCEL_ATTEMPT_WRITER_FOR_TEST.lock().unwrap() =
+            Some((snapshot.workspace_id.clone(), token.clone()));
+        let report = store
+            .reconcile_rust_crates_in_scope(
+                &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
+                CrateReconcileScope::Everything,
+                None,
+                &token,
+            )
+            .unwrap();
+        assert!(token.is_cancelled() && report.cancelled);
+        assert_no_summary_attempt(&store);
+    }
+
+    #[test]
+    fn scoped_fallback_manifest_cancellation_returns_cancelled_report() {
+        use super::*;
+        let (store, snapshot) = cancellation_boundary_fixture("f");
+        let crates: HashSet<CrateKey> = store
+            .conn
+            .execute(|conn| -> rusqlite::Result<_> {
+                conn.prepare(
+                    "SELECT unit_key FROM rust_unit_manifest_bindings WHERE valid_until IS NULL",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect()
+            })
+            .unwrap();
+        assert!(!crates.is_empty());
+        let token = crate::CancellationToken::default();
+        *FORCE_SCOPED_FALLBACK_FOR_TEST.lock().unwrap() = Some(snapshot.workspace_id.clone());
+        ARM_FALLBACK_CANCELLATION_FOR_TEST.with(|slot| slot.set(true));
+        let report = store
+            .reconcile_rust_crates_in_scope(
+                &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
+                CrateReconcileScope::Reached {
+                    crates,
+                    from_revision: snapshot.revision,
+                    created: Vec::new(),
+                },
+                None,
+                &token,
+            )
+            .unwrap();
+        assert!(token.is_cancelled() && report.cancelled);
+        assert!(FORCE_SCOPED_FALLBACK_FOR_TEST.lock().unwrap().is_none());
+        assert!(CANCEL_FALLBACK_MANIFEST_FOR_TEST.lock().unwrap().is_none());
+        assert_no_summary_attempt(&store);
+    }
+
+    #[test]
+    #[hardwon(
         "#17094: cancellation inside Cargo discovery must not publish a partial roster or feature receipt"
     )]
     fn cancelled_cargo_discovery_preserves_publications_and_retries() {
@@ -15333,6 +20575,7 @@ mod tests {
                         "resolution_unit_summary_versions",
                         "rust_package_route_publications",
                         "rust_unit_manifest_binding_receipts",
+                        "rust_resolution_unit_summary_placement_attributes_surface",
                         "rust_crate_reconciliations",
                     ]
                     .into_iter()
@@ -15400,26 +20643,65 @@ mod tests {
             store
                 .reconcile_rust_crates_unless_current(&snapshot)
                 .unwrap();
+            let seq: i64 = store.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT head_parsed_seq FROM rust_crate_reconciliations",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            });
+            store
+                .record_head_summary_attempt_for_test(&snapshot, seq)
+                .unwrap();
+            let incarnation = store
+                .capture_workspace_projection_incarnation(&snapshot)
+                .unwrap();
+            assert!(
+                store
+                    .head_parsed_seq_for(&snapshot, incarnation)
+                    .unwrap()
+                    .is_none(),
+                "current attempt should not schedule a head update"
+            );
+            store.conn.execute(|conn| conn.execute_batch("CREATE TRIGGER no_warm_attempt_update BEFORE UPDATE ON rust_crate_reconciliations BEGIN SELECT RAISE(ABORT, 'unexpected warm head update'); END").unwrap());
+            let warm = store
+                .reconcile_rust_crates_unless_current(&snapshot)
+                .unwrap();
+            assert!(!warm.cancelled && warm.failed.is_empty());
+            store.conn.execute(|conn| {
+                conn.execute_batch("DROP TRIGGER no_warm_attempt_update")
+                    .unwrap()
+            });
+            store.conn.execute(|conn| {
+                conn.execute("UPDATE rust_crate_reconciliations SET summary_attempted_revision=NULL, summary_attempted_derivation_identity=NULL, summary_attempted_seq=NULL", []).unwrap();
+            });
             let before = rows(&store);
             let cancellation = crate::CancellationToken::default();
             // Stop after progress begins in each checked store entry point.
             // The Rust crate separately exercises interruption in the feature loop.
             CANCEL_CARGO_DISCOVERY_PHASE.with(|slot| slot.set(Some((phase, 3))));
             let report = store
-                .reconcile_rust_crates_with_language(
+                .reconcile_rust_crates_in_scope(
                     &snapshot,
                     store
                         .capture_workspace_projection_incarnation(&snapshot)
                         .unwrap(),
                     CrateReconcileScope::Everything,
-                    Box::new(super::super::rust_unit_summaries::RustUnitSummaries),
-                    cancellation.clone(),
-                    Default::default(),
-                    HashSet::new(),
                     None,
+                    &cancellation,
                 )
                 .unwrap();
             assert!(cancellation.is_cancelled() && report.cancelled);
+            let attempt: Option<i64> = store.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT summary_attempted_seq FROM rust_crate_reconciliations",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            });
+            assert_eq!(attempt, None, "cancelled pass must not record an attempt");
             assert!(
                 CANCEL_CARGO_DISCOVERY_PHASE.with(|slot| slot.get().is_none()),
                 "the selected discovery callback was not reached"
@@ -15430,23 +20712,50 @@ mod tests {
                 "cancelled discovery must not advance completed publications"
             );
             let report = store
-                .reconcile_rust_crates_with_language(
+                .reconcile_rust_crates_in_scope(
                     &snapshot,
                     store
                         .capture_workspace_projection_incarnation(&snapshot)
                         .unwrap(),
                     CrateReconcileScope::Everything,
-                    Box::new(super::super::rust_unit_summaries::RustUnitSummaries),
-                    crate::CancellationToken::default(),
-                    Default::default(),
-                    HashSet::new(),
                     None,
+                    &crate::CancellationToken::default(),
                 )
                 .unwrap();
             assert!(
                 !report.cancelled && report.failed.is_empty(),
                 "retry must complete: {report:?}"
             );
+            assert_eq!(
+                &rows(&store)[..7],
+                &before[..7],
+                "retry matches from-scratch summaries and placements"
+            );
+            store.conn.execute(|conn| {
+                let _fixture = super::super::sealed_families::Fixture::new(conn);
+                conn.execute_batch("DELETE FROM rust_resolution_unit_summary_versions; DELETE FROM resolution_unit_summary_versions WHERE lang='rust'; DELETE FROM surface_sets; DROP TRIGGER source_fact_manifests_no_reopen; UPDATE source_fact_manifests SET publication_state='building'; UPDATE rust_crate_reconciliations SET summary_attempted_revision=NULL, summary_attempted_derivation_identity=NULL, summary_attempted_seq=NULL;").unwrap();
+            });
+            let missing = store
+                .reconcile_rust_crates_in_scope(
+                    &snapshot,
+                    store
+                        .capture_workspace_projection_incarnation(&snapshot)
+                        .unwrap(),
+                    CrateReconcileScope::Everything,
+                    None,
+                    &crate::CancellationToken::default(),
+                )
+                .unwrap();
+            assert!(missing.failed_causes.iter().any(|(_, cause)| *cause == brokk_bifrost_store_api::unit_summaries::UnitSummaryFailureCause::MissingRequiredSourceFacts), "{missing:?}");
+            let attempt: Option<i64> = store.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT summary_attempted_seq FROM rust_crate_reconciliations",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            });
+            assert_eq!(attempt, None, "missing surfaces must not record an attempt");
         }
     }
 
@@ -16737,6 +22046,9 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#21213: review r4: reconciliation probes rebuilt the Rust selection on a dedicated connection"
+    )]
     fn scope_probe_reaches_non_rs_probed_and_ignore_rule_partial_summaries_only() {
         use super::super::rust_feature_projections::tests::{seed_discovery, seed_summary};
         let store = AnalyzerStore::open_ephemeral().unwrap();
@@ -16788,8 +22100,42 @@ mod tests {
                 )
                 .unwrap();
             }
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_path_probes(probe_key,summary_id) VALUES('fixtures/probe-only.inc',1)",
+                [],
+            ).unwrap();
             seed_discovery(&conn, &base, &units);
         }
+
+        assert!(
+            store
+                .rust_non_rs_changes_need_reconcile(&["fixtures/a/UNPROVEN.INC".into()])
+                .unwrap()
+        );
+        assert!(
+            store
+                .rust_non_rs_changes_need_reconcile(&["fixtures/PROBE-ONLY.inc".into()])
+                .unwrap()
+        );
+        assert!(
+            store
+                .rust_non_rs_changes_need_reconcile(&["sub/.gitignore".into()])
+                .unwrap()
+        );
+        assert!(
+            store
+                .rust_non_rs_changes_need_reconcile(&[".cargo/config.toml".into()])
+                .unwrap()
+        );
+        let trace = super::super::resolution_operation::selected_sql_trace::begin_production_general_sql_trace(&store);
+        assert!(
+            !store
+                .rust_non_rs_changes_need_reconcile(&["README.md".into()])
+                .unwrap()
+        );
+        let cost = super::super::resolution_operation::selected_sql_trace::finish_production_general_sql_trace(&store);
+        drop(trace);
+        assert_eq!(cost.statement_count(), 1, "{:?}", cost.statements);
 
         // Non-.rs content/presence change seeks by rel_path index and never
         // scans SELECTED_SCOPE_PROBES_SQL.
@@ -17164,15 +22510,16 @@ mod tests {
         let consumer = key(1);
         let providers = [key(2), key(3), key(4), key(5), key(0)];
         let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let schedule = LegacyRustReverificationSchedule { schedule: &conn };
         let mut selected = ReverificationSelections::default();
         selected
-            .extend(&conn, &conn, &snapshot, &owner, [consumer].into_iter())
+            .extend(&schedule, &conn, &snapshot, &owner, [consumer].into_iter())
             .unwrap();
         selected
-            .extend(&conn, &conn, &snapshot, &owner, providers.into_iter())
+            .extend(&schedule, &conn, &snapshot, &owner, providers.into_iter())
             .unwrap();
         selected
-            .extend(&conn, &conn, &snapshot, &owner, providers.into_iter())
+            .extend(&schedule, &conn, &snapshot, &owner, providers.into_iter())
             .unwrap();
 
         use derivation::TopologyAvailability::{Absent, Present, Unavailable};
@@ -17385,15 +22732,116 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21193: revisions-only crate snapshots must not read unfilled unit selections"
+    )]
+    fn pinned_revisions_deny_unit_selection_reads_until_filled() {
+        let (store, rust) = cancellation_boundary_fixture("7");
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".to_owned(), rust)]);
+        let factory = store.rust_connection_factory();
+        let dedicated = DedicatedCrateDerivationConnection::open(&factory).unwrap();
+        dedicated.prepare_pass_temp(&factory).unwrap();
+        let mut snapshot = dedicated
+            .begin_pinned_snapshot_and_select_revisions(&factory, &snapshots)
+            .unwrap();
+        for table in [
+            "selected_rust_unit_closure",
+            "selected_rust_unit_summaries",
+            "selected_rust_unverified_summaries",
+            "selected_rust_missing_summaries",
+            "selected_rust_roster_state",
+            "selected_rust_roster_bindings",
+        ] {
+            let error = dedicated
+                .conn
+                .prepare(&format!("SELECT * FROM temp.{table}"))
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+                "{table}: {error:?}"
+            );
+        }
+        super::super::connection_authorizer::compose_guard(&dedicated.conn, |_| {
+            rusqlite::hooks::Authorization::Allow
+        })
+        .unwrap();
+        super::super::connection_authorizer::clear_test_authorizer(&dedicated.conn).unwrap();
+        let error = dedicated
+            .conn
+            .prepare("SELECT * FROM temp.selected_rust_unit_summaries")
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+            "test-hook cleanup must preserve the permanent guard"
+        );
+        snapshot.fill_units(&snapshots).unwrap();
+        for table in [
+            "selected_rust_unit_closure",
+            "selected_rust_unit_summaries",
+            "selected_rust_unverified_summaries",
+            "selected_rust_missing_summaries",
+            "selected_rust_roster_state",
+            "selected_rust_roster_bindings",
+        ] {
+            dedicated
+                .conn
+                .prepare_cached(&format!("SELECT * FROM temp.{table}"))
+                .unwrap();
+        }
+        drop(snapshot);
+        assert!(dedicated.conn.is_autocommit());
+        let before = store.rust_pinned_selection_flushes_for_test();
+        let snapshot = dedicated
+            .begin_pinned_snapshot_and_select_revisions(&factory, &snapshots)
+            .unwrap();
+        assert_eq!(store.rust_pinned_selection_flushes_for_test() - before, 1);
+        for table in [
+            "selected_rust_unit_closure",
+            "selected_rust_unit_summaries",
+            "selected_rust_unverified_summaries",
+            "selected_rust_missing_summaries",
+            "selected_rust_roster_state",
+            "selected_rust_roster_bindings",
+        ] {
+            let error = dedicated
+                .conn
+                .prepare_cached(&format!("SELECT * FROM temp.{table}"))
+                .err()
+                .expect("cached unit reads must be denied");
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+                "cached {table}: {error:?}"
+            );
+        }
+        drop(snapshot);
+        let _snapshot = dedicated
+            .begin_pinned_snapshot_and_select_revisions(&factory, &snapshots)
+            .unwrap();
+        assert_eq!(
+            store.rust_pinned_selection_flushes_for_test() - before,
+            1,
+            "a revisions-only pass did not fill units"
+        );
+    }
+
+    #[test]
     fn pass_connection_reuses_only_empty_temp_and_releases_publication_permit() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = AnalyzerStore::open_persistent(&dir.path().join("cache.sqlite")).unwrap();
-        store.readers.capacity = 1;
+        std::sync::Arc::get_mut(&mut store.readers)
+            .expect("test store reader pool is unshared before setup")
+            .capacity = 1;
         let store = std::sync::Arc::new(store);
         let pass = RequestCrateConnections::default();
-        let (mut dedicated, baseline) = pass.acquire(&store).unwrap();
+        let (mut dedicated, baseline) = pass.acquire(&store.rust_connection_factory()).unwrap();
         let tx = dedicated
-            .begin_pinned_snapshot_and_select(&store, &WorkspaceSnapshots::default())
+            .begin_pinned_snapshot_and_select(
+                &store.rust_connection_factory(),
+                &WorkspaceSnapshots::default(),
+            )
             .unwrap();
         tx._transaction
             .execute(
@@ -17433,6 +22881,9 @@ mod tests {
             scope
                 .spawn(|| {
                     let schedule = Connection::open_in_memory().unwrap();
+                    let schedule = LegacyRustReverificationSchedule {
+                        schedule: &schedule,
+                    };
                     let verified = store
                         .reverify_rust_content_consumers(
                             &snapshots,
@@ -17456,11 +22907,14 @@ mod tests {
             "derive then coordinator follow-up opens only one connection for this request worker"
         );
         assert!(store.readers.state.lock().unwrap().holders.is_empty());
-        let (next, baseline) = pass.acquire(&store).unwrap();
+        let (next, baseline) = pass.acquire(&store.rust_connection_factory()).unwrap();
         assert_eq!(store.workspace_selection_counts_for_test().0, views);
         assert_eq!(store.readers.state.lock().unwrap().holders.len(), 1);
         let tx = next
-            .begin_pinned_snapshot_and_select(&store, &WorkspaceSnapshots::default())
+            .begin_pinned_snapshot_and_select(
+                &store.rust_connection_factory(),
+                &WorkspaceSnapshots::default(),
+            )
             .unwrap();
         drop(tx);
         let statements = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -17485,6 +22939,16 @@ mod tests {
             "one combined SQL proof per reuse"
         );
         next.conn
+            .execute_batch("ATTACH ':memory:' AS rust_summary_staging")
+            .unwrap();
+        assert!(
+            !baseline.is_clear(&next.conn).unwrap(),
+            "attached databases refuse reuse"
+        );
+        next.conn
+            .execute_batch("DETACH rust_summary_staging")
+            .unwrap();
+        next.conn
             .execute(
                 "INSERT INTO temp.rust_schedule_live VALUES(?1,1,NULL)",
                 [[2u8; 32].as_slice()],
@@ -17505,19 +22969,19 @@ mod tests {
         assert!(!baseline.is_clear(&next.conn).unwrap());
         drop(next);
         assert!(pass.idle.lock().unwrap().is_empty());
-        let (mut fresh, baseline) = pass.acquire(&store).unwrap();
+        let (mut fresh, baseline) = pass.acquire(&store.rust_connection_factory()).unwrap();
         assert_eq!(store.workspace_selection_counts_for_test().0, views + 1);
         drop(fresh._permit.take());
         pass.recycle(fresh, baseline);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_active, _baseline) = pass.acquire(&store).unwrap();
+            let (_active, _baseline) = pass.acquire(&store.rust_connection_factory()).unwrap();
             panic!("pass interrupted attempt");
         }));
         assert!(unwind.is_err());
         assert!(pass.idle.lock().unwrap().is_empty());
         assert!(store.readers.state.lock().unwrap().holders.is_empty());
         let error: Result<()> = (|| {
-            let (active, _) = pass.acquire(&store)?;
+            let (active, _) = pass.acquire(&store.rust_connection_factory())?;
             active.conn.execute("SELECT * FROM absent_pass_table", [])?;
             Ok(())
         })();
@@ -17531,6 +22995,9 @@ mod tests {
             scope
                 .spawn(|| {
                     let schedule = Connection::open_in_memory().unwrap();
+                    let schedule = LegacyRustReverificationSchedule {
+                        schedule: &schedule,
+                    };
                     store
                         .reverify_rust_content_consumers(
                             &snapshots,
@@ -17548,14 +23015,14 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(store.workspace_selection_counts_for_test().0, views + 1);
-        let (connection, baseline) = request.acquire(&store).unwrap();
+        let (connection, baseline) = request.acquire(&store.rust_connection_factory()).unwrap();
         assert_eq!(
             store.workspace_selection_counts_for_test().0,
             views + 1,
             "coordinator-first connection is handed to the subsequent derivation worker"
         );
         let tx = connection
-            .begin_pinned_snapshot_and_select(&store, &snapshots)
+            .begin_pinned_snapshot_and_select(&store.rust_connection_factory(), &snapshots)
             .unwrap();
         drop(tx);
         struct CloseProbe(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -17596,7 +23063,8 @@ mod tests {
 
         // Success path: open, prepare TEMP, pin snapshot, verify readonly-main + MEMORY TEMP, drop.
         {
-            let dedicated = DedicatedCrateDerivationConnection::open(&store).unwrap();
+            let dedicated =
+                DedicatedCrateDerivationConnection::open(&store.rust_connection_factory()).unwrap();
             assert_eq!(
                 store.readers.state.lock().unwrap().holders.len(),
                 1,
@@ -17619,14 +23087,16 @@ mod tests {
                     .is_err(),
                 "dedicated connection must keep main read-only"
             );
-            dedicated.prepare_pass_temp(&store).unwrap();
+            dedicated
+                .prepare_pass_temp(&store.rust_connection_factory())
+                .unwrap();
             let objects = dedicated.conn.prepare(
                     "SELECT type,name FROM temp.sqlite_schema WHERE type IN ('table','view','index','trigger') ORDER BY type,name",
             ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
                 .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
             assert!(objects.iter().all(|(_, name)| !name.starts_with("cr_")));
             let tx = dedicated
-                .begin_pinned_snapshot_and_select(&store, &snapshots)
+                .begin_pinned_snapshot_and_select(&store.rust_connection_factory(), &snapshots)
                 .unwrap();
             drop(tx);
         }
@@ -17636,10 +23106,12 @@ mod tests {
 
         // Error and panic-unwind paths release both the connection and the concurrency slot.
         let err_result: Result<()> = (|| {
-            let dedicated = DedicatedCrateDerivationConnection::open(&store)?;
+            let dedicated =
+                DedicatedCrateDerivationConnection::open(&store.rust_connection_factory())?;
             assert_eq!(store.readers.state.lock().unwrap().holders.len(), 1);
-            dedicated.prepare_pass_temp(&store)?;
-            let _tx = dedicated.begin_pinned_snapshot_and_select(&store, &snapshots)?;
+            dedicated.prepare_pass_temp(&store.rust_connection_factory())?;
+            let _tx = dedicated
+                .begin_pinned_snapshot_and_select(&store.rust_connection_factory(), &snapshots)?;
             dedicated
                 .conn
                 .execute("SELECT * FROM nonexistent_table_for_error_test", [])?;
@@ -17650,9 +23122,12 @@ mod tests {
         assert_eq!(store.readers.idle_len(), 0);
 
         let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let dedicated = DedicatedCrateDerivationConnection::open(&store).unwrap();
+            let dedicated =
+                DedicatedCrateDerivationConnection::open(&store.rust_connection_factory()).unwrap();
             assert_eq!(store.readers.state.lock().unwrap().holders.len(), 1);
-            dedicated.prepare_pass_temp(&store).unwrap();
+            dedicated
+                .prepare_pass_temp(&store.rust_connection_factory())
+                .unwrap();
             panic!("simulated unwind during crate derivation");
         }));
         assert!(panic_result.is_err());
@@ -17717,10 +23192,13 @@ mod tests {
 
         // Control run without interference.
         let expected = {
-            let dedicated = DedicatedCrateDerivationConnection::open(&store).unwrap();
-            dedicated.prepare_pass_temp(&store).unwrap();
+            let dedicated =
+                DedicatedCrateDerivationConnection::open(&store.rust_connection_factory()).unwrap();
+            dedicated
+                .prepare_pass_temp(&store.rust_connection_factory())
+                .unwrap();
             let _tx = dedicated
-                .begin_pinned_snapshot_and_select(&store, &snapshots)
+                .begin_pinned_snapshot_and_select(&store.rust_connection_factory(), &snapshots)
                 .unwrap();
             read_pass_rows(&dedicated.conn)
         };
@@ -17728,10 +23206,13 @@ mod tests {
 
         // Concurrent publication + GC during the pass:
         // Start the dedicated pass and pin its WAL snapshot before interference.
-        let dedicated = DedicatedCrateDerivationConnection::open(&store).unwrap();
-        dedicated.prepare_pass_temp(&store).unwrap();
+        let dedicated =
+            DedicatedCrateDerivationConnection::open(&store.rust_connection_factory()).unwrap();
+        dedicated
+            .prepare_pass_temp(&store.rust_connection_factory())
+            .unwrap();
         let tx = dedicated
-            .begin_pinned_snapshot_and_select(&store, &snapshots)
+            .begin_pinned_snapshot_and_select(&store.rust_connection_factory(), &snapshots)
             .unwrap();
         let leased =
             brokk_bifrost_core::cache_leases::live_leases(&dir.path().join("cache.sqlite"))
@@ -17778,10 +23259,13 @@ mod tests {
 
         // A new pass cannot authorize the reclaimed old generation. Its
         // existing stale-generation error takes precedence over retirement.
-        let after = DedicatedCrateDerivationConnection::open(&store).unwrap();
-        after.prepare_pass_temp(&store).unwrap();
+        let after =
+            DedicatedCrateDerivationConnection::open(&store.rust_connection_factory()).unwrap();
+        after
+            .prepare_pass_temp(&store.rust_connection_factory())
+            .unwrap();
         let error = after
-            .begin_pinned_snapshot_and_select(&store, &snapshots)
+            .begin_pinned_snapshot_and_select(&store.rust_connection_factory(), &snapshots)
             .err()
             .expect("a stale generation must refuse a new dedicated pass");
         assert!(error.is_stale_generation(), "{error:?}");
@@ -17819,7 +23303,7 @@ mod tests {
             .unwrap();
         });
         let error = after
-            .begin_pinned_snapshot_and_select(&store, &current)
+            .begin_pinned_snapshot_and_select(&store.rust_connection_factory(), &current)
             .err()
             .expect("a retired current-generation revision must refuse a new pass");
         assert!(error.is_revision_retired(), "{error:?}");
@@ -18544,7 +24028,20 @@ mod interwave_summary_handoff_tests {
         .unwrap();
         assert_eq!(
             prior_summaries(&conn, &[available, unavailable, new]).unwrap(),
-            BTreeMap::from([(available, Some(4)), (unavailable, None), (new, None)])
+            BTreeMap::from([
+                (
+                    available,
+                    super::super::rust_unit_summaries::LiveSummarySlot::Admitted(4)
+                ),
+                (
+                    unavailable,
+                    super::super::rust_unit_summaries::LiveSummarySlot::Unavailable
+                ),
+                (
+                    new,
+                    super::super::rust_unit_summaries::LiveSummarySlot::Missing
+                ),
+            ])
         );
 
         let admitted = BTreeMap::from([
@@ -18580,7 +24077,20 @@ mod interwave_summary_handoff_tests {
         apply_barrier_summary_ids(&conn, &admitted).unwrap();
         assert_eq!(
             prior_summaries(&conn, &[available, unavailable, new]).unwrap(),
-            BTreeMap::from([(available, Some(5)), (unavailable, Some(6)), (new, Some(7))])
+            BTreeMap::from([
+                (
+                    available,
+                    super::super::rust_unit_summaries::LiveSummarySlot::Admitted(5)
+                ),
+                (
+                    unavailable,
+                    super::super::rust_unit_summaries::LiveSummarySlot::Admitted(6)
+                ),
+                (
+                    new,
+                    super::super::rust_unit_summaries::LiveSummarySlot::Admitted(7)
+                ),
+            ])
         );
         assert_eq!(
             conn.prepare("SELECT summary_id FROM temp.rust_schedule_outputs ORDER BY crate_key")
@@ -18601,9 +24111,25 @@ mod interwave_summary_handoff_tests {
             vec![Some(5), Some(6)]
         );
 
-        assert!(summary_availability_moved(None, Some(7)));
-        assert!(!summary_availability_moved(Some(4), Some(5)));
-        assert!(!summary_availability_moved(None, None));
-        assert!(!summary_availability_moved(Some(4), None));
+        assert!(summary_availability_moved(
+            super::super::rust_unit_summaries::LiveSummarySlot::Unavailable,
+            Some(7)
+        ));
+        assert!(summary_availability_moved(
+            super::super::rust_unit_summaries::LiveSummarySlot::Missing,
+            Some(7)
+        ));
+        assert!(!summary_availability_moved(
+            super::super::rust_unit_summaries::LiveSummarySlot::Admitted(4),
+            Some(5)
+        ));
+        assert!(!summary_availability_moved(
+            super::super::rust_unit_summaries::LiveSummarySlot::Missing,
+            None
+        ));
+        assert!(!summary_availability_moved(
+            super::super::rust_unit_summaries::LiveSummarySlot::Admitted(4),
+            None
+        ));
     }
 }

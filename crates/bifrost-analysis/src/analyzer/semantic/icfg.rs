@@ -3174,6 +3174,12 @@ impl WorkspaceIcfgProvider<'_> {
                     }
                 })
                 .collect::<Vec<_>>();
+            // A direct await runs the lazy body this call constructs (#18156),
+            // so the transfer enters it; its normal return reaches the await's
+            // resume value, where the value-flow plan delivers it.
+            let directly_awaited =
+                crate::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(caller, call)
+                    .is_some();
             for candidate in candidates.into_vec() {
                 let properties = candidate.target.semantics().properties();
                 if semantic_call.invocation_mode == CallInvocationMode::Detached {
@@ -3224,7 +3230,12 @@ impl WorkspaceIcfgProvider<'_> {
                         });
                     continue;
                 }
-                if properties.invocation.is_deferred() {
+                if properties.invocation.is_deferred()
+                    && !(directly_awaited
+                        && crate::analyzer::semantic::partial_flow::ports::activated_by_direct_await(
+                            &candidate.target,
+                        ))
+                {
                     if let Some(member) = family_inputs.as_mut().map(|inputs| inputs.member_mut(&candidate.target)) {
                         member.projection = CallTransferFamilyProjection::Deferred;
                     }

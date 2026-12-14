@@ -28,11 +28,11 @@ use brokk_bifrost_python::bindings::{
     python_direct_scope_bindings_bounded,
 };
 use brokk_bifrost_python::declarations::{python_module_name, python_parameter_label_node};
-use brokk_bifrost_python::graph_support::{PythonSource, retain_modules_for_importer};
 use brokk_bifrost_python::imports::{
     PythonImportDetails, python_import_details, python_import_syntaxes_from_node,
     resolve_python_module_specifier,
 };
+use brokk_bifrost_python::source_support::{PythonSource, retain_modules_for_importer};
 use brokk_bifrost_python::structural::PYTHON_STRUCTURAL_SPEC;
 use brokk_bifrost_python::syntax::python_static_value_path_bounded;
 use std::collections::VecDeque;

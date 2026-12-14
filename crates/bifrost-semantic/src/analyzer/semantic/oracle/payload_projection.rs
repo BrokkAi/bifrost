@@ -7,6 +7,40 @@ use crate::analyzer::semantic::{
     ProgramPointId, StableDigest, ValueFlowEndpoint, ValueFlowRelationKind,
 };
 
+/// Evidence that a constructor produces one variant and cannot produce each
+/// listed sibling. Producers must prove disjointness: a value of `constructed`
+/// can never be a listed sibling. Enum variants satisfy this; sealed subtypes
+/// do not necessarily, because one subtype may extend another.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExclusiveVariantOutput {
+    constructed: Box<str>,
+    absent_siblings: Box<[Box<str>]>,
+}
+
+impl ExclusiveVariantOutput {
+    /// Each identity includes the owner and defining pack used to select it.
+    pub fn new(constructed: (&str, &str, &str), siblings: &[(&str, &str, &str)]) -> Self {
+        assert!(siblings.iter().all(|(id, _, _)| *id != constructed.0));
+        assert!(siblings.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(
+            siblings
+                .iter()
+                .all(|(_, owner, pack)| *owner == constructed.1 && *pack == constructed.2)
+        );
+        Self {
+            constructed: constructed.0.into(),
+            absent_siblings: siblings.iter().map(|(id, _, _)| (*id).into()).collect(),
+        }
+    }
+
+    pub fn constructed(&self) -> &str {
+        &self.constructed
+    }
+    pub fn absent_siblings(&self) -> &[Box<str>] {
+        &self.absent_siblings
+    }
+}
+
 /// One proven replacement for all raw relations of an exact existing event.
 /// An empty relation list is a proved payload-independent result, not a refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -14,8 +48,17 @@ pub struct SelectedPayloadEvent {
     pub point: ProgramPointId,
     pub event: u32,
     pub relations: Box<[SelectedPayloadRelation]>,
+    pub exclusive_variant_output: Option<ExclusiveVariantOutput>,
+    pub absent_variant_outputs: Box<[ValueFlowEndpoint]>,
     pub constructor_path:
         Option<brokk_bifrost_semantic_api::analyzer::semantic_model::SummaryEndpointPath>,
+}
+
+/// Selected constructor content and independently proven absent sibling outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadConstructorOutput {
+    pub payload: Option<ValueFlowEndpoint>,
+    pub absent_variants: Box<[ValueFlowEndpoint]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -124,6 +167,9 @@ impl SelectedPayloadProjection {
         // The first artifact is the procedure's instance-scoped lookup key.
         owners.artifact(procedure_artifact);
         for event in &self.replacements {
+            for endpoint in &event.absent_variant_outputs {
+                endpoint.retained_artifacts(&mut owners);
+            }
             for relation in &event.relations {
                 relation.source.retained_artifacts(&mut owners);
                 relation.target.retained_artifacts(&mut owners);
@@ -142,12 +188,11 @@ impl SelectedPayloadProjection {
                 .replacements
                 .len()
                 .saturating_add(self.limitations.len())
-                .saturating_add(
-                    self.replacements
-                        .iter()
-                        .map(|row| row.relations.len())
-                        .sum::<usize>(),
-                ),
+                .saturating_add(self.replacements.iter().fold(0usize, |total, row| {
+                    total
+                        .saturating_add(row.relations.len())
+                        .saturating_add(row.absent_variant_outputs.len())
+                })),
             ..Default::default()
         }
     }
@@ -179,14 +224,25 @@ impl SelectedPayloadProjection {
     pub fn constructor_output(
         &self,
         call: &crate::analyzer::semantic::CallSiteHandle,
-    ) -> Option<ValueFlowEndpoint> {
-        Some(
-            self.constructor_event(call)?
-                .relations
-                .first()?
-                .target
-                .clone(),
-        )
+    ) -> Option<PayloadConstructorOutput> {
+        let event = self.constructor_event(call)?;
+        let payload = event
+            .relations
+            .first()
+            .map(|relation| relation.target.clone());
+        let absent_variants =
+            if event.constructor_path.is_some() && event.exclusive_variant_output.is_some() {
+                event.absent_variant_outputs.clone()
+            } else {
+                Box::default()
+            };
+        if payload.is_none() && absent_variants.is_empty() {
+            return None;
+        }
+        Some(PayloadConstructorOutput {
+            payload,
+            absent_variants,
+        })
     }
 
     pub fn projects_call(&self, call: &crate::analyzer::semantic::CallSiteHandle) -> bool {
@@ -233,6 +289,42 @@ mod resident_fingerprint_tests {
     use super::*;
 
     #[test]
+    #[should_panic]
+    fn exclusive_variant_rejects_constructed_sibling() {
+        ExclusiveVariantOutput::new(("a", "owner", "pack"), &[("a", "owner", "pack")]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn exclusive_variant_rejects_unsorted_siblings() {
+        ExclusiveVariantOutput::new(
+            ("a", "owner", "pack"),
+            &[("c", "owner", "pack"), ("b", "owner", "pack")],
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn exclusive_variant_rejects_duplicate_siblings() {
+        ExclusiveVariantOutput::new(
+            ("a", "owner", "pack"),
+            &[("b", "owner", "pack"), ("b", "owner", "pack")],
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn exclusive_variant_rejects_other_owner() {
+        ExclusiveVariantOutput::new(("a", "owner", "pack"), &[("b", "other", "pack")]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn exclusive_variant_rejects_other_pack() {
+        ExclusiveVariantOutput::new(("a", "owner", "pack"), &[("b", "owner", "other")]);
+    }
+
+    #[test]
     fn includes_constructor_path_even_when_identity_is_absent() {
         let mut projection = SelectedPayloadProjection {
             replacements: vec![SelectedPayloadEvent {
@@ -240,6 +332,8 @@ mod resident_fingerprint_tests {
                 event: 2,
                 relations: Box::new([]),
                 constructor_path: None,
+                exclusive_variant_output: None,
+                absent_variant_outputs: Box::default(),
             }]
             .into_boxed_slice(),
             ..Default::default()
@@ -248,6 +342,12 @@ mod resident_fingerprint_tests {
         projection.replacements[0].constructor_path = Some(Box::new([]));
         assert_eq!(projection.identity, None);
         assert_ne!(projection.resident_fingerprint(), original);
+        let without_receipt = projection.resident_fingerprint();
+        projection.replacements[0].exclusive_variant_output = Some(ExclusiveVariantOutput::new(
+            ("some", "option", "pack"),
+            &[("none", "option", "pack")],
+        ));
+        assert_ne!(projection.resident_fingerprint(), without_receipt);
     }
 
     #[test]

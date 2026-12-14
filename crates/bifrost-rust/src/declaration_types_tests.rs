@@ -83,6 +83,7 @@ fn fixture_facts(
             module_names,
             imports: canonical.imports.clone(),
             impl_spans: Default::default(),
+            blob_oid: None,
         },
     ))
 }

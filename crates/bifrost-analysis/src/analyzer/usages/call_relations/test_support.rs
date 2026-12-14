@@ -14,3 +14,22 @@ pub fn generous_limits() -> CallRelationLimits {
         max_candidates: 100,
     }
 }
+
+#[doc(hidden)]
+pub fn dispatch_batch(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    file: &ProjectFile,
+    spans: &[Range],
+    source: Arc<str>,
+) -> Vec<CallDispatchLookup> {
+    CallRelationService::dispatch_many_at_bounded(
+        analyzer,
+        token,
+        file,
+        spans,
+        source,
+        generous_limits(),
+        None,
+    )
+}

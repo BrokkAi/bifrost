@@ -12,7 +12,8 @@
 
 use crate::searchtools::navigation::{
     DefinitionLookupResult, DefinitionReferenceQuery, GetDefinitionParams, GetTypeParams,
-    TypeReferenceQuery, get_definitions_by_location_with_cancellation, get_type_by_location,
+    TypeReferenceQuery, get_definitions_by_location_prepared_with_cancellation,
+    get_type_by_location_prepared,
 };
 use crate::searchtools::scan_usages::{
     ScanUsagesEntry, ScanUsagesIncompleteReason, ScanUsagesStatus, ScanUsagesTarget, UsageHitRow,
@@ -266,9 +267,39 @@ pub enum LspRefusal {
     NotInWorkspace {
         path: String,
     },
+    ResolutionStillPreparing {
+        completed: usize,
+        total: usize,
+    },
+    ResolutionNotPrepared {
+        missing_count: usize,
+    },
+    ResolutionCancelled,
     ResolutionUnavailable {
         message: String,
     },
+}
+
+fn resolution_outcome(
+    outcome: Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    >,
+) -> Result<(), LspRefusal> {
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    match outcome {
+        Ok(ResolutionEnsureOutcome::Ready(_)) => Ok(()),
+        Ok(ResolutionEnsureOutcome::StillPreparing { completed, total }) => {
+            Err(LspRefusal::ResolutionStillPreparing { completed, total })
+        }
+        Ok(ResolutionEnsureOutcome::NotPrepared { missing_count }) => {
+            Err(LspRefusal::ResolutionNotPrepared { missing_count })
+        }
+        Ok(ResolutionEnsureOutcome::Cancelled) => Err(LspRefusal::ResolutionCancelled),
+        Err(error) => Err(LspRefusal::ResolutionUnavailable {
+            message: format!("resolution preparation failed: {error}"),
+        }),
+    }
 }
 
 pub fn lsp(
@@ -276,38 +307,186 @@ pub fn lsp(
     request: &LspRequest,
     cancellation: &CancellationToken,
 ) -> Result<LspResponse, LspRefusal> {
+    lsp_with_build_cancellation(analyzer, request, &CancellationToken::new(), cancellation)
+}
+
+fn lsp_resolution_languages(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+) -> Vec<brokk_bifrost_core::analyzer::Language> {
+    use brokk_bifrost_core::analyzer::Language;
+    let present = analyzer.languages();
+    let dispatch = analyzer.file_dispatch_language(file);
+    let family: &[Language] = match dispatch {
+        Language::JavaScript | Language::TypeScript => {
+            &[Language::JavaScript, Language::TypeScript]
+        }
+        Language::Java | Language::Kotlin | Language::Scala => {
+            &[Language::Java, Language::Kotlin, Language::Scala]
+        }
+        _ => std::slice::from_ref(&dispatch),
+    };
+    family
+        .iter()
+        .copied()
+        .filter(|language| *language != Language::None && present.contains(language))
+        .collect()
+}
+
+fn lsp_symbols_with_ensure(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    request: &LspRequest,
+    build_cancellation: &CancellationToken,
+    cancellation: &CancellationToken,
+    ensure: impl FnOnce() -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    >,
+) -> Result<LspResponse, LspRefusal> {
+    run_lsp_with_rust_placement_retry(
+        analyzer,
+        build_cancellation,
+        cancellation,
+        || {
+            Ok(match request.operation {
+                LspOperation::DocumentSymbol => document_symbols(analyzer, file),
+                _ => workspace_symbols(analyzer, file, request, cancellation),
+            })
+        },
+        ensure,
+    )
+}
+
+fn run_lsp_with_rust_placement_retry(
+    analyzer: &dyn IAnalyzer,
+    build_cancellation: &CancellationToken,
+    cancellation: &CancellationToken,
+    attempt: impl FnMut() -> Result<LspResponse, LspRefusal>,
+    ensure: impl FnOnce() -> Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    >,
+) -> Result<LspResponse, LspRefusal> {
+    brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        Some(cancellation),
+        attempt,
+        ensure,
+        |outcome, _| {
+            use brokk_bifrost_analysis::analyzer::i_analyzer::RustPlacementRetryUnready;
+            let outcome = match outcome {
+                RustPlacementRetryUnready::Ensure(outcome) => outcome,
+                RustPlacementRetryUnready::InvalidatedAfterEnsure => {
+                    return (
+                        Err(
+                            if cancellation.is_cancelled() || build_cancellation.is_cancelled() {
+                                LspRefusal::ResolutionCancelled
+                            } else {
+                                LspRefusal::ResolutionStillPreparing {
+                                    completed: 0,
+                                    total: 1,
+                                }
+                            },
+                        ),
+                        false,
+                    );
+                }
+            };
+            (
+                resolution_outcome(outcome).and_then(|()| unreachable!("ready retries")),
+                false,
+            )
+        },
+    )
+}
+
+pub fn lsp_with_build_cancellation(
+    analyzer: &dyn IAnalyzer,
+    request: &LspRequest,
+    build_cancellation: &CancellationToken,
+    cancellation: &CancellationToken,
+) -> Result<LspResponse, LspRefusal> {
     let file = workspace_file(analyzer, &request.file_path)?;
     if !request.operation.uses_position() {
-        return Ok(match request.operation {
-            LspOperation::DocumentSymbol => document_symbols(analyzer, &file),
-            _ => workspace_symbols(analyzer, &file, request, cancellation),
-        });
+        if matches!(request.operation, LspOperation::WorkspaceSymbol)
+            && request.query.as_deref().unwrap_or("").trim().is_empty()
+        {
+            return Ok(LspResponse::new(LspBody::WorkspaceSymbols(Vec::new())));
+        }
+        if cancellation.is_cancelled() || build_cancellation.is_cancelled() {
+            return Err(LspRefusal::ResolutionCancelled);
+        }
+        return lsp_symbols_with_ensure(
+            analyzer,
+            &file,
+            request,
+            build_cancellation,
+            cancellation,
+            || {
+                analyzer.ensure_resolution_for_languages_for_tool(
+                    &[brokk_bifrost_core::analyzer::model::Language::Rust],
+                    build_cancellation,
+                    cancellation,
+                )
+            },
+        );
     }
-    crate::result_incomplete::ensure_resolution(analyzer, Some(cancellation))
-        .map_err(|message| LspRefusal::ResolutionUnavailable { message })?;
     let source = analyzer
         .project()
         .read_source(&file)
         .map_err(|_| LspRefusal::NotInWorkspace {
             path: request.file_path.clone(),
         })?;
-    let site = Site::new(&file, source, request);
-    let mut response = match request.operation {
-        LspOperation::GoToDefinition => go_to_definition(analyzer, &site, cancellation),
-        LspOperation::FindReferences => find_references(analyzer, &site, cancellation),
-        LspOperation::Hover => hover(analyzer, &site, cancellation),
-        LspOperation::GoToImplementation => go_to_implementation(analyzer, &site, cancellation),
-        LspOperation::PrepareCallHierarchy => prepare_call_hierarchy(analyzer, &site, cancellation),
-        LspOperation::IncomingCalls => incoming_calls(analyzer, &site, cancellation),
-        LspOperation::OutgoingCalls => outgoing_calls(analyzer, &site, cancellation),
-        LspOperation::DocumentSymbol | LspOperation::WorkspaceSymbol => {
-            unreachable!("answered above without a position")
-        }
-    };
-    if response.is_empty() {
-        site.note_missing_symbol(&mut response.notes);
+    if cancellation.is_cancelled() || build_cancellation.is_cancelled() {
+        return Err(LspRefusal::ResolutionCancelled);
     }
-    Ok(response)
+    let languages = lsp_resolution_languages(analyzer, &file);
+    if !languages.is_empty() {
+        resolution_outcome(analyzer.ensure_resolution_for_languages_for_tool(
+            &languages,
+            build_cancellation,
+            cancellation,
+        ))?;
+    }
+    let site = Site::new(&file, source, request);
+    let run_positional = || {
+        let mut response = match request.operation {
+            LspOperation::GoToDefinition => go_to_definition(analyzer, &site, cancellation),
+            LspOperation::FindReferences => find_references(analyzer, &site, cancellation),
+            LspOperation::Hover => hover(analyzer, &site, cancellation),
+            LspOperation::GoToImplementation => go_to_implementation(analyzer, &site, cancellation),
+            LspOperation::PrepareCallHierarchy => {
+                prepare_call_hierarchy(analyzer, &site, cancellation)
+            }
+            LspOperation::IncomingCalls => incoming_calls(analyzer, &site, cancellation),
+            LspOperation::OutgoingCalls => outgoing_calls(analyzer, &site, cancellation),
+            LspOperation::DocumentSymbol | LspOperation::WorkspaceSymbol => {
+                unreachable!("answered above without a position")
+            }
+        };
+        if response.is_empty() {
+            site.note_missing_symbol(&mut response.notes);
+        }
+        Ok(response)
+    };
+    if languages.contains(&brokk_bifrost_core::analyzer::Language::Rust) {
+        run_lsp_with_rust_placement_retry(
+            analyzer,
+            build_cancellation,
+            cancellation,
+            run_positional,
+            || {
+                analyzer.ensure_resolution_for_languages_for_tool(
+                    &[brokk_bifrost_core::analyzer::Language::Rust],
+                    build_cancellation,
+                    cancellation,
+                )
+            },
+        )
+    } else {
+        run_positional()
+    }
 }
 
 impl LspResponse {
@@ -620,7 +799,7 @@ fn definitions_at(
     site: &Site<'_>,
     cancellation: &CancellationToken,
 ) -> DefinitionLookupResult {
-    let mut results = get_definitions_by_location_with_cancellation(
+    let mut results = get_definitions_by_location_prepared_with_cancellation(
         analyzer,
         GetDefinitionParams {
             references: vec![site.reference_query()],
@@ -886,7 +1065,7 @@ fn hover(
         .iter()
         .map(|target| hover_block(analyzer, &mut syntax, target))
         .collect();
-    let types = get_type_by_location(
+    let types = get_type_by_location_prepared(
         analyzer,
         GetTypeParams {
             references: vec![TypeReferenceQuery {
@@ -948,7 +1127,8 @@ fn declaration_for_candidate(
     candidate: &DefinitionCandidate,
 ) -> Option<CodeUnit> {
     let fqn = candidate.fqn.as_deref()?;
-    analyzer
+    let target = super::selectors::analyzer_for_anchor(analyzer, &candidate.path)?;
+    target
         .get_definitions(fqn)
         .into_iter()
         .filter(|unit| {
@@ -1242,7 +1422,8 @@ fn workspace_symbols(
     // the escaped query is a complete prefilter for the analyzer's search.
     let batch =
         SearchSymbolPatternBatch::compile(vec![regex::escape(&query)], false, Some(cancellation));
-    let candidates = analyzer.search_symbol_candidates(&batch, Some(cancellation));
+    let candidates =
+        analyzer.search_symbol_candidates_for_languages(&[language], &batch, Some(cancellation));
     let mut syntax = DeclarationSyntax::new(analyzer);
     let mut matched: Vec<(u8, LspWorkspaceSymbol)> = Vec::new();
     for candidate in candidates.rows {
@@ -2188,5 +2369,355 @@ fn count_noun(count: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{count} {noun}s")
+    }
+}
+
+#[cfg(test)]
+mod lazy_workspace_symbol_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+
+    #[test]
+    fn external_summary_withdrawal_retries_or_refuses_positional_lsp() {
+        use brokk_bifrost_analysis::analyzer::{
+            Language, ResolutionEnsureOutcome, WorkspaceAnalyzer,
+        };
+        for operation in [LspOperation::GoToDefinition, LspOperation::Hover] {
+            for read_only in [false, true] {
+                let fixture = InlineTestProject::new()
+                    .file(
+                        "Cargo.toml",
+                        "[package]\nname='external_positional'\nversion='0.1.0'\nedition='2021'\n",
+                    )
+                    .file(
+                        "src/lib.rs",
+                        "pub struct Marker;\npub fn make() -> Marker { Marker }\n",
+                    )
+                    .build();
+                let workspace = WorkspaceAnalyzer::build_persisted(
+                    fixture.certified_project_dyn(),
+                    AnalyzerConfig::default(),
+                )
+                .unwrap();
+                let token = CancellationToken::new();
+                assert!(matches!(
+                    workspace
+                        .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                        .unwrap(),
+                    ResolutionEnsureOutcome::Ready(_)
+                ));
+                let pinned = workspace.pin_current_view(&token).unwrap();
+                let analyzer = if read_only {
+                    pinned.analyzer().analyzer()
+                } else {
+                    workspace.analyzer()
+                };
+                let request = LspRequest {
+                    operation,
+                    file_path: "src/lib.rs".into(),
+                    line: 2,
+                    character: 19,
+                    query: None,
+                };
+                let warm = lsp(analyzer, &request, &token).unwrap();
+                assert!(!warm.is_empty(), "{warm:?}");
+                let store = workspace.store().unwrap();
+                let epoch = store.rust_resolution_write_epoch();
+                let conn =
+                    rusqlite::Connection::open(workspace.persisted_store_path().unwrap()).unwrap();
+                assert!(conn.execute("DELETE FROM resolution_unit_summary_versions WHERE lang='rust' AND valid_until IS NULL", []).unwrap() > 0);
+                drop(conn);
+                assert_eq!(store.rust_resolution_write_epoch(), epoch);
+                let result = lsp(analyzer, &request, &token);
+                if read_only {
+                    assert!(
+                        matches!(result, Err(LspRefusal::ResolutionNotPrepared { .. })),
+                        "{operation:?}: {result:?}"
+                    );
+                } else {
+                    let response = result.unwrap();
+                    assert!(
+                        match operation {
+                            LspOperation::GoToDefinition =>
+                                matches!(response.body, LspBody::Definitions(ref locations) if !locations.is_empty()),
+                            LspOperation::Hover => matches!(response.body, LspBody::Hover(Some(_))),
+                            _ => unreachable!(),
+                        },
+                        "{operation:?}: {response:?}"
+                    );
+                    assert!(response.notes.is_empty(), "{response:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn external_summary_withdrawal_retries_or_refuses_lsp_symbols() {
+        use brokk_bifrost_analysis::analyzer::{
+            Language, ResolutionEnsureOutcome, WorkspaceAnalyzer,
+        };
+        for read_only in [false, true] {
+            let fixture = InlineTestProject::new()
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname='external_summary'\nversion='0.1.0'\nedition='2021'\n",
+                )
+                .file("src/lib.rs", "pub struct Marker;\n")
+                .build();
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                fixture.certified_project_dyn(),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            let token = CancellationToken::new();
+            assert!(matches!(
+                workspace
+                    .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                ResolutionEnsureOutcome::Ready(_)
+            ));
+            let request = LspRequest {
+                operation: LspOperation::DocumentSymbol,
+                file_path: "src/lib.rs".into(),
+                line: 1,
+                character: 1,
+                query: None,
+            };
+            assert!(
+                matches!(lsp(workspace.analyzer(), &request, &token).unwrap().body, LspBody::DocumentSymbols(ref symbols) if !symbols.is_empty())
+            );
+            let pinned = workspace.pin_current_view(&token).unwrap();
+            let store = workspace.store().unwrap();
+            let epoch = store.rust_resolution_write_epoch();
+            let conn =
+                rusqlite::Connection::open(workspace.persisted_store_path().unwrap()).unwrap();
+            assert!(conn.execute("DELETE FROM resolution_unit_summary_versions WHERE lang='rust' AND valid_until IS NULL", []).unwrap() > 0);
+            drop(conn);
+            assert_eq!(store.rust_resolution_write_epoch(), epoch);
+            let result = if read_only {
+                lsp(pinned.analyzer().analyzer(), &request, &token)
+            } else {
+                lsp(workspace.analyzer(), &request, &token)
+            };
+            if read_only {
+                assert!(
+                    matches!(result, Err(LspRefusal::ResolutionNotPrepared { .. })),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result.unwrap().body, LspBody::DocumentSymbols(ref symbols) if !symbols.is_empty())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_positional_requests_do_not_prepare_rust() {
+        use brokk_bifrost_analysis::analyzer::{Language, ResolutionEnsureOutcome};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='cancel_lsp'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct Marker;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let store = workspace.store().unwrap().clone();
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let observed = started.clone();
+        let _gate = brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate::pause(
+            &store,
+            move || {
+                observed.store(true, Ordering::SeqCst);
+            },
+        );
+        let stamp = store.publication_stamp();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let timed_out = CancellationToken::new().with_timeout(std::time::Duration::ZERO);
+        for token in [&cancelled, &timed_out] {
+            for operation in [LspOperation::Hover, LspOperation::GoToDefinition] {
+                let request = LspRequest {
+                    operation,
+                    file_path: "src/lib.rs".into(),
+                    line: 1,
+                    character: 1,
+                    query: None,
+                };
+                assert!(matches!(
+                    lsp(workspace.analyzer(), &request, token),
+                    Err(LspRefusal::ResolutionCancelled)
+                ));
+            }
+        }
+        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(store.publication_stamp(), stamp);
+        let live = CancellationToken::new();
+        let pinned = workspace.pin_current_view(&live).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &live, &live)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn symbol_requests_refuse_if_placement_is_invalidated_after_ensure() {
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='retry_lsp'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct Marker;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::new();
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        let analyzer = pinned.analyzer().analyzer();
+        let file = workspace_file(analyzer, "src/lib.rs").unwrap();
+        for operation in [LspOperation::DocumentSymbol, LspOperation::WorkspaceSymbol] {
+            let request = LspRequest {
+                operation,
+                file_path: "src/lib.rs".into(),
+                line: 1,
+                character: 1,
+                query: Some("Marker".into()),
+            };
+            let response =
+                lsp_symbols_with_ensure(analyzer, &file, &request, &token, &token, || {
+                    Ok(ResolutionEnsureOutcome::Ready(Default::default()))
+                });
+            assert!(
+                matches!(
+                    response,
+                    Err(LspRefusal::ResolutionStillPreparing {
+                        completed: 0,
+                        total: 1
+                    })
+                ),
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_hover_and_invalid_paths_leave_rust_cold() {
+        use brokk_bifrost_analysis::analyzer::{Language, ResolutionEnsureOutcome};
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='lsp_mixed'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct RustMarker;\n")
+            .file("sample.py", "def greet():\n    return 1\n\ngreet()\n")
+            .file("README.md", "readme\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let snapshot = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        let stamp = store.publication_stamp();
+        for analyzer in [workspace.analyzer(), pinned.analyzer().analyzer()] {
+            let request = LspRequest {
+                operation: LspOperation::Hover,
+                file_path: "sample.py".into(),
+                line: 4,
+                character: 2,
+                query: None,
+            };
+            let response = lsp(analyzer, &request, &token).unwrap();
+            assert!(
+                matches!(response.body, LspBody::Hover(Some(_))),
+                "{response:?}"
+            );
+            assert_eq!(store.publication_stamp(), stamp, "python hover published");
+            let missing = LspRequest {
+                file_path: "missing.rs".into(),
+                ..request.clone()
+            };
+            assert!(matches!(
+                lsp(analyzer, &missing, &token),
+                Err(LspRefusal::NotInWorkspace { .. })
+            ));
+            let unsupported = LspRequest {
+                file_path: "README.md".into(),
+                ..request
+            };
+            assert!(matches!(
+                lsp(analyzer, &unsupported, &token),
+                Err(LspRefusal::UnsupportedFileType { .. })
+            ));
+        }
+        assert_eq!(store.publication_stamp(), stamp);
+        assert!(!store.rust_resolution_context_ready(&snapshot).unwrap());
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn blank_workspace_symbol_is_empty_on_unprepared_read_only_rust() {
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='blank_lsp'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct Marker;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::new();
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let stamp = store.publication_stamp();
+        for query in [None, Some("   ".to_owned())] {
+            let request = LspRequest {
+                operation: LspOperation::WorkspaceSymbol,
+                file_path: "src/lib.rs".into(),
+                line: 1,
+                character: 1,
+                query,
+            };
+            let response = lsp(pinned.analyzer().analyzer(), &request, &token).unwrap();
+            assert!(
+                matches!(response.body, LspBody::WorkspaceSymbols(symbols) if symbols.is_empty())
+            );
+        }
+        assert_eq!(store.publication_stamp(), stamp);
+        let request = LspRequest {
+            operation: LspOperation::WorkspaceSymbol,
+            file_path: "src/lib.rs".into(),
+            line: 1,
+            character: 1,
+            query: Some("Marker".into()),
+        };
+        assert!(matches!(
+            lsp(pinned.analyzer().analyzer(), &request, &token),
+            Err(LspRefusal::ResolutionNotPrepared { .. })
+        ));
     }
 }

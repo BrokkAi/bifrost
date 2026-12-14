@@ -3457,6 +3457,8 @@ pub fn probe_expression_receiver_frontier(
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct CSharpDemandProbe {
+    pub reference: SemanticId,
+    pub service_reasons: Vec<(String, Vec<SemanticId>)>,
     pub using_gaps: Vec<CSharpUsingTierGap>,
     pub completion: ResolutionCompletion,
     pub named_reasons: Vec<(&'static str, String)>,
@@ -3722,7 +3724,21 @@ pub fn probe_references(
                     }
                     named_reasons.sort_unstable();
                     named_reasons.dedup();
+                    let service_reasons = match answer.binding().completion() {
+                        ResolutionCompletion::Incomplete(reasons) => reasons
+                            .iter()
+                            .filter_map(|reason| match reason {
+                                ResolutionIncompleteReason::UnsupportedSemantic(id) => {
+                                    facts.service_reason_details(*id)
+                                }
+                                _ => None,
+                            })
+                            .collect(),
+                        ResolutionCompletion::Complete => Vec::new(),
+                    };
                     results.push(CSharpDemandProbe {
+                        reference,
+                        service_reasons,
                         using_gaps: using_gaps.borrow().clone(),
                         completion: answer.binding().completion().clone(),
                         named_reasons,

@@ -568,6 +568,10 @@ impl<'analyzer> NativeReferenceEdgeBatchProjector<'analyzer> {
         &mut self.catalog
     }
 
+    pub(crate) fn analyzer(&self) -> &'analyzer dyn IAnalyzer {
+        self.catalog.analyzer
+    }
+
     pub(crate) fn pending_definitions(&self, batch: &FactReferenceBatchAnswer) -> Vec<SemanticId> {
         let mut definitions = HashSet::default();
         for answer in batch.answers() {
@@ -1584,6 +1588,11 @@ pub enum FactReferenceEdgeGap {
         reference: SemanticId,
         domain: FactReferenceEdgeGapDomain,
     },
+    /// Ordinary resolution has not proven the convention target eligible.
+    ConventionEligibilityUnproven {
+        reference: SemanticId,
+        domain: FactReferenceEdgeGapDomain,
+    },
     ReceiverAdmission {
         reference: SemanticId,
         target: SemanticId,
@@ -1654,9 +1663,22 @@ impl FactReferenceEdgeGapDomain {
 }
 
 impl FactReferenceEdgeGap {
+    const fn reference(self) -> SemanticId {
+        match self {
+            Self::IncompleteBinding { reference, .. }
+            | Self::ConventionEligibilityUnproven { reference, .. }
+            | Self::ReceiverAdmission { reference, .. }
+            | Self::MissingSiteMetadata { reference, .. }
+            | Self::UnknownReferenceOwner { reference, .. }
+            | Self::OutOfGraphReferenceOwner { reference, .. }
+            | Self::MissingReferenceKind { reference, .. } => reference,
+        }
+    }
+
     pub const fn domain(&self) -> FactReferenceEdgeGapDomain {
         match self {
             Self::IncompleteBinding { domain, .. }
+            | Self::ConventionEligibilityUnproven { domain, .. }
             | Self::ReceiverAdmission { domain, .. }
             | Self::MissingSiteMetadata { domain, .. }
             | Self::UnknownReferenceOwner { domain, .. }
@@ -1667,7 +1689,9 @@ impl FactReferenceEdgeGap {
 
     fn incomplete_reason(&self) -> EdgeIncompleteReason {
         match self {
-            Self::IncompleteBinding { .. } => EdgeIncompleteReason::ForwardResolutionIncomplete,
+            Self::IncompleteBinding { .. } | Self::ConventionEligibilityUnproven { .. } => {
+                EdgeIncompleteReason::ForwardResolutionIncomplete
+            }
             Self::ReceiverAdmission { .. } => EdgeIncompleteReason::ForwardAdmissionIncomplete,
             Self::MissingSiteMetadata { .. } => EdgeIncompleteReason::ForwardMetadataIncomplete,
             Self::UnknownReferenceOwner { .. } | Self::OutOfGraphReferenceOwner { .. } => {
@@ -1747,6 +1771,12 @@ impl WorkerAnswer for FactReferenceEdgeBatch {
                         reference: translation.semantic(reference),
                         domain,
                     },
+                    ConventionEligibilityUnproven { reference, domain } => {
+                        ConventionEligibilityUnproven {
+                            reference: translation.semantic(reference),
+                            domain,
+                        }
+                    }
                     ReceiverAdmission {
                         reference,
                         target,
@@ -1832,6 +1862,8 @@ impl FactReferenceEdgeBatch {
     /// forward, where the reverse asks which sites name a target and this asks
     /// which declarations a site's name can reach. Its identifier is recorded.
     ///
+    /// A `ConventionEligibilityUnproven` gap likewise retains the published
+    /// name because an ordinary binding may select an ineligible target.
     /// The other forward gaps withhold an edge whose targets are already
     /// known: `ReceiverAdmission` names the target whose external channel
     /// it could not draw, an owner gap leaves rows for known targets with no source
@@ -2656,7 +2688,8 @@ impl SelectedReferenceInverseIndexAccumulator {
                 return Ok(false);
             }
             match *gap {
-                FactReferenceEdgeGap::IncompleteBinding { reference, domain } => {
+                FactReferenceEdgeGap::IncompleteBinding { reference, domain }
+                | FactReferenceEdgeGap::ConventionEligibilityUnproven { reference, domain } => {
                     if !self.push_lookup_impact_reasons(catalog, reference, domain, cancellation)? {
                         return Ok(false);
                     }
@@ -3018,6 +3051,34 @@ impl<'answer> FactCallableReceiverTargetProjection<'answer> {
     }
 }
 
+/// Language-specific proof that the selected target is eligible for a convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConventionReferenceEligibility {
+    ProvenEligible,
+    Ineligible,
+    Unknown,
+}
+
+/// Test the binding portion of a convention reference proof.
+///
+/// A caller with an exact language witness, such as selected reverse
+/// checking Kotlin's explicit `operator`, passes `ProvenEligible` only for that
+/// selected target. The graph projector has no such witness and passes `Unknown`.
+pub fn convention_reference_is_proven(
+    binding: &ResolutionAnswer,
+    obligations: &crate::analyzer::resolution::query_obligations::QueryObligations,
+    call_target_completion: &ResolutionCompletion,
+    receiver_admitted: bool,
+    eligibility: ConventionReferenceEligibility,
+) -> bool {
+    binding.targets().len() == 1
+        && binding.completion() == &ResolutionCompletion::Complete
+        && obligations.is_empty()
+        && call_target_completion == &ResolutionCompletion::Complete
+        && receiver_admitted
+        && eligibility == ConventionReferenceEligibility::ProvenEligible
+}
+
 fn current_target_usage_proof(binding: &ResolutionAnswer) -> Option<UsageProof> {
     let ambiguous = matches!(binding.completion(), ResolutionCompletion::Incomplete(reasons)
         if reasons.iter().any(|reason| matches!(reason, ResolutionIncompleteReason::InconsistentPrecedence(_))));
@@ -3271,11 +3332,17 @@ fn undecided_callable_receiver_site(answer: &FactBatchedReferenceAnswer) -> bool
 }
 
 /// Attribute withheld edges without changing drawn-edge admission.
+///
+/// The returned flag is positive owner evidence: `true` only when the
+/// reference owner resolved to exactly the declaration in `enclosing`.
+/// Root-owned rows report `false` because their enclosing value is
+/// containment-derived. The enclosing value keeps its historical
+/// computation in every case, so existing consumers see identical sites.
 fn withheld_site(
     catalog: &FactReferenceEdgeCatalog<'_>,
     file: &FactReferenceEdgeFile<'_>,
     answer: &FactBatchedReferenceAnswer,
-) -> StoreResult<Option<EdgeSite>> {
+) -> StoreResult<Option<(EdgeSite, bool)>> {
     let metadata = answer.site_metadata().or_else(|| {
         catalog
             .reference_facts
@@ -3285,8 +3352,8 @@ fn withheld_site(
     let Some(metadata) = metadata else {
         return Ok(None);
     };
-    let enclosing = metadata
-        .reference_owner()
+    let reference_owner = metadata.reference_owner();
+    let resolved_enclosing = reference_owner
         .flatten()
         .and_then(|owner| catalog.declarations.get(&owner))
         .and_then(|declaration| match declaration {
@@ -3297,26 +3364,34 @@ fn withheld_site(
             }
             FactReferenceEdgeDeclaration::Graph(_) => None,
             FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
-        })
-        .or_else(|| {
-            file.graph_enclosers
-                .iter()
-                .filter(|(_, range)| {
-                    range.start_byte <= metadata.start_byte()
-                        && metadata.end_byte() <= range.end_byte
-                })
-                .min_by_key(|(unit, range)| (range.end_byte - range.start_byte, unit))
-                .map(|(unit, _)| unit.clone())
         });
-    Ok(Some(EdgeSite {
-        file: file.file().clone(),
-        range: file.range(metadata.start_byte(), metadata.end_byte())?,
-        ast_id: file
-            .classifier
-            .as_ref()
-            .and_then(|classifier| classifier.ast_id(metadata.start_byte(), metadata.end_byte())),
-        enclosing,
-    }))
+    let owner_resolved = match reference_owner {
+        Some(Some(_)) => resolved_enclosing.is_some(),
+        // Root-owned rows keep their containment-derived enclosing
+        // value, so they are not positive owner evidence.
+        Some(None) | None => false,
+    };
+    let enclosing = resolved_enclosing.or_else(|| {
+        file.graph_enclosers
+            .iter()
+            .filter(|(_, range)| {
+                range.start_byte <= metadata.start_byte() && metadata.end_byte() <= range.end_byte
+            })
+            .min_by_key(|(unit, range)| (range.end_byte - range.start_byte, unit))
+            .map(|(unit, _)| unit.clone())
+    });
+    Ok(Some((
+        EdgeSite {
+            site_kind: Some(metadata.site_kind()),
+            file: file.file().clone(),
+            range: file.range(metadata.start_byte(), metadata.end_byte())?,
+            ast_id: file.classifier.as_ref().and_then(|classifier| {
+                classifier.ast_id(metadata.start_byte(), metadata.end_byte())
+            }),
+            enclosing,
+        },
+        owner_resolved,
+    )))
 }
 
 fn note_undrawn_target(
@@ -3324,12 +3399,14 @@ fn note_undrawn_target(
     site: Option<&EdgeSite>,
     target: &CodeUnit,
     reason: WithheldReferenceReason,
+    owner_resolved: bool,
 ) {
     if let Some(site) = site {
         let reference = WithheldReference {
             site: site.clone(),
             callee: WithheldCallee::Declaration(target.clone()),
             reason,
+            owner_resolved,
         };
         if !withheld.contains(&reference) {
             withheld.push(reference);
@@ -3341,9 +3418,58 @@ fn push_edge_reason(reasons: &mut Vec<EdgeIncompleteReason>, reason: EdgeIncompl
     brokk_bifrost_core::util::push_if_absent(reasons, reason);
 }
 
-fn push_edge_gap(gaps: &mut Vec<FactReferenceEdgeGap>, gap: FactReferenceEdgeGap) {
-    if !gaps.contains(&gap) {
-        gaps.push(gap);
+/// Keep first-seen gap order while comparing only gaps from the same reference.
+#[derive(Default)]
+struct FactReferenceGaps {
+    rows: Vec<FactReferenceEdgeGap>,
+    by_reference: HashMap<SemanticId, Vec<usize>>,
+}
+
+impl FactReferenceGaps {
+    fn push(&mut self, gap: FactReferenceEdgeGap) {
+        let indices = self.by_reference.entry(gap.reference()).or_default();
+        if !indices.iter().any(|&index| self.rows[index] == gap) {
+            indices.push(self.rows.len());
+            self.rows.push(gap);
+        }
+    }
+}
+
+fn push_edge_gap(gaps: &mut FactReferenceGaps, gap: FactReferenceEdgeGap) {
+    gaps.push(gap);
+}
+
+/// The batch has one source file, so equal rows must share a byte range.
+/// Keep the original vector as the ordering authority.
+struct WithheldRangeDeduper<'a> {
+    rows: &'a mut Vec<WithheldReference>,
+    by_range: HashMap<(usize, usize), Vec<usize>>,
+}
+
+impl<'a> WithheldRangeDeduper<'a> {
+    fn new(rows: &'a mut Vec<WithheldReference>) -> Self {
+        let mut by_range: HashMap<_, Vec<_>> = HashMap::default();
+        for (index, row) in rows.iter().enumerate() {
+            by_range
+                .entry((row.site.range.start_byte, row.site.range.end_byte))
+                .or_default()
+                .push(index);
+        }
+        Self { rows, by_range }
+    }
+
+    fn push(&mut self, reference: WithheldReference) {
+        let indices = self
+            .by_range
+            .entry((
+                reference.site.range.start_byte,
+                reference.site.range.end_byte,
+            ))
+            .or_default();
+        if !indices.iter().any(|&index| self.rows[index] == reference) {
+            indices.push(self.rows.len());
+            self.rows.push(reference);
+        }
     }
 }
 
@@ -3593,6 +3719,7 @@ fn push_reference_edges(
     reference: SemanticId,
     target_semantic: SemanticId,
     range: Range,
+    site_kind: ResolutionSiteKind,
     enclosing: Option<&CodeUnit>,
     target: CodeUnit,
     owner_relation: OwnerRelation,
@@ -3603,12 +3730,15 @@ fn push_reference_edges(
     emitted: &mut HashSet<(CodeUnit, UsageHitKind)>,
     missing_reference_kinds: &mut HashSet<(SemanticId, SemanticId)>,
     edges: &mut Vec<ReferenceEdgeRow>,
-    gaps: &mut Vec<FactReferenceEdgeGap>,
+    gaps: &mut FactReferenceGaps,
     reasons: &mut Vec<EdgeIncompleteReason>,
 ) {
-    let reference_kind = file.classifier.as_ref().map(|classifier| {
-        classifier.classify_reference_facets(range.start_byte, range.end_byte, &target)
-    });
+    let reference_kind =
+        brokk_bifrost_core::analyzer::usages::model::reference_facets_for_site(site_kind, || {
+            file.classifier.as_ref().map(|classifier| {
+                classifier.classify_reference_facets(range.start_byte, range.end_byte, &target)
+            })
+        });
     // Import bindings have an exact editor role but no runtime reference kind.
     // Preserve their rows without inventing a missing call/read classification.
     // A module target is the same shape: the `api` of `crate::api::helper()`
@@ -3651,6 +3781,7 @@ fn push_reference_edges(
         edges.push(ReferenceEdgeRow {
             dispatch_extensibility: dispatch_extensibility.filter(|_| target.is_function()),
             site: EdgeSite {
+                site_kind: Some(site_kind),
                 file: file.file().clone(),
                 range,
                 ast_id: ast_id.clone(),
@@ -3678,7 +3809,7 @@ fn reference_owner(
     answer: &FactBatchedReferenceAnswer,
     owner: Option<Option<SemanticId>>,
     domain: FactReferenceEdgeGapDomain,
-    gaps: &mut Vec<FactReferenceEdgeGap>,
+    gaps: &mut FactReferenceGaps,
     reasons: &mut Vec<EdgeIncompleteReason>,
 ) -> StoreResult<FactProjectedReferenceOwner> {
     let Some(owner) = owner else {
@@ -3752,9 +3883,10 @@ pub fn project_fact_reference_edge_batch(
     }
     let file = catalog.file(batch.fragment())?;
     let mut edges = Vec::new();
-    let mut gaps = Vec::new();
+    let mut gaps = FactReferenceGaps::default();
     let mut reasons = Vec::new();
     let mut unresolved_sites: HashMap<_, Vec<_>> = HashMap::default();
+    let mut unresolved_conventions: HashMap<_, Vec<_>> = HashMap::default();
     let mut withheld_references = Vec::new();
     let mut missing_reference_kinds = HashSet::default();
     // Names an inbound edge this batch did not draw may reach. An unresolved
@@ -3767,7 +3899,9 @@ pub fn project_fact_reference_edge_batch(
             return Ok(cancelled_edge_batch(batch.fragment(), catalog.generation));
         }
         let binding = answer.answer().binding();
-        let site = withheld_site(catalog, file, answer)?;
+        let withheld = withheld_site(catalog, file, answer)?;
+        let owner_resolved = withheld.as_ref().is_some_and(|(_, resolved)| *resolved);
+        let site = withheld.map(|(site, _)| site);
         // LoweredSemanticSite::published_site_metadata deliberately omits
         // metadata for SyntheticReference nodes. Both persisted and preloaded
         // readers enumerate those internal references, so this gap path remains
@@ -3809,6 +3943,7 @@ pub fn project_fact_reference_edge_batch(
                                 site: site.clone(),
                                 callee: WithheldCallee::Named(name.clone()),
                                 reason: WithheldReferenceReason::MissingSiteMetadata,
+                                owner_resolved,
                             })
                         }
                         _ => unresolved_names = None,
@@ -3823,6 +3958,7 @@ pub fn project_fact_reference_edge_batch(
                                 site.as_ref(),
                                 declaration,
                                 WithheldReferenceReason::MissingSiteMetadata,
+                                owner_resolved,
                             );
                         }
                     }
@@ -3872,6 +4008,24 @@ pub fn project_fact_reference_edge_batch(
             continue;
         };
 
+        // This projector has no language eligibility witness. Even a complete
+        // singleton convention binding remains unproven.
+        let convention = metadata.site_kind() == ResolutionSiteKind::ConventionReference;
+        let convention_proven = convention
+            && convention_reference_is_proven(
+                binding,
+                &answer.answer().query_obligations,
+                &answer.answer().call_target_completion(),
+                answer
+                    .callable_receiver_dispositions()
+                    .iter()
+                    .any(|disposition| {
+                        let admission = fact_callable_receiver_target_admission(*disposition);
+                        admission.gap().is_none()
+                            && (admission.external_candidate() || admission.same_owner_inventory())
+                    }),
+                ConventionReferenceEligibility::Unknown,
+            );
         let open_binding_reason = if matches!(
             classify_fact_reference_binding(binding),
             FactReferenceBindingShape::Incomplete { .. }
@@ -3882,6 +4036,33 @@ pub fn project_fact_reference_edge_batch(
         } else {
             None
         };
+        if convention && !convention_proven {
+            push_edge_gap(
+                &mut gaps,
+                FactReferenceEdgeGap::ConventionEligibilityUnproven {
+                    reference: answer.reference(),
+                    domain: FactReferenceEdgeGapDomain::TypeOrCallable,
+                },
+            );
+            push_edge_reason(
+                &mut reasons,
+                WithheldReferenceReason::ConventionEligibilityUnproven.edge_reason(),
+            );
+            // Ordinary binding can select an ineligible declaration while a
+            // different same-named declaration implements the convention.
+            // Retain the published name even when a target was selected.
+            let key = (metadata.start_byte(), metadata.end_byte());
+            let name = catalog
+                .reference_facts
+                .get(&answer.reference())
+                .map(|(name, _)| name.clone());
+            unresolved_conventions.entry(key).or_default().push((
+                site.clone(),
+                name,
+                WithheldReferenceReason::ConventionEligibilityUnproven,
+                owner_resolved,
+            ));
+        }
         if let Some(open_binding_reason) = open_binding_reason {
             push_edge_gap(
                 &mut gaps,
@@ -3891,7 +4072,7 @@ pub fn project_fact_reference_edge_batch(
                 },
             );
             push_edge_reason(&mut reasons, open_binding_reason.edge_reason());
-            if let Some(targets) = answer.scoped_withheld_targets() {
+            if let Some(targets) = answer.scoped_withheld_targets().filter(|_| !convention) {
                 // The producer has already scoped this open label to possible
                 // attribute declarations. A name-only row would also withhold
                 // unrelated classes with the same spelling.
@@ -3904,10 +4085,11 @@ pub fn project_fact_reference_edge_batch(
                             site.as_ref(),
                             declaration,
                             open_binding_reason,
+                            owner_resolved,
                         );
                     }
                 }
-            } else {
+            } else if !convention || convention_proven {
                 let key = (metadata.start_byte(), metadata.end_byte());
                 let name = catalog
                     .reference_facts
@@ -3917,6 +4099,7 @@ pub fn project_fact_reference_edge_batch(
                     site.clone(),
                     name,
                     open_binding_reason,
+                    owner_resolved,
                 ));
             }
         }
@@ -3981,6 +4164,7 @@ pub fn project_fact_reference_edge_batch(
                             site.as_ref(),
                             &target,
                             WithheldReferenceReason::ReceiverAdmission(gap),
+                            owner_resolved,
                         );
                     }
                 }
@@ -4008,7 +4192,13 @@ pub fn project_fact_reference_edge_batch(
             if let FactProjectedReferenceOwner::Unknown(reason) = &enclosing {
                 // A row without a source owner is no graph edge.
                 for (_, target) in &graph_projections {
-                    note_undrawn_target(&mut withheld_references, site.as_ref(), target, *reason);
+                    note_undrawn_target(
+                        &mut withheld_references,
+                        site.as_ref(),
+                        target,
+                        *reason,
+                        owner_resolved,
+                    );
                 }
             }
             let mut emitted = HashSet::default();
@@ -4033,14 +4223,20 @@ pub fn project_fact_reference_edge_batch(
                     answer.reference(),
                     projection.target(),
                     range,
+                    metadata.site_kind(),
                     enclosing.enclosing(),
                     target,
                     owner_relation,
-                    projection.proof(),
-                    matches!(
-                        projection.binding_shape(),
-                        FactReferenceBindingShape::CompleteAmbiguity(_)
-                    ),
+                    if convention && !convention_proven {
+                        UsageProof::Unproven
+                    } else {
+                        projection.proof()
+                    },
+                    (!convention || convention_proven)
+                        && matches!(
+                            projection.binding_shape(),
+                            FactReferenceBindingShape::CompleteAmbiguity(_)
+                        ),
                     answer.dispatch_extensibility(),
                     usage_kinds,
                     &mut emitted,
@@ -4055,6 +4251,11 @@ pub fn project_fact_reference_edge_batch(
 
         let Some(proof) = projection.proof() else {
             continue;
+        };
+        let proof = if convention && !convention_proven {
+            UsageProof::Unproven
+        } else {
+            proof
         };
         let mut graph_targets = Vec::new();
         for &target_semantic in projection.targets() {
@@ -4092,7 +4293,13 @@ pub fn project_fact_reference_edge_batch(
         if let FactProjectedReferenceOwner::Unknown(reason) = &enclosing {
             // A row without a source owner is no graph edge.
             for (_, target) in &graph_targets {
-                note_undrawn_target(&mut withheld_references, site.as_ref(), target, *reason);
+                note_undrawn_target(
+                    &mut withheld_references,
+                    site.as_ref(),
+                    target,
+                    *reason,
+                    owner_resolved,
+                );
             }
         }
         let mut emitted = HashSet::default();
@@ -4135,6 +4342,7 @@ pub fn project_fact_reference_edge_batch(
                         site.as_ref(),
                         &target,
                         WithheldReferenceReason::UnclassifiedOwnerRelation,
+                        owner_resolved,
                     );
                 }
                 continue;
@@ -4151,11 +4359,13 @@ pub fn project_fact_reference_edge_batch(
                 answer.reference(),
                 target_semantic,
                 range,
+                metadata.site_kind(),
                 enclosing.enclosing(),
                 target,
                 owner_relation,
                 proof,
-                projection.status() == FactReferenceProjectionStatus::Ambiguous,
+                (!convention || convention_proven)
+                    && projection.status() == FactReferenceProjectionStatus::Ambiguous,
                 answer.dispatch_extensibility(),
                 if metadata.site_kind() == ResolutionSiteKind::ImportDeclaration
                     || file.classifier.as_ref().is_some_and(|classifier| {
@@ -4182,28 +4392,31 @@ pub fn project_fact_reference_edge_batch(
     }
 
     // Lowering can publish several namespace or receiver alternatives for one
-    // authored site. Resolution is their union: a proven alternative resolves
-    // that site even when another root retains an incomplete outcome. Keep the
-    // incomplete roots' diagnostic gaps, but derive unresolved names only after
-    // all alternatives have contributed their edges. Key by exact source site,
-    // never spelling: another occurrence of the same name may remain unresolved.
+    // authored site. A proven alternative resolves non-convention roots even
+    // when another root is incomplete. Convention roots stay separate because
+    // this projector has no eligibility witness to prove their alternatives.
+    // Keep diagnostic gaps and key by exact source site, never spelling: another
+    // occurrence of the same name may remain unresolved.
     for edge in &edges {
         if edge.proof == UsageProof::Proven {
             unresolved_sites.remove(&(edge.site.range.start_byte, edge.site.range.end_byte));
         }
     }
-    for alternatives in unresolved_sites.into_values() {
-        for (site, name, reason) in alternatives {
+    let mut deduper = WithheldRangeDeduper::new(&mut withheld_references);
+    for alternatives in unresolved_sites
+        .into_values()
+        .chain(unresolved_conventions.into_values())
+    {
+        for (site, name, reason, owner_resolved) in alternatives {
             match (site, name) {
                 (Some(site), Some(name)) => {
                     let reference = WithheldReference {
                         site,
                         callee: WithheldCallee::Named(name),
                         reason,
+                        owner_resolved,
                     };
-                    if !withheld_references.contains(&reference) {
-                        withheld_references.push(reference);
-                    }
+                    deduper.push(reference);
                 }
                 _ => unresolved_names = None,
             }
@@ -4225,7 +4438,7 @@ pub fn project_fact_reference_edge_batch(
         batch.fragment(),
         batch.answers().len(),
         edges,
-        gaps,
+        gaps.rows,
         reasons,
         unresolved_names.map(|names| names.into_iter().collect()),
         withheld_references,
@@ -4426,6 +4639,638 @@ pub mod tests {
     #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn convention_reference_proof_requires_every_witness() {
+        use crate::analyzer::resolution::query_obligations::{QueryObligation, QueryObligations};
+        let first = semantic(b"convention-proof-first");
+        let second = semantic(b"convention-proof-second");
+        let complete = ResolutionAnswer::new([first], [], ResolutionCompletion::Complete);
+        let empty = QueryObligations::empty();
+        let mut open = QueryObligations::empty();
+        open.insert(QueryObligation::new("import", "stdlib", "unavailable"));
+        let incomplete = ResolutionAnswer::new(
+            [first],
+            [],
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+                first,
+            )]),
+        );
+        let multiple = ResolutionAnswer::new([first, second], [], ResolutionCompletion::Complete);
+        let none = ResolutionAnswer::new([], [], ResolutionCompletion::Complete);
+        use ConventionReferenceEligibility::{Ineligible, ProvenEligible, Unknown};
+        assert!(convention_reference_is_proven(
+            &complete,
+            &empty,
+            &ResolutionCompletion::Complete,
+            true,
+            ProvenEligible
+        ));
+        assert!(!convention_reference_is_proven(
+            &complete,
+            &empty,
+            &ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+                first
+            )]),
+            true,
+            ProvenEligible
+        ));
+        assert!(!convention_reference_is_proven(
+            &complete,
+            &empty,
+            &ResolutionCompletion::Complete,
+            false,
+            ProvenEligible
+        ));
+        for (binding, obligations, eligibility) in [
+            (&complete, &empty, Unknown),
+            (&complete, &empty, Ineligible),
+            (&complete, &open, ProvenEligible),
+            (&incomplete, &empty, ProvenEligible),
+            (&multiple, &empty, ProvenEligible),
+            (&none, &empty, ProvenEligible),
+        ] {
+            assert!(!convention_reference_is_proven(
+                binding,
+                obligations,
+                &ResolutionCompletion::Complete,
+                true,
+                eligibility
+            ));
+        }
+    }
+
+    #[test]
+    fn convention_projection_retains_open_same_site_roots() {
+        use brokk_bifrost_core::analyzer::model::CodeUnitType;
+        const ORDINAL: u32 = 7;
+        let fixture = InlineTestProject::new().file("Sample.kt", "a + b").build();
+        let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(fixture.project_dyn());
+        let file = ProjectFile::new(fixture.root().to_path_buf(), "Sample.kt");
+        let target = semantic(b"convention-projection-target");
+        let unit = CodeUnit::new(file.clone(), CodeUnitType::Function, "sample.Box", "plus");
+        let project = |kind: ResolutionSiteKind,
+                       completion: ResolutionCompletion,
+                       alternatives: bool| {
+            let mut catalog = FactReferenceEdgeCatalog::new(&analyzer);
+            catalog
+                .declarations
+                .insert(target, FactReferenceEdgeDeclaration::Graph(unit.clone()));
+            catalog.files_by_fragment.insert(
+                BindingFragmentId::at_ordinal(ORDINAL),
+                FactReferenceEdgeFile {
+                    file: file.clone(),
+                    source_len: 5,
+                    line_starts: Box::new([0]),
+                    classifier: None,
+                    graph_enclosers: Vec::new(),
+                    receiver_dependencies: None,
+                },
+            );
+            let make = |ordinal, completion| {
+                let reference = SemanticId::local(ORDINAL, ordinal);
+                let metadata = FactReferenceSiteMetadata::new(
+                    ResolutionSiteId::new(ordinal),
+                    ResolutionNamespace::Callable,
+                    kind,
+                    2,
+                    3,
+                    false,
+                    Some(None),
+                    None,
+                );
+                let mut answer = crate::analyzer::resolution::fact_resolution::FactResolutionAnswer::from_selected_summary_binding(metadata, vec![target], completion);
+                answer.callable_receiver_dispositions =
+                    Box::new([FactCallableReceiverTargetDisposition::new(
+                        target,
+                        FactCallableReceiverDisposition::from_parts(
+                            FactCallableReceiverChannels::External,
+                            None,
+                        ),
+                    )]);
+                (
+                    reference,
+                    metadata,
+                    FactBatchedReferenceAnswer {
+                        dispatch_extensibility: None,
+                        reference,
+                        answer,
+                        scoped_withheld_targets: None,
+                    },
+                )
+            };
+            let (reference, metadata, answer) = make(1, completion);
+            catalog
+                .reference_facts
+                .insert(reference, ("plus".to_owned(), metadata));
+            let mut answers = vec![answer];
+            if alternatives {
+                let (reference, metadata, answer) = make(2, ResolutionCompletion::Complete);
+                catalog
+                    .reference_facts
+                    .insert(reference, ("plus".to_owned(), metadata));
+                answers.push(answer);
+            }
+            let batch = FactReferenceBatchAnswer {
+                fragment: BindingFragmentId::at_ordinal(ORDINAL),
+                answers: answers.into_boxed_slice(),
+                completion: ResolutionCompletion::Complete,
+            };
+            project_fact_reference_edge_batch(
+                &catalog,
+                &batch,
+                &mut OwnerRelationMemo::default(),
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        };
+        let open =
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+                target,
+            )]);
+        let convention = project(ResolutionSiteKind::ConventionReference, open.clone(), true);
+        assert!(!convention.edges().is_empty());
+        assert!(
+            convention
+                .edges()
+                .iter()
+                .all(|edge| edge.proof == UsageProof::Unproven)
+        );
+        assert!(
+            convention
+                .withheld_references()
+                .iter()
+                .any(|row| row.callee == WithheldCallee::Named("plus".to_owned()))
+        );
+        let complete = project(
+            ResolutionSiteKind::ConventionReference,
+            ResolutionCompletion::Complete,
+            false,
+        );
+        assert!(!complete.edges().is_empty());
+        assert!(
+            complete
+                .edges()
+                .iter()
+                .all(|edge| edge.proof == UsageProof::Unproven)
+        );
+        assert!(matches!(
+            &complete.completeness,
+            EdgeCompleteness::Incomplete { reasons }
+                if reasons.contains(&EdgeIncompleteReason::ForwardResolutionIncomplete)
+        ));
+        assert!(matches!(
+            &complete.type_or_callable_completeness,
+            EdgeCompleteness::Incomplete { reasons }
+                if reasons.contains(&EdgeIncompleteReason::ForwardResolutionIncomplete)
+        ));
+        assert_eq!(complete.field_completeness, EdgeCompleteness::Complete);
+        assert!(complete.gaps().iter().any(|gap| matches!(
+            gap,
+            FactReferenceEdgeGap::ConventionEligibilityUnproven {
+                domain: FactReferenceEdgeGapDomain::TypeOrCallable,
+                ..
+            }
+        )));
+        let reason = complete.withheld_references()[0].reason;
+        assert_eq!(
+            reason,
+            WithheldReferenceReason::ConventionEligibilityUnproven
+        );
+        assert_eq!(
+            reason.message(),
+            "The convention reference target eligibility is not proven."
+        );
+        assert_eq!(
+            reason.edge_reason(),
+            EdgeIncompleteReason::ForwardResolutionIncomplete
+        );
+        // The retained target may be a non-operator member while another
+        // same-named declaration is the eligible extension operator. The
+        // published name must cover both, independently of target identity.
+        let eligible_rival = CodeUnit::new(
+            file.clone(),
+            CodeUnitType::Function,
+            "sample.Extensions",
+            "plus",
+        );
+        let names = complete
+            .unresolved_names()
+            .expect("named uncertainty is available");
+        for candidate in [&unit, &eligible_rival] {
+            assert!(names.iter().any(|name| name == candidate.terminal_name()));
+            assert!(complete.withheld_references().iter().any(|row| {
+                matches!(&row.callee, WithheldCallee::Named(name) if name == candidate.terminal_name())
+            }));
+        }
+        let spelled = project(ResolutionSiteKind::CallableReference, open, false);
+        assert!(!spelled.edges().is_empty());
+        assert!(
+            spelled
+                .edges()
+                .iter()
+                .all(|edge| edge.proof == UsageProof::Proven)
+        );
+    }
+
+    #[test]
+    fn convention_batch_deduplicates_many_sites_without_changing_first_seen_order() {
+        const ORDINAL: u32 = 7;
+        const SITES: usize = 1000;
+        let source_text = "+ ".repeat(SITES);
+        let fixture = InlineTestProject::new()
+            .file("Many.kt", &source_text)
+            .build();
+        let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(fixture.project_dyn());
+        let file = ProjectFile::new(fixture.root().to_path_buf(), "Many.kt");
+        let mut catalog = FactReferenceEdgeCatalog::new(&analyzer);
+        catalog.files_by_fragment.insert(
+            BindingFragmentId::at_ordinal(ORDINAL),
+            FactReferenceEdgeFile {
+                file: file.clone(),
+                source_len: source_text.len(),
+                line_starts: Box::new([0]),
+                classifier: None,
+                graph_enclosers: Vec::new(),
+                receiver_dependencies: None,
+            },
+        );
+        let mut answers = Vec::new();
+        let mut ordered_rows = Vec::new();
+        for index in 0..SITES {
+            let reference = SemanticId::local(ORDINAL, (index + 1) as u32);
+            let metadata = FactReferenceSiteMetadata::new(
+                ResolutionSiteId::new((index + 1) as u32),
+                ResolutionNamespace::Callable,
+                ResolutionSiteKind::ConventionReference,
+                index * 2,
+                index * 2 + 1,
+                false,
+                Some(None),
+                None,
+            );
+            catalog
+                .reference_facts
+                .insert(reference, ("plus".to_owned(), metadata));
+            let answer = FactBatchedReferenceAnswer {
+                dispatch_extensibility: None, reference,
+                answer: crate::analyzer::resolution::fact_resolution::FactResolutionAnswer::from_selected_summary_binding(
+                    metadata, vec![], ResolutionCompletion::Complete,
+                ), scoped_withheld_targets: None,
+            };
+            answers.push(answer.clone());
+            answers.push(answer);
+            let row = WithheldReference {
+                site: EdgeSite {
+                    file: file.clone(),
+                    range: Range {
+                        start_byte: index * 2,
+                        end_byte: index * 2 + 1,
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    ast_id: None,
+                    enclosing: None,
+                    site_kind: Some(ResolutionSiteKind::ConventionReference),
+                },
+                callee: WithheldCallee::Named("plus".to_owned()),
+                reason: WithheldReferenceReason::ConventionEligibilityUnproven,
+                owner_resolved: false,
+            };
+            ordered_rows.push(row.clone());
+            ordered_rows.push(row);
+        }
+        // Compare against the previous first-seen algorithm in a known order,
+        // including a pre-existing row and same-range, different-reason rows.
+        let mut preexisting = ordered_rows[0].clone();
+        preexisting.reason = WithheldReferenceReason::IncompleteBinding;
+        let mut legacy = vec![preexisting.clone()];
+        for row in &ordered_rows {
+            if !legacy.contains(row) {
+                legacy.push(row.clone());
+            }
+        }
+        let mut indexed = vec![preexisting];
+        {
+            let mut deduper = WithheldRangeDeduper::new(&mut indexed);
+            for row in ordered_rows {
+                deduper.push(row);
+            }
+        }
+        assert_eq!(
+            indexed, legacy,
+            "deduplication preserves first-seen rows and order"
+        );
+        // Gaps also retain their prior order when identical reference-local
+        // entries recur between different gap kinds.
+        let mut legacy_gaps = Vec::new();
+        let mut indexed_gaps = FactReferenceGaps::default();
+        for index in 0..SITES {
+            let reference = SemanticId::local(ORDINAL, (index + 1) as u32);
+            let gap = FactReferenceEdgeGap::ConventionEligibilityUnproven {
+                reference,
+                domain: FactReferenceEdgeGapDomain::TypeOrCallable,
+            };
+            let other = FactReferenceEdgeGap::IncompleteBinding {
+                reference,
+                domain: FactReferenceEdgeGapDomain::TypeOrCallable,
+            };
+            for row in [gap, other, gap] {
+                if !legacy_gaps.contains(&row) {
+                    legacy_gaps.push(row);
+                }
+                indexed_gaps.push(row);
+            }
+        }
+        assert_eq!(indexed_gaps.rows, legacy_gaps);
+
+        let batch = FactReferenceBatchAnswer {
+            fragment: BindingFragmentId::at_ordinal(ORDINAL),
+            answers: answers.into_boxed_slice(),
+            completion: ResolutionCompletion::Complete,
+        };
+        let projected = project_fact_reference_edge_batch(
+            &catalog,
+            &batch,
+            &mut OwnerRelationMemo::default(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(projected.edges().is_empty());
+        assert_eq!(projected.withheld_references().len(), SITES);
+        assert_eq!(projected.gaps().len(), SITES);
+        let mut offsets = projected
+            .withheld_references()
+            .iter()
+            .map(|row| {
+                assert_eq!(row.callee, WithheldCallee::Named("plus".to_owned()));
+                row.site.range.start_byte
+            })
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            (0..SITES).map(|index| index * 2).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn convention_ordinary_ambiguity_does_not_enter_exact_graph_counts_or_caps() {
+        use crate::analyzer::usages::inverted_edges::MAX_CALLSITES;
+        use crate::analyzer::usages::workspace_graph::canonical_workspace_graph::{
+            CanonicalWorkspaceUsageCatalog, CanonicalWorkspaceUsageGraphAccumulator,
+            CanonicalWorkspaceUsageGraphProjectionOutcome,
+        };
+        use brokk_bifrost_core::analyzer::model::CodeUnitType;
+
+        const ORDINAL: u32 = 7;
+        let fixture = InlineTestProject::new().file("Sample.kt", "a + b").build();
+        let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(fixture.project_dyn());
+        let file = ProjectFile::new(fixture.root().to_path_buf(), "Sample.kt");
+        let target_file = ProjectFile::new(fixture.root().to_path_buf(), "Targets.kt");
+        let owner_id = semantic(b"ambiguous-convention-owner");
+        let owner = CodeUnit::new(file.clone(), CodeUnitType::Function, "sample", "use");
+        let first = semantic(b"ambiguous-convention-first");
+        let second = semantic(b"ambiguous-convention-second");
+        let first_unit = CodeUnit::new(
+            target_file.clone(),
+            CodeUnitType::Function,
+            "sample.A",
+            "plus",
+        );
+        let second_unit = CodeUnit::new(target_file, CodeUnitType::Function, "sample.B", "plus");
+        let cancellation = CancellationToken::new();
+        let project = |kind, namespace| {
+            let mut catalog = FactReferenceEdgeCatalog::new(&analyzer);
+            for (id, unit) in [
+                (owner_id, &owner),
+                (first, &first_unit),
+                (second, &second_unit),
+            ] {
+                catalog
+                    .declarations
+                    .insert(id, FactReferenceEdgeDeclaration::Graph(unit.clone()));
+            }
+            catalog.files_by_fragment.insert(
+                BindingFragmentId::at_ordinal(ORDINAL),
+                FactReferenceEdgeFile {
+                    file: file.clone(),
+                    source_len: 5,
+                    line_starts: Box::new([0]),
+                    classifier: None,
+                    graph_enclosers: Vec::new(),
+                    receiver_dependencies: None,
+                },
+            );
+            let reference = SemanticId::local(ORDINAL, 1);
+            let metadata = FactReferenceSiteMetadata::new(
+                ResolutionSiteId::new(1),
+                namespace,
+                kind,
+                2,
+                3,
+                false,
+                Some(Some(owner_id)),
+                None,
+            );
+            catalog
+                .reference_facts
+                .insert(reference, ("plus".to_owned(), metadata));
+            let mut targets = vec![first, second];
+            targets.sort();
+            let mut answer = crate::analyzer::resolution::fact_resolution::FactResolutionAnswer::from_selected_summary_binding(
+                metadata, targets.clone(), ResolutionCompletion::Complete,
+            );
+            answer.callable_receiver_dispositions = targets
+                .into_iter()
+                .map(|target| {
+                    FactCallableReceiverTargetDisposition::new(
+                        target,
+                        FactCallableReceiverDisposition::from_parts(
+                            FactCallableReceiverChannels::External,
+                            None,
+                        ),
+                    )
+                })
+                .collect();
+            let batch = FactReferenceBatchAnswer {
+                fragment: BindingFragmentId::at_ordinal(ORDINAL),
+                answers: Box::new([FactBatchedReferenceAnswer {
+                    dispatch_extensibility: None,
+                    reference,
+                    answer,
+                    scoped_withheld_targets: None,
+                }]),
+                completion: ResolutionCompletion::Complete,
+            };
+            project_fact_reference_edge_batch(
+                &catalog,
+                &batch,
+                &mut OwnerRelationMemo::default(),
+                &cancellation,
+            )
+            .unwrap()
+        };
+        let batch = project(
+            ResolutionSiteKind::ConventionReference,
+            ResolutionNamespace::Callable,
+        );
+        assert_eq!(batch.edges().len(), 2);
+        for row in batch.edges() {
+            assert_eq!((row.site.range.start_byte, row.site.range.end_byte), (2, 3));
+            assert_eq!(row.proof, UsageProof::Unproven);
+            assert!(!row.ambiguous_candidate);
+        }
+        assert!(batch.withheld_references().iter().any(|row| {
+            row.site.range.start_byte == 2
+                && row.site.range.end_byte == 3
+                && row.callee == WithheldCallee::Named("plus".to_owned())
+        }));
+        // The value-namespace projection shares this gate; spelled ambiguity
+        // retains its existing exact-candidate behavior.
+        let value = project(
+            ResolutionSiteKind::ConventionReference,
+            ResolutionNamespace::Value,
+        );
+        assert_eq!(value.edges().len(), 2);
+        assert!(
+            value
+                .edges()
+                .iter()
+                .all(|row| row.proof == UsageProof::Unproven && !row.ambiguous_candidate)
+        );
+        let spelled = project(
+            ResolutionSiteKind::CallableReference,
+            ResolutionNamespace::Callable,
+        );
+        assert_eq!(spelled.edges().len(), 2);
+        assert!(
+            spelled
+                .edges()
+                .iter()
+                .all(|row| row.proof == UsageProof::Unproven && row.ambiguous_candidate)
+        );
+
+        let _rules =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Kotlin]);
+        let declarations = vec![
+            (owner, Vec::new()),
+            (first_unit.clone(), Vec::new()),
+            (second_unit.clone(), Vec::new()),
+        ];
+        let catalog = CanonicalWorkspaceUsageCatalog::from_declarations_with_all_ranges(
+            declarations,
+            batch.generation(),
+            &cancellation,
+        )
+        .unwrap();
+        let ecosystem = catalog.nodes()[0].key.ecosystem;
+        let admitted = HashSet::from_iter([file]);
+        let mut graph = CanonicalWorkspaceUsageGraphAccumulator::new(
+            catalog,
+            BTreeSet::from([ecosystem]),
+            admitted,
+        );
+        // Repeat the exact projected row at distinct sites past the public cap.
+        // One row alone cannot reveal whether the cap inventory was charged.
+        for offset in 0..=MAX_CALLSITES {
+            let mut rows = batch.edges().to_vec();
+            for row in &mut rows {
+                row.site.range.start_byte = 2 + offset;
+                row.site.range.end_byte = 3 + offset;
+            }
+            assert!(graph.stage_rows(&rows, &cancellation));
+        }
+        let result =
+            graph.finish_projection(batch.generation(), &batch.completeness, &cancellation);
+        let projection = match result {
+            CanonicalWorkspaceUsageGraphProjectionOutcome::Incomplete(projection) => projection,
+            _ => panic!("the convention graph must be incomplete"),
+        };
+        for unit in [&first_unit, &second_unit] {
+            let (index, node) = projection
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, node)| node.primary == *unit)
+                .unwrap();
+            assert_eq!(projection.raw_proven_inbound[index], 0);
+            assert_eq!(node.truncated_inbound, None);
+            assert_eq!(node.unproven_inbound, MAX_CALLSITES + 1);
+            let edges = projection
+                .edges
+                .iter()
+                .filter(|edge| edge.to == index)
+                .collect::<Vec<_>>();
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].counts.calls, 0);
+            assert!(edges[0].sites.is_empty());
+            assert!(!edges[0].unproven_sites.is_empty());
+        }
+    }
+
+    #[test]
+    fn convention_forward_edge_has_a_proven_method_call_facet() {
+        use brokk_bifrost_core::analyzer::model::CodeUnitType;
+        use brokk_bifrost_core::analyzer::usages::model::{ReferenceKind, ReferenceKindSet, Truth};
+
+        let fixture = InlineTestProject::new().file("Main.scala", "a + b").build();
+        let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(fixture.project_dyn());
+        let file = ProjectFile::new(fixture.root().to_path_buf(), "Main.scala");
+        let target = CodeUnit::new(file.clone(), CodeUnitType::Function, "p.Foo", "plus");
+        let catalog = FactReferenceEdgeCatalog::new(&analyzer);
+        let source = FactReferenceEdgeFile {
+            file,
+            source_len: 5,
+            line_starts: Box::new([0]),
+            classifier: None,
+            graph_enclosers: Vec::new(),
+            receiver_dependencies: None,
+        };
+        let mut edges = Vec::new();
+        push_reference_edges(
+            &catalog,
+            &source,
+            semantic(b"convention-site"),
+            semantic(b"plus-target"),
+            Range {
+                start_byte: 2,
+                end_byte: 3,
+                start_line: 0,
+                end_line: 0,
+            },
+            ResolutionSiteKind::ConventionReference,
+            None,
+            target,
+            OwnerRelation::Unknown,
+            UsageProof::Proven,
+            false,
+            None,
+            &[UsageHitKind::Reference],
+            &mut HashSet::default(),
+            &mut HashSet::default(),
+            &mut edges,
+            &mut FactReferenceGaps::default(),
+            &mut Vec::new(),
+        );
+        let [edge] = edges.as_slice() else {
+            panic!("expected one edge: {edges:?}")
+        };
+        assert_eq!(
+            edge.site.site_kind,
+            Some(ResolutionSiteKind::ConventionReference)
+        );
+        assert_eq!(
+            edge.reference_kind
+                .matches(ReferenceKindSet::from_kinds([ReferenceKind::MethodCall])),
+            Truth::True
+        );
+        assert_eq!(
+            edge.reference_kind
+                .matches(ReferenceKindSet::from_kinds([ReferenceKind::FieldRead])),
+            Truth::False
+        );
+    }
 
     #[cfg(test)]
     #[test]
@@ -4902,5 +5747,154 @@ pub mod tests {
             Some(FactReferenceReceiverGap::UnresolvedReceiver)
         );
         assert_eq!(gap_only.proof(), UsageProof::Proven);
+    }
+
+    /// Both graph channels excluded: the `ReceiverAdmission` withheld row
+    /// must not present a containment-inferred enclosing declaration as
+    /// positively resolved owner evidence, while a graph-declared owner
+    /// carries positive evidence. An explicit root is not positive
+    /// evidence either, because its enclosing value is
+    /// containment-derived. Enclosing values stay exactly as computed
+    /// before the flag existed.
+    #[test]
+    fn withheld_receiver_admission_row_carries_positive_owner_evidence_only() {
+        use brokk_bifrost_core::analyzer::model::CodeUnitType;
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ResolutionNamespace, ResolutionSiteId, ResolutionSiteKind,
+        };
+
+        const ORDINAL: u32 = 7;
+        const SITE_START: usize = 4;
+        const SITE_END: usize = 9;
+
+        let fixture = InlineTestProject::new()
+            .file("Sample.java", "01234567890123456789")
+            .build();
+        let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(fixture.project_dyn());
+        let file = ProjectFile::new(fixture.root().to_path_buf(), "Sample.java");
+        let target_unit = CodeUnit::new(file.clone(), CodeUnitType::Class, "sample", "Target");
+        let inferred_unit = CodeUnit::new(file.clone(), CodeUnitType::Class, "sample", "Inferred");
+        let owner_unit = CodeUnit::new(file.clone(), CodeUnitType::Class, "sample", "Owner");
+        let target = semantic(b"withheld-owner-target");
+        let owner = semantic(b"withheld-owner-owner");
+
+        let project = |reference_owner: Option<Option<SemanticId>>,
+                       declarations: Vec<(SemanticId, FactReferenceEdgeDeclaration)>|
+         -> FactReferenceEdgeBatch {
+            let mut catalog = FactReferenceEdgeCatalog::new(&analyzer);
+            catalog.declarations.insert(
+                target,
+                FactReferenceEdgeDeclaration::Graph(target_unit.clone()),
+            );
+            for (id, declaration) in declarations {
+                catalog.declarations.insert(id, declaration);
+            }
+            catalog.files_by_fragment.insert(
+                BindingFragmentId::at_ordinal(ORDINAL),
+                FactReferenceEdgeFile {
+                    file: file.clone(),
+                    source_len: 20,
+                    line_starts: Box::new([0]),
+                    classifier: None,
+                    graph_enclosers: vec![(
+                        inferred_unit.clone(),
+                        Range {
+                            start_byte: 0,
+                            end_byte: 20,
+                            start_line: 1,
+                            end_line: 1,
+                        },
+                    )],
+                    receiver_dependencies: None,
+                },
+            );
+            let metadata = FactReferenceSiteMetadata::new(
+                ResolutionSiteId::new(1),
+                ResolutionNamespace::Callable,
+                ResolutionSiteKind::CallableReference,
+                SITE_START,
+                SITE_END,
+                false,
+                reference_owner,
+                None,
+            );
+            let mut answer =
+                crate::analyzer::resolution::fact_resolution::FactResolutionAnswer::from_selected_summary_binding(
+                    metadata,
+                    vec![target],
+                    ResolutionCompletion::Complete,
+                );
+            answer.callable_receiver_dispositions =
+                Box::new([FactCallableReceiverTargetDisposition::new(
+                    target,
+                    FactCallableReceiverDisposition::from_parts(
+                        FactCallableReceiverChannels::None,
+                        Some(FactReferenceReceiverGap::UnresolvedReceiver),
+                    ),
+                )]);
+            let batch = FactReferenceBatchAnswer {
+                fragment: BindingFragmentId::at_ordinal(ORDINAL),
+                answers: Box::new([FactBatchedReferenceAnswer {
+                    dispatch_extensibility: None,
+                    reference: SemanticId::local(ORDINAL, 1),
+                    answer,
+                    scoped_withheld_targets: None,
+                }]),
+                completion: ResolutionCompletion::Complete,
+            };
+            project_fact_reference_edge_batch(
+                &catalog,
+                &batch,
+                &mut OwnerRelationMemo::default(),
+                &CancellationToken::new(),
+            )
+            .expect("one both-channels-excluded callable reference projects")
+        };
+
+        let admission_row = |batch: &FactReferenceEdgeBatch| -> WithheldReference {
+            let rows: Vec<_> = batch
+                .withheld_references()
+                .iter()
+                .filter(|row| {
+                    row.callee == WithheldCallee::Declaration(target_unit.clone())
+                        && row.reason
+                            == WithheldReferenceReason::ReceiverAdmission(
+                                FactReferenceReceiverGap::UnresolvedReceiver,
+                            )
+                })
+                .collect();
+            assert_eq!(rows.len(), 1, "withheld={:?}", batch.withheld_references());
+            assert!(batch.edges().is_empty(), "edges={:?}", batch.edges());
+            (*rows[0]).clone()
+        };
+
+        // Unresolved owner (the producer published none): the enclosing
+        // site is the range-containment guess, so the row carries no
+        // positive owner evidence even though its reason is
+        // ReceiverAdmission. This is the probe-r3-owner shape.
+        let unresolved = project(None, Vec::new());
+        let row = admission_row(&unresolved);
+        assert!(!row.owner_resolved);
+        assert_eq!(row.site.enclosing.as_ref(), Some(&inferred_unit));
+
+        // Positively owned by a graph declaration.
+        let owned = project(
+            Some(Some(owner)),
+            vec![(
+                owner,
+                FactReferenceEdgeDeclaration::Graph(owner_unit.clone()),
+            )],
+        );
+        let row = admission_row(&owned);
+        assert!(row.owner_resolved);
+        assert_eq!(row.site.enclosing.as_ref(), Some(&owner_unit));
+
+        // Explicit root: the enclosing value is containment-derived,
+        // so the row carries no positive owner evidence. The enclosing
+        // value itself is unchanged.
+        let root_owned = project(Some(None), Vec::new());
+        let row = admission_row(&root_owned);
+        assert!(!row.owner_resolved);
+        assert_eq!(row.site.enclosing.as_ref(), Some(&inferred_unit));
     }
 }

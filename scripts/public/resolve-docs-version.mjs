@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readCargoVersion as parseCargoVersion } from './release-version.mjs';
 
 function readCargoVersion() {
@@ -18,20 +20,23 @@ function parseReleaseTag(rawTag) {
   return { tag, version };
 }
 
-function currentReleaseTag() {
-  if (process.env.GITHUB_EVENT_NAME === 'pull_request') {
+function currentReleaseTag(env, readLatestTag) {
+  if (env.GITHUB_EVENT_NAME === 'pull_request') {
     return '';
   }
-  if (process.env.RELEASE_TAG_INPUT) {
-    return process.env.RELEASE_TAG_INPUT;
+  if (env.RELEASE_TAG_INPUT) {
+    return env.RELEASE_TAG_INPUT;
   }
-  if (process.env.GITHUB_REF_TYPE === 'tag') {
-    return process.env.GITHUB_REF_NAME || process.env.GITHUB_REF || '';
+  if (env.GITHUB_REF_TYPE === 'tag') {
+    return env.GITHUB_REF_NAME || env.GITHUB_REF || '';
   }
-  if (process.env.GITHUB_REF?.startsWith('refs/tags/')) {
-    return process.env.GITHUB_REF;
+  if (env.GITHUB_REF?.startsWith('refs/tags/')) {
+    return env.GITHUB_REF;
   }
-  return latestReleaseTag();
+  if (env.GITHUB_EVENT_NAME === 'push') {
+    return '';
+  }
+  return readLatestTag();
 }
 
 function latestReleaseTag() {
@@ -46,25 +51,37 @@ function latestReleaseTag() {
   return tag;
 }
 
-const release = parseReleaseTag(currentReleaseTag());
-const version = release?.version ?? readCargoVersion();
-const tag = release?.tag ?? '';
-const label = tag || `development-${version}`;
-const releaseUrl = tag ? `https://github.com/BrokkAi/bifrost/releases/tag/${tag}` : '';
+export function resolveDocsVersion(
+  env = process.env,
+  {
+    readLatestTag = latestReleaseTag,
+    readDevVersion = readCargoVersion,
+  } = {},
+) {
+  const release = parseReleaseTag(currentReleaseTag(env, readLatestTag));
+  const version = release?.version ?? readDevVersion();
+  const tag = release?.tag ?? '';
+  const label = tag || `development-${version}`;
+  const releaseUrl = tag ? `https://github.com/BrokkAi/bifrost/releases/tag/${tag}` : '';
 
-const outputs = {
-  version,
-  tag,
-  label,
-  is_release: tag ? 'true' : 'false',
-  release_url: releaseUrl,
-};
+  return {
+    version,
+    tag,
+    label,
+    is_release: tag ? 'true' : 'false',
+    release_url: releaseUrl,
+  };
+}
 
-if (process.env.GITHUB_OUTPUT) {
-  const lines = Object.entries(outputs).map(([key, value]) => `${key}=${value}`);
-  await import('node:fs').then(({ appendFileSync }) => appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join('\n')}\n`));
-} else {
-  for (const [key, value] of Object.entries(outputs)) {
-    console.log(`${key}=${value}`);
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  const outputs = resolveDocsVersion();
+
+  if (process.env.GITHUB_OUTPUT) {
+    const lines = Object.entries(outputs).map(([key, value]) => `${key}=${value}`);
+    appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join('\n')}\n`);
+  } else {
+    for (const [key, value] of Object.entries(outputs)) {
+      console.log(`${key}=${value}`);
+    }
   }
 }

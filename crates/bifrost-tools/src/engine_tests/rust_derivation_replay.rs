@@ -57,7 +57,11 @@ mod tests {
         let cache = Arc::new(WorkspaceFileListingCache::new(project.root().to_path_buf()));
         let filesystem =
             Arc::new(FilesystemProject::with_cached_listing(project.root(), cache).unwrap());
-        WorkspaceAnalyzer::build_ephemeral_footgun(filesystem, AnalyzerConfig::default()).unwrap()
+        let analyzer =
+            WorkspaceAnalyzer::build_ephemeral_footgun(filesystem, AnalyzerConfig::default())
+                .unwrap();
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
+        analyzer
     }
 
     fn record(
@@ -177,6 +181,7 @@ mod tests {
                 &budget,
             )
             .unwrap();
+            crate::engine_tests::prepare_rust_resolution(&analyzer);
             let before = production_derivation_counters(&analyzer);
             eprintln!("child Rust derivation counters before SQL load and replay: {before:?}");
             for operation in PRODUCTION_OPERATIONS {
@@ -220,7 +225,7 @@ mod tests {
             .file("core/Cargo.toml", "[package]\nname='core'\nversion='0.1.0'\nedition='2021'\n")
             .file("core/src/lib.rs", "pub fn target() {}\n")
             .file("app/src/lib.rs", "mod logging; pub fn run() { core::target(); }\n")
-            .file("app/src/logging.rs", "use log; pub fn log(s: &str) { log::info!(\"{}\", s); }\n")
+            .file("app/src/logging.rs", "pub fn log(s: &str) { log::info!(\"{}\", s); }\n")
             .build();
         let build = |budget: &RetentionBudget| {
             let cache = Arc::new(WorkspaceFileListingCache::new(project.root().to_path_buf()));
@@ -235,6 +240,8 @@ mod tests {
         };
         let budget = RetentionBudget::for_test_capacity(64 * 1024 * 1024);
         let base = build(&budget);
+        crate::engine_tests::prepare_rust_resolution(&base);
+        crate::engine_tests::prepare_rust_resolution(&base);
         let WorkspaceAnalyzer::Multi(multi) = &base else {
             panic!("Rust delegate")
         };
@@ -430,6 +437,7 @@ mod tests {
         drop(budget);
         let fresh_budget = RetentionBudget::for_test_capacity(64 * 1024 * 1024);
         let fresh = build(&fresh_budget);
+        crate::engine_tests::prepare_rust_resolution(&fresh);
         let before = production_derivation_counters(&fresh);
         eprintln!("fresh Rust derivation counters before SQL load and replay: {before:?}");
         let decoded = keys
@@ -599,6 +607,7 @@ mod tests {
         )
         .unwrap();
         let head = base.update(&BTreeSet::from([project.file("b/src/lib.rs")]));
+        crate::engine_tests::prepare_rust_resolution(&head);
         let before = host(&head).counters(kind).recomputed;
         let repeated_reads = [loaded.reads.clone(), loaded.reads.clone()].concat();
         assert_eq!(
@@ -671,6 +680,7 @@ mod tests {
         let manifest_base = listed_analyzer(&project);
         std::fs::write(project.root().join("b/Cargo.toml"), "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n[dependencies]\na={path='../a',features=['extra']}\n").unwrap();
         let enabled = head.update(&BTreeSet::from([project.file("b/Cargo.toml")]));
+        crate::engine_tests::prepare_rust_resolution(&enabled);
         // A workspace member already activates every declared feature, and a
         // sibling's manifest is not an input to the selected unit. Feature
         // projection invalidation is covered by
@@ -694,6 +704,7 @@ mod tests {
         )
         .unwrap();
         let edited = manifest_base.update(&BTreeSet::from([project.file("a/Cargo.toml")]));
+        crate::engine_tests::prepare_rust_resolution(&edited);
         assert_ne!(
             verify(&base, &edited, &loaded.reads),
             ReadVerdict::Unchanged,
@@ -906,6 +917,7 @@ mod tests {
                 None => std::fs::remove_file(physical).unwrap(),
             }
             let head = base.update(&BTreeSet::from([project.file(path)]));
+            crate::engine_tests::prepare_rust_resolution(&head);
             trace(label, "warm", || {
                 assert_eq!(
                     verify(&base, &head, &reads) == ReadVerdict::Unchanged,
@@ -961,6 +973,7 @@ mod tests {
             .file("src/exports.rs", "pub struct Present;\n")
             .build();
         let base = listed_analyzer(&project);
+        crate::engine_tests::prepare_rust_resolution(&base);
         let WorkspaceAnalyzer::Multi(multi) = &base else {
             panic!("missing Rust delegate")
         };
@@ -1214,6 +1227,7 @@ mod tests {
         );
         std::fs::write(project.root().join(PROVIDER), PROVIDER_SOURCE).unwrap();
         let updated = base.update(&BTreeSet::from([project.file(PROVIDER)]));
+        crate::engine_tests::prepare_rust_resolution(&updated);
         assert!(verify(&base, &updated, &reads).changed().is_some());
         assert_eq!(
             demand(&updated, "a/src/lib.rs", start).0,
@@ -1242,6 +1256,7 @@ mod tests {
             project.file(added),
             project.file("a/src/lib.rs"),
         ]));
+        crate::engine_tests::prepare_rust_resolution(&next);
         for ((file, offset), reads) in questions.into_iter().zip(previous) {
             assert!(
                 verify(&updated, &next, &reads).changed().is_some(),
@@ -1504,6 +1519,7 @@ mod tests {
         )
         .unwrap();
         let base = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&base);
         let (reads, complete, refusals) = record(&project, &base);
         assert!(!complete);
         assert_eq!(refusals, 0);
@@ -1515,6 +1531,7 @@ mod tests {
             }
         )));
         let same = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&same);
         assert_eq!(verify(&base, &same, &reads), ReadVerdict::Unchanged);
         std::fs::write(
             project.root().join("a/Cargo.toml"),
@@ -1522,6 +1539,7 @@ mod tests {
         )
         .unwrap();
         let completed = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&completed);
         assert!(verify(&base, &completed, &reads).changed().is_some());
     }
 
@@ -1575,6 +1593,7 @@ mod tests {
 
         let project = project();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -1669,6 +1688,7 @@ mod tests {
             &budget,
         )
         .unwrap();
+        crate::engine_tests::prepare_rust_resolution(&base);
         let WorkspaceAnalyzer::Multi(multi) = &base else {
             panic!("Rust delegate")
         };
@@ -1752,12 +1772,14 @@ mod tests {
         let cargo_bytes_before = ["Cargo.toml", "app/Cargo.toml", "core/Cargo.toml"]
             .map(|path| std::fs::read(root.join(path)).unwrap());
         listing_project.set_omissions(vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("core/src/lib.rs"),
             reason: WorkspaceFileOmissionReason::NotSupplied,
             bounded: None,
         }]);
         let head = base.update(&BTreeSet::new());
+        crate::engine_tests::prepare_rust_resolution(&head);
         assert_eq!(listing_project.all_files().unwrap(), visible_files_before);
         assert_eq!(
             ["Cargo.toml", "app/Cargo.toml", "core/Cargo.toml"]
@@ -1894,6 +1916,7 @@ mod tests {
             &budget,
         )
         .unwrap();
+        crate::engine_tests::prepare_rust_resolution(&base);
         let WorkspaceAnalyzer::Multi(multi) = &base else {
             panic!("Rust delegate")
         };
@@ -1984,6 +2007,7 @@ mod tests {
         assert_ne!(changed_lib, original_lib);
         std::fs::write(&app_lib_path, changed_lib).unwrap();
         let head = base.update(&BTreeSet::from([app_lib.clone()]));
+        crate::engine_tests::prepare_rust_resolution(&head);
         assert_eq!(
             listing_project.all_files().unwrap(),
             files_before,

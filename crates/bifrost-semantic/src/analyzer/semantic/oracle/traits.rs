@@ -69,7 +69,8 @@ pub trait ValueFlowOracle {
         &self,
         call: &CallSiteHandle,
         request: &mut SemanticRequest<'_>,
-    ) -> Result<SemanticOutcome<Option<super::ValueFlowEndpoint>>, SemanticProviderError> {
+    ) -> Result<SemanticOutcome<Option<super::PayloadConstructorOutput>>, SemanticProviderError>
+    {
         Ok(self
             .selected_payload_projection(call.procedure(), request)?
             .map(|projection| projection.constructor_output(call)))

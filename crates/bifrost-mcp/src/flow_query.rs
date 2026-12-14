@@ -24,11 +24,12 @@ use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, shortest_path,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{
-    ArgumentDomain, CallArgumentExpansion, CallSiteId, EvidenceCompleteness, IcfgProvider,
-    ObservationPhase, ProcedureHandle, ProcedurePortHandle, ProgramPointHandle, ProofStatus,
-    SemanticArtifact, SemanticArtifactKey, SemanticBudget, SemanticCallArgument, SemanticEffect,
-    SemanticExecutionBudget, SemanticLocator, SemanticOutcome, SemanticRequest, SemanticValueKind,
-    ValueAtPoint, ValueFlowKind, ValueId, WorkspaceIcfgProvider,
+    ArgumentDomain, AsyncResumeKind, CallArgumentExpansion, CallSiteId, EvidenceCompleteness,
+    IcfgProvider, ObservationPhase, ProcedureHandle, ProcedurePortHandle, ProgramPointHandle,
+    ProgramPointId, ProofStatus, SemanticArtifact, SemanticArtifactKey, SemanticBudget,
+    SemanticCallArgument, SemanticEffect, SemanticEvent, SemanticExecutionBudget, SemanticLocator,
+    SemanticOutcome, SemanticRequest, SemanticValueKind, ValueAtPoint, ValueFlowKind, ValueId,
+    WorkspaceIcfgProvider,
 };
 use brokk_bifrost_core::analyzer::model::{ProjectFile, Range};
 use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
@@ -964,6 +965,55 @@ fn not_analyzed(outcome: &SemanticOutcome<Box<[ValueAtPoint]>>) -> Option<NotAna
     }
 }
 
+// Resolve the value produced by a normal await completion without changing the
+// execution point selected for control-flow questions.
+fn await_value_resume<'a>(
+    label: &str,
+    suspend: ProgramPointId,
+    events: &[SemanticEvent],
+    expected: &[ValueId],
+    resume_events: impl FnOnce(ProgramPointId) -> Option<&'a [SemanticEvent]>,
+) -> Result<ProgramPointId, ObservationStop> {
+    let suspends = events
+        .iter()
+        .filter_map(|event| match event.effect {
+            SemanticEffect::AsyncSuspend { normal_resume, .. } => Some(normal_resume),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let continuation = match suspends.as_slice() {
+        [] => return Err(ObservationStop::NoValue(label.to_owned())),
+        [continuation] => continuation,
+        _ => return Err(ObservationStop::Ambiguous(label.to_owned(), suspends.len())),
+    };
+    let incomplete = || ObservationStop::Incomplete(label.to_owned(), NotAnalyzedCause::Unknown);
+    let resume = continuation.target().ok_or_else(incomplete)?;
+    let events = resume_events(resume).ok_or_else(incomplete)?;
+    let results = events
+        .iter()
+        .filter_map(|event| match event.effect {
+            SemanticEffect::AsyncResume {
+                kind: AsyncResumeKind::Normal,
+                suspend: source,
+                result,
+            } if source == suspend => Some(result),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let result = match results.as_slice() {
+        [] => return Err(incomplete()),
+        [Some(result)] => *result,
+        [None] => return Err(ObservationStop::NoValue(label.to_owned())),
+        _ => return Err(ObservationStop::Ambiguous(label.to_owned(), results.len())),
+    };
+    match expected {
+        [] => Err(ObservationStop::NoValue(label.to_owned())),
+        [value] if *value == result => Ok(resume),
+        [_] => Err(incomplete()),
+        _ => Err(ObservationStop::Ambiguous(label.to_owned(), expected.len())),
+    }
+}
+
 /// The values observed at each selected point. A point whose observation is
 /// not complete is an incomplete answer with the engine's typed cause.
 fn observe_endpoints(
@@ -1154,6 +1204,30 @@ fn observe_endpoints(
         }
         expected.sort_unstable();
         expected.dedup();
+        if point.selected.node_kind == NormalizedKind::Await && matches!(role, SiteRole::Value) {
+            let events = &semantics
+                .point(execution.id())
+                .expect("a selected point exists")
+                .events;
+            let resume =
+                match await_value_resume(&point.label, execution.id(), events, &expected, |id| {
+                    let resume = semantics.point(id)?;
+                    semantics.source_mapping(resume.source)?;
+                    procedure.point_handle(id)?;
+                    Some(&resume.events)
+                }) {
+                    Ok(resume) => resume,
+                    Err(stop) => return Ok(Err(stop)),
+                };
+            let Some(handle) = procedure.point_handle(resume) else {
+                return Ok(Err(ObservationStop::Incomplete(
+                    point.label.clone(),
+                    NotAnalyzedCause::Unknown,
+                )));
+            };
+            observation_point = handle;
+            phase = ValueFlowObservationPhase::AfterEffects;
+        }
         if expected.len() > 1 {
             return Ok(Err(ObservationStop::Ambiguous(
                 point.label.clone(),
@@ -2080,6 +2154,108 @@ fn ordinary_call_arguments(arguments: &[SemanticCallArgument]) -> Option<&[Seman
 #[cfg(test)]
 mod block_argument_tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20730: await value endpoints must be bound only to a validated normal resume"
+    )]
+    fn flow_query_await_resume_fails_closed() {
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            ControlContinuation, EvidenceId, SourceMappingId,
+        };
+        let suspend = ProgramPointId::new(1);
+        let resume = ProgramPointId::new(2);
+        let value = ValueId::new(3);
+        let event =
+            |effect| SemanticEvent::new(effect, SourceMappingId::new(0), EvidenceId::new(0));
+        let suspend_event = event(SemanticEffect::AsyncSuspend {
+            awaited: None,
+            normal_resume: ControlContinuation::Target(resume),
+            exceptional_resume: ControlContinuation::Absent,
+        });
+        let resume_event = |source, result| {
+            event(SemanticEffect::AsyncResume {
+                suspend: source,
+                kind: AsyncResumeKind::Normal,
+                result,
+            })
+        };
+        let valid = [resume_event(suspend, Some(value))];
+        fn run(
+            events: &[SemanticEvent],
+            expected: &[ValueId],
+            resumed: Option<&[SemanticEvent]>,
+        ) -> Result<ProgramPointId, ObservationStop> {
+            await_value_resume("test", ProgramPointId::new(1), events, expected, |_| {
+                resumed
+            })
+        }
+        assert!(matches!(
+            run(&[], &[value], Some(&valid)),
+            Err(ObservationStop::NoValue(_))
+        ));
+        assert!(matches!(
+            run(
+                &[suspend_event.clone(), suspend_event.clone()],
+                &[value],
+                Some(&valid)
+            ),
+            Err(ObservationStop::Ambiguous(_, 2))
+        ));
+        assert!(matches!(
+            run(std::slice::from_ref(&suspend_event), &[value], None),
+            Err(ObservationStop::Incomplete(_, NotAnalyzedCause::Unknown))
+        ));
+        assert!(matches!(
+            run(std::slice::from_ref(&suspend_event), &[value], Some(&[])),
+            Err(ObservationStop::Incomplete(_, NotAnalyzedCause::Unknown))
+        ));
+        assert!(matches!(
+            run(
+                std::slice::from_ref(&suspend_event),
+                &[value],
+                Some(&[resume_event(ProgramPointId::new(9), Some(value))])
+            ),
+            Err(ObservationStop::Incomplete(_, NotAnalyzedCause::Unknown))
+        ));
+        assert!(matches!(
+            run(
+                std::slice::from_ref(&suspend_event),
+                &[value],
+                Some(&[valid[0].clone(), valid[0].clone()])
+            ),
+            Err(ObservationStop::Ambiguous(_, 2))
+        ));
+        assert!(matches!(
+            run(
+                std::slice::from_ref(&suspend_event),
+                &[value],
+                Some(&[resume_event(suspend, None)])
+            ),
+            Err(ObservationStop::NoValue(_))
+        ));
+        assert!(matches!(
+            run(
+                std::slice::from_ref(&suspend_event),
+                &[ValueId::new(4)],
+                Some(&valid)
+            ),
+            Err(ObservationStop::Incomplete(_, NotAnalyzedCause::Unknown))
+        ));
+        assert!(matches!(
+            run(std::slice::from_ref(&suspend_event), &[], Some(&valid)),
+            Err(ObservationStop::NoValue(_))
+        ));
+        assert!(matches!(
+            run(
+                std::slice::from_ref(&suspend_event),
+                &[value, ValueId::new(4)],
+                Some(&valid)
+            ),
+            Err(ObservationStop::Ambiguous(_, 2))
+        ));
+        assert!(matches!(run(&[suspend_event], &[value], Some(&valid)), Ok(id) if id == resume));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

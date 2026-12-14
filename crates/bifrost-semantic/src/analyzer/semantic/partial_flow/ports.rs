@@ -295,6 +295,179 @@ pub fn call_port_values(call: &SemanticCallSite) -> Vec<(PartialFlowPort, ValueI
     ports
 }
 
+/// Language rule (#18156): whether invoking an async callable only constructs
+/// a suspended object whose body first runs when that object is awaited, so a
+/// direct await's output is delivered at the resume. Rust futures and Python
+/// coroutines are lazy. JavaScript/TypeScript promises and C# tasks start
+/// their bodies eagerly and keep delivering their result through the awaited
+/// object.
+pub fn lazy_async_invocation(language: crate::analyzer::semantic::SemanticLanguage) -> bool {
+    matches!(
+        language,
+        crate::analyzer::semantic::SemanticLanguage::Standard(
+            brokk_bifrost_core::analyzer::Language::Rust
+                | brokk_bifrost_core::analyzer::Language::Python
+        )
+    )
+}
+
+/// Language rule (#18156): whether a direct await of a call to `callee` runs
+/// the body that call constructed. A Rust `async fn` lowers as
+/// `DeferredBody`. A Python `async def` is `Deferred` and async; an async
+/// generator is not awaitable, and a plain generator's body runs on
+/// iteration, not on an await.
+pub fn activated_by_direct_await(callee: &crate::analyzer::semantic::ProcedureHandle) -> bool {
+    use crate::analyzer::semantic::ProcedureInvocationKind;
+    let properties = callee.semantics().properties();
+    lazy_async_invocation(callee.artifact().key().language())
+        && match properties.invocation {
+            ProcedureInvocationKind::DeferredBody => true,
+            ProcedureInvocationKind::Deferred => properties.is_async && !properties.is_generator,
+            ProcedureInvocationKind::Immediate => false,
+        }
+}
+
+/// The await that consumes a call's singular result and nothing else, in a
+/// language whose async invocations are lazy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectAwait {
+    pub suspend: crate::analyzer::semantic::ProgramPointId,
+    pub normal_resume: crate::analyzer::semantic::ProgramPointId,
+    /// The value the normal resume produces.
+    pub result: ValueId,
+}
+
+/// The directly awaited calls of one procedure (#18156).
+///
+/// When a lazy callee's constructed object is awaited at once and has no
+/// other reader, its body runs from the suspend to the normal resume, and its
+/// normal return is the resume's value. The call's `CallResult` port is then
+/// delivered at that resume rather than as the constructed object, which no
+/// query can observe carrying the body's output. Any other shape keeps the
+/// call result as the object: an indirect or shared await is not certified.
+#[derive(Debug, Default)]
+pub struct DirectAwaits(HashMap<crate::analyzer::semantic::CallSiteId, DirectAwait>);
+
+impl DirectAwaits {
+    pub fn of(procedure: &crate::analyzer::semantic::ProcedureHandle) -> Self {
+        if !lazy_async_invocation(procedure.artifact().key().language()) {
+            return Self::default();
+        }
+        let semantics = procedure.semantics();
+        Self(
+            semantics
+                .call_sites()
+                .iter()
+                .filter_map(|call| Some((call.id, direct_await_of(semantics, call)?)))
+                .collect(),
+        )
+    }
+
+    /// The direct await of one call. Constant work per call: the sole reader
+    /// of the call's result comes from the procedure's memoized read index.
+    pub fn for_call(
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        call: crate::analyzer::semantic::CallSiteId,
+    ) -> Option<DirectAwait> {
+        if !lazy_async_invocation(procedure.artifact().key().language()) {
+            return None;
+        }
+        let semantics = procedure.semantics();
+        direct_await_of(semantics, semantics.call_site(call)?)
+    }
+
+    pub fn get(&self, call: crate::analyzer::semantic::CallSiteId) -> Option<&DirectAwait> {
+        self.0.get(&call)
+    }
+
+    /// Whether `value` is the resume result of one of these awaits.
+    pub fn delivers(&self, value: ValueId) -> bool {
+        self.0.values().any(|direct| direct.result == value)
+    }
+
+    /// Where a `CallResult` port of `call` enters its procedure: the value
+    /// and the point after whose effects it is live.
+    pub fn call_result_delivery(
+        &self,
+        call: &SemanticCallSite,
+        ordinal: Option<u32>,
+    ) -> Option<(ValueId, crate::analyzer::semantic::ControlContinuation)> {
+        call_result_delivery(self.0.get(&call.id).copied(), call, ordinal)
+    }
+
+    /// `call_result_delivery` for one call, without indexing the procedure.
+    pub fn call_result_delivery_for(
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        call: &SemanticCallSite,
+        ordinal: Option<u32>,
+    ) -> Option<(ValueId, crate::analyzer::semantic::ControlContinuation)> {
+        let direct = ordinal
+            .is_none()
+            .then(|| Self::for_call(procedure, call.id))
+            .flatten();
+        call_result_delivery(direct, call, ordinal)
+    }
+}
+
+fn call_result_delivery(
+    direct: Option<DirectAwait>,
+    call: &SemanticCallSite,
+    ordinal: Option<u32>,
+) -> Option<(ValueId, crate::analyzer::semantic::ControlContinuation)> {
+    match (ordinal, direct) {
+        (None, Some(direct)) => Some((
+            direct.result,
+            crate::analyzer::semantic::ControlContinuation::Target(direct.normal_resume),
+        )),
+        (None, None) => Some((call.result?, call.normal_continuation)),
+        (Some(ordinal), _) => Some((
+            call.normal_result(ordinal as usize)?,
+            call.normal_continuation,
+        )),
+    }
+}
+
+/// A call whose singular result is read only by an await that suspends on
+/// it, with that await's normal resume and its value.
+fn direct_await_of(
+    semantics: &crate::analyzer::semantic::ProcedureSemantics,
+    call: &SemanticCallSite,
+) -> Option<DirectAwait> {
+    use crate::analyzer::semantic::{AsyncResumeKind, ControlContinuation, SemanticEffect};
+    let awaited = call.result?;
+    if !call.normal_results.is_empty()
+        || !matches!(call.normal_continuation, ControlContinuation::Target(_))
+    {
+        return None;
+    }
+    let suspend = semantics.point(semantics.sole_structural_reader(awaited)?)?;
+    let normal_resume = suspend.events.iter().find_map(|event| match event.effect {
+        SemanticEffect::AsyncSuspend {
+            awaited: Some(operand),
+            normal_resume: ControlContinuation::Target(resume),
+            ..
+        } if operand == awaited => Some(resume),
+        _ => None,
+    })?;
+    let result = semantics
+        .point(normal_resume)?
+        .events
+        .iter()
+        .find_map(|event| match event.effect {
+            SemanticEffect::AsyncResume {
+                suspend: resumed,
+                kind: AsyncResumeKind::Normal,
+                result: Some(result),
+            } if resumed == suspend.id => Some(result),
+            _ => None,
+        })?;
+    Some(DirectAwait {
+        suspend: suspend.id,
+        normal_resume,
+        result,
+    })
+}
+
 /// The value a call input port (`CallReceiver` or `CallArgument`) of `call`
 /// reads, or `None` when the call has no such receiver or argument.
 pub fn call_input_value(call: &SemanticCallSite, port: &PartialFlowPort) -> Option<ValueId> {

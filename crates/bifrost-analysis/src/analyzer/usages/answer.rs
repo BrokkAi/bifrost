@@ -2,7 +2,8 @@
 
 use super::finder::{CandidateFilesSample, QueryResult, UsageQueryCompletion};
 use super::model::{
-    FuzzyResult, ReferenceKind, UsageAnalysisDiagnostic, UsageHit, UsageProof, UsageProofAuthority,
+    FuzzyResult, ReferenceKind, ReferenceSpelling, UsageAnalysisDiagnostic, UsageHit, UsageProof,
+    UsageProofAuthority,
 };
 use crate::analyzer::canonical_hash::CanonicalHasher;
 use crate::analyzer::semantic::ids::StableDigest;
@@ -377,6 +378,9 @@ fn hash_hits(hasher: &mut CanonicalHasher, name: &str, hits: Option<&BTreeSet<Us
     });
     let ranked = sites.into_iter().enumerate().collect::<Vec<_>>();
     hasher.sequence(name, &ranked, |h, (rank, (path, hit))| {
+        // Only `Implied` is bound: rename accepts a spelled hit and refuses an
+        // implied one at the same range, so the digest must tell them apart.
+        // Leaving `Spelled` unbound keeps every existing answer digest.
         let UsageHit {
             file: _,
             line: _,
@@ -389,6 +393,7 @@ fn hash_hits(hasher: &mut CanonicalHasher, name: &str, hits: Option<&BTreeSet<Us
             proof,
             reason_kind,
             reference_kind,
+            spelling,
         } = hit;
         h.field("file", path.as_bytes());
         h.field("rank", &(*rank as u64).to_be_bytes());
@@ -411,6 +416,10 @@ fn hash_hits(hasher: &mut CanonicalHasher, name: &str, hits: Option<&BTreeSet<Us
                 reference_kind.known().contains(facet) as u8,
                 reference_kind.undecided().contains(facet) as u8,
             ]);
+        }
+        match spelling {
+            ReferenceSpelling::Spelled => {}
+            ReferenceSpelling::Implied => h.field("spelling", b"implied"),
         }
     });
 }

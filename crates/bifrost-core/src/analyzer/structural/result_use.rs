@@ -157,6 +157,22 @@ pub struct CallResultUseIndex {
 }
 
 impl CallResultUseIndex {
+    /// Collect sites in named-child preorder, including the root.
+    pub fn from_tree<'tree>(
+        root: tree_sitter::Node<'tree>,
+        mut site: impl FnMut(tree_sitter::Node<'tree>) -> Option<CallResultUseSite>,
+    ) -> Self {
+        let mut sites = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Some(site) = site(node) {
+                sites.push(site);
+            }
+            crate::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
+        }
+        Self::new(sites)
+    }
+
     pub fn new(mut sites: Vec<CallResultUseSite>) -> Self {
         sites.sort_unstable_by_key(|site| (site.start_byte, site.end_byte));
         Self { sites }

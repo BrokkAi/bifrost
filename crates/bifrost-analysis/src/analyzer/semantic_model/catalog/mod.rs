@@ -4,6 +4,8 @@ thread_local! { static RECONCILE_READ_ATTEMPTS: std::cell::Cell<usize> = const {
 thread_local! { static ACTIVATION_VERIFICATION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
 #[cfg(test)]
 thread_local! { static ACTIVATION_WRITE_DEADLINE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)]
+thread_local! { static ORIGIN_SESSION_LOCK_PROBE: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) }; }
 
 use crate::CancellationToken;
 use crate::analyzer::canonical_hash::{CanonicalHasher, is_lower_sha256, lower_hex_string};
@@ -1164,6 +1166,207 @@ pub(crate) enum CatalogReadFence {
     PythonPublication,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SelectorMemoIdentity {
+    cache: SemanticPackCatalogCacheIdentity,
+    epoch: i64,
+}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for SelectorMemoIdentity {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SelectorMemoKey {
+    identity: SelectorMemoIdentity,
+    query: SemanticPackSelectorQuery,
+    release: crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+}
+
+impl std::hash::Hash for SelectorMemoKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
+        self.query.verified_raw_artifacts.hash(state);
+        self.query.production_input_digest.hash(state);
+        self.query.language.hash(state);
+        self.query.ecosystem.hash(state);
+        self.query.package.hash(state);
+        self.query.module.hash(state);
+        self.query.toolchain.hash(state);
+        self.query.target.hash(state);
+        self.query.configuration.hash(state);
+        self.query.artifact_sha256.hash(state);
+        self.query.bifrost_version.hash(state);
+        self.release.hash(state);
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for SelectorMemoKey {
+    fn retained_bytes(&self) -> usize {
+        let q = &self.query;
+        let allocated = brokk_bifrost_core::allocation_size::allocation_size;
+        let optional = |s: &Option<String>| s.as_ref().map_or(0, |s| allocated(s.capacity()));
+        let version = |v: &semver::Version| {
+            allocated(v.pre.as_str().len()) + allocated(v.build.as_str().len())
+        };
+        let coordinate = |c: &Option<crate::analyzer::semantic_model::CatalogCoordinate>| {
+            c.as_ref().map_or(0, |c| {
+                allocated(c.name.capacity()) + c.version.as_ref().map_or(0, version)
+            })
+        };
+        let releases = match &self.release {
+            crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped => 0,
+            crate::analyzer::semantic_model::SemanticModelReleaseSelection::Selected(entries) => {
+                allocated(
+                    entries.capacity()
+                        * std::mem::size_of::<
+                            crate::analyzer::semantic_model::runtime::SelectedReleasePackEntry,
+                        >(),
+                ) + entries
+                    .iter()
+                    .map(|e| {
+                        allocated(e.pack_id.capacity())
+                            + allocated(e.pack_version.capacity())
+                            + allocated(e.manifest_digest.capacity())
+                            + allocated(e.source_kind.capacity())
+                            + allocated(e.source_id.capacity())
+                            + optional(&e.generated_production_digest)
+                    })
+                    .sum::<usize>()
+            }
+        };
+        std::mem::size_of::<Self>()
+            + allocated(q.language.capacity())
+            + allocated(q.ecosystem.capacity())
+            + optional(&q.production_input_digest)
+            + optional(&q.target)
+            + optional(&q.configuration)
+            + optional(&q.artifact_sha256)
+            + coordinate(&q.package)
+            + coordinate(&q.module)
+            + coordinate(&q.toolchain)
+            + version(&q.bifrost_version)
+            + allocated(
+                q.verified_raw_artifacts.capacity()
+                    * std::mem::size_of::<
+                        crate::analyzer::semantic_model::runtime::VerifiedRawArtifact,
+                    >(),
+            )
+            + q.verified_raw_artifacts
+                .iter()
+                .map(|a| optional(&a.module))
+                .sum::<usize>()
+            + releases
+    }
+}
+
+// Full-content equality is required: the same manifest/shard can have distinct
+// descriptors, selectors, provenance, or origin.
+struct SharedSelectorRow(DurableSelectorRow);
+impl PartialEq for SharedSelectorRow {
+    fn eq(&self, other: &Self) -> bool {
+        selector_rows_equal(&self.0, &other.0)
+    }
+}
+fn selector_rows_equal(a: &DurableSelectorRow, b: &DurableSelectorRow) -> bool {
+    a.manifest_digest == b.manifest_digest
+        && a.shard_id == b.shard_id
+        && a.descriptor_json == b.descriptor_json
+        && a.selector_json == b.selector_json
+        && a.source_kind == b.source_kind
+        && a.source_id == b.source_id
+        && a.origin == b.origin
+}
+struct SharedSelectorRowRef<'a>(&'a DurableSelectorRow);
+impl std::hash::Hash for SharedSelectorRowRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let r = self.0;
+        r.manifest_digest.hash(state);
+        r.shard_id.hash(state);
+        r.descriptor_json.hash(state);
+        r.selector_json.hash(state);
+        r.source_kind.hash(state);
+        r.source_id.hash(state);
+        r.origin.hash(state);
+    }
+}
+impl Eq for SharedSelectorRow {}
+impl std::hash::Hash for SharedSelectorRow {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        SharedSelectorRowRef(&self.0).hash(state);
+    }
+}
+
+struct SelectorCachedRow {
+    incarnation: u64,
+    row: SharedSelectorRow,
+}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for SelectorCachedRow {
+    fn retained_bytes(&self) -> usize {
+        let alloc = brokk_bifrost_core::allocation_size::allocation_size;
+        let row = &self.row.0;
+        std::mem::size_of::<Self>()
+            + alloc(row.manifest_digest.capacity())
+            + alloc(row.shard_id.capacity())
+            + alloc(row.descriptor_json.capacity())
+            + alloc(row.selector_json.capacity())
+            + alloc(row.source_kind.capacity())
+            + alloc(row.source_id.capacity())
+    }
+}
+struct SelectorIndexEntry(Vec<(u64, u64)>);
+impl brokk_bifrost_core::retention_budget::RetainedBytes for SelectorIndexEntry {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + brokk_bifrost_core::allocation_size::allocation_size(
+                self.0.capacity() * std::mem::size_of::<(u64, u64)>(),
+            )
+    }
+}
+
+enum SelectorRows {
+    Interned(Vec<brokk_bifrost_core::retention_budget::BudgetedValue<SelectorCachedRow>>),
+    Owned(Vec<DurableSelectorRow>),
+}
+impl SelectorRows {
+    fn iter(&self) -> Box<dyn Iterator<Item = &DurableSelectorRow> + '_> {
+        match self {
+            Self::Interned(rows) => Box::new(rows.iter().map(|row| &row.row.0)),
+            Self::Owned(rows) => Box::new(rows.iter()),
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+    #[cfg(test)]
+    fn into_owned(self) -> Vec<DurableSelectorRow> {
+        self.iter()
+            .map(|r| DurableSelectorRow {
+                manifest_digest: r.manifest_digest.clone(),
+                shard_id: r.shard_id.clone(),
+                descriptor_json: r.descriptor_json.clone(),
+                selector_json: r.selector_json.clone(),
+                source_kind: r.source_kind.clone(),
+                source_id: r.source_id.clone(),
+                origin: r.origin,
+            })
+            .collect()
+    }
+}
+#[cfg(test)]
+impl std::ops::Index<usize> for SelectorRows {
+    type Output = DurableSelectorRow;
+    fn index(&self, index: usize) -> &Self::Output {
+        self.iter().nth(index).expect("selector row index")
+    }
+}
+
 pub struct SemanticPackCatalog {
     // Field order is deliberate: all SQLite/session state must drop before an
     // owned ephemeral root is deleted, including on Windows.
@@ -1176,6 +1379,8 @@ pub struct SemanticPackCatalog {
     // Session packs and SQLite data-version counters belong to one opened
     // catalog. Equal counters in another catalog do not identify its content.
     instance_identity: u64,
+    /// Principal lock order: rejected_manifests -> connection ->
+    /// session_activations -> session_packs -> session_catalog.
     #[doc(hidden)]
     pub connection: Arc<Mutex<Connection>>,
     session_catalog: Arc<Mutex<Option<SessionSemanticCatalog>>>,
@@ -1192,6 +1397,15 @@ pub struct SemanticPackCatalog {
     decoded_manifests: Arc<Mutex<DecodedManifestMemo>>,
     verified_manifest_inventories: Mutex<HashSet<String>>,
     pack_privacy: brokk_bifrost_core::retention_budget::BudgetRegion<String, CachedPackPrivacy>,
+    // Handle-local across requests, charged to the catalog verifier budget;
+    // repeated interim/configured warmup selections share raw rows.
+    selector_rows: brokk_bifrost_core::retention_budget::BudgetRegion<u64, SelectorCachedRow>,
+    selector_queries:
+        brokk_bifrost_core::retention_budget::BudgetRegion<SelectorMemoKey, SelectorIndexEntry>,
+    selector_identity: Mutex<Option<SelectorMemoIdentity>>,
+    selector_incarnation: AtomicU64,
+    #[cfg(test)]
+    selector_executions: AtomicU64,
     // Strong file-change identities last verified against SHA-256 for selected
     // release manifest/shard objects (#14481). Unchanged identities skip re-hashing
     // on warm reuse; any identity change (including same-size overwrites) re-verifies.
@@ -1306,7 +1520,7 @@ trait CandidateValidationReads {
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
         release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
-    ) -> Result<Vec<DurableSelectorRow>, CatalogError>;
+    ) -> Result<SelectorRows, CatalogError>;
     fn recorded_origin(
         &self,
         digest: &str,
@@ -1332,7 +1546,7 @@ impl CandidateValidationReads for SemanticPackCatalog {
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
         release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
-    ) -> Result<Vec<DurableSelectorRow>, CatalogError> {
+    ) -> Result<SelectorRows, CatalogError> {
         SemanticPackCatalog::durable_selector_rows_for_release(
             self,
             query,
@@ -1348,6 +1562,12 @@ impl CandidateValidationReads for SemanticPackCatalog {
         brokk_bifrost_semantic_model::analyzer::semantic_model::model::SemanticPackOrigin,
         CatalogError,
     > {
+        #[cfg(test)]
+        ORIGIN_SESSION_LOCK_PROBE.with(|probe| {
+            if probe.get() == Some(None) {
+                probe.set(Some(Some(self.session_packs.try_lock().is_ok())));
+            }
+        });
         let connection = self.connection.lock().expect("catalog mutex poisoned");
         self.sql_statements.fetch_add(1, Ordering::Relaxed);
         recorded_pack_origin_on(&connection, digest)
@@ -1380,8 +1600,9 @@ impl CandidateValidationReads for (&PinnedCatalogSource, &Connection) {
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
         release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
-    ) -> Result<Vec<DurableSelectorRow>, CatalogError> {
+    ) -> Result<SelectorRows, CatalogError> {
         durable_selector_rows_on_for_release(self.1, query, max_rows, release_selection)
+            .map(SelectorRows::Owned)
     }
 
     fn recorded_origin(
@@ -1621,7 +1842,7 @@ fn select_candidates(
         let rejected = reads.rejected_manifests();
         validate_durable_candidates(
             reads,
-            durable_rows,
+            durable_rows.iter(),
             &rejected,
             query,
             require_exact_coordinate,
@@ -1638,7 +1859,11 @@ fn select_candidates(
         || query.module.is_some()
         || query.toolchain.is_some()
         || query.production_input_digest.is_some();
-    let session_packs = reads.session_packs();
+    let session_packs = if candidates.len() >= max_rows {
+        Vec::new()
+    } else {
+        reads.session_packs().clone()
+    };
     for (pack_ordinal, pack) in session_packs.iter().enumerate() {
         if candidates.len() >= max_rows {
             break;
@@ -1750,9 +1975,9 @@ fn decode_catalog_manifest(
     Ok(manifest)
 }
 
-fn validate_durable_candidates(
+fn validate_durable_candidates<'a>(
     reads: &impl CandidateValidationReads,
-    durable_rows: Vec<DurableSelectorRow>,
+    durable_rows: impl IntoIterator<Item = &'a DurableSelectorRow>,
     rejected_manifests: &HashSet<String>,
     query: &SemanticPackSelectorQuery,
     require_exact_coordinate: bool,
@@ -1771,15 +1996,15 @@ fn validate_durable_candidates(
             source_id,
             origin,
         } = row;
-        if rejected_manifests.contains(&manifest_digest)
-            || corrupt_digests.contains(&manifest_digest)
+        let origin = *origin;
+        if rejected_manifests.contains(manifest_digest) || corrupt_digests.contains(manifest_digest)
         {
             continue;
         }
         let decoded = (|| -> Result<Option<CatalogCandidate>, CatalogError> {
             let parsed_source_kind: CatalogPackSourceKind =
-                DurablePackSourceKind::parse(&source_kind)?.into();
-            let manifest = reads.stored_manifest(&manifest_digest)?;
+                DurablePackSourceKind::parse(source_kind)?.into();
+            let manifest = reads.stored_manifest(manifest_digest)?;
             let allow_explicit_acquisition = query.package.is_some()
                 || query.module.is_some()
                 || query.toolchain.is_some()
@@ -1787,9 +2012,9 @@ fn validate_durable_candidates(
             if !release_selection.admits_source(
                 &manifest.pack_id,
                 &manifest.version,
-                &manifest_digest,
+                manifest_digest,
                 parsed_source_kind.as_str(),
-                &source_id,
+                source_id,
                 allow_explicit_acquisition,
             ) {
                 return Ok(None);
@@ -1797,7 +2022,7 @@ fn validate_durable_candidates(
             if !manifest_compatible(&manifest, query)? {
                 return Ok(None);
             }
-            let selector: ActivationSelector = serde_json::from_slice(&selector_json)
+            let selector: ActivationSelector = serde_json::from_slice(selector_json)
                 .map_err(|error| CatalogError::Integrity(error.to_string()))?;
             if let Err(stale) = brokk_bifrost_semantic_model::analyzer::semantic_model::catalog::check_generated_producer_revision(origin, &manifest.producer) {
                 // Old generated selectors used composite artifact pins. Their
@@ -1831,12 +2056,12 @@ fn validate_durable_candidates(
             if require_exact_coordinate && !selector_binds_exact_coordinate(&selector, query) {
                 return Ok(None);
             }
-            let descriptor: CompiledShardDescriptor = serde_json::from_slice(&descriptor_json)
+            let descriptor: CompiledShardDescriptor = serde_json::from_slice(descriptor_json)
                 .map_err(|error| CatalogError::Integrity(error.to_string()))?;
             if manifest
                 .shards
                 .iter()
-                .find(|expected| expected.shard_id == shard_id)
+                .find(|expected| expected.shard_id == *shard_id)
                 != Some(&descriptor)
             {
                 return Err(CatalogError::Integrity(format!(
@@ -1845,11 +2070,11 @@ fn validate_durable_candidates(
             }
             Ok(Some(CatalogCandidate {
                 manifest_digest: manifest_digest.clone(),
-                shard_id,
+                shard_id: shard_id.clone(),
                 descriptor,
                 completeness: manifest.completeness,
                 source_kind: parsed_source_kind,
-                source_id,
+                source_id: source_id.clone(),
                 location: CatalogCandidateLocation::Durable,
                 origin,
             }))
@@ -1861,7 +2086,7 @@ fn validate_durable_candidates(
             Ok(_) => {}
             Err(error) => {
                 corrupt_digests.insert(manifest_digest.clone());
-                corrupt.push((manifest_digest, error));
+                corrupt.push((manifest_digest.clone(), error));
             }
         }
     }
@@ -2216,6 +2441,12 @@ impl SemanticPackCatalog {
             })),
             verified_manifest_inventories: Mutex::new(HashSet::new()),
             pack_privacy: verifier_budget.region("semantic_catalog.pack_privacy", None),
+            selector_rows: verifier_budget.region("semantic_catalog.selector_rows", None),
+            selector_queries: verifier_budget.region("semantic_catalog.selector_queries", None),
+            selector_identity: Mutex::new(None),
+            selector_incarnation: AtomicU64::new(1),
+            #[cfg(test)]
+            selector_executions: AtomicU64::new(0),
             verified_release_object_identities: Mutex::new(HashMap::new()),
             manifest_decodes: Arc::new(AtomicU64::new(0)),
             manifest_inventory_validations: AtomicU64::new(0),
@@ -8350,7 +8581,7 @@ impl SemanticPackCatalog {
                 .rejected_manifests
                 .lock()
                 .expect("semantic-pack rejection mutex poisoned");
-            for row in rows {
+            for row in rows.iter() {
                 if rejected_manifests.contains(&row.manifest_digest)
                     || misses
                         .iter()
@@ -8426,18 +8657,153 @@ impl SemanticPackCatalog {
         Ok(misses)
     }
 
+    // Keep selector identity independent of session packs: the durable
+    // selector memo does not include session candidates.
+    fn selector_cache_identity_on(
+        &self,
+        connection: &Connection,
+    ) -> Result<SemanticPackCatalogCacheIdentity, CatalogError> {
+        let sqlite_data_version = connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|error| CatalogError::sqlite("read catalog data version", error))?;
+        Ok(SemanticPackCatalogCacheIdentity {
+            instance_identity: self.instance_identity,
+            mutation_generation: self.mutation_generation.load(Ordering::Relaxed),
+            sqlite_data_version,
+        })
+    }
+
     fn durable_selector_rows_for_release(
         &self,
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
         release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
-    ) -> Result<Vec<DurableSelectorRow>, CatalogError> {
+    ) -> Result<SelectorRows, CatalogError> {
         let connection = self
             .connection
             .lock()
             .expect("semantic-pack catalog connection mutex poisoned");
+        // The identity fence is SQL work the memo adds: count each statement.
         self.sql_statements.fetch_add(1, Ordering::Relaxed);
-        durable_selector_rows_on_for_release(&connection, query, max_rows, release_selection)
+        let cache = self.selector_cache_identity_on(&connection)?;
+        self.sql_statements.fetch_add(1, Ordering::Relaxed);
+        let identity = SelectorMemoIdentity {
+            cache,
+            epoch: Self::content_epoch_on(&connection)?,
+        };
+        {
+            let mut last = self
+                .selector_identity
+                .lock()
+                .expect("selector identity mutex poisoned");
+            if *last != Some(identity) {
+                self.selector_queries.invalidate_all();
+                self.selector_rows.invalidate_all();
+                *last = Some(identity);
+            }
+        }
+        let key = SelectorMemoKey {
+            identity,
+            query: query.clone(),
+            release: release_selection.clone(),
+        };
+        let cancelled = || {
+            crate::analyzer::i_analyzer::current_query_cancellation()
+                .is_some_and(|request| request.is_cancelled())
+        };
+        if !cancelled()
+            && let Some(entry) = self.selector_queries.get(&key)
+        {
+            let requested = entry.0.len().min(max_rows);
+            let mut rows = Vec::with_capacity(requested);
+            for (fingerprint, incarnation) in entry.0.iter().take(requested) {
+                match self.selector_rows.get(fingerprint) {
+                    Some(row) if row.incarnation == *incarnation => rows
+                        .push(brokk_bifrost_core::retention_budget::BudgetedValue::Retained(row)),
+                    _ => {
+                        rows.clear();
+                        break;
+                    }
+                }
+            }
+            if rows.len() == requested {
+                return Ok(SelectorRows::Interned(rows));
+            }
+        }
+        self.sql_statements.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.selector_executions.fetch_add(1, Ordering::Relaxed);
+        let rows =
+            durable_selector_rows_on_for_release(&connection, query, max_rows, release_selection)?;
+        self.sql_statements.fetch_add(1, Ordering::Relaxed);
+        let unchanged = self
+            .selector_cache_identity_on(&connection)
+            .is_ok_and(|after| after == cache)
+            && {
+                self.sql_statements.fetch_add(1, Ordering::Relaxed);
+                Self::content_epoch_on(&connection).is_ok_and(|epoch| epoch == identity.epoch)
+            };
+        if rows.len() >= max_rows || cancelled() || !unchanged {
+            return Ok(SelectorRows::Owned(rows));
+        }
+        // Preflight all collisions, including two different rows in this result,
+        // before moving any row. Keep resident rows pinned during publication.
+        let mut seen = HashMap::new();
+        let mut values = HashMap::new();
+        let mut fingerprints = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let fingerprint = brokk_bifrost_core::hash::hash_one(&SharedSelectorRowRef(row));
+            if let Some(previous) = seen.insert(fingerprint, index)
+                && !selector_rows_equal(&rows[previous], row)
+            {
+                return Ok(SelectorRows::Owned(rows));
+            }
+            if let Some(resident) = self.selector_rows.get(&fingerprint) {
+                if !selector_rows_equal(&resident.row.0, row) {
+                    return Ok(SelectorRows::Owned(rows));
+                }
+                values.insert(
+                    fingerprint,
+                    brokk_bifrost_core::retention_budget::BudgetedValue::Retained(resident),
+                );
+            }
+            fingerprints.push(fingerprint);
+        }
+        let mut output = Vec::with_capacity(rows.len());
+        let mut references = Vec::with_capacity(rows.len());
+        let mut admitted = true;
+        for (row, fingerprint) in rows.into_iter().zip(fingerprints) {
+            let value = if let Some(value) = values.get(&fingerprint) {
+                value.clone()
+            } else {
+                let incarnation = self
+                    .selector_incarnation
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+                    .expect("selector incarnation space exhausted");
+                let value = self.selector_rows.insert(
+                    fingerprint,
+                    SelectorCachedRow {
+                        incarnation,
+                        row: SharedSelectorRow(row),
+                    },
+                );
+                values.insert(fingerprint, value.clone());
+                value
+            };
+            admitted &= matches!(
+                &value,
+                brokk_bifrost_core::retention_budget::BudgetedValue::Retained(_)
+            );
+            references.push((fingerprint, value.incarnation));
+            output.push(value);
+        }
+        if admitted && !cancelled() {
+            drop(
+                self.selector_queries
+                    .insert(key, SelectorIndexEntry(references)),
+            );
+        }
+        Ok(SelectorRows::Interned(output))
     }
 
     pub fn load(&self, candidate: &CatalogCandidate) -> Result<LoadedCatalogShard, CatalogMiss> {
@@ -9303,9 +9669,7 @@ impl SemanticPackCatalog {
         brokk_bifrost_semantic_model::analyzer::semantic_model::model::SemanticPackOrigin,
         CatalogError,
     > {
-        let connection = self.connection.lock().expect("catalog mutex poisoned");
-        self.sql_statements.fetch_add(1, Ordering::Relaxed);
-        recorded_pack_origin_on(&connection, &candidate.manifest_digest)
+        CandidateValidationReads::recorded_origin(self, &candidate.manifest_digest)
     }
 
     fn check_install_origin(
@@ -9724,13 +10088,13 @@ impl SemanticPackCatalog {
     ) -> Result<(LoadedCatalogShard, VerifiedShard), CatalogError> {
         let manifest = self.candidate_manifest(candidate)?;
         let (verified, decoded) = self.verify_candidate(candidate, &manifest)?;
-        let session_packs = self
+        let pack = self
             .outside_capture()
             .session_packs
             .lock()
-            .expect("semantic-pack session mutex poisoned");
-        let pack = session_packs
+            .expect("semantic-pack session mutex poisoned")
             .get(pack_ordinal)
+            .cloned()
             .ok_or(CatalogError::Unavailable)?;
         let shard = pack
             .shards
@@ -12772,6 +13136,487 @@ pub(crate) mod native_compatibility_catalog_tests {
         }
     }
 
+    fn selector_test_budget(
+        catalog: &mut SemanticPackCatalog,
+        capacity: u64,
+    ) -> brokk_bifrost_core::retention_budget::RetentionBudget {
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(capacity);
+        catalog.selector_rows = budget.region("test.selector_rows", None);
+        catalog.selector_queries = budget.region("test.selector_queries", None);
+        budget
+    }
+
+    fn with_origin_session_lock_probe(run: impl FnOnce()) {
+        struct ResetProbe;
+        impl Drop for ResetProbe {
+            fn drop(&mut self) {
+                super::ORIGIN_SESSION_LOCK_PROBE.with(|probe| probe.set(None));
+            }
+        }
+        let _reset = ResetProbe;
+        super::ORIGIN_SESSION_LOCK_PROBE.with(|probe| probe.set(Some(None)));
+        run();
+        super::ORIGIN_SESSION_LOCK_PROBE.with(|probe| {
+            assert_eq!(
+                probe.get(),
+                Some(Some(true)),
+                "origin lookup must run with session_packs unlocked"
+            );
+        });
+    }
+
+    fn session_origin_fixture() -> (SemanticPackCatalog, SemanticPackSelectorQuery) {
+        use super::{SessionPackSource, SessionPackSourceKind};
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let pack = compiled_pack(super::SEMANTIC_MODEL_SCHEMA_VERSION);
+        catalog
+            .register_session_pack(
+                &pack,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "origin-lock-test".into(),
+                },
+            )
+            .unwrap();
+        (catalog, query(env!("CARGO_PKG_VERSION"), "21.0.2"))
+    }
+
+    #[test]
+    #[hardwon("#21124: session origin lookup held session_packs against catalog writers")]
+    fn selection_origin_releases_session_packs() {
+        let (catalog, query) = session_origin_fixture();
+        with_origin_session_lock_probe(|| {
+            let (candidates, errors) = catalog.activation_candidates_bounded(&query, 10).unwrap();
+            assert!(errors.is_empty());
+            assert_eq!(candidates.len(), 1);
+        });
+    }
+
+    #[test]
+    #[hardwon("#21124: session origin lookup held session_packs against catalog writers")]
+    fn decoded_load_origin_releases_session_packs() {
+        use super::CatalogCandidateLocation;
+        let (catalog, query) = session_origin_fixture();
+        let (candidates, errors) = catalog.activation_candidates_bounded(&query, 10).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(candidates.len(), 1);
+        let candidate = candidates.into_iter().next().unwrap();
+        let CatalogCandidateLocation::Session {
+            pack_ordinal,
+            shard_ordinal,
+        } = candidate.location
+        else {
+            panic!("expected a session candidate");
+        };
+        with_origin_session_lock_probe(|| {
+            let (loaded, _) = catalog
+                .load_session(&candidate, pack_ordinal, shard_ordinal)
+                .unwrap();
+            assert!(loaded.shard.is_some());
+        });
+    }
+
+    #[test]
+    fn selector_memo_fences_do_not_lock_session_packs() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let guard = catalog.session_packs.lock().unwrap();
+        let worker_catalog = Arc::clone(&catalog);
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let query = query(env!("CARGO_PKG_VERSION"), "21.0.2");
+            let result = worker_catalog
+                .durable_selector_rows_for_release(
+                    &query,
+                    10,
+                    &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+                )
+                .map(|rows| rows.len());
+            send.send(result).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(
+            result.expect("selector waited for session_packs").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn selector_memo_complete_results_serve_exact_ordered_limits() {
+        use crate::analyzer::semantic_model::SemanticModelReleaseSelection as Release;
+        use std::sync::atomic::Ordering;
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        for version in [8, 9] {
+            let pack = compiled_pack(version);
+            catalog
+                .install(
+                    &pack,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::Installed,
+                        source_id: format!("limit-{version}"),
+                    },
+                )
+                .unwrap();
+        }
+        let query = query(env!("CARGO_PKG_VERSION"), "21.0.2");
+        let release = Release::Unscoped;
+        let count = || catalog.selector_executions.load(Ordering::Relaxed);
+        let lookup = |limit| {
+            catalog
+                .durable_selector_rows_for_release(&query, limit, &release)
+                .unwrap()
+        };
+        let cold = |limit| {
+            let connection = catalog.connection.lock().unwrap();
+            super::durable_selector_rows_on_for_release(&connection, &query, limit, &release)
+                .unwrap()
+        };
+        for limit in [0, 0, 1, 1, 2, 2] {
+            let sql_before = catalog.sql_statement_count();
+            let actual = lookup(limit);
+            assert_eq!(catalog.sql_statement_count(), sql_before + 5);
+            let expected = cold(limit);
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| super::selector_rows_equal(a, b))
+            );
+        }
+        assert_eq!(
+            count(),
+            6,
+            "truncated and zero-limit fills must not be retained"
+        );
+        let full = lookup(3);
+        assert_eq!(full.len(), 2);
+        assert_eq!(count(), 7);
+        for limit in [10, 1, 2, 0] {
+            let sql_before = catalog.sql_statement_count();
+            let actual = lookup(limit);
+            assert_eq!(catalog.sql_statement_count(), sql_before + 2);
+            let expected = cold(limit);
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| super::selector_rows_equal(a, b))
+            );
+            assert_eq!(
+                count(),
+                7,
+                "complete entry should serve the requested prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn selector_memo_reuses_and_invalidates_durable_reads() {
+        use crate::analyzer::semantic_model::SemanticModelReleaseSelection as Release;
+        use std::sync::atomic::Ordering;
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let q = query(env!("CARGO_PKG_VERSION"), "21.0.2");
+        let release = Release::Unscoped;
+        let count = || catalog.selector_executions.load(Ordering::Relaxed);
+        let lookup = |q: &SemanticPackSelectorQuery, n, release: &Release| {
+            catalog
+                .durable_selector_rows_for_release(q, n, release)
+                .unwrap()
+        };
+        assert!(lookup(&q, 10, &release).is_empty());
+        assert!(lookup(&q, 10, &release).is_empty());
+        assert_eq!(count(), 1);
+        let mut different = q.clone();
+        different.target = Some("different".into());
+        lookup(&different, 10, &release);
+        lookup(&q, 11, &release);
+        lookup(&q, 10, &Release::empty_selected());
+        assert_eq!(count(), 3);
+        let pack = compiled_pack(8);
+        let source = DurablePackSource {
+            kind: DurablePackSourceKind::Installed,
+            source_id: "memo".into(),
+        };
+        catalog.install(&pack, &source).unwrap();
+        let rows = lookup(&q, 10, &release);
+        assert_eq!(rows.len(), 1);
+        let cached = lookup(&q, 10, &release);
+        assert!(super::selector_rows_equal(&rows[0], &cached[0]));
+        assert_eq!(count(), 4);
+        let initial = catalog.candidates(&q).unwrap();
+        let before_hit = count();
+        let from_cache = catalog.candidates(&q).unwrap();
+        assert_eq!(count(), before_hit);
+        assert_eq!(initial, from_cache);
+        catalog.selector_queries.invalidate_all();
+        assert_eq!(from_cache, catalog.candidates(&q).unwrap());
+        let foreign = rusqlite::Connection::open(catalog.root().join("catalog.db")).unwrap();
+        foreign
+            .execute("DELETE FROM catalog_sources WHERE source_id='memo'", [])
+            .unwrap();
+        assert!(lookup(&q, 10, &release).is_empty());
+        let before = count();
+        assert!(lookup(&q, 10, &release).is_empty());
+        assert_eq!(count(), before);
+        // This raw same-connection write does not advance mutation_generation
+        // or SQLite data_version, but the content trigger advances the epoch.
+        {
+            let mut connection = catalog.connection.lock().unwrap();
+            let transaction = connection.transaction().unwrap();
+            super::insert_source(&transaction, &pack.manifest.content_sha256, &source, 1).unwrap();
+            transaction.commit().unwrap();
+        }
+        assert_eq!(lookup(&q, 10, &release).len(), 1);
+        assert_eq!(count(), before + 1);
+    }
+
+    #[test]
+    fn selector_memo_does_not_store_errors_or_limited_results() {
+        use crate::analyzer::semantic_model::SemanticModelReleaseSelection as Release;
+        use std::sync::atomic::Ordering;
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let q = query(env!("CARGO_PKG_VERSION"), "21.0.2");
+        let read = || catalog.durable_selector_rows_for_release(&q, 0, &Release::Unscoped);
+        assert!(read().unwrap().is_empty());
+        assert!(read().unwrap().is_empty());
+        assert_eq!(catalog.selector_executions.load(Ordering::Relaxed), 2);
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE catalog_sources RENAME TO catalog_sources_hidden")
+            .unwrap();
+        let error_read = || catalog.durable_selector_rows_for_release(&q, 10, &Release::Unscoped);
+        assert!(error_read().is_err());
+        assert!(error_read().is_err());
+        assert_eq!(catalog.selector_executions.load(Ordering::Relaxed), 4);
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE catalog_sources_hidden RENAME TO catalog_sources")
+            .unwrap();
+        assert!(error_read().unwrap().is_empty());
+        assert_eq!(catalog.selector_executions.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn selector_memo_does_not_admit_cancelled_or_refused_entries() {
+        use crate::analyzer::semantic_model::SemanticModelReleaseSelection as Release;
+        use std::sync::atomic::Ordering;
+        let mut catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let q = query(env!("CARGO_PKG_VERSION"), "21.0.2");
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let token = crate::CancellationToken::new();
+        token.cancel();
+        {
+            let _scope = crate::analyzer::i_analyzer::AnalyzerQueryScope::with_cancellation(
+                &analyzer, &token,
+            );
+            match catalog.durable_selector_rows_for_release(&q, 10, &Release::Unscoped) {
+                Ok(rows) => assert!(rows.is_empty()),
+                Err(error) => assert!(super::is_catalog_cancellation(&error), "{error}"),
+            }
+        }
+        let before = catalog.selector_executions.load(Ordering::Relaxed);
+        catalog
+            .durable_selector_rows_for_release(&q, 10, &Release::Unscoped)
+            .unwrap();
+        assert_eq!(
+            catalog.selector_executions.load(Ordering::Relaxed),
+            before + 1
+        );
+        let budget = selector_test_budget(&mut catalog, 0);
+        let before = catalog.selector_executions.load(Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(
+                catalog
+                    .durable_selector_rows_for_release(&q, 10, &Release::Unscoped)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            catalog.selector_executions.load(Ordering::Relaxed),
+            before + 2
+        );
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn selector_memo_shared_rows_collision_eviction_and_identity() {
+        use crate::analyzer::semantic_model::SemanticModelReleaseSelection as Release;
+        use std::sync::atomic::Ordering;
+        let mut catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let budget = selector_test_budget(&mut catalog, 10_000_000);
+        let source = DurablePackSource {
+            kind: DurablePackSourceKind::Installed,
+            source_id: "shared".into(),
+        };
+        let pack = compiled_pack(8);
+        catalog.install(&pack, &source).unwrap();
+        {
+            let connection = catalog.connection.lock().unwrap();
+            let mut descriptor: Vec<u8> = connection
+                .query_row(
+                    "SELECT descriptor_json FROM catalog_pack_shards WHERE manifest_digest=?1",
+                    [&pack.manifest.content_sha256],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            descriptor.extend(std::iter::repeat_n(b' ', 200_000));
+            connection
+                .execute(
+                    "UPDATE catalog_pack_shards SET descriptor_json=?2 WHERE manifest_digest=?1",
+                    params![&pack.manifest.content_sha256, descriptor],
+                )
+                .unwrap();
+        }
+        let q = query(env!("CARGO_PKG_VERSION"), "21.0.2");
+        let mut other = q.clone();
+        other.target = Some("other".into());
+        let first = catalog
+            .durable_selector_rows_for_release(&q, 10, &Release::Unscoped)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let original = first.into_owned();
+        let one = budget.accounted_bytes();
+        assert!(one > 200_000);
+        assert_eq!(
+            catalog
+                .durable_selector_rows_for_release(&other, 10, &Release::Unscoped)
+                .unwrap()
+                .len(),
+            1
+        );
+        let two = budget.accounted_bytes();
+        assert!(two > one && two - one < 30_000, "one={one} two={two}");
+        let fingerprint =
+            brokk_bifrost_core::hash::hash_one(&super::SharedSelectorRowRef(&original[0]));
+        let incarnation = catalog.selector_rows.get(&fingerprint).unwrap().incarnation;
+        catalog.selector_rows.invalidate(&fingerprint);
+        // Publish different content at the same fingerprint with a new incarnation.
+        let mut altered = super::DurableSelectorRow {
+            manifest_digest: original[0].manifest_digest.clone(),
+            shard_id: original[0].shard_id.clone(),
+            descriptor_json: original[0].descriptor_json.clone(),
+            selector_json: original[0].selector_json.clone(),
+            source_kind: original[0].source_kind.clone(),
+            source_id: original[0].source_id.clone(),
+            origin: original[0].origin,
+        };
+        altered.source_id.push('x');
+        let new_id = catalog.selector_incarnation.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(new_id, incarnation);
+        drop(catalog.selector_rows.insert(
+            fingerprint,
+            super::SelectorCachedRow {
+                incarnation: new_id,
+                row: super::SharedSelectorRow(altered),
+            },
+        ));
+        let before = catalog.selector_executions.load(Ordering::Relaxed);
+        let fallback = catalog
+            .durable_selector_rows_for_release(&q, 10, &Release::Unscoped)
+            .unwrap();
+        assert_eq!(
+            catalog.selector_executions.load(Ordering::Relaxed),
+            before + 1
+        );
+        assert_eq!(fallback.len(), original.len());
+        assert!(super::selector_rows_equal(&fallback[0], &original[0]));
+        drop(fallback);
+        catalog.selector_rows.invalidate(&fingerprint);
+        let held = catalog
+            .durable_selector_rows_for_release(&q, 10, &Release::Unscoped)
+            .unwrap();
+        assert!(catalog.remove_source(&source).unwrap());
+        assert!(
+            catalog
+                .durable_selector_rows_for_release(&q, 10, &Release::Unscoped)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(budget.accounted_bytes() > 200_000);
+        drop(held);
+        assert!(budget.accounted_bytes() < 30_000);
+        catalog.selector_rows.invalidate_all();
+        catalog.selector_queries.invalidate_all();
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    fn selector_memo_last_row_refusal_returns_complete_ordered_sql_result() {
+        use crate::analyzer::semantic_model::SemanticModelReleaseSelection as Release;
+        let mut catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let budget = selector_test_budget(&mut catalog, 350_000);
+        for version in [8, 9] {
+            let pack = compiled_pack(version);
+            catalog
+                .install(
+                    &pack,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::Installed,
+                        source_id: format!("pack-{version}"),
+                    },
+                )
+                .unwrap();
+        }
+        let q = query(env!("CARGO_PKG_VERSION"), "21.0.2");
+        let expected = {
+            let connection = catalog.connection.lock().unwrap();
+            let mut statement = connection
+                .prepare("SELECT manifest_digest, descriptor_json FROM catalog_pack_shards")
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            drop(statement);
+            for (digest, mut descriptor) in rows {
+                descriptor.extend(std::iter::repeat_n(b' ', 200_000));
+                connection.execute("UPDATE catalog_pack_shards SET descriptor_json=?2 WHERE manifest_digest=?1", params![digest, descriptor]).unwrap();
+            }
+            super::durable_selector_rows_on_for_release(&connection, &q, 10, &Release::Unscoped)
+                .unwrap()
+        };
+        assert_eq!(expected.len(), 2);
+        let actual = catalog
+            .durable_selector_rows_for_release(&q, 10, &Release::Unscoped)
+            .unwrap();
+        assert_eq!(actual.len(), 2);
+        for (a, b) in actual.iter().zip(&expected) {
+            assert!(super::selector_rows_equal(a, b));
+        }
+        match &actual {
+            super::SelectorRows::Interned(rows) => {
+                assert!(matches!(
+                    &rows[0],
+                    brokk_bifrost_core::retention_budget::BudgetedValue::Retained(_)
+                ));
+                assert!(matches!(
+                    &rows[1],
+                    brokk_bifrost_core::retention_budget::BudgetedValue::RequestOwned { .. }
+                ));
+            }
+            _ => panic!("expected mixed admitted and request-owned rows"),
+        }
+        assert_eq!(catalog.selector_queries.stats().entries, 0);
+        drop(actual);
+        catalog.selector_rows.invalidate_all();
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
     #[test]
     #[hardwon("#14415: cross-process SQLite contention durably quarantined a valid installed pack")]
     fn cross_process_busy_load_preserves_verified_pack() {
@@ -13390,25 +14235,27 @@ pub(crate) mod native_compatibility_catalog_tests {
         let query = query("9.0.0", "21.0.2");
         // A corrupt later row withdraws even an earlier healthy shard of the
         // same manifest. The selector rule itself must not quarantine it.
-        let mut rows = catalog
+        let rows = catalog
             .durable_selector_rows_for_release(
                 &query,
                 usize::MAX,
                 &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
             )
             .unwrap();
-        let mut corrupt_rows = catalog
+        let corrupt_rows = catalog
             .durable_selector_rows_for_release(
                 &query,
                 usize::MAX,
                 &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
             )
             .unwrap();
+        let mut rows = rows.into_owned();
+        let mut corrupt_rows = corrupt_rows.into_owned();
         corrupt_rows[0].selector_json = b"invalid JSON".to_vec();
         rows.extend(corrupt_rows);
         let (selected, findings) = super::validate_durable_candidates(
             &catalog,
-            rows,
+            rows.iter(),
             &std::collections::HashSet::new(),
             &query,
             false,
@@ -13419,15 +14266,15 @@ pub(crate) mod native_compatibility_catalog_tests {
         assert_eq!(findings[0].0, pack.manifest.content_sha256);
         assert!(catalog.rejected_manifests.lock().unwrap().is_empty());
         assert!(!catalog.candidates(&query).is_err());
-        catalog
-            .connection
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE catalog_selectors SET selector_json=?1 WHERE manifest_digest=?2",
-                params![b"invalid JSON".as_slice(), &pack.manifest.content_sha256],
-            )
-            .unwrap();
+        {
+            let connection = catalog.connection.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE catalog_selectors SET selector_json=?1 WHERE manifest_digest=?2",
+                    params![b"invalid JSON".as_slice(), &pack.manifest.content_sha256],
+                )
+                .unwrap();
+        }
         assert!(catalog.candidates(&query).is_err());
         assert!(
             !catalog
@@ -13481,15 +14328,15 @@ pub(crate) mod native_compatibility_catalog_tests {
         assert_eq!(catalog.manifest_decode_count(), decodes);
         // Lazy durable loads still consult current pack/shard admission after
         // obtaining the immutable manifest, even when its decode is retained.
-        catalog
-            .connection
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE catalog_packs SET state='quarantined' WHERE manifest_digest=?1",
-                [candidate.manifest_digest()],
-            )
-            .unwrap();
+        {
+            let connection = catalog.connection.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE catalog_packs SET state='quarantined' WHERE manifest_digest=?1",
+                    [candidate.manifest_digest()],
+                )
+                .unwrap();
+        }
         assert!(matches!(
             catalog.load_durable(&candidate),
             Err(super::CatalogError::Unavailable)

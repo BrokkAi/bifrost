@@ -128,6 +128,11 @@ pub trait IncomingCallProjection {
         true
     }
 
+    /// Resolve convention syntax from the language's structured tree.
+    fn convention_syntax(&self, _edge: &ReferenceEdgeRow) -> Option<CallSiteSyntax> {
+        None
+    }
+
     /// Whether dispatch can reach this target without a named reverse row.
     ///
     /// The projection asks only while the caller inventory is still Complete,
@@ -244,11 +249,12 @@ pub fn project_selected_incoming<'e, M, P: IncomingCallProjection>(
             result.caller_inventory = CallerInventoryCoverage::Incomplete;
             continue;
         };
-        let Some(syntax) = call_site_syntax_for_reference(
-            facts,
-            edge.site.range.start_byte,
-            edge.site.range.end_byte,
-        ) else {
+        let syntax = if edge.site.site_kind == Some(brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ConventionReference) {
+            projection.convention_syntax(edge)
+        } else {
+            call_site_syntax_for_reference(facts, edge.site.range.start_byte, edge.site.range.end_byte)
+        };
+        let Some(syntax) = syntax else {
             // Loaded facts retain the complete call inventory: bounded or
             // cancelled extraction publishes no FileFacts. Parser recovery can
             // still hide calls, so absence of syntax is no proof in that case.

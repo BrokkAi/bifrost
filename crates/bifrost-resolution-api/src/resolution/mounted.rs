@@ -1602,6 +1602,98 @@ where
     S: std::ops::Deref,
     S::Target: BatchResolutionFragmentSource,
 {
+    fn go_import_publication(
+        &self,
+        definition: SemanticId,
+    ) -> StoreResult<Option<super::selected_context::GoRemoteImportPublication>> {
+        use super::selected_context::{GoImportPublication, GoRemoteImportPublication};
+        use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
+
+        struct CheckedTranslation {
+            ordinal: u32,
+            invalid: std::cell::Cell<bool>,
+        }
+        impl CheckedTranslation {
+            fn map<T: MountedIdentity + std::fmt::Display>(&self, identity: T) -> T {
+                if identity.kind() == ResolutionIdentityKind::Local {
+                    if identity.ordinal() != Some(UNMOUNTED_ORDINAL) {
+                        self.invalid.set(true);
+                        return identity;
+                    }
+                    T::local(
+                        self.ordinal,
+                        identity.local_key().expect("a local identity has a key"),
+                    )
+                } else {
+                    identity
+                }
+            }
+            fn fragment_of(&self, fragment: BindingFragmentId) -> BindingFragmentId {
+                if fragment.ordinal() != UNMOUNTED_ORDINAL {
+                    self.invalid.set(true);
+                    fragment
+                } else {
+                    BindingFragmentId::at_ordinal(self.ordinal)
+                }
+            }
+        }
+        splice_translation!(CheckedTranslation);
+        let incomplete = || GoRemoteImportPublication {
+            imports: std::sync::Arc::new(GoImportPublication::default()),
+            completion: ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::OpenBoundary {
+                    semantic: definition,
+                    status: BoundaryStatus::ExternalDeclaredUnindexed,
+                    provenance: None,
+                },
+            ]),
+        };
+        if definition.kind() == ResolutionIdentityKind::Local
+            && definition.ordinal() != Some(self.ordinal)
+        {
+            return Ok(Some(incomplete()));
+        }
+        let inner_binder = self.argument(&definition);
+        let Some(publication) = self.inner.go_import_publication(inner_binder)? else {
+            return Ok(None);
+        };
+        let translation = CheckedTranslation {
+            ordinal: self.ordinal,
+            invalid: std::cell::Cell::new(false),
+        };
+        let mut imports = GoImportPublication::default();
+        if let Some(evidence) = publication.imports.get(&inner_binder) {
+            let mut remapped = std::collections::BTreeSet::new();
+            for entry in evidence {
+                let entry = entry.as_ref().map(|frontier| {
+                    let mut frontier = frontier.clone();
+                    frontier.member = frontier.member.map(|(fragment, lookup)| {
+                        (translation.fragment(fragment), translation.semantic(lookup))
+                    });
+                    frontier
+                });
+                remapped.insert(entry);
+            }
+            imports.insert(translation.semantic(inner_binder), remapped);
+        }
+        // Stored-gap provenance is attached after remount and cannot cross this seam.
+        if let ResolutionCompletion::Incomplete(reasons) = &publication.completion
+            && reasons
+                .iter()
+                .any(|reason| matches!(reason, ResolutionIncompleteReason::StoredGap { .. }))
+        {
+            return Ok(Some(incomplete()));
+        }
+        let completion = publication.completion.splice(&translation);
+        if translation.invalid.get() {
+            return Ok(Some(incomplete()));
+        }
+        Ok(Some(GoRemoteImportPublication {
+            imports: std::sync::Arc::new(imports),
+            completion,
+        }))
+    }
+
     fn root_reference_token(
         &self,
         reference: SemanticId,
@@ -3714,7 +3806,7 @@ mod tests {
         // #8834: jvm_selected_root_presence is forwarded with the other seam methods.
         // #5671: forward the root-inventory admission session with the other seam methods.
         // #7708: supports_exact_type_argument_links is forwarded with the other seam methods.
-        assert_eq!(batch.len(), 42, "BatchResolutionFragmentSource: {batch:?}");
+        assert_eq!(batch.len(), 43, "BatchResolutionFragmentSource: {batch:?}");
         // The descriptor-only projection is forwarded independently of the
         // seed reader; the source-derived membership check below proves both.
         // #7619 adds two readers; #5671 adds one; #7654 adds

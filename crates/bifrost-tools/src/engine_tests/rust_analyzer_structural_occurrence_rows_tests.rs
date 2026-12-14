@@ -82,6 +82,7 @@ mod rust_departing_tests_tests {
     fn rust_path_segments_are_kept_in_the_path_prefix_namespace() {
         let source = "use std::collections::HashMap;\nfn take(map: HashMap<u32, u32>) -> usize { map.len() }\n";
         let fixture = Fixture::new(Language::Rust, "src/app.rs", source);
+        super::super::ensure_test_analyzer_resolution(fixture.workspace.analyzer());
         let result = fixture.result();
 
         let segments: Vec<(&str, Namespace)> = result
@@ -133,6 +134,7 @@ mod rust_departing_tests_tests {
             "}\n",
         );
         let fixture = Fixture::new(Language::Rust, "src/app.rs", source);
+        crate::engine_tests::prepare_rust_resolution(&fixture.workspace);
         let result = fixture.traced_result();
         let trace = trace_of(&result.rows, fixture.at("label;"), "shadowed read");
 

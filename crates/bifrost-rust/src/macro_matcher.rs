@@ -7277,7 +7277,7 @@ pub fn rust_macro_root_is_shadowed_in_scopes(
                         && identity.name == root_name
                         && identity
                             .namespace
-                            .accepts(crate::usage::RustReferenceNamespace::PathPrefix)
+                            .accepts(crate::rust_paths::RustReferenceNamespace::PathPrefix)
                 })
             {
                 return Ok(true);
@@ -7328,7 +7328,7 @@ pub fn rust_macro_root_is_shadowed_in_scopes(
                             bound.name == root_name
                                 && bound
                                     .namespace
-                                    .accepts(crate::usage::RustReferenceNamespace::PathPrefix)
+                                    .accepts(crate::rust_paths::RustReferenceNamespace::PathPrefix)
                         });
                     if macro_only {
                         continue;
@@ -7339,7 +7339,7 @@ pub fn rust_macro_root_is_shadowed_in_scopes(
                             bound.name == root_name
                                 && bound
                                     .namespace
-                                    .accepts(crate::usage::RustReferenceNamespace::PathPrefix)
+                                    .accepts(crate::rust_paths::RustReferenceNamespace::PathPrefix)
                         })
                     {
                         return Ok(true);
@@ -7366,7 +7366,7 @@ pub fn rust_macro_root_is_shadowed_in_scopes(
                     && route.extent.contains(scope_byte)
                     && route
                         .namespace
-                        .accepts(crate::usage::RustReferenceNamespace::PathPrefix)
+                        .accepts(crate::rust_paths::RustReferenceNamespace::PathPrefix)
             })
         }) {
             return Ok(true);

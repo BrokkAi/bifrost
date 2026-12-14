@@ -652,6 +652,7 @@ enum ModelAnswer {
     /// on a partial summary says nothing at all.
     Modeled {
         complete: bool,
+        normal_continuation_absent: bool,
         covers_overrides: bool,
         effects: Vec<BoundDeclaredEffect>,
         result_contracts: Vec<BoundResultContract>,
@@ -668,11 +669,73 @@ enum ModelAnswer {
     Empty,
 }
 
+/// Classification shared by candidate discovery and contract projection.
+enum ResultContractModel {
+    Complete {
+        contracts: Vec<BoundResultContract>,
+        covers_overrides: bool,
+    },
+    NonReturning {
+        covers_overrides: bool,
+    },
+    Incomplete,
+    Conflict,
+    InputUnavailable,
+    Empty,
+}
+
+fn classify_result_contract_model(
+    model: ModelAnswer,
+    dispatch_exhaustive: bool,
+) -> ResultContractModel {
+    match model {
+        ModelAnswer::Modeled {
+            complete: true,
+            result_contracts,
+            covers_overrides,
+            ..
+        } => ResultContractModel::Complete {
+            contracts: result_contracts,
+            covers_overrides,
+        },
+        ModelAnswer::Modeled {
+            complete: false,
+            normal_continuation_absent: true,
+            result_contracts,
+            covers_overrides,
+            ..
+        } if dispatch_exhaustive && result_contracts.is_empty() => {
+            ResultContractModel::NonReturning { covers_overrides }
+        }
+        ModelAnswer::Modeled { .. } => ResultContractModel::Incomplete,
+        ModelAnswer::Conflict => ResultContractModel::Conflict,
+        ModelAnswer::InputUnavailable => ResultContractModel::InputUnavailable,
+        ModelAnswer::Empty => ResultContractModel::Empty,
+    }
+}
+
 /// Per-query state shared by every effect row a single query derives.
 type JavaLambdaResultUses = HashMap<
     (ProjectFile, ContentIdentity, Range),
     Result<JavaCallResultUse, JavaCallResultUseOpen>,
 >;
+
+fn cached_java_lambda_result_use(
+    memo: &mut JavaLambdaResultUses,
+    key: (ProjectFile, ContentIdentity, Range),
+    analyzer: &dyn IAnalyzer,
+    compute: impl FnOnce() -> Result<JavaCallResultUse, JavaCallResultUseOpen>,
+) -> Result<JavaCallResultUse, JavaCallResultUseOpen> {
+    if let Some(value) = memo.get(&key) {
+        return *value;
+    }
+    let (value, stopped) =
+        crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, compute);
+    if !stopped {
+        memo.insert(key, value);
+    }
+    value
+}
 
 type DispatchAnswerWithCause = (Arc<super::dispatch::DispatchSiteAnswer>, Incompleteness);
 
@@ -760,7 +823,8 @@ pub(super) struct EffectTraversalCache {
 
 #[derive(Default)]
 pub(super) struct EffectReportingState {
-    result_contract_incomplete_diagnostics: HashSet<(ProjectFile, &'static str)>,
+    result_contract_incomplete_diagnostics:
+        HashMap<(ProjectFile, &'static str), Vec<(CodeQueryDiagnosticCode, Incompleteness)>>,
     reported_truncated: bool,
 }
 
@@ -2679,18 +2743,24 @@ impl EffectTraversalCache {
         let attribution = memo_attribution(semantic.analyzer());
         dispatch_answers.read_mut(&attribution, |dispatch_answers| {
             let key = (file.clone(), range);
-            if let Some((answer, cause)) = dispatch_answers.get(&key) {
-                if cause.execution_cause().is_some() {
-                    semantic.mark_execution_dependent();
+            let (answer, incompleteness) = if let Some((answer, cause)) = dispatch_answers.get(&key)
+            {
+                (Arc::clone(answer), *cause)
+            } else {
+                let ((answer, cause), stopped) =
+                    crate::analyzer::i_analyzer::capture_provider_stop_during(
+                        semantic.analyzer(),
+                        || semantic.dispatch_at_source_with_cause(file, range),
+                    );
+                let answer = Arc::new(answer);
+                if !stopped {
+                    dispatch_answers.insert(key, (Arc::clone(&answer), cause));
                 }
-                return (Arc::clone(answer), *cause);
-            }
-            let (answer, incompleteness) = semantic.dispatch_at_source_with_cause(file, range);
+                (answer, cause)
+            };
             if incompleteness.execution_cause().is_some() {
                 semantic.mark_execution_dependent();
             }
-            let answer = Arc::new(answer);
-            dispatch_answers.insert(key, (Arc::clone(&answer), incompleteness));
             (answer, incompleteness)
         })
     }
@@ -2705,9 +2775,17 @@ impl EffectTraversalCache {
     ) -> Option<u32> {
         let attribution = memo_attribution(semantic.analyzer());
         self.receiver_parameters.read_mut(&attribution, |memo| {
-            *memo
-                .entry(call.clone())
-                .or_insert_with(|| semantic.receiver_parameter_origin(file, call))
+            if let Some(value) = memo.get(call) {
+                return *value;
+            }
+            let (value, stopped) = crate::analyzer::i_analyzer::capture_provider_stop_during(
+                semantic.analyzer(),
+                || semantic.receiver_parameter_origin(file, call),
+            );
+            if !stopped {
+                memo.insert(call.clone(), value);
+            }
+            value
         })
     }
 
@@ -2721,13 +2799,23 @@ impl EffectTraversalCache {
     ) -> Option<super::semantic::ArgumentClassesAnswer> {
         let attribution = memo_attribution(semantic.analyzer());
         self.argument_classes.read_mut(&attribution, |memo| {
-            let (answer, cause) = memo
-                .entry(call.clone())
-                .or_insert_with(|| semantic.argument_classes(file, call));
+            let (answer, cause) = if let Some((answer, cause)) = memo.get(call) {
+                (answer.clone(), *cause)
+            } else {
+                let ((answer, cause), stopped) =
+                    crate::analyzer::i_analyzer::capture_provider_stop_during(
+                        semantic.analyzer(),
+                        || semantic.argument_classes(file, call),
+                    );
+                if !stopped {
+                    memo.insert(call.clone(), (answer.clone(), cause));
+                }
+                (answer, cause)
+            };
             if cause.execution_cause().is_some() {
                 semantic.mark_execution_dependent();
             }
-            answer.clone()
+            answer
         })
     }
 
@@ -2744,18 +2832,23 @@ impl EffectTraversalCache {
         self.conditional_dispatch_answers
             .read_mut(&attribution, |memo| {
                 let key = (call.clone(), Box::<str>::from(class));
-                if let Some((answer, cause)) = memo.get(&key) {
-                    if cause.execution_cause().is_some() {
-                        semantic.mark_execution_dependent();
+                let (answer, cause) = if let Some((answer, cause)) = memo.get(&key) {
+                    (Arc::clone(answer), *cause)
+                } else {
+                    let ((answer, cause), stopped) =
+                        crate::analyzer::i_analyzer::capture_provider_stop_during(
+                            semantic.analyzer(),
+                            || semantic.conditional_dispatch(file, call, class),
+                        );
+                    let answer = Arc::new(answer);
+                    if !stopped {
+                        memo.insert(key, (Arc::clone(&answer), cause));
                     }
-                    return (Arc::clone(answer), *cause);
-                }
-                let (answer, cause) = semantic.conditional_dispatch(file, call, class);
+                    (answer, cause)
+                };
                 if cause.execution_cause().is_some() {
                     semantic.mark_execution_dependent();
                 }
-                let answer = Arc::new(answer);
-                memo.insert(key, (Arc::clone(&answer), cause));
                 (answer, cause)
             })
     }
@@ -2902,19 +2995,16 @@ impl EffectTraversalCache {
                     Err(_) => return Err(JavaCallResultUseOpen::UnclassifiedSyntax),
                 }
                 let lambda_key = (key.0, key.1, outcome.range);
-                if let Some(result) = java_lambda_result_uses.get(&lambda_key) {
-                    return *result;
-                }
-                let result = semantic
-                    .java_expression_lambda_result_use(
-                        analyzer,
-                        &outcome.file,
-                        source,
-                        outcome.range,
-                    )
-                    .ok_or(JavaCallResultUseOpen::UnclassifiedSyntax);
-                java_lambda_result_uses.insert(lambda_key, result);
-                result
+                cached_java_lambda_result_use(java_lambda_result_uses, lambda_key, analyzer, || {
+                    semantic
+                        .java_expression_lambda_result_use(
+                            analyzer,
+                            &outcome.file,
+                            source,
+                            outcome.range,
+                        )
+                        .ok_or(JavaCallResultUseOpen::UnclassifiedSyntax)
+                })
             })
         })
     }
@@ -3065,7 +3155,7 @@ impl EffectTraversalCache {
                     for (language, member, has_receiver, arity) in names.rows {
                         inventory
                             .members
-                            .entry((language, member, has_receiver))
+                            .entry((brokk_bifrost_core::analyzer::model::semantic_pack_realm(&language).to_owned(), member, has_receiver))
                             .or_default()
                             .insert(arity);
                     }
@@ -3094,6 +3184,7 @@ impl EffectTraversalCache {
             .config_label()
             .to_owned();
         let member = member.to_owned();
+        let realm = brokk_bifrost_core::analyzer::model::semantic_pack_realm(&language).to_owned();
         let inventory = self.result_contract_names(analyzer);
         [false, true].into_iter().any(|has_receiver| {
             application_accepts_result_contract(
@@ -3104,7 +3195,7 @@ impl EffectTraversalCache {
                 |parameter_count| {
                     inventory
                         .members
-                        .get(&(language.clone(), member.clone(), has_receiver))
+                        .get(&(realm.clone(), member.clone(), has_receiver))
                         .is_some_and(|arities| arities.accepts(parameter_count))
                 },
             )
@@ -3447,7 +3538,7 @@ fn lookup_declared_effects(
                     )
                 })
                 .collect::<Vec<_>>();
-            let result_contracts = selected
+            let result_contracts: Vec<BoundResultContract> = selected
                 .result_contracts()
                 .iter()
                 .cloned()
@@ -3473,8 +3564,17 @@ fn lookup_declared_effects(
             let preconditions = selected
                 .preconditions()
                 .map(|preconditions| preconditions.to_vec());
+            let normal_continuation_absent =
+                crate::analyzer::semantic_model::procedure_match_proves_normal_continuation_absent(
+                    &matched,
+                );
+            debug_assert!(
+                !normal_continuation_absent || result_contracts.is_empty(),
+                "normal_continuation_absent summary must not carry normal-return result contracts"
+            );
             ModelAnswer::Modeled {
                 complete: selected.record.completeness == Completeness::Complete,
+                normal_continuation_absent,
                 covers_overrides: selected.record.covers_overrides,
                 effects,
                 result_contracts,
@@ -3615,6 +3715,15 @@ pub(super) fn result_contract_call_expansions(
     else {
         return Vec::new();
     };
+    let dispatch_incompleteness = match answer.coverage {
+        ModeledCallTargetCoverage::Cancelled => {
+            Incompleteness::Operational(DerivationExecutionCause::Cancelled)
+        }
+        ModeledCallTargetCoverage::Truncated => {
+            Incompleteness::Operational(DerivationExecutionCause::Budget)
+        }
+        _ => Incompleteness::Content,
+    };
     if answer.arms.is_empty() {
         if matches!(
             answer.coverage,
@@ -3631,18 +3740,7 @@ pub(super) fn result_contract_call_expansions(
                 cache,
                 diagnostics,
                 &outcome.file,
-                EffectDerivationCoverage::new(
-                    coverage,
-                    match answer.coverage {
-                        ModeledCallTargetCoverage::Cancelled => {
-                            Incompleteness::Operational(DerivationExecutionCause::Cancelled)
-                        }
-                        ModeledCallTargetCoverage::Truncated => {
-                            Incompleteness::Operational(DerivationExecutionCause::Budget)
-                        }
-                        _ => Incompleteness::Content,
-                    },
-                ),
+                EffectDerivationCoverage::new(coverage, dispatch_incompleteness),
             );
         }
         return Vec::new();
@@ -3650,21 +3748,30 @@ pub(super) fn result_contract_call_expansions(
 
     let mut common_contracts: Option<Vec<BoundResultContract>> = None;
     for arm in &answer.arms {
-        let contracts = match cache.answer_for(analyzer, &arm.key) {
-            ModelAnswer::Modeled {
-                result_contracts, ..
-            } if !result_contracts.is_empty() => result_contracts,
-            ModelAnswer::Conflict | ModelAnswer::InputUnavailable => {
+        let contracts = match classify_result_contract_model(
+            cache.answer_for(analyzer, &arm.key),
+            answer.coverage == ModeledCallTargetCoverage::Exhaustive,
+        ) {
+            ResultContractModel::Complete { contracts, .. } => contracts,
+            ResultContractModel::NonReturning { .. } | ResultContractModel::Empty => Vec::new(),
+            ResultContractModel::Incomplete
+            | ResultContractModel::Conflict
+            | ResultContractModel::InputUnavailable => {
+                let coverage =
+                    modeled_call_target_coverage(analyzer, &mut cache.reuse, answer.coverage)
+                        .meet(EffectCoverage::Open);
                 record_result_contract_dispatch_coverage(
                     analyzer,
                     cache,
                     diagnostics,
                     &outcome.file,
-                    EffectDerivationCoverage::new(EffectCoverage::Open, Incompleteness::Content),
+                    EffectDerivationCoverage::new(
+                        coverage,
+                        dispatch_incompleteness.combine(Incompleteness::Content),
+                    ),
                 );
                 return Vec::new();
             }
-            ModelAnswer::Modeled { .. } | ModelAnswer::Empty => return Vec::new(),
         };
         match &mut common_contracts {
             None => common_contracts = Some(contracts),
@@ -3682,18 +3789,7 @@ pub(super) fn result_contract_call_expansions(
             cache,
             diagnostics,
             &outcome.file,
-            EffectDerivationCoverage::new(
-                coverage,
-                match answer.coverage {
-                    ModeledCallTargetCoverage::Cancelled => {
-                        Incompleteness::Operational(DerivationExecutionCause::Cancelled)
-                    }
-                    ModeledCallTargetCoverage::Truncated => {
-                        Incompleteness::Operational(DerivationExecutionCause::Budget)
-                    }
-                    _ => Incompleteness::Content,
-                },
-            ),
+            EffectDerivationCoverage::new(coverage, dispatch_incompleteness),
         );
         return Vec::new();
     }
@@ -3974,6 +4070,8 @@ pub(super) fn call_result_contract_expansions<'a>(
     let mut modeled_arm_count = 0usize;
     let mut model_conflict = false;
     let mut model_input_unavailable = false;
+    let mut model_summary_incomplete = false;
+    let mut has_incomplete_modeled_arm = false;
     let mut every_arm_closed = !answer.arms.is_empty();
     let mut every_arm_proven = !answer.arms.is_empty();
     let mut common_contracts: Option<Vec<BoundResultContract>> = None;
@@ -3992,35 +4090,45 @@ pub(super) fn call_result_contract_expansions<'a>(
             .as_ref()
             .map(|key| cache.answer_for(analyzer, key))
             .unwrap_or(ModelAnswer::Empty);
-        let (contracts, closes) = match model {
-            ModelAnswer::Modeled {
-                complete,
+        let (contracts, closes) = match classify_result_contract_model(
+            model,
+            answer.coverage == crate::analyzer::semantic::CandidateCoverage::Exhaustive,
+        ) {
+            ResultContractModel::Complete {
+                contracts,
                 covers_overrides,
-                result_contracts,
-                ..
             } => {
                 modeled_arm_count = modeled_arm_count.saturating_add(1);
                 let closes = key.as_ref().is_some_and(|key| {
-                    complete
-                        && (covers_overrides
-                            || !target_needs_override_claim(key.has_receiver, false))
+                    covers_overrides || !target_needs_override_claim(key.has_receiver, false)
                 });
-                (result_contracts, closes)
+                (contracts, closes)
             }
-            ModelAnswer::Conflict => {
+            ResultContractModel::NonReturning { covers_overrides } => {
+                modeled_arm_count = modeled_arm_count.saturating_add(1);
+                has_incomplete_modeled_arm = true;
+                let closes = key.as_ref().is_some_and(|key| {
+                    covers_overrides || !target_needs_override_claim(key.has_receiver, false)
+                });
+                (Vec::new(), closes)
+            }
+            ResultContractModel::Incomplete => {
+                modeled_arm_count = modeled_arm_count.saturating_add(1);
+                has_incomplete_modeled_arm = true;
+                model_summary_incomplete = true;
+                (Vec::new(), false)
+            }
+            ResultContractModel::Conflict => {
                 model_conflict = true;
                 (Vec::new(), false)
             }
-            ModelAnswer::InputUnavailable => {
+            ResultContractModel::InputUnavailable => {
                 model_input_unavailable = true;
                 (Vec::new(), false)
             }
-            // An exact canonical arm with no active authored summary is a
-            // conclusive non-applicability result for this relation. The
-            // relation projects reviewed contracts from the active model set;
-            // it does not claim that an unmodeled API has no behavioral
-            // preconditions of its own.
-            ModelAnswer::Empty => (Vec::new(), key.is_some()),
+            // No active summary is a conclusive non-applicability result for
+            // an exact canonical arm, not a claim about unmodeled behavior.
+            ResultContractModel::Empty => (Vec::new(), key.is_some()),
         };
         every_arm_closed &= closes;
         match &mut common_contracts {
@@ -4043,7 +4151,7 @@ pub(super) fn call_result_contract_expansions<'a>(
             Some(EffectReason::DispatchUnsupported)
         }
         "cancelled" | "exceeded_budget" => {
-            coverage = EffectCoverage::Open;
+            coverage = coverage.meet(EffectCoverage::Open);
             Some(EffectReason::DispatchInterrupted)
         }
         _ if answer.arms.is_empty() => {
@@ -4059,7 +4167,10 @@ pub(super) fn call_result_contract_expansions<'a>(
         coverage = coverage.meet(EffectCoverage::Open);
         reason = Some(EffectReason::ModelInputUnavailable);
     } else if coverage == EffectCoverage::Truncated {
-        reason = Some(EffectReason::DispatchTruncated);
+        reason.get_or_insert(EffectReason::DispatchTruncated);
+    } else if model_summary_incomplete {
+        coverage = coverage.meet(EffectCoverage::Open);
+        reason.get_or_insert(EffectReason::ModelSummaryIncomplete);
     } else if coverage == EffectCoverage::Open && reason.is_none() {
         reason = Some(EffectReason::DispatchUnresolved);
     }
@@ -4068,12 +4179,21 @@ pub(super) fn call_result_contract_expansions<'a>(
         cache,
         diagnostics,
         &outcome.file,
-        EffectDerivationCoverage::new(coverage, dispatch_incompleteness),
+        EffectDerivationCoverage::new(
+            coverage,
+            if model_conflict || model_input_unavailable || model_summary_incomplete {
+                dispatch_incompleteness.combine(Incompleteness::Content)
+            } else {
+                dispatch_incompleteness
+            },
+        ),
     );
 
     let single_arm = (answer.arms.len() == 1).then(|| &answer.arms[0]);
     let target_id = single_arm.map(|arm| arm.target_id.clone());
-    let modeled_target = single_arm.and_then(|_| keys.first().cloned()).flatten();
+    let modeled_target = (!has_incomplete_modeled_arm)
+        .then(|| single_arm.and_then(|_| keys.first().cloned()).flatten())
+        .flatten();
     // Only the Go-gated field proof (modeled_pointer_result_field) reads the
     // selection, so other languages skip the model reads entirely.
     let selected_callable = modeled_target
@@ -8904,6 +9024,7 @@ fn failure_use_consumer_point_id(
 #[allow(clippy::too_many_arguments)]
 fn result_contract_failure_use_expansion(
     value: &CallResultContractValue,
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
     procedure_id: &str,
     candidate: &FailureUseCandidate,
     consumer_point_id: String,
@@ -8915,6 +9036,11 @@ fn result_contract_failure_use_expansion(
     closed: bool,
     fallback_range: Range,
 ) -> PipelineExpansion {
+    debug_assert_eq!(
+        procedure.artifact().key().path().as_path(),
+        value.file.rel_path(),
+        "ResultContractFailureUse.id row-file scope requires a same-file procedure"
+    );
     let id = result_contract_failure_use_row_id(
         &value.id,
         failure_edge_id.as_deref(),
@@ -9675,6 +9801,7 @@ fn open_result_contract_failure_use_expansions(
             );
             result_contract_failure_use_expansion(
                 value,
+                procedure,
                 &procedure_id,
                 &candidate,
                 consumer_point_id,
@@ -9991,6 +10118,7 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
             );
             expansions.push(result_contract_failure_use_expansion(
                 value,
+                procedure,
                 &procedure_id,
                 candidate,
                 consumer_point_id,
@@ -12202,64 +12330,69 @@ fn conditional_summary_for_workspace_procedure(
     if !cache.conditional_wrapper_visiting.insert(unit.clone()) {
         return ConditionalProcedureSummaryAnswer::Open;
     }
-    let answer = (|| {
-        let range = analyzer
-            .ranges_of(unit)
-            .into_iter()
-            .min_by_key(primary_range_key)?;
-        let declaration = DeclarationValue::new(unit.clone(), range);
-        let procedure = semantic.unique_procedure_of_declaration(&declaration)?;
-        let semantics = procedure.semantics();
-        let traversal_steps = semantics
-            .values()
-            .len()
-            .saturating_add(semantics.allocations().len())
-            .saturating_add(semantics.memory_locations().len())
-            .saturating_add(semantics.captures().len())
-            .saturating_add(semantics.call_sites().len())
-            .saturating_add(semantics.source_mappings().len())
-            .saturating_add(semantics.gaps().len())
-            .saturating_add(semantics.control_edges().len())
-            .saturating_add(semantics.guard_facts().len())
-            .saturating_add(semantics.points().len())
-            .saturating_add(
-                semantics
-                    .points()
-                    .iter()
-                    .map(|point| point.events.len())
-                    .sum::<usize>(),
-            );
-        if !semantic.charge_consumer_traversal(
-            unit.source(),
-            traversal_steps,
-            "conditional wrapper composition",
-        ) {
-            return None;
-        }
-        let wrapper = exact_conditional_wrapper_shape(&procedure)?;
-        let call = procedure.semantics().call_site(wrapper.call)?;
-        let range = exact_semantic_call_range(procedure.semantics(), call)?;
-        let inner = conditional_summary_for_call(
-            analyzer,
-            semantic,
-            cache,
-            unit.source(),
-            range,
-            depth.saturating_add(1),
-        );
-        let ConditionalProcedureSummaryAnswer::Complete(refinements) = inner else {
-            return None;
-        };
-        map_conditional_wrapper_refinements(refinements, &wrapper)
-            .map(ConditionalProcedureSummaryAnswer::Complete)
-    })()
-    .unwrap_or(ConditionalProcedureSummaryAnswer::Open);
-    cache.conditional_wrapper_visiting.remove(unit);
-    cache
-        .conditional_wrapper_answers
-        .read_mut(&memo_attribution(analyzer), |answers| {
-            answers.insert(key, answer.clone())
+    let (answer, stopped) =
+        crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+            (|| {
+                let range = analyzer
+                    .ranges_of(unit)
+                    .into_iter()
+                    .min_by_key(primary_range_key)?;
+                let declaration = DeclarationValue::new(unit.clone(), range);
+                let procedure = semantic.unique_procedure_of_declaration(&declaration)?;
+                let semantics = procedure.semantics();
+                let traversal_steps = semantics
+                    .values()
+                    .len()
+                    .saturating_add(semantics.allocations().len())
+                    .saturating_add(semantics.memory_locations().len())
+                    .saturating_add(semantics.captures().len())
+                    .saturating_add(semantics.call_sites().len())
+                    .saturating_add(semantics.source_mappings().len())
+                    .saturating_add(semantics.gaps().len())
+                    .saturating_add(semantics.control_edges().len())
+                    .saturating_add(semantics.guard_facts().len())
+                    .saturating_add(semantics.points().len())
+                    .saturating_add(
+                        semantics
+                            .points()
+                            .iter()
+                            .map(|point| point.events.len())
+                            .sum::<usize>(),
+                    );
+                if !semantic.charge_consumer_traversal(
+                    unit.source(),
+                    traversal_steps,
+                    "conditional wrapper composition",
+                ) {
+                    return None;
+                }
+                let wrapper = exact_conditional_wrapper_shape(&procedure)?;
+                let call = procedure.semantics().call_site(wrapper.call)?;
+                let range = exact_semantic_call_range(procedure.semantics(), call)?;
+                let inner = conditional_summary_for_call(
+                    analyzer,
+                    semantic,
+                    cache,
+                    unit.source(),
+                    range,
+                    depth.saturating_add(1),
+                );
+                let ConditionalProcedureSummaryAnswer::Complete(refinements) = inner else {
+                    return None;
+                };
+                map_conditional_wrapper_refinements(refinements, &wrapper)
+                    .map(ConditionalProcedureSummaryAnswer::Complete)
+            })()
+            .unwrap_or(ConditionalProcedureSummaryAnswer::Open)
         });
+    cache.conditional_wrapper_visiting.remove(unit);
+    if !stopped {
+        cache
+            .conditional_wrapper_answers
+            .read_mut(&memo_attribution(analyzer), |answers| {
+                answers.insert(key, answer.clone())
+            });
+    }
     answer
 }
 
@@ -14719,7 +14852,10 @@ fn record_effect_coverage_incomplete(
     let diagnostic = super::QueryExecutionState::diagnostic(
         analyzer,
         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-            origin_paths: DiagnosticOriginPaths::Global,
+            // Every caller passes the call-site/anchor file. Match the Option III
+            // per-file content provenance contract (55a31d5c967); QueryExecutionState::diagnostic
+            // promotes non-Content incompleteness (Operational/ConfiguredCap) back to Global.
+            origin_paths: DiagnosticOriginPaths::single_file(file),
             ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
@@ -14743,13 +14879,15 @@ fn record_effect_coverage_incomplete(
         }),
         None,
     );
-    if !cache
+    let seen = cache
         .reporting
         .result_contract_incomplete_diagnostics
-        .insert((file.clone(), message))
-    {
+        .entry((file.clone(), message))
+        .or_default();
+    if seen.contains(&(diagnostic.code, diagnostic.incompleteness)) {
         return;
     }
+    seen.push((diagnostic.code, diagnostic.incompleteness));
     diagnostics.push(diagnostic);
 }
 
@@ -16772,6 +16910,7 @@ fn discover_effect_graph(
                             | EffectReason::CalleeUnkeyable
                             | EffectReason::ModelConflict
                             | EffectReason::ModelInputUnavailable
+                            | EffectReason::ModelSummaryIncomplete
                             | EffectReason::CalleeUnmodeled => Incompleteness::Content,
                         })
                     }),
@@ -16794,6 +16933,87 @@ mod modeled_call_target_window_tests {
 
     use crate::analyzer::AnalyzerConfig;
     use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+
+    #[test]
+    fn java_lambda_memo_retries_unprepared_provider_but_keeps_ordinary_provider_limit() {
+        use crate::analyzer::i_analyzer::AnalyzerQueryScope;
+        use crate::analyzer::read_ledger::ReadLedger;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            ProofStop, ProofStopScope, ProviderProofStop, QueryReadIncomplete,
+        };
+        use brokk_bifrost_jvm::java::graph_support::JavaSource;
+        use brokk_bifrost_jvm_analysis::analyzer::jvm::external::with_external_data_stop_for_test;
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "app/App.java",
+                "package app; import dep.Missing; class App {}",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let java = crate::analyzer::multi_analyzer::resolve_analyzer::<
+            brokk_bifrost_jvm_analysis::analyzer::java::JavaAnalyzer,
+        >(analyzer)
+        .expect("Java delegate");
+        let file = project.file("app/App.java");
+        let key = (
+            file.clone(),
+            ContentIdentity::hash_bytes(b"lambda"),
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 0,
+                end_line: 0,
+            },
+        );
+        let ledger = Arc::new(ReadLedger::new());
+        let scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        let mut memo = JavaLambdaResultUses::default();
+        let mut calls = 0;
+        with_external_data_stop_for_test(|| {
+            for _ in 0..2 {
+                let outcome =
+                    cached_java_lambda_result_use(&mut memo, key.clone(), analyzer, || {
+                        calls += 1;
+                        assert!(
+                            java.resolved_imports(&file).is_err(),
+                            "the real external acquisition stopped"
+                        );
+                        Err(JavaCallResultUseOpen::UnclassifiedSyntax)
+                    });
+                assert!(outcome.is_err());
+                assert!(
+                    memo.is_empty(),
+                    "a stopped lambda lookup must not be cached"
+                );
+            }
+        });
+        assert_eq!(calls, 2, "same-capture lookup must retry acquisition");
+        assert!(ledger.channels().bound_to_execution());
+        assert!(ledger.publishable_keys().is_none());
+        drop(scope);
+
+        let scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::new(ReadLedger::new()));
+        let mut ordinary_calls = 0;
+        for _ in 0..2 {
+            let outcome = cached_java_lambda_result_use(&mut memo, key.clone(), analyzer, || {
+                ordinary_calls += 1;
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    stop: ProofStop::Provider(ProviderProofStop::AnalyzerUnavailable),
+                    scope: ProofStopScope::Global,
+                });
+                Err(JavaCallResultUseOpen::UnclassifiedSyntax)
+            });
+            assert!(outcome.is_err());
+        }
+        assert_eq!(
+            ordinary_calls, 1,
+            "ordinary Provider-cause limits keep prior memo behavior"
+        );
+        assert_eq!(memo.len(), 1);
+        drop(scope);
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -17133,6 +17353,7 @@ mod modeled_call_target_window_tests {
         };
         let model = || ModelAnswer::Modeled {
             complete: true,
+            normal_continuation_absent: false,
             covers_overrides: false,
             effects: vec![declared.clone()],
             result_contracts: vec![],
@@ -17759,6 +17980,423 @@ func inspect(input *item) (result int) {
         }
     }
 
+    fn test_result_contract_shape(
+        workspace: &WorkspaceAnalyzer,
+        file: &ProjectFile,
+        member: &str,
+    ) -> CallShapeValue {
+        let facts = workspace
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .find_map(|provider| provider.structural_facts(file))
+            .expect("call facts");
+        let shape = crate::analyzer::usages::call_shape::call_shapes_in_file(
+            &facts,
+            file,
+            facts.nodes().len(),
+        )
+        .into_iter()
+        .find(|shape| shape.outcome.callee_name.as_deref() == Some(member))
+        .expect("fixture call shape");
+        CallShapeValue {
+            report: Arc::new(shape),
+            seed: None,
+            facts: None,
+            resolved_external_callee: None,
+            fixed_array_invocation: None,
+        }
+    }
+
+    type PartialEmptyArmlessCase<'a> = (
+        Language,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        bool,
+        usize,
+        bool,
+    );
+
+    fn exercise_partial_empty_armless_inventory(cases: &[PartialEmptyArmlessCase<'_>]) {
+        use crate::analyzer::semantic_model::{
+            CatalogOptions, CompilerOptions, HostActivationContext,
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome, SemanticPackCatalog,
+            SessionPackSource, SessionPackSourceKind, SourceFormat, acquire_active_semantic_models,
+            compile_source,
+        };
+        for &(
+            language,
+            file_name,
+            source,
+            pack_language,
+            ecosystem,
+            target_symbol,
+            nonreturning,
+            arity,
+            expect_gap,
+        ) in cases
+        {
+            let project = InlineTestProject::with_language(language)
+                .file(file_name, source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let file = project.file(file_name);
+            let shape = test_result_contract_shape(&workspace, &file, "PartialOpen");
+            assert_eq!(shape.report.arguments.len(), arity);
+            let effects = if nonreturning {
+                Vec::new()
+            } else {
+                vec![serde_json::json!({
+                    "kind": "allocation", "event": "test.partial.allocation",
+                    "output": { "kind": "indexed_normal_return", "ordinal": 0 }
+                })]
+            };
+            let authored = serde_json::json!({
+                "schema_version": 27, "pack_id": "test.partial-inventory", "version": "1.0.0",
+                "producer": { "name": "test", "version": "1.0.0" },
+                "language": pack_language, "ecosystem": ecosystem, "compatibility": { "toolchains": [] },
+                "provenance": { "source": "test:partial-inventory", "revision": "reviewed" },
+                "license": "Apache-2.0", "completeness": "complete",
+                "safety": { "generated_code_only": false, "review_required": false },
+                "shards": [{ "id": "summaries", "activation": [{}], "payload": {
+                    "kind": "procedure_summaries", "summaries": [{ "id": "partial-open",
+                        "target": { "path": if pack_language == "go" { "lib/Owner.go" } else { "lib/Owner.java" }, "symbol": target_symbol,
+                            "has_receiver": true, "parameter_count": 1 },
+                        "completeness": "partial", "normal_continuation_absent": nonreturning,
+                        "normal_result_count": 1, "transfers": [], "effects": effects,
+                        "result_contracts": []
+                    }]
+                }}]
+            });
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&authored).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap_or_else(|diagnostics| panic!("pack: {diagnostics:#?}"));
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            catalog
+                .register_session_pack(
+                    &pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: "test:partial-inventory".into(),
+                    },
+                )
+                .unwrap();
+            let activation = acquire_active_semantic_models(
+                workspace.analyzer(),
+                &catalog,
+                None,
+                &SemanticModelActivationRequest {
+                    release_selection: Default::default(),
+                    host_activation: HostActivationContext::library_none(),
+                    approximate_standard_libraries: Vec::new(),
+                    bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+                    evidence: vec![SemanticModelActivationEvidence {
+                        authored_block: None,
+                        language: pack_language.into(),
+                        ecosystem: ecosystem.into(),
+                        package: None,
+                        module: None,
+                        toolchain: None,
+                        target: None,
+                        configuration: None,
+                        production_input_digest: None,
+                        verified_raw_artifacts: Vec::new(),
+                    }],
+                    controls: Vec::new(),
+                    limits: SemanticModelRuntimeLimits::default(),
+                },
+                &CancellationToken::default(),
+            );
+            let SemanticModelRuntimeOutcome::Ready { active, .. } = &activation else {
+                panic!("activation: {activation:#?}");
+            };
+            assert!(
+                active
+                    .shards()
+                    .iter()
+                    .any(|shard| shard.manifest.pack_id == "test.partial-inventory"),
+                "the summary pack must be active: {activation:#?}"
+            );
+            let analyzer = workspace.analyzer();
+            let _scope = crate::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
+            let mut cache = EffectTraversalCache::default();
+            if language == Language::Kotlin {
+                // The inline workspace has no selected JDK dependency set. Use the
+                // activated pack's decoded shard; catalog parity covers SQL rows.
+                let validated = crate::analyzer::semantic_model::catalog::validate_pack(
+                    &pack,
+                    &crate::analyzer::semantic_model::DecodeLimits::default(),
+                )
+                .unwrap();
+                let activated_shards = active.shards();
+                assert_eq!(activated_shards.len(), validated.shards.len());
+                let shards = activated_shards
+                    .into_iter()
+                    .zip(validated.shards)
+                    .map(|(shard, validated)| {
+                        Arc::new(crate::analyzer::semantic_model::ActiveSemanticModelShard {
+                            metadata: Arc::clone(&shard.metadata),
+                            decoded: Some(validated.decoded),
+                        })
+                    })
+                    .collect();
+                let decoded = ResolvedActiveSemanticModels::new(
+                    active.active_model_set_hash().to_owned(),
+                    None,
+                    shards,
+                    Default::default(),
+                    Vec::new(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                );
+                cache
+                    .models
+                    .read_mut(&memo_attribution(analyzer), |models| {
+                        *models = Some(Some(Arc::new(decoded)));
+                    });
+            }
+            cache.replace_modeled_call_target_window(
+                analyzer,
+                file.clone(),
+                [(
+                    shape.report.outcome.site_id.clone(),
+                    ModeledCallTargetLookup {
+                        arms: Vec::new(),
+                        call_application: ModeledCallApplication::BoundReceiver,
+                        coverage: ModeledCallTargetCoverage::Open,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            );
+            let mut diagnostics = Vec::new();
+            assert!(
+                result_contract_call_expansions(analyzer, &mut cache, &mut diagnostics, &shape)
+                    .is_empty()
+            );
+            assert_eq!(
+                diagnostics.iter().any(|diagnostic| diagnostic.code
+                    == CodeQueryDiagnosticCode::ResultContractDerivationIncomplete),
+                expect_gap,
+                "{language:?} {target_symbol} nonreturning={nonreturning}: {diagnostics:#?}; active inventory={:#?}; cache keys={:?}; file language={:?}; shape={:#?}",
+                active.result_contract_name_inventory(),
+                cache
+                    .result_contract_names(analyzer)
+                    .members
+                    .keys()
+                    .collect::<Vec<_>>(),
+                file.language(),
+                shape.report.outcome
+            );
+            assert_eq!(cache.incomplete, expect_gap);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20935: armless partial-empty summaries must remain incomplete"
+    )]
+    fn partial_empty_armless_inventory_respects_arity() {
+        exercise_partial_empty_armless_inventory(&[
+            (
+                Language::Go,
+                "main.go",
+                "package main\nfunc f(x Missing) { x.PartialOpen(1) }",
+                "go",
+                "go",
+                "external.Owner.PartialOpen(name int)",
+                false,
+                1,
+                true,
+            ),
+            (
+                Language::Go,
+                "main.go",
+                "package main\nfunc f(x Missing) { x.PartialOpen(1, 2) }",
+                "go",
+                "go",
+                "external.Owner.PartialOpen(name int)",
+                false,
+                2,
+                false,
+            ),
+            (
+                Language::Go,
+                "main.go",
+                "package main\nfunc f(x Missing) { x.PartialOpen(1) }",
+                "go",
+                "go",
+                "external.Owner.PartialOpen(name int)",
+                true,
+                1,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20935: a Kotlin armless call must see Java partial summaries in the JVM realm"
+    )]
+    fn partial_empty_armless_inventory_crosses_jvm_realm() {
+        exercise_partial_empty_armless_inventory(&[(
+            Language::Kotlin,
+            "main.kt",
+            "fun f(x: Missing) { x.PartialOpen(1) }",
+            "java",
+            "jdk",
+            "lib.Owner.PartialOpen(int)",
+            false,
+            1,
+            true,
+        )]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20935: partial summary must retain a truncated dispatch budget cause"
+    )]
+    fn truncated_partial_result_contract_preserves_budget_on_both_paths() {
+        use super::super::dispatch::{DispatchArm, DispatchSiteAnswer, DispatchStatus};
+        use crate::analyzer::semantic::CandidateCoverage;
+        use crate::analyzer::usages::effects::{
+            ModeledCallTargetArm, ModeledCallTargetOrigin, modeled_procedure_key_for_unit,
+        };
+        let project = InlineTestProject::with_language(Language::Go)
+            .file(
+                "main.go",
+                "package main\nfunc target(x int) int { return x }\nfunc f() { _ = target(1) }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.go");
+        let shape = test_result_contract_shape(&workspace, &file, "target");
+        let unit = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .unwrap();
+        let key = modeled_procedure_key_for_unit(analyzer, &unit).expect("target model key");
+        let partial = ModelAnswer::Modeled {
+            complete: false,
+            normal_continuation_absent: false,
+            covers_overrides: false,
+            effects: Vec::new(),
+            result_contracts: vec![bound_contract(false)],
+            normal_return_refinements: Vec::new(),
+            conditional_result_refinements: Vec::new(),
+            conditional_indirect_writes: Vec::new(),
+            preconditions: None,
+        };
+        let attribution = memo_attribution(analyzer);
+        let mut cache = EffectTraversalCache::default();
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), partial.clone());
+        });
+        cache.replace_modeled_call_target_window(
+            analyzer,
+            file.clone(),
+            [(
+                shape.report.outcome.site_id.clone(),
+                ModeledCallTargetLookup {
+                    arms: vec![ModeledCallTargetArm {
+                        key: key.clone(),
+                        origin: ModeledCallTargetOrigin::WorkspaceBody,
+                    }],
+                    call_application: ModeledCallApplication::PackageFunction,
+                    coverage: ModeledCallTargetCoverage::Truncated,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let budget = Incompleteness::Operational(DerivationExecutionCause::Budget);
+        let mut diagnostics = Vec::new();
+        assert!(
+            result_contract_call_expansions(analyzer, &mut cache, &mut diagnostics, &shape)
+                .is_empty()
+        );
+        assert!(
+            diagnostics.iter().any(|d| d.code
+                == CodeQueryDiagnosticCode::ResultContractDerivationIncomplete
+                && d.incompleteness == budget),
+            "{diagnostics:#?}"
+        );
+        let mut dispatch = DispatchSiteAnswer::interrupted(DispatchStatus::Resolved, None, None);
+        dispatch.coverage = CandidateCoverage::Truncated;
+        dispatch.arms.push(DispatchArm {
+            call_context: 0,
+            target_kind: None,
+            target_procedure: None,
+            target_locator: None,
+            boundary: None,
+            execution_timing: crate::analyzer::semantic::ExecutionTiming::SameInvocation,
+            target_id: "target".into(),
+            target_path: "main.go".into(),
+            target_unit: Some(unit),
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_target: None,
+            proof: DispatchProof::Proven,
+            override_demoted: false,
+            static_member: false,
+            completeness: DispatchCompleteness::Partial,
+            boundary_kind: None,
+            boundary_reason: None,
+        });
+        cache.dispatch_answers.read_mut(&attribution, |answers| {
+            answers.insert(
+                (file.clone(), shape.report.outcome.range),
+                (Arc::new(dispatch), budget),
+            );
+        });
+        cache
+            .reporting
+            .result_contract_incomplete_diagnostics
+            .clear();
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key, partial);
+        });
+        let mut semantic =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let mut flow = FlowStateTraversalCache::default();
+        let mut diagnostics = Vec::new();
+        let rows = call_result_contract_expansions(
+            analyzer,
+            &workspace,
+            &mut semantic,
+            &mut cache,
+            &mut flow,
+            None,
+            &mut diagnostics,
+            &shape,
+        );
+        let [row] = rows.as_slice() else {
+            panic!("expected terminal row")
+        };
+        let PipelineValue::CallResultContract(value) = &row.value else {
+            panic!("expected result contract")
+        };
+        assert_eq!(value.coverage, EffectCoverage::Truncated);
+        assert_eq!(value.reason, Some(EffectReason::DispatchTruncated));
+        assert!(
+            diagnostics.iter().any(|d| d.code
+                == CodeQueryDiagnosticCode::ResultContractDerivationIncomplete
+                && d.incompleteness == budget),
+            "{diagnostics:#?}"
+        );
+        assert!(cache.truncated);
+    }
+
     #[test]
     fn common_result_contract_requires_fresh_allocation_on_every_arm() {
         let mut common = vec![bound_contract(true)];
@@ -18255,6 +18893,66 @@ func inspect(input *item) (result int) {
             cache
                 .exact_source_identities
                 .read(&attribution, |identities| identities.borrow().is_empty())
+        );
+    }
+
+    #[test]
+    fn record_effect_coverage_incomplete_preserves_distinct_causes_and_origins() {
+        let analyzer = &crate::analyzer::MultiAnalyzer::default();
+        let root = std::env::temp_dir().join("bifrost-rql-effect-diag-dedup");
+        let file = ProjectFile::new(&root, "main.go");
+        let mut cache = EffectTraversalCache::default();
+        let mut diagnostics = Vec::new();
+        let message = "dispatch did not establish one exhaustive result-contract answer";
+        let code = CodeQueryDiagnosticCode::ResultContractDerivationIncomplete;
+        for (coverage, incompleteness) in [
+            (EffectCoverage::Open, Incompleteness::Content),
+            (EffectCoverage::Open, Incompleteness::Content),
+            (
+                EffectCoverage::Truncated,
+                Incompleteness::Operational(DerivationExecutionCause::Budget),
+            ),
+            (
+                EffectCoverage::Truncated,
+                Incompleteness::Operational(DerivationExecutionCause::Budget),
+            ),
+            (
+                EffectCoverage::Open,
+                Incompleteness::Operational(DerivationExecutionCause::Cancelled),
+            ),
+            (EffectCoverage::Open, Incompleteness::ConfiguredCap),
+        ] {
+            record_effect_coverage_incomplete(
+                analyzer,
+                &mut cache,
+                &mut diagnostics,
+                &file,
+                EffectDerivationCoverage::new(coverage, incompleteness),
+                code,
+                message,
+            );
+        }
+        let observed: Vec<_> = diagnostics
+            .iter()
+            .map(|diag| (diag.origin_paths.clone(), diag.incompleteness))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (
+                    DiagnosticOriginPaths::single_file(&file),
+                    Incompleteness::Content
+                ),
+                (
+                    DiagnosticOriginPaths::Global,
+                    Incompleteness::Operational(DerivationExecutionCause::Budget),
+                ),
+                (
+                    DiagnosticOriginPaths::Global,
+                    Incompleteness::Operational(DerivationExecutionCause::Cancelled),
+                ),
+                (DiagnosticOriginPaths::Global, Incompleteness::ConfiguredCap),
+            ]
         );
     }
 }

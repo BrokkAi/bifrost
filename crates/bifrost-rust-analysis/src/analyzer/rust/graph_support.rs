@@ -16,7 +16,7 @@ use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 
-use brokk_bifrost_core::analyzer::model::CodeUnit;
+use brokk_bifrost_core::analyzer::model::{CodeUnit, Language};
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
@@ -24,17 +24,58 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_rust::graph_support::{
-    ReferenceContextResult, RustCargoRouteError, RustReferenceContext, exact_member,
-    forward_reference_context_of, forward_reference_context_of_while, is_rust_trait_declaration,
-    reference_context_of, reference_context_of_while, resolve_module_files,
-    rust_trait_member_implementations, rust_usage_candidate_files,
+    HierarchyReadContext, ReferenceContextResult, RustCargoRouteError, RustFactSource,
+    RustImplHeaderGap, RustImplMemberIdentityGap, RustReferenceContext,
+    RustTraitMemberImplementations, exact_member, is_rust_trait_declaration, reference_context_of,
+    reference_context_of_while, resolve_module_files, rust_trait_member_implementations,
+    rust_trait_member_implementations_navigation, rust_usage_candidate_files,
 };
 use brokk_bifrost_rust::lexical_scope::insert_rust_import_binding;
 use std::sync::Arc;
 
 use crate::analyzer::rust::RustAnalyzer;
+use crate::analyzer::rust::header_evidence::{HeaderSite, query_evidence};
+use brokk_bifrost_rust::header_evidence::{CensusGap, HeaderGap, SpellingSet};
 
 impl RustAnalyzer {
+    #[cfg(test)]
+    pub(crate) fn workspace_trait_spellings(&self, owner: &CodeUnit) -> Option<Vec<String>> {
+        let set = self.workspace_trait_spellings_while(owner, &|| true).ok()?;
+        set.gap().is_none().then_some(set.names)
+    }
+
+    /// Every name an impl header can write `owner` as. A partial census keeps
+    /// the names it read and says so (and records the query gap once);
+    /// cancellation is an error.
+    pub(crate) fn workspace_trait_spellings_while(
+        &self,
+        owner: &CodeUnit,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Result<SpellingSet, RustCargoRouteError> {
+        use brokk_bifrost_analysis::analyzer::{IAnalyzer, QueryReadIncomplete};
+        let (spellings, gap) = super::trait_applicability::workspace_trait_spellings_partial_while(
+            self,
+            owner.identifier(),
+            keep_going,
+        )?;
+        let mut names = spellings.into_iter().collect::<Vec<_>>();
+        names.sort_unstable();
+        let set = match gap {
+            None => SpellingSet::complete(names),
+            Some(gap) => {
+                self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                    format!(
+                        "trait spellings of {} could not be fully enumerated",
+                        owner.fq_name()
+                    )
+                    .into(),
+                ));
+                SpellingSet::partial(names, gap)
+            }
+        };
+        Ok(set)
+    }
+
     /// The cached per-file export index. Shared by handle: the index is
     /// immutable for the analyzer instance's lifetime, and callers ask for it
     /// once per export name per pending file, so deep-cloning the whole map on
@@ -108,23 +149,6 @@ impl RustAnalyzer {
         reference_context_of_while(self, token, file, keep_going)
     }
 
-    pub fn forward_reference_context_of<'a>(
-        &'a self,
-        token: QueryToken<'a>,
-        file: &ProjectFile,
-    ) -> RustReferenceContext<'a> {
-        forward_reference_context_of(self, token, file)
-    }
-
-    pub fn forward_reference_context_of_while<'a>(
-        &'a self,
-        token: QueryToken<'a>,
-        file: &ProjectFile,
-        keep_going: impl Fn() -> bool + 'a,
-    ) -> RustReferenceContext<'a> {
-        forward_reference_context_of_while(self, token, file, keep_going)
-    }
-
     pub fn resolve_module_files(
         &self,
         importing_file: &ProjectFile,
@@ -164,51 +188,139 @@ impl RustAnalyzer {
         &self,
         trait_member: &CodeUnit,
     ) -> Result<Option<Vec<CodeUnit>>, RustCargoRouteError> {
-        use brokk_bifrost_analysis::analyzer::{IAnalyzer, QueryReadIncomplete};
-        let scope = AnalyzerQueryScope::new(self);
+        let cancellation =
+            brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation();
+        let build = brokk_bifrost_core::CancellationToken::new();
+        let wait = cancellation.clone().unwrap_or_default();
+        brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
+            self,
+            cancellation.as_ref(),
+            || self.rust_trait_member_implementations_once(trait_member),
+            || {
+                brokk_bifrost_analysis::analyzer::IAnalyzer::ensure_resolution_for_languages_for_tool(
+                self, &[Language::Rust], &build, &wait,
+            )
+            },
+            |outcome, _| {
+                use brokk_bifrost_analysis::analyzer::i_analyzer::RustPlacementRetryUnready;
+                let error = match outcome {
+                    RustPlacementRetryUnready::InvalidatedAfterEnsure => {
+                        brokk_bifrost_analysis::analyzer::IAnalyzer::record_query_incomplete(
+                            self,
+                            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(
+                                brokk_bifrost_analysis::analyzer::store::StoreError::stale_resolution(
+                                    "rust_placement_unpublished",
+                                ),
+                            ),
+                        );
+                        RustCargoRouteError::Unavailable
+                    }
+                    RustPlacementRetryUnready::Ensure(outcome) => match outcome {
+                        Err(error) => {
+                            brokk_bifrost_analysis::analyzer::IAnalyzer::record_query_incomplete(
+                                self,
+                                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(
+                                    error,
+                                ),
+                            );
+                            RustCargoRouteError::Unavailable
+                        }
+                        Ok(
+                            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled,
+                        ) => RustCargoRouteError::Cancelled,
+                        Ok(_) => RustCargoRouteError::Unavailable,
+                    },
+                };
+                (Err(error), false)
+            },
+        )
+    }
+
+    fn rust_trait_member_implementations_once(
+        &self,
+        trait_member: &CodeUnit,
+    ) -> Result<Option<Vec<CodeUnit>>, RustCargoRouteError> {
+        let _scope = AnalyzerQueryScope::new(self);
+        // The enclosing query's cancellation is this call's request.
+        let active =
+            brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer::active_query_cancellation(
+                self,
+            );
+        let keep_going = || !active.as_ref().is_some_and(|token| token.is_cancelled());
+        let mut headers = RustFactSource::hierarchy_read_context(self, &keep_going);
+        let trait_spellings =
+            |owner: &CodeUnit| self.workspace_trait_spellings_while(owner, &keep_going);
+        Ok(rust_trait_member_implementations_navigation(
+            self,
+            &mut *headers,
+            trait_member,
+            &trait_spellings,
+            &|_| true,
+        )
+        .map_err(RustCargoRouteError::from)?
+        .map(|found| {
+            self.record_trait_member_gaps(&found.gaps, &found.header_gaps, found.census);
+            found.implementations
+        }))
+    }
+
+    /// [`Self::rust_trait_member_implementations`] for a request that owns
+    /// `headers`: its cancellation and its one selected operation serve the
+    /// whole scan. The gaps are returned, not recorded: the request decides
+    /// which of them are its own (a scoped search keeps only the files its
+    /// scope allows) and records those with
+    /// [`Self::record_trait_member_gaps`].
+    pub(crate) fn rust_trait_member_implementations_in<'a>(
+        &self,
+        trait_member: &CodeUnit,
+        headers: &mut dyn HierarchyReadContext<'a>,
+        admits: &dyn Fn(&ProjectFile) -> bool,
+    ) -> Result<Option<RustTraitMemberImplementations>, RustCargoRouteError> {
+        let keep_going = headers.keep_going();
         // Every name an impl header can write the trait as. If the alias
         // closure cannot be enumerated, the trait's own name still nominates
         // what it can, and the answer says it is incomplete.
-        let trait_spellings = |owner: &CodeUnit| -> Vec<String> {
-            match super::trait_applicability::workspace_trait_spellings(
-                self,
-                self,
-                owner.identifier(),
-            ) {
-                Some(spellings) => {
-                    let mut spellings = spellings.into_iter().collect::<Vec<_>>();
-                    spellings.sort_unstable();
-                    spellings
-                }
-                None => {
-                    self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
-                        format!(
-                            "trait spellings of {} could not be enumerated",
-                            owner.fq_name()
-                        )
-                        .into(),
-                    ));
-                    vec![owner.identifier().to_owned()]
-                }
-            }
-        };
-        let result =
-            rust_trait_member_implementations(self, scope.token(), trait_member, &trait_spellings)?;
-        Ok(result.map(|result| {
-            for gap in result.gaps {
-                self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
-                    format!(
-                        "{}: {}:{}..{}",
-                        brokk_bifrost_rust::graph_support::IMPL_MEMBER_WITHOUT_DECLARATION_IDENTITY,
-                        brokk_bifrost_core::path_utils::rel_path_string(&gap.file),
-                        gap.start_byte,
-                        gap.end_byte
-                    )
-                    .into(),
-                ));
-            }
-            result.implementations
-        }))
+        let trait_spellings =
+            |owner: &CodeUnit| self.workspace_trait_spellings_while(owner, keep_going);
+        rust_trait_member_implementations(self, headers, trait_member, &trait_spellings, admits)
+            .map_err(Into::into)
+    }
+
+    /// Record a trait-member scan's gaps as query evidence gaps.
+    pub(crate) fn record_trait_member_gaps(
+        &self,
+        gaps: &[RustImplMemberIdentityGap],
+        header_gaps: &[RustImplHeaderGap],
+        census: Option<CensusGap>,
+    ) {
+        use brokk_bifrost_analysis::analyzer::{IAnalyzer, QueryReadIncomplete};
+        if let Some(census) = census {
+            self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                format!("trait spelling census is partial ({:?})", census.gap).into(),
+            ));
+        }
+        for gap in gaps {
+            self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                format!(
+                    "{}: {}:{}..{}",
+                    brokk_bifrost_rust::graph_support::IMPL_MEMBER_WITHOUT_DECLARATION_IDENTITY,
+                    brokk_bifrost_core::path_utils::rel_path_string(&gap.file),
+                    gap.start_byte,
+                    gap.end_byte
+                )
+                .into(),
+            ));
+        }
+        for gap in header_gaps {
+            self.record_query_incomplete(query_evidence(
+                HeaderGap { cause: gap.cause },
+                &HeaderSite {
+                    file: &gap.file,
+                    start: gap.start_byte,
+                    end: gap.end_byte,
+                },
+            ));
+        }
     }
 
     /// Reached from `bifrost-lsp`; see
@@ -317,7 +429,6 @@ mod frozen {
         analyzer: &RustAnalyzer,
         token: QueryToken<'_>,
         file: &ProjectFile,
-        forward: bool,
     ) -> FrozenReferenceContext {
         let binder = analyzer.import_binder_of(token, file);
         let same_file = analyzer
@@ -337,17 +448,11 @@ mod frozen {
                         let files = analyzer
                             .resolve_module_files(file, &binding.module_specifier)
                             .expect("published frozen fixture routes");
-                        let resolved = canonical(analyzer, token, &files, imported, forward)
-                            .or_else(|| {
-                                resolve_module_package(
-                                    analyzer,
-                                    token,
-                                    file,
-                                    &binding.module_specifier,
-                                )
+                        let resolved = canonical(analyzer, token, &files, imported).or_else(|| {
+                            resolve_module_package(analyzer, token, file, &binding.module_specifier)
                                 .expect("published frozen fixture routes")
                                 .map(|package| join(&package, imported))
-                            });
+                        });
                         if let Some(resolved) = resolved {
                             named.insert(local.clone(), resolved);
                         }
@@ -364,7 +469,7 @@ mod frozen {
                         .resolve_module_files(file, &binding.module_specifier)
                         .expect("published frozen fixture routes");
                     for name in export_names(analyzer, &files) {
-                        if let Some(fqn) = canonical(analyzer, token, &files, &name, forward) {
+                        if let Some(fqn) = canonical(analyzer, token, &files, &name) {
                             scoped.insert(format!("{local}::{name}"), fqn);
                         }
                     }
@@ -374,7 +479,7 @@ mod frozen {
                         .resolve_module_files(file, &binding.module_specifier)
                         .expect("published frozen fixture routes");
                     for name in export_names(analyzer, &files) {
-                        if let Some(fqn) = canonical(analyzer, token, &files, &name, forward) {
+                        if let Some(fqn) = canonical(analyzer, token, &files, &name) {
                             glob_candidates.entry(name).or_default().insert(fqn);
                         }
                     }
@@ -401,7 +506,7 @@ mod frozen {
             ) {
                 continue;
             }
-            if let Some(fqn) = canonical(analyzer, token, &own_files, &name, forward) {
+            if let Some(fqn) = canonical(analyzer, token, &own_files, &name) {
                 named.entry(name).or_insert(fqn);
             }
         }
@@ -435,9 +540,8 @@ mod frozen {
         token: QueryToken<'_>,
         files: &[ProjectFile],
         name: &str,
-        forward: bool,
     ) -> Option<String> {
-        canonical_export_fqn_from_files(analyzer, token, files, name, forward, &|| true)
+        canonical_export_fqn_from_files(analyzer, token, files, name, &|| true)
             .expect("uninterrupted frozen export traversal")
     }
 
@@ -507,6 +611,7 @@ mod tests {
             .file("src/part.rs", "pub struct Target;\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/part.rs");
         assert!(matches!(
             analyzer.export_index_of_while(&file, &|| false),
@@ -542,6 +647,7 @@ mod tests {
 
         analyzer.warm_usage_facts();
         assert!(analyzer.rust_files_without_facts().unwrap().is_empty());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
         );
@@ -617,6 +723,7 @@ wrap! { pub fn generated() {} }
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/part.rs");
         let properties = analyzer
             .declaration_source_properties(&file, &|| true)
@@ -686,21 +793,18 @@ wrap! { pub fn generated() {} }
                 .find(|unit| unit.identifier() == name)
                 .unwrap()
                 .fq_name();
-            for forward in [false, true] {
-                assert_eq!(
-                    brokk_bifrost_rust::graph_support::canonical_export_fqn_from_files(
-                        &analyzer,
-                        scope.token(),
-                        std::slice::from_ref(&file),
-                        name,
-                        forward,
-                        &|| true
-                    )
-                    .unwrap(),
-                    Some(expected.clone()),
-                    "export FQN and canonical visibility must agree for {name}, forward={forward}"
-                );
-            }
+            assert_eq!(
+                brokk_bifrost_rust::graph_support::canonical_export_fqn_from_files(
+                    &analyzer,
+                    scope.token(),
+                    std::slice::from_ref(&file),
+                    name,
+                    &|| true
+                )
+                .unwrap(),
+                Some(expected.clone()),
+                "export FQN and canonical visibility must agree for {name}"
+            );
         }
     }
 
@@ -723,6 +827,7 @@ pub fn function() {}
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let properties = analyzer
             .declaration_source_properties(&file, &|| true)
@@ -771,6 +876,7 @@ pub fn function() {}
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let candidate = analyzer
             .declarations(&file)
@@ -811,6 +917,7 @@ pub fn function() {}
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let checks = Cell::new(0);
         assert!(matches!(
@@ -871,6 +978,7 @@ pub struct MacroOnly;
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let index = analyzer
             .export_index_of(&file)
@@ -1026,6 +1134,7 @@ pub struct MacroOnly;
     fn reference_resolution_matches_the_frozen_closure_algorithm() {
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, EQUIVALENCE_FIXTURE);
         let analyzer = RustAnalyzer::from_project(fixture.test_project().clone());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let root = fixture.project_root();
         let consumer = ProjectFile::new(root.clone(), "src/consumer.rs");
         let scope = AnalyzerQueryScope::new(&analyzer);
@@ -1059,56 +1168,50 @@ pub struct MacroOnly;
 
         for relative in EQUIVALENCE_FILES {
             let file = ProjectFile::new(root.clone(), relative);
-            for forward in [false, true] {
-                let frozen = frozen::build(&analyzer, scope.token(), &file, forward);
-                let live = if forward {
-                    analyzer.forward_reference_context_of(scope.token(), &file)
-                } else {
-                    analyzer.reference_context_of(scope.token(), &file)
-                };
+            let frozen = frozen::build(&analyzer, scope.token(), &file);
+            let live = analyzer.reference_context_of(scope.token(), &file);
+            for name in EQUIVALENCE_NAMES {
+                assert_eq!(
+                    live.resolve_bare(name).unwrap(),
+                    frozen.resolve_bare(name).map(str::to_string),
+                    "bare: file={relative} name={name}"
+                );
+            }
+            for prefix in EQUIVALENCE_PREFIXES {
+                assert_eq!(
+                    live.resolve_scoped_owner(prefix).unwrap(),
+                    frozen.resolve_scoped_owner(prefix),
+                    "owner: file={relative} prefix={prefix}"
+                );
                 for name in EQUIVALENCE_NAMES {
                     assert_eq!(
-                        live.resolve_bare(name).unwrap(),
-                        frozen.resolve_bare(name).map(str::to_string),
-                        "bare: file={relative} forward={forward} name={name}"
+                        live.resolve_scoped(prefix, name).unwrap(),
+                        frozen.resolve_scoped(prefix, name),
+                        "scoped: file={relative} prefix={prefix} name={name}"
                     );
                 }
-                for prefix in EQUIVALENCE_PREFIXES {
-                    assert_eq!(
-                        live.resolve_scoped_owner(prefix).unwrap(),
-                        frozen.resolve_scoped_owner(prefix),
-                        "owner: file={relative} forward={forward} prefix={prefix}"
-                    );
-                    for name in EQUIVALENCE_NAMES {
-                        assert_eq!(
-                            live.resolve_scoped(prefix, name).unwrap(),
-                            frozen.resolve_scoped(prefix, name),
-                            "scoped: file={relative} forward={forward} prefix={prefix} name={name}"
-                        );
-                    }
-                }
-                for target in EQUIVALENCE_TARGETS {
-                    let mut live_names: Vec<_> = live
-                        .bare_names_resolving_to(target)
-                        .unwrap()
-                        .into_iter()
-                        .collect();
-                    let mut frozen_names: Vec<_> =
-                        frozen.bare_names_resolving_to(target).into_iter().collect();
-                    live_names.sort();
-                    frozen_names.sort();
-                    assert_eq!(
-                        live_names, frozen_names,
-                        "inverse: file={relative} forward={forward} target={target}"
-                    );
-                }
+            }
+            for target in EQUIVALENCE_TARGETS {
+                let mut live_names: Vec<_> = live
+                    .bare_names_resolving_to(target)
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                let mut frozen_names: Vec<_> =
+                    frozen.bare_names_resolving_to(target).into_iter().collect();
+                live_names.sort();
+                frozen_names.sort();
+                assert_eq!(
+                    live_names, frozen_names,
+                    "inverse: file={relative} target={target}"
+                );
             }
         }
     }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#1228: forward and inverted reference queries must observe cancellation and remain retryable (#1304)"
+        "#1228: reference queries must observe cancellation and remain retryable (#1304)"
     )]
     fn issue_1228_and_1304_reference_queries_observe_cancellation() {
         let fixture = AnalyzerFixture::new_for_language(
@@ -1125,32 +1228,9 @@ pub struct MacroOnly;
             ],
         );
         let analyzer = RustAnalyzer::from_project(fixture.test_project().clone());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
         let scope = AnalyzerQueryScope::new(&analyzer);
-        let checks = Cell::new(0usize);
-
-        let interrupted = analyzer.forward_reference_context_of_while(scope.token(), &file, || {
-            let next = checks.get() + 1;
-            checks.set(next);
-            false
-        });
-
-        assert_eq!(
-            interrupted.resolve_bare("Alias"),
-            Err(brokk_bifrost_rust::graph_support::ReferenceContextError::Interrupted)
-        );
-        assert_eq!(checks.get(), 1);
-
-        let complete = analyzer.forward_reference_context_of(scope.token(), &file);
-
-        assert_eq!(
-            complete.resolve_bare("Alias").unwrap(),
-            Some("exports.Alias".to_string())
-        );
-        assert_eq!(
-            complete.resolve_bare("helper").unwrap(),
-            Some("exports.helper".to_string())
-        );
         let inverse_checks = Cell::new(0usize);
         let inverse_interrupted = analyzer.reference_context_of_while(scope.token(), &file, || {
             let next = inverse_checks.get() + 1;
@@ -1210,7 +1290,7 @@ pub struct MacroOnly;
         );
         assert_eq!(
             analyzer
-                .forward_reference_context_of(scope.token(), &file)
+                .reference_context_of(scope.token(), &file)
                 .resolve_bare("target")
                 .unwrap(),
             Some("host.dep.target".to_string())
@@ -1277,7 +1357,7 @@ pub struct MacroOnly;
         );
         assert_eq!(
             analyzer
-                .forward_reference_context_of(scope.token(), &file)
+                .reference_context_of(scope.token(), &file)
                 .resolve_bare("target")
                 .unwrap(),
             Some("legacy.root_item.target".to_string())
@@ -1290,6 +1370,7 @@ pub struct MacroOnly;
             .file("src/lib.rs", "pub struct Tuple(pub usize);\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let declaration = analyzer
             .declarations(&file)
@@ -1350,6 +1431,7 @@ wrap! { pub trait Embedded {} }
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let declarations = analyzer.declarations(&file);
         let unit = |name: &str| {
@@ -1429,6 +1511,7 @@ wrap! { pub trait Embedded {} }
             .file("src/lib.rs", "pub struct Present;\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let mut declarations = analyzer.declarations(&file);
         let missing = CodeUnit::new(
@@ -1545,7 +1628,7 @@ wrap! { pub trait Embedded {} }
         let scope = AnalyzerQueryScope::new(&analyzer);
         assert_eq!(
             analyzer
-                .forward_reference_context_of(scope.token(), &file)
+                .reference_context_of(scope.token(), &file)
                 .resolve_bare("HashMap")
                 .unwrap(),
             Some("std.collections.HashMap".to_string())

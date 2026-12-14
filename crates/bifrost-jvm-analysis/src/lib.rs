@@ -3,17 +3,6 @@ pub mod analyzer {
     pub mod jvm;
     pub mod kotlin;
     pub mod scala;
-    #[cfg(any(test, feature = "test-support"))]
-    pub use java::native_call_relations::{JavaNativeCallRelations, java_native_incoming_calls};
-    #[cfg(any(test, feature = "test-support"))]
-    pub use java::native_rename::{JavaNativeRenameProvider, java_native_rename};
-    #[cfg(any(test, feature = "test-support"))]
-    pub use java::native_usages::JavaNativeUsageStrategy;
-    #[cfg(any(test, feature = "test-support"))]
-    pub use java::selected_reverse::{
-        JavaNativeSelectedInverseProvider, JavaNativeSelectedReferenceIndex,
-        JavaSelectedReverseOutcome, java_selected_inverse_for,
-    };
     pub use java::{
         JavaAnalyzer, JavaAnnotationArtifact, JavaAnnotationTypeResolution,
         JavaAnnotationTypeRoute, JavaAnnotationTypeStatus, JavaCallResultUse,
@@ -31,7 +20,24 @@ pub mod analyzer {
     pub use jvm::java_artifact::JavaJarPackProducer;
     pub use jvm::jdk_artifact::{JdkSourceArchiveLayout, JdkSourceArchivePackProducer};
     pub use jvm::kotlin_artifact::KotlinSourceJarPackProducer;
+    #[cfg(any(test, feature = "test-support"))]
+    pub use jvm::native_call_relations::{
+        JavaNativeCallRelations, JvmNativeCallRelations, java_native_incoming_calls,
+        java_native_outgoing_calls, jvm_native_incoming_calls, jvm_native_outgoing_calls,
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    pub use jvm::native_rename::{JavaNativeRenameProvider, java_native_rename};
+    #[cfg(any(test, feature = "test-support"))]
+    pub use jvm::native_usages::{
+        JavaNativeUsageStrategy, KotlinNativeUsageStrategy, ScalaNativeUsageStrategy,
+    };
     pub use jvm::scala_artifact::ScalaSourceJarPackProducer;
+    #[cfg(any(test, feature = "test-support"))]
+    pub use jvm::selected_reverse::{
+        JavaNativeSelectedInverseProvider, JavaSelectedReverseOutcome,
+        KotlinNativeSelectedInverseProvider, ScalaNativeSelectedInverseProvider,
+        java_selected_inverse_for,
+    };
     pub use kotlin::KotlinAnalyzer;
     pub use kotlin::kotlin_declared_scalar_types;
     pub use scala::ScalaAnalyzer;
@@ -209,8 +215,11 @@ pub mod native_resolution_test_support {
     }
     pub use crate::analyzer::{
         JavaNativeCallRelations, JavaNativeRenameProvider, JavaNativeSelectedInverseProvider,
-        JavaNativeSelectedReferenceIndex, JavaNativeUsageStrategy, JavaSelectedReverseOutcome,
-        java_native_incoming_calls, java_native_rename, java_selected_inverse_for,
+        JavaNativeUsageStrategy, JavaSelectedReverseOutcome, JvmNativeCallRelations,
+        KotlinNativeSelectedInverseProvider, KotlinNativeUsageStrategy,
+        ScalaNativeSelectedInverseProvider, ScalaNativeUsageStrategy, java_native_incoming_calls,
+        java_native_outgoing_calls, java_native_rename, java_selected_inverse_for,
+        jvm_native_incoming_calls, jvm_native_outgoing_calls,
     };
 }
 

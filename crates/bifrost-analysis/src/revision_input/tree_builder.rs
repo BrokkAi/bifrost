@@ -528,12 +528,18 @@ impl SavedDiskCapture {
             }
             .map_err(io::Error::other)?;
             let subtree = gitblob::subtree_pathspec(&workdir, &root);
-            let (raw, invalid) = match identity.working_tree_paths(subtree.as_deref()) {
+            let (raw, invalid) = match identity
+                .working_tree_paths(subtree.as_deref(), Some(&owned))
+                .map_err(io::Error::other)?
+            {
                 Some(paths) => paths,
                 None => {
-                    let listing =
-                        gitblob::working_tree_paths_for_capture(&repo, subtree.as_deref())
-                            .map_err(io::Error::other)?;
+                    let listing = gitblob::working_tree_paths_for_capture(
+                        &repo,
+                        subtree.as_deref(),
+                        Some(&owned),
+                    )
+                    .map_err(io::Error::other)?;
                     for (rel, oid) in listing.uninitialized_gitlinks {
                         let absolute = workdir.join(rel);
                         if !owned.contains(&absolute)
@@ -543,7 +549,10 @@ impl SavedDiskCapture {
                         }
                     }
                     for rel in listing.skip_worktree {
-                        if let Ok(path) = workdir.join(rel).strip_prefix(&root) {
+                        let absolute = workdir.join(rel);
+                        if !owned.contains(&absolute)
+                            && let Ok(path) = absolute.strip_prefix(&root)
+                        {
                             skipped.insert(path.to_path_buf());
                         }
                     }
@@ -553,6 +562,7 @@ impl SavedDiskCapture {
             for path in invalid {
                 if let Ok(rel) = workdir.join(path).strip_prefix(&root) {
                     omissions.push(WorkspaceFileOmission {
+                        directory_entries: None,
                         link_target: None,
                         path: rel.to_path_buf(),
                         reason: WorkspaceFileOmissionReason::NonUtf8GitPath,
@@ -697,6 +707,7 @@ impl SavedDiskCapture {
             // carries the unsafe path's rules.
             if !capture_path_safe(rel) {
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: rel.to_path_buf(),
                     reason: WorkspaceFileOmissionReason::Unknown,
@@ -729,6 +740,7 @@ impl SavedDiskCapture {
         for (rel_path, blob_oid) in gitlinks {
             if !capture_path_safe(&rel_path) {
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: rel_path,
                     reason: WorkspaceFileOmissionReason::Unknown,
@@ -745,6 +757,7 @@ impl SavedDiskCapture {
         for rel_path in paths {
             if !capture_path_safe(&rel_path) {
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: rel_path,
                     reason: WorkspaceFileOmissionReason::Unknown,

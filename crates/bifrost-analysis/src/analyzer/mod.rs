@@ -676,23 +676,6 @@ mod backfill_flight;
 pub mod resolution_backfill;
 pub use resolution_backfill::{ResolutionEnsureOutcome, ResolutionEnsureReport};
 pub mod semantic;
-/// Languages whose resolution publication will be deferred during D2-1.
-pub fn language_defers_resolution(language: Language) -> bool {
-    matches!(
-        language,
-        Language::Java
-            | Language::Go
-            | Language::Python
-            | Language::Kotlin
-            | Language::Scala
-            | Language::JavaScript
-            | Language::TypeScript
-            | Language::Php
-            | Language::Ruby
-            | Language::Cpp
-            | Language::CSharp
-    )
-}
 #[doc(hidden)]
 pub mod semantic_ir_backfill;
 pub use semantic_ir_backfill::{SemanticIrEnsureOutcome, SemanticIrEnsureReport};
@@ -718,6 +701,7 @@ pub use i_analyzer::{
 pub use crate::analyzer::semantic::read_ledger::{FactSubject, WorkspaceFactFamily};
 
 pub mod workspace_authority;
+pub mod wrapper_forward;
 pub use workspace_authority::{
     AuthorityInputs, WorkspaceAuthorityMemo, record_workspace_authority_read,
 };

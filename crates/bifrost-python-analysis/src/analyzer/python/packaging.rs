@@ -1308,6 +1308,17 @@ mod acquisition_tests {
                 .map(|path| ProjectFile::new(&self.root, path))
                 .collect())
         }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            Ok(
+                brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                    self.all_files_shared()?,
+                    std::sync::Arc::new(Vec::new()),
+                ),
+            )
+        }
         fn analyzable_files(&self, _language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.all_files()
         }

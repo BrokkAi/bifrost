@@ -77,6 +77,102 @@ pub fn execute_call_reachability_source_backend(
     cancellation: Option<&CancellationToken>,
     scope: CodeQueryExecutionScope<'_>,
 ) -> CallReachabilitySourceProduct {
+    let build = scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            execute_call_reachability_source_backend_once(
+                access,
+                analyzer,
+                flow_state.clone(),
+                workspace,
+                query,
+                limits,
+                cancellation,
+                scope.clone(),
+            )
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, mut result| {
+            if matches!(
+                outcome,
+                crate::analyzer::i_analyzer::RustPlacementRetryUnready::InvalidatedAfterEnsure
+            ) {
+                result = withhold_invalidated_call_reachability_source(
+                    access,
+                    analyzer,
+                    cancellation,
+                    result,
+                );
+            }
+            (result, true)
+        },
+    )
+}
+
+pub(in crate::structural::search) fn withhold_invalidated_call_reachability_source(
+    access: BackendAccess,
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&CancellationToken>,
+    mut result: CallReachabilitySourceProduct,
+) -> CallReachabilitySourceProduct {
+    let (mut unit, mut native) = result.into_parts(access);
+    unit.completion = CodeQueryCompletion::Incomplete {
+        codes: vec![CodeQueryDiagnosticCode::SemanticProviderFailed],
+    };
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        unit.completion = CodeQueryCompletion::Cancelled;
+    }
+    let refusal = rust_placement_unready_result(
+        analyzer,
+        crate::analyzer::i_analyzer::RustPlacementRetryUnready::InvalidatedAfterEnsure,
+    );
+    unit.diagnostics
+        .extend(refusal.diagnostics.semantic().iter().cloned());
+    unit.except_left_complete_empty = None;
+    unit.rows.clear();
+    unit.reuse
+        .join_in(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+    let payload = native.payload_mut(access);
+    for rows in &mut payload.operands {
+        rows.clear();
+    }
+    payload.reservation = MemoryReservation::empty();
+    native.completion = unit.completion.clone();
+    native
+        .diagnostics
+        .extend(refusal.diagnostics.semantic().iter().cloned());
+    native.reads_closed = false;
+    native
+        .reuse
+        .join_in(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+    result = CallReachabilitySourceProduct::from_backend_parts(access, unit, native);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_call_reachability_source_backend_once(
+    access: BackendAccess,
+    analyzer: &dyn IAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    workspace: Option<&WorkspaceAnalyzer>,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    scope: CodeQueryExecutionScope<'_>,
+) -> CallReachabilitySourceProduct {
     // The outer query publishes skipped capability gaps for display. A
     // reusable operand only carries gaps encountered by its execution.
     let mut scope = scope;
@@ -148,6 +244,85 @@ pub fn execute_call_reachability_source_backend(
 
 #[allow(clippy::too_many_arguments)]
 pub fn execute_call_reachability_sink(
+    analyzer: &dyn IAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    workspace: Option<&WorkspaceAnalyzer>,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    scope: CodeQueryExecutionScope<'_>,
+) -> CallReachabilitySinkProduct {
+    let build = scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            execute_call_reachability_sink_once(
+                analyzer,
+                flow_state.clone(),
+                workspace,
+                query,
+                limits,
+                cancellation,
+                scope.clone(),
+            )
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, mut result| {
+            if matches!(
+                outcome,
+                crate::analyzer::i_analyzer::RustPlacementRetryUnready::InvalidatedAfterEnsure
+            ) {
+                result =
+                    withhold_invalidated_call_reachability_sink(analyzer, cancellation, result);
+            }
+            (result, true)
+        },
+    )
+}
+
+pub(in crate::structural::search) fn withhold_invalidated_call_reachability_sink(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&CancellationToken>,
+    mut result: CallReachabilitySinkProduct,
+) -> CallReachabilitySinkProduct {
+    result.result.completion = CodeQueryCompletion::Incomplete {
+        codes: vec![CodeQueryDiagnosticCode::SemanticProviderFailed],
+    };
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        result.result.completion = CodeQueryCompletion::Cancelled;
+    }
+    let refusal = rust_placement_unready_result(
+        analyzer,
+        crate::analyzer::i_analyzer::RustPlacementRetryUnready::InvalidatedAfterEnsure,
+    );
+    result
+        .result
+        .diagnostics
+        .extend(refusal.diagnostics.semantic().iter().cloned());
+    result.result.except_left_complete_empty = None;
+    result.result.rows.clear();
+    result.endpoints.clear();
+    result
+        .result
+        .reuse
+        .join_in(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_call_reachability_sink_once(
     analyzer: &dyn IAnalyzer,
     flow_state: impl Into<SemanticFlowResources> + Clone,
     workspace: Option<&WorkspaceAnalyzer>,

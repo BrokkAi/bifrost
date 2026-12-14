@@ -6,14 +6,12 @@
 //! This crate sits between [`brokk_bifrost_core`] and `brokk-bifrost-analysis`.
 //! It holds Python *language knowledge* -- module identity, the declaration
 //! walk, import parsing and binding, the structural spec, test detection,
-//! lexical scope bindings, the export/importer usage index, and the usage-graph
-//! forward and inverted scans -- as plain functions and data. It depends on no
+//! lexical scope bindings and import resolution -- as plain functions and data. It depends on no
 //! other Bifrost crate than core, so nothing here may name `IAnalyzer`,
 //! `TreeSitterAnalyzer`, or `PythonAnalyzer`.
 //!
 //! Where analysis code would reach for an analyzer handle, the functions here
-//! take [`source_support::PythonSource`] (or
-//! [`graph_support::PythonUsageSource`] once the usage index exists) -- a core
+//! take [`source_support::PythonSource`] -- a core
 //! [`brokk_bifrost_core::analyzer::CodeUnitIndex`] plus the memoized per-file
 //! products Python resolves through. `analyzer/python/` in
 //! `brokk-bifrost-python-analysis` keeps the shim: the `PythonAnalyzer` struct and its
@@ -31,8 +29,6 @@ pub mod diagnostics;
 pub mod distribution;
 pub mod exception_identity;
 pub mod format_string;
-pub mod graph;
-pub mod graph_support;
 pub mod imports;
 pub mod intrinsics;
 pub mod package_paths;
@@ -48,7 +44,6 @@ pub mod source_support;
 pub mod structural;
 pub mod syntax;
 pub mod test_detection;
-pub mod usage_index;
 
 mod knowledge;
 pub use knowledge::PythonKnowledge;

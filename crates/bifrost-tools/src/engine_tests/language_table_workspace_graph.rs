@@ -45,6 +45,9 @@ mod ruby_extraction_tests {
 
         let project = TestProject::new(root, Language::Rust);
         let analyzer = RustAnalyzer::from_project(project);
+        super::super::ensure_test_analyzer_resolution(&analyzer);
+        use brokk_bifrost_analysis::CodeUnitIndex;
+        assert!(analyzer.all_declarations().next().is_some());
         let catalog = WorkspaceUsageCatalog::build(&analyzer);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),

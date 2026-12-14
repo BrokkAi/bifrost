@@ -1324,10 +1324,11 @@ fn validate_selector(
     };
     let required_schema = super::source::required_policy_schema_for_selector(query);
     if schema_version < required_schema {
+        let (_, feature) = super::source::selector_schema_feature(required_schema);
         return Err(CatalogRegistryError::InvalidSelector {
             id: id.clone(),
             message: format!(
-                "resolved-value access requires policy schema {required_schema} or newer; catalog is pinned to {schema_version}"
+                "{feature} requires policy schema {required_schema} or newer; catalog is pinned to {schema_version}"
             ),
         });
     }
@@ -2788,6 +2789,36 @@ mod tests {
                 "schema {version}"
             );
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21011: catalog code row path requires schema six")]
+    fn catalog_code_row_path_requires_schema_six() {
+        let mut definition = catalog("test.path", "request", "request");
+        let query = CodeQuery::from_sexp(
+            r#"(filter :where ((path eq "app.py")) (language python (call)))"#,
+        )
+        .unwrap();
+        definition.sources[0].selector = PolicySelector::Inline {
+            schema: brokk_bifrost_analysis::schema_version::SchemaVersionResolution {
+                version: 1,
+                origin: SchemaVersionOrigin::Explicit,
+            },
+            query,
+            resolved_locators: Vec::new(),
+        };
+        definition.schema_version = 5;
+        assert!(
+            TaintCatalogRegistry::new_without_workspace(Default::default())
+                .register(definition.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("code-row path requires policy schema 6")
+        );
+        definition.schema_version = 6;
+        TaintCatalogRegistry::new_without_workspace(Default::default())
+            .register(definition)
+            .unwrap();
     }
 
     #[test]

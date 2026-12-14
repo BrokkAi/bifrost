@@ -5,9 +5,7 @@
 //! forward authority and leaves ordinary calls to the framework resolver.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use brokk_bifrost_analysis::analyzer::semantic::SemanticWork;
 use brokk_bifrost_core::analyzer::usages::model::UsageProof;
 
 use brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchBoundaryKind;
@@ -26,8 +24,6 @@ use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupSt
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof;
 
-use brokk_bifrost_core::analyzer::model::{CodeUnit, ProjectFile};
-
 use brokk_bifrost_core::analyzer::model::Language;
 
 use crate::analyzer::RustAnalyzer;
@@ -36,9 +32,6 @@ use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_rust::graph_support::RustCargoRouteError;
-use brokk_bifrost_rust::usage::{
-    RustBindingSeeds, RustReferenceNamespace, RustReferenceResolution,
-};
 use brokk_bifrost_rust::usage_walks::RustUsageWalks;
 
 /// Resolve a built-in macro through Rust's query-local visibility
@@ -54,6 +47,7 @@ pub(crate) fn dispatch(
         token,
         file,
         source,
+        source_witness,
         tree,
         macro_inventory,
         macro_source,
@@ -61,7 +55,7 @@ pub(crate) fn dispatch(
         call_span,
         member_selection: _,
         cancellation,
-        mut work,
+        work,
         special_dispatch_memos,
     } = request;
     let mut invocation = tree.root_node().named_descendant_for_byte_range(
@@ -237,8 +231,123 @@ pub(crate) fn dispatch(
             }
         }
     }
-    let mut receipt_retain_work = SemanticWork::default();
-    let mut lookup = brokk_bifrost_rust::graph_support::with_usage_read_frame(rust, || {
+    // Qualified logging macros are answered by the selected root proof, not
+    // by a binding-seed walk. The dispatch session admits the dirty and
+    // overlay files once and caches the admitted inputs; each site opens a
+    // cheap selected operation over that admission. The proof names the
+    // package the literal root binds after crate-root aliasing; the published
+    // external package keeps the logging runtime layout and any other package
+    // is the external identity the root actually names. Every open answer
+    // stays Incomplete.
+    if logging_macro && path_names.len() == 2 {
+        let cancellation = cancellation.cloned().unwrap_or_default();
+        let admission = match super::qualified_macro_root::qualified_root_admission(
+            rust,
+            special_dispatch_memos,
+            &cancellation,
+        ) {
+            Ok(admission) => admission,
+            Err(super::qualified_macro_root::RootStop::Cancelled) => {
+                return Some(CallDispatchLookup {
+                    cancelled: true,
+                    work,
+                    ..CallDispatchLookup::default()
+                });
+            }
+            Err(super::qualified_macro_root::RootStop::Operational(failure)) => {
+                return Some(unresolved_dispatch_lookup(
+                    DefinitionLookupStatus::Incomplete,
+                    format!(
+                        "Rust logging macro root proof failed: {}",
+                        failure.describe()
+                    ),
+                    work,
+                ));
+            }
+        };
+        let mut operation = match super::qualified_macro_root::open_qualified_root_operation(
+            rust,
+            &admission,
+            &cancellation,
+        ) {
+            Ok(operation) => operation,
+            Err(super::qualified_macro_root::RootStop::Cancelled) => {
+                return Some(CallDispatchLookup {
+                    cancelled: true,
+                    work,
+                    ..CallDispatchLookup::default()
+                });
+            }
+            Err(super::qualified_macro_root::RootStop::Operational(failure)) => {
+                return Some(unresolved_dispatch_lookup(
+                    DefinitionLookupStatus::Incomplete,
+                    format!(
+                        "Rust logging macro root proof failed: {}",
+                        failure.describe()
+                    ),
+                    work,
+                ));
+            }
+        };
+        let site = super::qualified_macro_root::QualifiedLoggingSite {
+            start_byte: invocation.start_byte(),
+            path_start_byte: path.start_byte(),
+            path_end_byte: path.end_byte(),
+        };
+        let outcome = super::qualified_macro_root::prove_qualified_root(
+            rust,
+            &mut *operation,
+            file,
+            site,
+            source,
+            source_witness,
+            &cancellation,
+        );
+        return Some(match outcome {
+            super::qualified_macro_root::QualifiedRootOutcome::Cancelled => CallDispatchLookup {
+                cancelled: true,
+                work,
+                ..CallDispatchLookup::default()
+            },
+            // Only the actual log crate carries the logging runtime layout.
+            // An external package aliased as `log` is not a logging capture;
+            // dispatching its `info` member would suppress a conversion
+            // finding based on the wrong identity.
+            super::qualified_macro_root::QualifiedRootOutcome::Root(root)
+                if root.external && root.package == "log" =>
+            {
+                standard_dispatch(&root.package, path_names[1], work)
+            }
+            super::qualified_macro_root::QualifiedRootOutcome::Root(root) => {
+                unresolved_dispatch_lookup(
+                    DefinitionLookupStatus::Incomplete,
+                    format!(
+                        "Rust logging macro root names the non-log package {:?}: {path_names:?}",
+                        root.package
+                    ),
+                    work,
+                )
+            }
+            super::qualified_macro_root::QualifiedRootOutcome::NoRoot => {
+                unresolved_dispatch_lookup(
+                    DefinitionLookupStatus::Incomplete,
+                    format!("Rust logging macro root is unresolved: {path_names:?}"),
+                    work,
+                )
+            }
+            super::qualified_macro_root::QualifiedRootOutcome::Operational(failure) => {
+                unresolved_dispatch_lookup(
+                    DefinitionLookupStatus::Incomplete,
+                    format!(
+                        "Rust logging macro root proof failed: {}",
+                        failure.describe()
+                    ),
+                    work,
+                )
+            }
+        });
+    }
+    brokk_bifrost_rust::graph_support::with_usage_read_frame(rust, || {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Some(CallDispatchLookup {
                 cancelled: true,
@@ -376,271 +485,9 @@ pub(crate) fn dispatch(
                 work,
             ));
         }
-        // Logging macros have their own package admission above; they are
-        // outside the standard-macro classifier's domain.
-        let (seeds, retain_work) = dispatch_binding_seeds(
-            rust,
-            &walks,
-            file,
-            tree.root_node().id(),
-            terminal_name,
-            special_dispatch_memos,
-            &keep_going,
-        );
-        receipt_retain_work = retain_work;
-        let seeds = match seeds {
-            Ok(Some(seeds)) => seeds,
-            Ok(None) if cancellation.is_some_and(CancellationToken::is_cancelled) => {
-                return Some(CallDispatchLookup {
-                    cancelled: true,
-                    work,
-                    ..CallDispatchLookup::default()
-                });
-            }
-            Ok(None) => {
-                return Some(unresolved_dispatch_lookup(
-                    DefinitionLookupStatus::Incomplete,
-                    format!("Rust macro binding seeds are incomplete for {terminal_name:?}"),
-                    work,
-                ));
-            }
-            Err(error) => return Some(rust_macro_route_error(error, work)),
-        };
-        work.examined_candidates = work.examined_candidates.saturating_add(seeds.root_count());
-        let resolution = match brokk_bifrost_rust::usage::usage_reference_at_with_walks(
-            rust,
-            &walks,
-            file,
-            &seeds,
-            &path_names,
-            path.start_byte(),
-            RustReferenceNamespace::Macro,
-            false,
-            leading_absolute,
-        ) {
-            Ok(resolution) => resolution,
-            Err(error) => return Some(rust_macro_route_error(error.into(), work)),
-        };
-        match resolution {
-            RustReferenceResolution::Exact(identity) => {
-                // The macro's source declaration is not the callable whose
-                // macro-derived argument shape is being selected. Use the exact
-                // resolved crate and macro identity to choose its external model
-                // target, as the prelude route does when no declaration exists.
-                let declarations = match walks.declarations_of_identity(&identity) {
-                    Ok(declarations) => declarations
-                        .into_iter()
-                        .filter(CodeUnit::is_macro)
-                        .collect::<Vec<_>>(),
-                    Err(error) => return Some(rust_macro_route_error(error, work)),
-                };
-                match declarations.as_slice() {
-                    [definition] => Some(CallDispatchLookup {
-                        status: Some(DefinitionLookupStatus::Resolved),
-                        targets: vec![CallDispatchTarget {
-                            definition: definition.clone(),
-                            proof: UsageProof::Proven,
-                            native_incomplete_source_reason: None,
-                        }],
-                        diagnostics: vec![format!(
-                            "Rust formatting macro resolves to source declaration {definition:?}"
-                        )],
-                        work,
-                        ..CallDispatchLookup::default()
-                    }),
-                    [] => Some(unresolved_dispatch_lookup(
-                        DefinitionLookupStatus::Incomplete,
-                        format!("resolved Rust macro identity has no declaration: {identity:?}"),
-                        work,
-                    )),
-                    _ => Some(unresolved_dispatch_lookup(
-                        DefinitionLookupStatus::Ambiguous,
-                        format!(
-                            "resolved Rust macro identity has multiple declarations: {identity:?}"
-                        ),
-                        work,
-                    )),
-                }
-            }
-            RustReferenceResolution::Ambiguous(identities) => Some(unresolved_dispatch_lookup(
-                DefinitionLookupStatus::Ambiguous,
-                format!("Rust formatting macro resolution is ambiguous: {identities:?}"),
-                work,
-            )),
-            RustReferenceResolution::Unresolved => {
-                if matches!(
-                    standard_identity,
-                    brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Shadowed
-                ) && let [owner, member] = path_names.as_slice()
-                    && brokk_bifrost_rust::macro_matcher::rust_standard_macro_in_crate(
-                        owner, member,
-                    )
-                {
-                    return Some(unresolved_dispatch_lookup(
-                        DefinitionLookupStatus::Incomplete,
-                        format!("Rust formatting macro root is shadowed: {path_names:?}"),
-                        work,
-                    ));
-                }
-                if path_names.len() == 1 {
-                    let candidates = match walks.selected_macro_invocation_candidates_named(
-                        &seeds,
-                        file,
-                        terminal_name,
-                        call_span.start_byte,
-                    ) {
-                        Ok(candidates) => candidates,
-                        Err(error) => return Some(rust_macro_route_error(error, work)),
-                    };
-                    if !candidates.is_empty() {
-                        return Some(unresolved_dispatch_lookup(
-                            DefinitionLookupStatus::Incomplete,
-                            format!(
-                                "Rust formatting macro has visible candidates but no exact selection: {candidates:?}"
-                            ),
-                            work,
-                        ));
-                    }
-                } else if path_names.len() == 2 {
-                    let owner = path_names[0];
-                    let member = path_names[1];
-                    let is_log_macro =
-                        brokk_bifrost_rust::format_args::rust_logging_macro(owner, member)
-                            .is_some();
-                    if is_log_macro {
-                        let shadowed = match rust_macro_root_is_shadowed(
-                            rust,
-                            &walks,
-                            file,
-                            owner,
-                            call_span.start_byte,
-                            leading_absolute,
-                        ) {
-                            Ok(shadowed) => shadowed,
-                            Err(error) => return Some(rust_macro_route_error(error, work)),
-                        };
-                        if shadowed {
-                            return Some(unresolved_dispatch_lookup(
-                                DefinitionLookupStatus::Incomplete,
-                                format!("Rust formatting macro root is shadowed: {path_names:?}"),
-                                work,
-                            ));
-                        }
-                        // An unknown answer (a partial crate) is not available:
-                        // the lookup stays Incomplete rather than certifying
-                        // the macro.
-                        let dependency_available = !is_log_macro
-                            || (rust.selected_dependency_package(file, owner).as_deref()
-                                == Ok("log")
-                                && walks.has_available_declared_dependency(file, owner)
-                                    == Some(true));
-                        if dependency_available {
-                            return Some(standard_dispatch(owner, member, work));
-                        }
-                    }
-                }
-                Some(unresolved_dispatch_lookup(
-                    DefinitionLookupStatus::Incomplete,
-                    format!("Rust formatting macro identity is unresolved: {path_names:?}"),
-                    work,
-                ))
-            }
-        }
-    })?;
-    lookup.receipt_retain_work = receipt_retain_work;
-    Some(lookup)
-}
-
-struct DispatchBindingSeeds {
-    file: ProjectFile,
-    binding: brokk_bifrost_analysis::analyzer::store::reader_binding::ReaderBinding,
-    seeds: Arc<RustBindingSeeds>,
-    reads: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
-}
-
-fn dispatch_binding_seeds(
-    rust: &RustAnalyzer,
-    walks: &RustUsageWalks<'_>,
-    file: &ProjectFile,
-    tree_id: usize,
-    terminal: &str,
-    memos: &mut brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos,
-    keep_going: &impl Fn() -> bool,
-) -> (
-    Result<Option<Arc<RustBindingSeeds>>, RustCargoRouteError>,
-    SemanticWork,
-) {
-    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
-
-    let mut retain_work = SemanticWork::default();
-    let result = (|| {
-        if !keep_going() {
-            return Err(RustCargoRouteError::Cancelled);
-        }
-        let binding =
-            super::walk_completion::with_live_binding(rust, |binding| Some(binding.clone()));
-        if let Some(memo) = memos.named::<DispatchBindingSeeds>(tree_id, terminal)
-            && &memo.file == file
-            && binding.as_ref() == Some(&memo.binding)
-        {
-            if !keep_going() {
-                return Err(RustCargoRouteError::Cancelled);
-            }
-            memo.reads.replay(rust);
-            brokk_bifrost_core::profile_count!("rust_macro_dispatch.binding_seeds.hit", 1);
-            return Ok(Some(Arc::clone(&memo.seeds)));
-        }
-        let (result, mut reads) = QueryReadReceipt::capture_deferred(rust, || {
-            let roots =
-                brokk_bifrost_rust::macro_matcher::macro_candidate_roots(walks, file, terminal)?;
-            brokk_bifrost_core::profile_count!("rust_macro_dispatch.binding_seeds.build", 1);
-            walks.binding_seeds_while(rust, &roots, keep_going)
-        });
-        reads.replay(rust);
-        if !keep_going() {
-            return Err(RustCargoRouteError::Cancelled);
-        }
-        let Some(seeds) = result? else {
-            return Ok(None);
-        };
-        let seeds = Arc::new(seeds);
-        if let Some(binding) = binding
-            && reads.reusable_closed_component()
-            && walks.has_closed_reads()
-            && super::walk_completion::with_live_binding(rust, |current| Some(*current == binding))
-                == Some(true)
-            && keep_going()
-        {
-            retain_work = reads.retain_root();
-            let payload = seeds
-                .retained_heap_bytes()
-                .saturating_add(
-                    std::mem::size_of::<RustBindingSeeds>() + 2 * std::mem::size_of::<usize>(),
-                )
-                .saturating_add(reads.retained_bytes() - std::mem::size_of::<QueryReadReceipt>())
-                .saturating_add(file.retained_heap_bytes());
-            if keep_going() {
-                memos.insert_named(
-                    tree_id,
-                    terminal,
-                    DispatchBindingSeeds {
-                        file: file.clone(),
-                        binding,
-                        seeds: Arc::clone(&seeds),
-                        reads,
-                    },
-                    payload,
-                    &rust._retention_budget,
-                );
-            }
-        }
-        if !keep_going() {
-            memos.remove_named(tree_id, terminal);
-            return Err(RustCargoRouteError::Cancelled);
-        }
-        Ok(Some(seeds))
-    })();
-    (result, retain_work)
+        // Every logging macro shape is dispatched before this frame opens.
+        unreachable!("logging macros do not reach the formatting dispatch tail")
+    })
 }
 
 #[cfg(test)]
@@ -804,28 +651,6 @@ fn rust_macro_route_error(
 }
 
 pub(super) use brokk_bifrost_rust::macro_matcher::RustMacroSourceScope;
-
-pub(super) fn rust_macro_root_is_shadowed(
-    rust: &RustAnalyzer,
-    walks: &RustUsageWalks<'_>,
-    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    root_name: &str,
-    byte: usize,
-    leading_absolute: bool,
-) -> Result<bool, RustCargoRouteError> {
-    rust_macro_root_is_shadowed_in_scopes(
-        rust,
-        walks,
-        file,
-        root_name,
-        &RustMacroSourceScope {
-            byte,
-            leading_absolute,
-            fragments: &[],
-            source: "",
-        },
-    )
-}
 
 pub(super) use brokk_bifrost_rust::macro_matcher::{
     rust_macro_root_is_shadowed_in_scopes, rust_standard_macro_root_is_shadowed_in_scopes,
@@ -1449,6 +1274,7 @@ mod tests {
             ] {
                 std::fs::write(temp.path().join("facade/src/lib.rs"), selected).unwrap();
                 let analyzer = disk.update_all();
+                crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
                 if target.is_empty() {
                     // An empty facade leaves each source variant to its own
                     // fallback: the absolute facade path stays unresolved, a
@@ -1540,6 +1366,7 @@ mod tests {
         let body_only = "pub fn probe() { let _values = vec![1u8, 2u8, 3u8]; }";
         std::fs::write(temp.path().join("src/lib.rs"), body_only).unwrap();
         let analyzer = base.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_macro_identity_and_dispatch(
             &analyzer,
             &file,
@@ -1581,6 +1408,7 @@ mod tests {
         ] {
             std::fs::write(temp.path().join("src/lib.rs"), edited_src).unwrap();
             let analyzer = base.update_all();
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             let (identities, answer) = macro_identity_and_dispatch(
                 &analyzer,
                 &file,
@@ -1628,6 +1456,7 @@ mod tests {
         )
         .unwrap();
         let analyzer = disk.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_macro_identity_and_dispatch(
             &analyzer,
             &file,
@@ -1739,6 +1568,7 @@ mod tests {
             )
             .unwrap();
             let analyzer = disk.update_all();
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             // #14956: `std` is an indexed workspace crate without sysroot provenance,
             // so the unedited selected macro leaf resolves to `std/src/lib.rs` (not `Standard`).
             assert_macro_identity_and_dispatch(
@@ -1779,6 +1609,7 @@ mod tests {
             RustAnalyzer,
         >(workspace.analyzer())
         .expect("workspace owns its Rust analyzer");
+        super::super::test_support::prepare_rust_for_test(analyzer);
         let scope = AnalyzerQueryScope::new(analyzer);
         let walks = RustUsageWalks::new(analyzer, scope.token()).expect("Rust usage walks");
         let file = ProjectFile::new(project.root(), source_path);
@@ -1937,6 +1768,7 @@ mod tests {
                 tree: &tree,
                 macro_inventory: Some(&inventory),
                 macro_source: None,
+                source_witness: None,
                 macro_proof_request: None,
                 call_span: &range,
                 member_selection: None,
@@ -1948,6 +1780,93 @@ mod tests {
         );
         let answer = answer.unwrap();
         (identities, answer)
+    }
+
+    /// Dispatch one macro invocation through the production entry point.
+    fn qualified_logging_dispatch_answer(
+        analyzer: &RustAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        invocation_start: usize,
+    ) -> CallDispatchLookup {
+        let mut memos =
+            brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos::default(
+            );
+        qualified_logging_dispatch_answer_in(
+            analyzer,
+            file,
+            source,
+            invocation_start,
+            &mut memos,
+            None,
+            None,
+        )
+    }
+
+    fn qualified_logging_dispatch_answer_in(
+        analyzer: &RustAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        invocation_start: usize,
+        memos: &mut brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos,
+        cancellation: Option<&CancellationToken>,
+        source_witness: Option<
+            &brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchSourceWitness,
+        >,
+    ) -> CallDispatchLookup {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut invocation = tree
+            .root_node()
+            .named_descendant_for_byte_range(invocation_start, invocation_start + 1)
+            .expect("site node");
+        while invocation.kind() != "macro_invocation" {
+            invocation = invocation.parent().expect("macro invocation");
+        }
+        let range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: invocation.start_byte(),
+            end_byte: invocation.end_byte(),
+            start_line: invocation.start_position().row + 1,
+            end_line: invocation.end_position().row + 1,
+        };
+        let scope = AnalyzerQueryScope::new(analyzer);
+        dispatch(
+            CallDispatchLanguageRequest {
+                analyzer,
+                token: scope.token(),
+                file,
+                source,
+                tree: &tree,
+                macro_inventory: None,
+                macro_source: None,
+                macro_proof_request: None,
+                call_span: &range,
+                member_selection: None,
+                cancellation,
+                source_witness,
+                work: Default::default(),
+                special_dispatch_memos: memos,
+            },
+            None,
+        )
+        .expect("dispatch")
+    }
+
+    /// The external callee owner a resolved dispatch names, if any.
+    fn external_dispatch_owner(answer: &CallDispatchLookup) -> Option<&str> {
+        answer
+            .boundaries
+            .iter()
+            .find_map(|boundary| match boundary {
+                CallDispatchBoundaryKind::External {
+                    external_callee_identity: Some(identity),
+                    ..
+                } => Some(identity.owner_fqn()),
+                _ => None,
+            })
     }
 
     fn assert_published_custom_macro_source(source: &str, dependencies: &str) {
@@ -2394,6 +2313,7 @@ mod tests {
                     token: scope.token(),
                     file: &file,
                     source: &source,
+                    source_witness: None,
                     tree,
                     macro_inventory: Some(inventory.as_ref()),
                     macro_source: Some(backing),
@@ -2525,6 +2445,7 @@ mod tests {
             let facade = "pub use crate::custom_println as println;";
             std::fs::write(temp.path().join("src/facade.rs"), facade).unwrap();
             let analyzer = disk.update_all();
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             assert_macro_identity_and_dispatch(
                 &analyzer,
                 &file,
@@ -2609,6 +2530,7 @@ mod tests {
                 )
                 .unwrap();
                 let analyzer = disk.update_all();
+                crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
                 let (expected_identity, expected_status) = if positive || block_local {
                     (
                         Identity::Unknown(Unknown::Ambiguous),
@@ -2994,6 +2916,7 @@ mod tests {
                 )
                 .unwrap();
                 let analyzer = disk.update_all();
+                crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
                 // The saved root binder now names the `custom` workspace crate,
                 // so the invocation resolves that source publication.
                 assert_macro_identity_and_dispatch(
@@ -3275,6 +3198,7 @@ mod tests {
             let (_workspace, disk) = certified_analyzer(temp.path());
             assert_eq!(&observe(&disk), old, "{edit} before edit");
             let unchanged = disk.update_all();
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&unchanged);
             assert_eq!(&observe(&unchanged), old, "{edit} unchanged project");
 
             let (cold_temp, _) = make_project(after);
@@ -3284,6 +3208,7 @@ mod tests {
 
             std::fs::write(temp.path().join("src/lib.rs"), after).unwrap();
             let warm = disk.update_all();
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&warm);
             let warm_answer = observe(&warm);
             if warm_answer != cold_answer && warm_answer != refusal {
                 failures.push((edit, warm_answer, cold_answer));
@@ -3365,6 +3290,7 @@ mod tests {
                     token: scope.token(),
                     file: &file,
                     source: &source,
+                    source_witness: None,
                     tree,
                     macro_inventory: Some(backing.macro_inventory(tree)),
                     macro_source: Some(&backing),
@@ -3973,6 +3899,7 @@ mod tests {
                     tree: &tree,
                     macro_inventory: Some(&inventory),
                     macro_source: None,
+                    source_witness: None,
                     macro_proof_request: None,
                     call_span: &range,
                     member_selection: None,
@@ -3994,24 +3921,19 @@ mod tests {
 
     #[test]
     #[hardwon(
-        "#15442: qualified logging macro dispatch rebuilt seeds and expanded unrelated crates"
+        "#15442: qualified logging macro dispatch rebuilt binding seeds and expanded unrelated crates"
     )]
-    fn qualified_logging_macro_dispatch_prunes_seeds_and_replays_after_the_fill_capture() {
+    fn qualified_logging_macro_dispatch_reads_no_unrelated_macro_crate() {
         use super::super::test_support::{analyzed_file, certified_project};
-        use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadReceipt};
-        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
-        use brokk_bifrost_core::analyzer::query_token::QueryScope;
-        use brokk_bifrost_rust::graph_support::with_usage_read_frame;
+        use brokk_bifrost_analysis::analyzer::ReadKey;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
 
         const SOURCE: &str = r#"pub fn query() { log::info!("one"); log::info!("two"); log::warn!("three"); }
 "#;
         let (_fixture, analyzer) = certified_project(&[
             (
                 "Cargo.toml",
-                r#"[workspace]
-resolver="2"
-members=["app", "outside"]
-"#,
+                "[workspace]\nresolver=\"2\"\nmembers=[\"app\", \"outside\"]\n",
             ),
             (
                 "app/Cargo.toml",
@@ -4028,210 +3950,90 @@ members=["app", "outside"]
             ),
         ]);
         let file = analyzed_file(&analyzer, "app/src/lib.rs");
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .unwrap();
-        let tree = parser.parse(SOURCE, None).unwrap();
-        let id = tree.root_node().id();
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        let mut memos = SpecialDispatchMemos::default();
-        let old_seed = with_usage_read_frame(&analyzer, || {
-            let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
-            let unpruned = walks.macro_declarations_named("info").unwrap();
-            assert_eq!(unpruned.len(), 1);
-            let pruned =
-                brokk_bifrost_rust::macro_matcher::macro_candidate_roots(&walks, &file, "info")
-                    .unwrap();
-            assert!(pruned.is_empty(), "{pruned:?}");
-
-            let read_seeds = |memos: &mut SpecialDispatchMemos, member| {
-                QueryReadReceipt::capture(&analyzer, || {
-                    let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
-                    dispatch_binding_seeds(&analyzer, &walks, &file, id, member, memos, &|| true)
-                        .0
-                        .expect("seed walk")
-                        .expect("settled seeds")
-                })
-            };
-            let (cold, cold_reads) = read_seeds(&mut memos, "info");
-            let (hit, hit_reads) = read_seeds(&mut memos, "info");
-            assert!(
-                Arc::ptr_eq(&cold, &hit),
-                "repeated log::info! must reuse its seeds"
-            );
-            assert_eq!(hit_reads.digest(), cold_reads.digest());
-            assert_eq!(
-                hit_reads.incomplete_reasons(),
-                cold_reads.incomplete_reasons()
-            );
-            assert_eq!(
-                hit.root_count(),
-                0,
-                "no reverse seed walk for the outside declaration"
-            );
-            let (warn, _) = read_seeds(&mut memos, "warn");
-            assert!(
-                !Arc::ptr_eq(&hit, &warn),
-                "different spellings have different products"
-            );
-
-            let mut dispatch_memos = SpecialDispatchMemos::default();
-            for literal in [r#"log::info!("one")"#, r#"log::info!("two")"#] {
-                let start = SOURCE.find(literal).unwrap();
-                let range = brokk_bifrost_core::analyzer::model::Range {
-                    start_byte: start,
-                    end_byte: start + literal.len(),
-                    start_line: 1,
-                    end_line: 1,
-                };
-                let answer = dispatch(
-                    CallDispatchLanguageRequest {
-                        analyzer: &analyzer,
-                        token: scope.token(),
-                        file: &file,
-                        source: SOURCE,
-                        tree: &tree,
-                        macro_inventory: None,
-                        macro_source: None,
-                        macro_proof_request: None,
-                        call_span: &range,
-                        member_selection: None,
-                        cancellation: None,
-                        work: Default::default(),
-                        special_dispatch_memos: &mut dispatch_memos,
-                    },
-                    None,
-                )
-                .unwrap();
-                assert_eq!(answer.status, Some(DefinitionLookupStatus::Resolved));
-                assert_eq!(answer.work.examined_candidates, 0);
-            }
-            assert!(
-                dispatch_memos
-                    .named::<DispatchBindingSeeds>(id, "info")
-                    .is_some(),
-                "qualified logging dispatch must retain its charged seed memo"
-            );
-
-            let mut stopped = SpecialDispatchMemos::default();
-            let cancelled = CancellationToken::new();
-            cancelled.cancel();
-            let keep_going = || !cancelled.is_cancelled();
-            let walks = RustUsageWalks::new_while(&analyzer, scope.token(), &keep_going).unwrap();
-            assert!(matches!(
-                dispatch_binding_seeds(
-                    &analyzer,
-                    &walks,
-                    &file,
-                    id,
-                    "info",
-                    &mut stopped,
-                    &keep_going
-                ),
-                (Err(RustCargoRouteError::Cancelled), _)
-            ));
-            assert!(stopped.named::<DispatchBindingSeeds>(id, "info").is_none());
-
-            use brokk_bifrost_analysis::IAnalyzer;
-            use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
-            let budget_dependent = || {
-                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Budget(
-                        "SeedBudgetFixture",
-                    ),
-                    scope: QueryReadIncomplete::GLOBAL_STOP,
-                });
-                true
-            };
-            let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
-            let seeds = dispatch_binding_seeds(
-                &analyzer,
-                &walks,
-                &file,
-                id,
-                "warn",
-                &mut stopped,
-                &budget_dependent,
-            )
-            .0
-            .unwrap()
-            .unwrap();
-            assert_eq!(seeds.root_count(), 0);
-            assert!(stopped.named::<DispatchBindingSeeds>(id, "warn").is_none());
-            cold
-        });
-        with_usage_read_frame(&analyzer, || {
-            let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
-            let new_seed =
-                dispatch_binding_seeds(&analyzer, &walks, &file, id, "info", &mut memos, &|| true)
-                    .0
-                    .unwrap()
-                    .unwrap();
-            assert!(
-                !Arc::ptr_eq(&old_seed, &new_seed),
-                "a fresh reader cannot authorize an old seed receipt"
-            );
-        });
+        let dispatch_literal = |literal: &str| {
+            let start = SOURCE.find(literal).unwrap();
+            capture_query_reads(&analyzer, || {
+                qualified_logging_dispatch_answer(&analyzer, &file, SOURCE, start)
+            })
+        };
+        let (first, first_reads) = dispatch_literal(r#"log::info!("one")"#);
+        assert_eq!(
+            first.status,
+            Some(DefinitionLookupStatus::Resolved),
+            "{first:?}"
+        );
+        assert_eq!(first.boundaries.len(), 1);
+        assert_eq!(first.work.examined_candidates, 0);
+        assert!(
+            !first_reads.keys().is_empty(),
+            "the qualified root proof must record its inputs"
+        );
+        assert!(
+            !first_reads.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::File { rel_path, .. } if rel_path.as_ref() == "outside/src/lib.rs"
+            )),
+            "an unrelated workspace macro must not be read: {:?}",
+            first_reads.keys()
+        );
+        let (second, second_reads) = dispatch_literal(r#"log::info!("two")"#);
+        assert_eq!(second.status, first.status);
+        assert_eq!(second.boundaries.len(), first.boundaries.len());
+        assert!(
+            !second_reads.keys().is_empty(),
+            "a repeated site must record the same proof inputs"
+        );
     }
 
     #[test]
-    #[hardwon(
-        "#15442: only the cold qualified logging macro dispatch pays for retaining its seed receipt"
-    )]
-    fn qualified_logging_macro_dispatch_charges_receipt_retention_once() {
+    #[hardwon("#15442: a local log module paid a workspace binding-seed walk before refusing")]
+    fn local_log_module_refuses_without_a_workspace_macro_walk() {
         use super::super::test_support::{analyzed_file, certified_project};
-        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
-        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
-        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        use brokk_bifrost_analysis::analyzer::ReadKey;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticWork;
 
         const SOURCE: &str = "pub mod log { #[macro_export] macro_rules! info { ($($t:tt)*) => {}; } pub use crate::info; }\npub fn run() { log::info!(\"message\"); }";
-        let (_fixture, analyzer) =
-            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
-        let file = analyzed_file(&analyzer, "src/lib.rs");
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .unwrap();
-        let tree = parser.parse(SOURCE, None).unwrap();
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        let mut memos = SpecialDispatchMemos::default();
-        let start = SOURCE.find("log::info!(\"message\")").unwrap();
-        let range = brokk_bifrost_core::analyzer::model::Range {
-            start_byte: start,
-            end_byte: start + "log::info!(\"message\")".len(),
-            start_line: 2,
-            end_line: 2,
-        };
-        brokk_bifrost_rust::graph_support::with_usage_read_frame(&analyzer, || {
-            let mut dispatch_macro = || {
-                dispatch(
-                    CallDispatchLanguageRequest {
-                        analyzer: &analyzer,
-                        token: scope.token(),
-                        file: &file,
-                        source: SOURCE,
-                        tree: &tree,
-                        macro_inventory: None,
-                        macro_source: None,
-                        macro_proof_request: None,
-                        call_span: &range,
-                        member_selection: None,
-                        cancellation: None,
-                        work: Default::default(),
-                        special_dispatch_memos: &mut memos,
-                    },
-                    None,
-                )
-                .unwrap()
-            };
-            let cold = dispatch_macro();
-            let warm = dispatch_macro();
-            assert!(cold.receipt_retain_work.nested_entries > 0, "{cold:?}");
-            assert_eq!(warm.receipt_retain_work, SemanticWork::default());
-            assert_eq!(cold.work.examined_candidates, 1);
-            assert_eq!(warm.work.examined_candidates, cold.work.examined_candidates);
+        let (_fixture, analyzer) = certified_project(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver=\"2\"\nmembers=[\"app\", \"outside\"]\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname=\"candidate\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n",
+            ),
+            ("app/src/lib.rs", SOURCE),
+            (
+                "outside/Cargo.toml",
+                "[package]\nname=\"outside\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            ),
+            (
+                "outside/src/lib.rs",
+                "#[macro_export] macro_rules! info { ($($t:tt)*) => {}; }",
+            ),
+        ]);
+        let file = analyzed_file(&analyzer, "app/src/lib.rs");
+        let start = SOURCE.find("log::info!").unwrap();
+        let (answer, reads) = capture_query_reads(&analyzer, || {
+            qualified_logging_dispatch_answer(&analyzer, &file, SOURCE, start)
         });
+        assert_eq!(answer.status, Some(DefinitionLookupStatus::Incomplete));
+        assert!(answer.targets.is_empty());
+        assert_eq!(answer.work.examined_candidates, 0);
+        assert_eq!(answer.receipt_retain_work, SemanticWork::default());
+        assert!(
+            !reads.keys().is_empty(),
+            "the refusal must still record the site inputs it read"
+        );
+        assert!(
+            !reads.keys().iter().any(|key| matches!(
+                key,
+                ReadKey::File { rel_path, .. } if rel_path.as_ref() == "outside/src/lib.rs"
+            )),
+            "a local shadow must not walk unrelated workspace macro declarations: {:?}",
+            reads.keys()
+        );
     }
 
     #[test]
@@ -4266,6 +4068,7 @@ pub fn run() { format!("message"); }"#;
                 token: scope.token(),
                 file: &file,
                 source: SOURCE,
+                source_witness: None,
                 tree: &tree,
                 macro_inventory: None,
                 macro_source: None,
@@ -4551,6 +4354,7 @@ edition="2021"
                     tree: &tree,
                     macro_inventory: Some(&inventory),
                     macro_source: None,
+                    source_witness: None,
                     macro_proof_request: None,
                     call_span: &range,
                     member_selection: None,
@@ -4788,6 +4592,7 @@ edition="2021"
 
             std::fs::write(temp.path().join(edited_path), changed).unwrap();
             let updated = workspace.update_all();
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
             let warm = resolve_analyzer::<RustAnalyzer>(updated.analyzer()).unwrap();
             assert!(
                 verify(&updated, &workspace, &invoking_file).is_unchanged(),
@@ -6094,11 +5899,15 @@ edition="2021"
                         std::fs::write(temp.path().join("src/lib.rs"), &selected_source).unwrap();
                         let selected = crate::inline_project::certified_project_at(temp.path());
                         let warm = warm_base.update_all();
+                        crate::analyzer::rust::test_support::prepare_rust_for_test(&warm);
                         drop(inspect(&warm));
                         let (observed, reads) = capture_query_reads(&warm, || inspect(&warm));
                         let cold_workspace = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
                             selected, Default::default(),
                         ).unwrap();
+                        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(
+                            &cold_workspace,
+                        );
                         let cold =
                             resolve_analyzer::<RustAnalyzer>(cold_workspace.analyzer()).unwrap();
                         let cold = inspect(cold);
@@ -6691,116 +6500,113 @@ edition="2021"
             certified_analyzer, exact_analyzed_file, project as base_project,
         };
         use brokk_bifrost_analysis::IAnalyzer;
+
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\nother=\"0.1\"\n";
+        const CALL: &str = "pub fn run() { log::info!(\"message\"); }";
         let project = |files: &[(&str, &str)]| {
             let (temp, _) = base_project(files);
             let (workspace, analyzer) = certified_analyzer(temp.path());
             (temp, workspace, analyzer)
         };
-        use brokk_bifrost_analysis::analyzer::ReadKey;
-        use brokk_bifrost_analysis::analyzer::i_analyzer::{
-            AnalyzerQueryScope, capture_query_reads,
-        };
-        use brokk_bifrost_core::analyzer::query_token::QueryScope;
-
-        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
-        const CALL: &str = "pub fn run() { log::info!(\"message\"); }";
-        let shadowed = |analyzer: &RustAnalyzer, path: &str, source: &str| {
-            let scope = AnalyzerQueryScope::new(analyzer);
-            let walks = RustUsageWalks::new(analyzer, scope.token()).unwrap();
-            rust_macro_root_is_shadowed(
-                analyzer,
-                &walks,
-                &exact_analyzed_file(analyzer, path),
-                "log",
-                source.find("log::info!").unwrap(),
-                source.contains("::log::info!"),
-            )
-            .unwrap()
+        let answer = |analyzer: &RustAnalyzer, path: &str, source: &str| {
+            let file = exact_analyzed_file(analyzer, path);
+            let start = source.find("log::info!").unwrap();
+            qualified_logging_dispatch_answer(analyzer, &file, source, start)
         };
         for (prefix, expected) in [
-            ("", false),
-            ("mod log { pub use ::log::info; }", true),
-            ("mod other {} use other as log;", true),
-            ("extern crate other as log;", true),
-            ("extern crate log;", false),
-            ("extern crate log as log;", false),
-            ("use log;", false),
-            ("use ::log;", false),
-            ("use unknown::*;", false),
-            ("fn log() {}", false),
-            ("static log: i32 = 0;", false),
-            ("const log: i32 = 0;", false),
-            ("fn value() {} use value as log;", false),
+            ("", Some("log.__private_api")),
+            ("mod log { pub use ::log::info; }", None),
+            ("mod other {} use other as log;", None),
+            ("extern crate other as log;", None),
+            ("extern crate log;", Some("log.__private_api")),
+            ("extern crate log as log;", Some("log.__private_api")),
+            ("use log;", None),
+            ("use ::log;", None),
+            ("use unknown::*;", Some("log.__private_api")),
+            ("fn log() {}", Some("log.__private_api")),
+            ("static log: i32 = 0;", Some("log.__private_api")),
+            ("const log: i32 = 0;", Some("log.__private_api")),
+            // The qualified root proof does not model an import's namespace, so a
+            // value-namespace alias of `log` stays open rather than fail open.
+            ("fn value() {} use value as log;", None),
         ] {
             let source = format!("{prefix}\n{CALL}");
             let (_temp, _workspace, analyzer) =
                 project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", &source)]);
+            let answer = answer(&analyzer, "src/lib.rs", &source);
             assert_eq!(
-                shadowed(&analyzer, "src/lib.rs", &source),
+                external_dispatch_owner(&answer),
                 expected,
-                "{prefix}"
+                "{prefix}: {answer:?}"
+            );
+            assert_eq!(
+                answer.status == Some(DefinitionLookupStatus::Resolved),
+                expected.is_some(),
+                "{prefix}: {answer:?}"
             );
         }
         for (edition, source, expected) in [
             (
                 Some("2021"),
                 "extern crate other as log; pub fn run() { ::log::info!(\"message\"); }",
-                true,
+                None,
             ),
             (
                 Some("2021"),
                 "extern crate other as log; pub fn run() { log::info!(\"message\"); }",
-                true,
+                None,
             ),
             (
                 Some("2015"),
                 "extern crate log; pub fn run() { log::info!(\"message\"); }",
-                false,
+                Some("log.__private_api"),
             ),
             (
                 Some("2018"),
                 "use log; pub fn run() { log::info!(\"message\"); }",
-                false,
+                None,
             ),
             (
                 Some("2018"),
                 "use std::io::*; pub fn run() { log::info!(\"message\"); }",
-                false,
+                Some("log.__private_api"),
             ),
             (
                 Some("2018"),
                 "mod tests { use super::*; pub fn run() { log::info!(\"message\"); } }",
-                false,
+                Some("log.__private_api"),
             ),
+            // In 2015 a visible glob leaves the root binder Unknown: the
+            // extern-prelude discharge needs the prelude binding proven.
             (
                 Some("2015"),
                 "use std::io::*; pub fn run() { log::info!(\"message\"); }",
-                true,
+                None,
             ),
             (
                 None,
                 "use std::io::*; pub fn run() { log::info!(\"message\"); }",
-                true,
+                None,
             ),
             (
                 Some("2018"),
                 "mod log; pub fn run() { log::info!(\"message\"); }",
-                true,
+                None,
             ),
             (
                 Some("2018"),
                 "mod log {} pub fn run() { ::log::info!(\"message\"); }",
-                false,
+                None,
             ),
             (
                 Some("2021"),
                 "mod log {} pub fn run() { ::log::info!(\"message\"); }",
-                false,
+                None,
             ),
             (
                 Some("2015"),
                 "mod log {} pub fn run() { ::log::info!(\"message\"); }",
-                true,
+                None,
             ),
         ] {
             let manifest = match edition {
@@ -6809,49 +6615,55 @@ edition="2021"
             };
             let (_temp, _workspace, analyzer) =
                 project(&[("Cargo.toml", manifest.as_str()), ("src/lib.rs", source)]);
+            let answer = answer(&analyzer, "src/lib.rs", source);
             assert_eq!(
-                shadowed(&analyzer, "src/lib.rs", source),
+                external_dispatch_owner(&answer),
                 expected,
                 "{edition:?}: {source}"
+            );
+            assert_eq!(
+                answer.status == Some(DefinitionLookupStatus::Resolved),
+                expected.is_some(),
+                "{edition:?}: {source}: {answer:?}"
             );
         }
         let (_temp, _workspace, mut analyzer) =
             project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", CALL)]);
-        let (before, reads) =
-            capture_query_reads(&analyzer, || shadowed(&analyzer, "src/lib.rs", CALL));
-        assert!(!before);
+        assert_eq!(
+            external_dispatch_owner(&answer(&analyzer, "src/lib.rs", CALL)),
+            Some("log.__private_api")
+        );
         let root = exact_analyzed_file(&analyzer, "src/lib.rs");
-        assert!(reads.keys().iter().any(|key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "src/lib.rs")), "{:?}", reads.keys());
         let added = format!("mod log; {CALL}");
         std::fs::write(root.abs_path(), &added).unwrap();
         let log = brokk_bifrost_core::analyzer::model::ProjectFile::new(root.root(), "src/log.rs");
         std::fs::write(log.abs_path(), "pub use ::log::info;").unwrap();
         analyzer =
             analyzer.update_with_listing(&std::collections::BTreeSet::from([root, log]), None);
-        let warm = shadowed(&analyzer, "src/lib.rs", &added);
+        assert_eq!(
+            external_dispatch_owner(&answer(&analyzer, "src/lib.rs", &added)),
+            None,
+            "the added local module must shadow the log package"
+        );
         let (_fresh_temp, _fresh_workspace, fresh) = project(&[
             ("Cargo.toml", MANIFEST),
             ("src/lib.rs", added.as_str()),
             ("src/log.rs", "pub use ::log::info;"),
         ]);
-        assert!(warm);
-        assert_eq!(warm, shadowed(&fresh, "src/lib.rs", &added));
+        assert_eq!(
+            external_dispatch_owner(&answer(&fresh, "src/lib.rs", &added)),
+            None
+        );
     }
 
     #[test]
-    #[hardwon("#11036: leading absolute macro paths use the selected target root")]
-    fn absolute_log_shadow_checks_the_selected_crate_root() {
+    #[hardwon("#11036: leading absolute macro paths cannot reuse a legacy crate-root walk")]
+    fn leading_absolute_log_macros_stay_open() {
         use super::super::test_support::{
             certified_analyzer, exact_analyzed_file, project as base_project,
         };
-        use brokk_bifrost_analysis::analyzer::ReadKey;
-        use brokk_bifrost_analysis::analyzer::i_analyzer::{
-            AnalyzerQueryScope, capture_query_reads,
-        };
-        use brokk_bifrost_core::analyzer::query_token::QueryScope;
-
         const CHILD: &str = "pub fn run() { ::log::info!(\"message\"); }";
-        let check = |edition: &str, dependency: &str, root: &str, expected| {
+        let check = |edition: &str, dependency: &str, root: &str| {
             let manifest = format!(
                 "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"{edition}\"\n[dependencies]\n{dependency}\n"
             );
@@ -6861,39 +6673,208 @@ edition="2021"
                 ("src/child.rs", CHILD),
             ]);
             let (_workspace, analyzer) = certified_analyzer(temp.path());
-            let scope = AnalyzerQueryScope::new(&analyzer);
-            let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
             let child = exact_analyzed_file(&analyzer, "src/child.rs");
-            let (shadowed, reads) = capture_query_reads(&analyzer, || {
-                rust_macro_root_is_shadowed(
-                    &analyzer,
-                    &walks,
-                    &child,
-                    "log",
-                    CHILD.find("log::info!").unwrap(),
-                    true,
-                )
-                .unwrap()
-            });
-            assert_eq!(shadowed, expected, "{edition}: {root}");
-            assert!(reads.keys().iter().any(
-                |key| matches!(key, ReadKey::File { rel_path, .. } if rel_path.as_ref() == "src/lib.rs")
-            ), "crate root read was not recorded: {:?}", reads.keys());
+            let start = CHILD.find("log::info!").unwrap();
+            let answer = qualified_logging_dispatch_answer(&analyzer, &child, CHILD, start);
+            // The qualified root proof accepts only a relative literal root, so
+            // a leading `::` stays open rather than trusting the old walk.
+            assert_eq!(external_dispatch_owner(&answer), None, "{edition}: {root}");
+            assert_eq!(answer.status, Some(DefinitionLookupStatus::Incomplete));
         };
-
         check(
             "2015",
             "log=\"0.4\"",
             "extern crate log as other; mod log { pub use other::info; } mod child;",
-            true,
         );
         check(
             "2021",
             "other={package=\"log\",version=\"0.4\"}",
             "extern crate other as log; mod child;",
-            true,
         );
-        check("2021", "log=\"0.4\"", "mod log {} mod child;", false);
+        check("2021", "log=\"0.4\"", "mod log {} mod child;");
+    }
+
+    #[test]
+    fn use_import_root_does_not_certify_the_external_log() {
+        use super::super::test_support::{analyzed_file, certified_project};
+
+        const SOURCE: &str = "mod m { pub fn m() {} }\nmod log { pub mod info { pub use crate::m::m as info; } }\npub fn run() { use log::info as log; log::info!(\"m\"); }\n";
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let start = SOURCE.rfind("log::info!").unwrap();
+        let answer = qualified_logging_dispatch_answer(&analyzer, &file, SOURCE, start);
+        assert_eq!(
+            answer.status,
+            Some(DefinitionLookupStatus::Incomplete),
+            "{answer:?}"
+        );
+        assert!(
+            external_dispatch_owner(&answer).is_none(),
+            "a use-import root must not certify the external log: {answer:?}"
+        );
+        assert!(
+            answer
+                .boundaries
+                .iter()
+                .all(|boundary| !matches!(boundary, CallDispatchBoundaryKind::External { .. })),
+            "{answer:?}"
+        );
+    }
+
+    fn wrapped_logging_dispatch_answer(
+        analyzer: &RustAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        outer_start: usize,
+    ) -> CallDispatchLookup {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let physical = parser.parse(source, None).unwrap();
+        let mut outer = physical
+            .root_node()
+            .named_descendant_for_byte_range(outer_start, outer_start + 1)
+            .expect("outer invocation node");
+        while outer.kind() != "macro_invocation" || outer.start_byte() != outer_start {
+            outer = outer.parent().expect("outer invocation");
+        }
+        let inner_start = source.find("log::info!").unwrap();
+        let operands = brokk_bifrost_rust::macro_matcher::parse_macro_operands(outer, source)
+            .expect("wrapper operands parse");
+        let operand = operands
+            .iter()
+            .find(|operand| {
+                operand.binding.start_byte <= inner_start && inner_start < operand.binding.end_byte
+            })
+            .expect("operand contains the inner logging site");
+        let mut inner = operand
+            .tree
+            .root_node()
+            .named_descendant_for_byte_range(inner_start, inner_start + 1)
+            .expect("inner invocation node");
+        while inner.kind() != "macro_invocation" || inner.start_byte() != inner_start {
+            inner = inner.parent().expect("inner invocation");
+        }
+        let range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: inner.start_byte(),
+            end_byte: inner.end_byte(),
+            start_line: inner.start_position().row + 1,
+            end_line: inner.end_position().row + 1,
+        };
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let mut memos =
+            brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos::default(
+            );
+        dispatch(
+            CallDispatchLanguageRequest {
+                analyzer,
+                token: scope.token(),
+                file,
+                source,
+                source_witness: None,
+                tree: &operand.tree,
+                macro_inventory: None,
+                macro_source: None,
+                macro_proof_request: None,
+                call_span: &range,
+                member_selection: None,
+                cancellation: None,
+                work: Default::default(),
+                special_dispatch_memos: &mut memos,
+            },
+            None,
+        )
+        .expect("dispatch")
+    }
+
+    #[test]
+    fn non_log_alias_is_not_a_logging_capture() {
+        use super::super::test_support::{analyzed_file, certified_project};
+
+        const SOURCE: &str =
+            "extern crate other as log;\npub fn run(s: &str) { log::info!(\"{}\", s); }";
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\nother=\"0.1\"\n";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let start = SOURCE.find("log::info!").unwrap();
+        let answer = qualified_logging_dispatch_answer(&analyzer, &file, SOURCE, start);
+        assert_eq!(
+            answer.status,
+            Some(DefinitionLookupStatus::Incomplete),
+            "{answer:?}"
+        );
+        assert!(
+            external_dispatch_owner(&answer).is_none(),
+            "an external package aliased as log must not become a logging capture: {answer:?}"
+        );
+        assert!(
+            answer
+                .boundaries
+                .iter()
+                .all(|boundary| !matches!(boundary, CallDispatchBoundaryKind::External { .. })),
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    fn qualified_logging_inside_a_proven_std_vec_operand_resolves() {
+        use super::super::test_support::{analyzed_file, certified_project};
+
+        const SOURCE: &str = "fn run() { let password = \"sensitive\"; let _ = std::vec![{ log::info!(\"password={password}\"); 0 }]; }";
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let outer = SOURCE.find("std::vec!").unwrap();
+        let answer = wrapped_logging_dispatch_answer(&analyzer, &file, SOURCE, outer);
+        assert_eq!(
+            answer.status,
+            Some(DefinitionLookupStatus::Resolved),
+            "{answer:?}"
+        );
+        assert_eq!(external_dispatch_owner(&answer), Some("log.__private_api"));
+    }
+
+    #[test]
+    fn qualified_logging_inside_a_std_vec_operand_with_a_sibling_mod_stays_unproven() {
+        use super::super::test_support::{analyzed_file, certified_project};
+
+        const SOURCE: &str = "fn run() { let _ = std::vec![{ mod log {} log::info!(\"x\"); 0 }]; }";
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let outer = SOURCE.find("std::vec!").unwrap();
+        let answer = wrapped_logging_dispatch_answer(&analyzer, &file, SOURCE, outer);
+        assert_eq!(
+            answer.status,
+            Some(DefinitionLookupStatus::Incomplete),
+            "{answer:?}"
+        );
+        assert!(external_dispatch_owner(&answer).is_none(), "{answer:?}");
+    }
+
+    #[test]
+    fn qualified_logging_inside_a_bare_vec_operand_stays_unproven() {
+        use super::super::test_support::{analyzed_file, certified_project};
+
+        const SOURCE: &str = "fn run() { let _ = vec![{ log::info!(\"x\"); 0 }]; }";
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let outer = SOURCE.find("vec!").unwrap();
+        let answer = wrapped_logging_dispatch_answer(&analyzer, &file, SOURCE, outer);
+        assert_eq!(
+            answer.status,
+            Some(DefinitionLookupStatus::Incomplete),
+            "{answer:?}"
+        );
+        assert!(external_dispatch_owner(&answer).is_none(), "{answer:?}");
     }
 
     #[test]
@@ -7184,6 +7165,7 @@ edition="2021"
                     tree,
                     macro_inventory: Some(backing.macro_inventory(tree)),
                     macro_source: Some(&backing),
+                    source_witness: None,
                     macro_proof_request: None,
                     call_span: &range,
                     member_selection: None,
@@ -7414,6 +7396,7 @@ edition="2021"
                     tree,
                     macro_inventory: Some(backing.macro_inventory(tree)),
                     macro_source: Some(&backing),
+                    source_witness: None,
                     macro_proof_request: None,
                     call_span: &range,
                     member_selection: None,
@@ -9003,6 +8986,7 @@ edition="2021"
         for (root, is_glob) in [(suppressed, true), (bare, false)] {
             std::fs::write(temp.path().join("src/lib.rs"), root).unwrap();
             warm = warm.update_all();
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&warm);
             let observed = observe(&warm);
             let (cold_temp, _) = make_project(root);
             let (_cold_workspace, cold) = certified_analyzer(cold_temp.path());
@@ -9832,5 +9816,553 @@ pub fn run(s: String) {
             "#14956 provenance regressions:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn raw_identifier_log_root_resolves_like_the_plain_root() {
+        use super::super::test_support::{analyzed_file, certified_project};
+
+        let manifest = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        for (label, source, start) in [
+            (
+                "plain",
+                "pub fn run() { log::info!(\"m\"); }",
+                "pub fn run() { log::info!(\"m\"); }"
+                    .find("log::info")
+                    .unwrap(),
+            ),
+            (
+                "raw",
+                "pub fn run() { r#log::info!(\"m\"); }",
+                "pub fn run() { r#log::info!(\"m\"); }"
+                    .find("r#log::info")
+                    .unwrap(),
+            ),
+        ] {
+            let (_fixture, analyzer) =
+                certified_project(&[("Cargo.toml", manifest), ("src/lib.rs", source)]);
+            let file = analyzed_file(&analyzer, "src/lib.rs");
+            let answer = qualified_logging_dispatch_answer(&analyzer, &file, source, start);
+            assert_eq!(
+                answer.status,
+                Some(DefinitionLookupStatus::Resolved),
+                "{label}: {answer:?}"
+            );
+            assert_eq!(
+                external_dispatch_owner(&answer),
+                Some("log.__private_api"),
+                "{label}: {answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inner_log_macro_in_an_outer_operand_does_not_reuse_the_outer_proof() {
+        use super::super::test_support::{certified_analyzer, exact_analyzed_file, project};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+
+        const SOURCE: &str = r#"
+#[macro_export]
+macro_rules! info { () => { 0u8 } }
+fn run() {
+    log::info!(
+        {
+            mod log { pub use crate::info; }
+            log::info!()
+        }
+    );
+}
+"#;
+        let manifest = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (temp, _) = project(&[("Cargo.toml", manifest), ("src/lib.rs", SOURCE)]);
+        let (_workspace, analyzer) = certified_analyzer(temp.path());
+        let file = exact_analyzed_file(&analyzer, "src/lib.rs");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let physical = parser.parse(SOURCE, None).unwrap();
+        let backing = brokk_bifrost_analysis::analyzer::usages::rust_source::exact_rust_source(
+            std::sync::Arc::from(SOURCE),
+            physical,
+            None,
+        )
+        .unwrap();
+        let outer_byte = SOURCE.find("log::info!").unwrap();
+        let inner_byte = SOURCE.rfind("log::info!").unwrap();
+        assert_ne!(outer_byte, inner_byte);
+        let outer_tree = backing.prepared.tree();
+        let mut outer = outer_tree
+            .root_node()
+            .named_descendant_for_byte_range(outer_byte, outer_byte + 1)
+            .expect("outer node");
+        while outer.kind() != "macro_invocation" || outer.start_byte() != outer_byte {
+            outer = outer.parent().expect("outer invocation");
+        }
+        let outer_range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: outer.start_byte(),
+            end_byte: outer.end_byte(),
+            start_line: outer.start_position().row + 1,
+            end_line: outer.end_position().row + 1,
+        };
+        let mut outer_memos = SpecialDispatchMemos::default();
+        let outer_answer = dispatch(
+            CallDispatchLanguageRequest {
+                analyzer: &analyzer,
+                token: scope.token(),
+                file: &file,
+                source: SOURCE,
+                source_witness: None,
+                tree: outer_tree,
+                macro_inventory: Some(backing.macro_inventory(outer_tree)),
+                macro_source: Some(&backing),
+                macro_proof_request: None,
+                call_span: &outer_range,
+                member_selection: None,
+                cancellation: None,
+                work: Default::default(),
+                special_dispatch_memos: &mut outer_memos,
+            },
+            None,
+        )
+        .expect("outer dispatch");
+        assert_eq!(
+            outer_answer.status,
+            Some(DefinitionLookupStatus::Resolved),
+            "the outer site must resolve to the extern log crate: {outer_answer:?}"
+        );
+
+        let (inner_tree, inner) = backing
+            .embedded
+            .as_ref()
+            .expect("operand fragments")
+            .trees()
+            .iter()
+            .find_map(|fragment| {
+                let mut node = fragment
+                    .tree
+                    .root_node()
+                    .named_descendant_for_byte_range(inner_byte, inner_byte + 1)?;
+                loop {
+                    if node.kind() == "macro_invocation" && node.start_byte() == inner_byte {
+                        return Some((&fragment.tree, node));
+                    }
+                    node = node.parent()?;
+                }
+            })
+            .expect("inner invocation in the outer operand");
+        let inner_range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: inner.start_byte(),
+            end_byte: inner.end_byte(),
+            start_line: inner.start_position().row + 1,
+            end_line: inner.end_position().row + 1,
+        };
+        let mut inner_memos = SpecialDispatchMemos::default();
+        let inner_answer = dispatch(
+            CallDispatchLanguageRequest {
+                analyzer: &analyzer,
+                token: scope.token(),
+                file: &file,
+                source: SOURCE,
+                source_witness: None,
+                tree: inner_tree,
+                macro_inventory: Some(backing.macro_inventory(inner_tree)),
+                macro_source: Some(&backing),
+                macro_proof_request: None,
+                call_span: &inner_range,
+                member_selection: None,
+                cancellation: None,
+                work: Default::default(),
+                special_dispatch_memos: &mut inner_memos,
+            },
+            None,
+        )
+        .expect("inner dispatch");
+        assert_eq!(
+            inner_answer.status,
+            Some(DefinitionLookupStatus::Incomplete),
+            "the inner site must not borrow the outer invocation's proof: {inner_answer:?}"
+        );
+        assert!(
+            inner_answer
+                .boundaries
+                .iter()
+                .all(|boundary| matches!(boundary, CallDispatchBoundaryKind::Unresolved(_))),
+            "{inner_answer:?}"
+        );
+    }
+    #[test]
+    fn qualified_logging_sites_in_one_session_admit_the_overlay_once() {
+        use super::super::test_support::{analyzed_file, certified_project};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+
+        const SOURCE: &str = "pub fn a() { log::info!(\"a\"); }\npub fn b() { log::info!(\"b\"); }\npub fn c() { log::info!(\"c\"); }\n";
+        let manifest = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, mut analyzer) = certified_project(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", SOURCE),
+            ("src/overlay.rs", "pub fn overlay() {}"),
+        ]);
+        // Leave an admitted overlay in the workspace so a per-site selection
+        // would have to re-admit it; the session must admit it only once.
+        let overlay = ProjectFile::new(analyzer.project().root().to_path_buf(), "src/overlay.rs");
+        std::fs::write(
+            overlay.abs_path(),
+            "pub fn overlay() {}\npub fn more() {}\n",
+        )
+        .unwrap();
+        analyzer = analyzer.update_with_listing(&std::collections::BTreeSet::from([overlay]), None);
+        super::super::test_support::prepare_rust_for_test(&analyzer);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let mut memos = SpecialDispatchMemos::default();
+        super::super::qualified_macro_root::reset_qualified_root_admissions();
+        for literal in [
+            "log::info!(\"a\")",
+            "log::info!(\"b\")",
+            "log::info!(\"c\")",
+        ] {
+            let start = SOURCE.find(literal).unwrap();
+            let answer = qualified_logging_dispatch_answer_in(
+                &analyzer, &file, SOURCE, start, &mut memos, None, None,
+            );
+            assert_eq!(
+                answer.status,
+                Some(DefinitionLookupStatus::Resolved),
+                "{literal}: {answer:?}"
+            );
+        }
+        assert_eq!(
+            super::super::qualified_macro_root::qualified_root_admissions(),
+            1,
+            "one dispatch session must admit the overlay files once"
+        );
+    }
+
+    #[test]
+    fn repeated_qualified_sites_bound_whole_source_comparisons() {
+        use super::super::test_support::{certified_project, exact_analyzed_file};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallDispatchSourceWitness, SpecialDispatchMemos,
+        };
+
+        const CHILD: &str =
+            "pub fn run() { log::info!(\"a\"); log::info!(\"b\"); log::info!(\"c\"); }";
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, analyzer) = certified_project(&[
+            ("Cargo.toml", MANIFEST),
+            ("src/lib.rs", "mod child;"),
+            ("src/child.rs", CHILD),
+        ]);
+        let file = exact_analyzed_file(&analyzer, "src/child.rs");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let syntax = analyzer
+            .prepared_syntax(scope.token(), &file)
+            .expect("prepared child source");
+        let source: std::sync::Arc<str> = std::sync::Arc::from(CHILD);
+        let witness = CallDispatchSourceWitness::new(
+            std::sync::Arc::clone(&source),
+            file.clone(),
+            syntax.source_oid(),
+        );
+        super::super::qualified_macro_root::reset_qualified_root_whole_source_comparisons();
+        let mut memos = SpecialDispatchMemos::default();
+        for literal in [
+            "log::info!(\"a\")",
+            "log::info!(\"b\")",
+            "log::info!(\"c\")",
+        ] {
+            let start = CHILD.find(literal).unwrap();
+            let answer = qualified_logging_dispatch_answer_in(
+                &analyzer,
+                &file,
+                source.as_ref(),
+                start,
+                &mut memos,
+                None,
+                Some(&witness),
+            );
+            assert_eq!(
+                answer.status,
+                Some(DefinitionLookupStatus::Resolved),
+                "{literal}: {answer:?}"
+            );
+        }
+        assert_eq!(
+            super::super::qualified_macro_root::qualified_root_whole_source_comparisons(),
+            0,
+            "a carried prepared witness must not rehash the caller file or crate root"
+        );
+    }
+
+    #[test]
+    fn cancelled_qualified_root_propagates_the_cancelled_outcome() {
+        use super::super::test_support::{analyzed_file, certified_project};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+
+        const SOURCE: &str =
+            "pub fn a() { log::info!(\"a\"); }\npub fn b() { log::info!(\"b\"); }\n";
+        let manifest = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", manifest), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let mut memos = SpecialDispatchMemos::default();
+        let first = qualified_logging_dispatch_answer_in(
+            &analyzer,
+            &file,
+            SOURCE,
+            SOURCE.find("log::info!(\"a\")").unwrap(),
+            &mut memos,
+            None,
+            None,
+        );
+        assert_eq!(
+            first.status,
+            Some(DefinitionLookupStatus::Resolved),
+            "{first:?}"
+        );
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let second = qualified_logging_dispatch_answer_in(
+            &analyzer,
+            &file,
+            SOURCE,
+            SOURCE.find("log::info!(\"b\")").unwrap(),
+            &mut memos,
+            Some(&cancellation),
+            None,
+        );
+        assert!(second.cancelled, "{second:?}");
+        assert_eq!(second.status, None, "{second:?}");
+    }
+
+    #[test]
+    fn qualified_root_inner_operand_reports_the_fragment_cause() {
+        use super::super::test_support::{certified_analyzer, exact_analyzed_file, project};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+
+        const SOURCE: &str = r#"
+#[macro_export]
+macro_rules! info { () => { 0u8 } }
+fn run() {
+    log::info!(
+        {
+            mod log { pub use crate::info; }
+            log::info!()
+        }
+    );
+}
+"#;
+        let manifest = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (temp, _) = project(&[("Cargo.toml", manifest), ("src/lib.rs", SOURCE)]);
+        let (_workspace, analyzer) = certified_analyzer(temp.path());
+        let file = exact_analyzed_file(&analyzer, "src/lib.rs");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let physical = parser.parse(SOURCE, None).unwrap();
+        let backing = brokk_bifrost_analysis::analyzer::usages::rust_source::exact_rust_source(
+            std::sync::Arc::from(SOURCE),
+            physical,
+            None,
+        )
+        .unwrap();
+        let inner_byte = SOURCE.rfind("log::info!").unwrap();
+        let (inner_tree, inner) = backing
+            .embedded
+            .as_ref()
+            .expect("operand fragments")
+            .trees()
+            .iter()
+            .find_map(|fragment| {
+                let mut node = fragment
+                    .tree
+                    .root_node()
+                    .named_descendant_for_byte_range(inner_byte, inner_byte + 1)?;
+                loop {
+                    if node.kind() == "macro_invocation" && node.start_byte() == inner_byte {
+                        return Some((&fragment.tree, node));
+                    }
+                    node = node.parent()?;
+                }
+            })
+            .expect("inner invocation in the outer operand");
+        let range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: inner.start_byte(),
+            end_byte: inner.end_byte(),
+            start_line: inner.start_position().row + 1,
+            end_line: inner.end_position().row + 1,
+        };
+        let mut memos = SpecialDispatchMemos::default();
+        let answer = dispatch(
+            CallDispatchLanguageRequest {
+                analyzer: &analyzer,
+                token: scope.token(),
+                file: &file,
+                source: SOURCE,
+                source_witness: None,
+                tree: inner_tree,
+                macro_inventory: Some(backing.macro_inventory(inner_tree)),
+                macro_source: Some(&backing),
+                macro_proof_request: None,
+                call_span: &range,
+                member_selection: None,
+                cancellation: None,
+                work: Default::default(),
+                special_dispatch_memos: &mut memos,
+            },
+            None,
+        )
+        .expect("inner dispatch");
+        assert_eq!(
+            answer.status,
+            Some(DefinitionLookupStatus::Incomplete),
+            "{answer:?}"
+        );
+        assert!(
+            answer
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("fragment proof unavailable")),
+            "identical bytes need the typed fragment cause: {answer:?}"
+        );
+    }
+
+    #[test]
+    fn qualified_root_rejects_a_caller_source_from_another_revision() {
+        use super::super::test_support::{analyzed_file, certified_project};
+
+        let prefix = "pub fn run() { ";
+        let local_mod = "mod log {} ";
+        let suffix = " log::info!(\"x\"); }";
+        // Same total length and the same invocation offset; only the local
+        // `mod log` binding differs. The dispatcher parses `caller`, while the
+        // selection holds `selected`.
+        let selected = format!("{prefix}{:width$}{suffix}", "", width = local_mod.len());
+        let caller = format!("{prefix}{local_mod}{suffix}");
+        assert_eq!(selected.len(), caller.len());
+        assert_eq!(
+            selected.find("log::info!").unwrap(),
+            caller.find("log::info!").unwrap()
+        );
+        let manifest = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", manifest), ("src/lib.rs", &selected)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let selected_start = selected.find("log::info!").unwrap();
+        let selected_source: std::sync::Arc<str> = std::sync::Arc::from(selected.as_str());
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let syntax = analyzer
+            .prepared_syntax(scope.token(), &file)
+            .expect("prepared selected source");
+        let witness =
+            brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchSourceWitness::new(
+                std::sync::Arc::clone(&selected_source),
+                file.clone(),
+                syntax.source_oid(),
+            );
+        let mut memos =
+            brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos::default(
+            );
+        let first = qualified_logging_dispatch_answer_in(
+            &analyzer,
+            &file,
+            selected_source.as_ref(),
+            selected_start,
+            &mut memos,
+            None,
+            Some(&witness),
+        );
+        assert_eq!(
+            first.status,
+            Some(DefinitionLookupStatus::Resolved),
+            "{first:?}"
+        );
+        let start = caller.find("log::info!").unwrap();
+        let answer = qualified_logging_dispatch_answer_in(
+            &analyzer, &file, &caller, start, &mut memos, None, None,
+        );
+        assert_eq!(
+            answer.status,
+            Some(DefinitionLookupStatus::Incomplete),
+            "{answer:?}"
+        );
+        assert!(
+            answer
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("snapshot_stale")),
+            "the caller source must not be resolved against another revision: {answer:?}"
+        );
+    }
+
+    #[test]
+    fn cancelled_ancestor_module_walk_propagates_cancelled() {
+        use super::super::std_types::{
+            prelude_chain_entered_for_test, prelude_chain_entry_remaining_for_test,
+            reset_prelude_chain_entry_for_test,
+        };
+        use super::super::test_support::{analyzed_file, certified_project};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+
+        const CHILD: &str = "pub fn run() { log::info!(\"{}\", 1); }";
+        const MANIFEST: &str = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nlog=\"0.4\"\n";
+        let fixture = || {
+            certified_project(&[
+                ("Cargo.toml", MANIFEST),
+                ("src/lib.rs", "mod child;"),
+                ("src/child.rs", CHILD),
+            ])
+        };
+        let start = CHILD.find("log::info!").unwrap();
+        // Calibrate how many cancellation checks precede the ancestor walk on
+        // this fixture; then trip the token on the first check after entry.
+        reset_prelude_chain_entry_for_test();
+        let (_calibration_fixture, calibration) = fixture();
+        let calibration_file = analyzed_file(&calibration, "src/child.rs");
+        let calibration_token = CancellationToken::cancel_after_checks_for_test(1_000_000);
+        let mut calibration_memos = SpecialDispatchMemos::default();
+        let calibration_answer = qualified_logging_dispatch_answer_in(
+            &calibration,
+            &calibration_file,
+            CHILD,
+            start,
+            &mut calibration_memos,
+            Some(&calibration_token),
+            None,
+        );
+        assert!(
+            calibration_answer.status == Some(DefinitionLookupStatus::Resolved),
+            "{calibration_answer:?}"
+        );
+        assert!(prelude_chain_entered_for_test());
+        let remaining = prelude_chain_entry_remaining_for_test().expect("calibration token");
+        let checks_before_walk = 1_000_000 - remaining;
+        assert!(checks_before_walk > 0);
+
+        reset_prelude_chain_entry_for_test();
+        let (_fixture, analyzer) = fixture();
+        let file = analyzed_file(&analyzer, "src/child.rs");
+        let token = CancellationToken::cancel_after_checks_for_test(checks_before_walk + 1);
+        let mut memos = SpecialDispatchMemos::default();
+        let answer = qualified_logging_dispatch_answer_in(
+            &analyzer,
+            &file,
+            CHILD,
+            start,
+            &mut memos,
+            Some(&token),
+            None,
+        );
+        assert!(
+            prelude_chain_entered_for_test(),
+            "the cancellation must arrive during the ancestor walk"
+        );
+        assert!(token.cancel_after_checks_tripped_for_test());
+        assert!(answer.cancelled, "{answer:?}");
+        assert_eq!(answer.status, None, "{answer:?}");
     }
 }

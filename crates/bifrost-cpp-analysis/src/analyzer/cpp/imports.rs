@@ -34,20 +34,18 @@ use std::sync::Arc;
 
 pub(super) fn reverse_include_index_bytes(index: &ReverseIncludeIndex) -> usize {
     use brokk_bifrost_core::allocation_size::allocation_size;
-    let mut bytes =
-        allocation_size(index.capacity().saturating_mul(
-            2 * std::mem::size_of::<(ProjectFile, Arc<HashSet<ProjectFile>>)>() + 1,
-        ));
+    let mut bytes = brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
+        ProjectFile,
+        Arc<HashSet<ProjectFile>>,
+    )>(index.capacity());
     for (file, includers) in index {
         bytes = bytes
             .saturating_add(file.allocated_heap_bytes())
             .saturating_add(allocation_size(
                 std::mem::size_of::<HashSet<ProjectFile>>() + 2 * std::mem::size_of::<usize>(),
             ))
-            .saturating_add(allocation_size(
-                includers
-                    .capacity()
-                    .saturating_mul(2 * std::mem::size_of::<ProjectFile>() + 1),
+            .saturating_add(brokk_bifrost_cpp::allocated_cpp_table_bytes::<ProjectFile>(
+                includers.capacity(),
             ));
         for includer in includers.iter() {
             bytes = bytes.saturating_add(includer.allocated_heap_bytes());
@@ -180,9 +178,7 @@ impl ImportAnalysisProvider for CppAnalyzer {
                     }
                     let bytes = brokk_bifrost_core::allocation_size::allocation_size(
                         std::mem::size_of::<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>>() + 2 * std::mem::size_of::<usize>()
-                    ).saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
-                        resolved.capacity().saturating_mul(2 * std::mem::size_of::<CodeUnit>() + 1)
-                    ))
+                    ).saturating_add(brokk_bifrost_cpp::allocated_cpp_table_bytes::<CodeUnit>(resolved.capacity()))
                         .saturating_add(resolved.iter().fold(0usize, |bytes, unit: &CodeUnit| {
                             bytes.saturating_add(unit.allocated_bytes())
                         }));
@@ -944,22 +940,14 @@ pub(crate) struct TransitiveReverseTuIndex {
 
 impl TransitiveReverseTuIndex {
     pub(super) fn allocated_bytes(&self) -> usize {
-        use brokk_bifrost_core::allocation_size::allocation_size;
-        let mut bytes = allocation_size(
-            self.translation_units
-                .capacity()
-                .saturating_mul(std::mem::size_of::<ProjectFile>()),
-        )
-        .saturating_add(allocation_size(
-            self.component_of_file
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(ProjectFile, u32)>() + 1),
-        ))
-        .saturating_add(allocation_size(
-            self.component_units
-                .capacity()
-                .saturating_mul(std::mem::size_of::<TranslationUnitSet>()),
-        ));
+        let mut bytes = brokk_bifrost_core::hash::allocated_vec_slot_bytes(&self.translation_units)
+            .saturating_add(brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
+                ProjectFile,
+                u32,
+            )>(self.component_of_file.capacity()))
+            .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                &self.component_units,
+            ));
         for file in &self.translation_units {
             bytes = bytes.saturating_add(file.allocated_heap_bytes());
         }
@@ -967,11 +955,8 @@ impl TransitiveReverseTuIndex {
             bytes = bytes.saturating_add(file.allocated_heap_bytes());
         }
         for component in &self.component_units {
-            bytes = bytes.saturating_add(allocation_size(
-                component
-                    .words
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u64>()),
+            bytes = bytes.saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                &component.words,
             ));
         }
         bytes

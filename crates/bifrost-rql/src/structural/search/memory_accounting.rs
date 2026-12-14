@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 use super::*;
+use brokk_bifrost_rql_api::structural::results::{
+    ContractDependency, ContractPlace, ContractPort, ContractStateWrite,
+};
 use std::mem::{size_of, size_of_val};
 
 use super::type_flow::AbsentMemberRootEvidence;
@@ -334,6 +337,7 @@ pub(super) fn query_step_heap_bytes(step: &QueryStep) -> usize {
         | Callees(_)
         | CallSitesTo(_)
         | ContractCases { .. }
+        | ValueTransfers { .. }
         | GuardedPaths { .. }
         | CallSitesFrom(_)
         | ReceiverOutcome
@@ -827,6 +831,7 @@ pub(super) fn pipeline_trace_value_heap_bytes(value: &PipelineTraceValue) -> usi
         PipelineTraceValue::BranchRelation(_) => size_of::<BranchRelationValue>(),
         PipelineTraceValue::GuardedPath(value) => value.heap_bytes(),
         PipelineTraceValue::ContractCase(value) => value.heap_bytes(),
+        PipelineTraceValue::ValueTransfer(value) => value.heap_bytes(),
         PipelineTraceValue::LoopRelation(_) => size_of::<LoopRelationValue>(),
         PipelineTraceValue::Directive(_) => 0,
         PipelineTraceValue::CppExpression(_) => size_of::<CppExpressionValue>(),
@@ -1000,6 +1005,7 @@ pub(super) fn pipeline_value_heap_bytes(value: &PipelineValue) -> usize {
         PipelineValue::BranchRelation(_) => size_of::<BranchRelationValue>(),
         PipelineValue::GuardedPath(value) => value.heap_bytes(),
         PipelineValue::ContractCase(value) => value.heap_bytes(),
+        PipelineValue::ValueTransfer(value) => value.heap_bytes(),
         PipelineValue::LoopRelation(_) => size_of::<LoopRelationValue>(),
         PipelineValue::Directive(_) => 0,
         PipelineValue::CppExpression(_) => size_of::<CppExpressionValue>(),
@@ -1112,6 +1118,7 @@ pub(super) fn pipeline_key_bytes(key: &PipelineKey) -> usize {
         | PipelineKey::FieldRead(id)
         | PipelineKey::GuardedPath(id)
         | PipelineKey::ContractCase(id)
+        | PipelineKey::ValueTransfer(id)
         | PipelineKey::LoopRelation(id)
         | PipelineKey::CppExpression(id)
         | PipelineKey::StatementReachability(id)
@@ -2417,6 +2424,7 @@ impl HeapBytes for DetailedCodeQueryKey {
             | Self::RustPointerFinding { id } => id.heap_bytes(),
             Self::GuardedPath { path_id } => path_id.heap_bytes(),
             Self::ContractCase { case_id } => case_id.heap_bytes(),
+            Self::ValueTransfer { transfer_id } => transfer_id.heap_bytes(),
             Self::ProgramPoint { id, procedure_id }
             | Self::ControlEdge { id, procedure_id }
             | Self::NilnessOperation { id, procedure_id }
@@ -3316,7 +3324,7 @@ mod shared_allocation_tests {
     }
 }
 
-impl HeapBytes for ContractCaseValue {
+impl<R: HeapBytes> HeapBytes for LocatedRow<R> {
     fn heap_bytes(&self) -> usize {
         self.row.heap_bytes()
             + self.procedure_file.heap_bytes()
@@ -3326,6 +3334,33 @@ impl HeapBytes for ContractCaseValue {
                 .map_or(0, |(file, _)| file.heap_bytes())
     }
 }
+struct_heap!(CodeQueryValueTransfer {
+    transfer_id,
+    procedure,
+    selected_port,
+    source,
+    sink,
+    transfers,
+    guards,
+    collapsed_branches,
+    alternatives,
+    loops,
+    open,
+    call_frames
+});
+struct_heap!(ValueTransferSelectedPort {
+    site,
+    written_operand,
+    place,
+    callee
+});
+struct_heap!(ValueTransferEndpoint {
+    site,
+    written_operand,
+    place,
+    callee
+});
+struct_heap!(ValueTransferStep { site, path });
 struct_heap!(CodeQueryContractCase {
     case_id,
     procedure,
@@ -3339,7 +3374,25 @@ struct_heap!(CodeQueryContractCase {
     prior,
     alternatives,
     loops,
-    open
+    open,
+    dependencies,
+    writes
+});
+impl HeapBytes for ContractPort {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Receiver | Self::Formal { .. } => 0,
+            Self::Opaque { site } => site.heap_bytes(),
+        }
+    }
+}
+struct_heap!(ContractPlace { port, path });
+struct_heap!(ContractDependency { place, site });
+struct_heap!(ContractStateWrite {
+    place,
+    site,
+    operator,
+    value
 });
 struct_heap!(ContractOutcome {
     written,
@@ -3612,5 +3665,75 @@ mod guarded_path_alternatives_tests {
                 "{name}: {bytes} bytes did not grow by {HEAVY} over {baseline}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod value_transfer_heap_tests {
+    use super::*;
+    use brokk_bifrost_rql_api::structural::results::{
+        ContractPlace, ContractPort, ValueTransferSelectedPortKind,
+    };
+
+    #[test]
+    fn a_value_transfer_counts_its_call_frames() {
+        let mut row = brokk_bifrost_rql_api::value_transfer_fixture();
+        let base = row.heap_bytes();
+        row.call_frames.push(GuardedPathCallFrame {
+            depth: 1,
+            call_site: GuardedPathSiteRef {
+                file: "x".repeat(1000),
+                range: None,
+                call_site_id: None,
+                ast_id: None,
+                snippet: None,
+            },
+            callee: GuardedPathProcedureRef {
+                file: "y".repeat(1000),
+                name: "z".repeat(1000),
+                range: None,
+                declaration_id: None,
+                procedure_id: None,
+            },
+            bindings: vec![GuardedPathBinding {
+                formal: "f".repeat(1000),
+                actual: Some("a".repeat(1000)),
+                kind: "positional".to_owned(),
+            }],
+            async_mode: GuardedPathAsyncMode::Sync,
+        });
+        assert!(
+            row.heap_bytes() >= base + 5000,
+            "{base} {}",
+            row.heap_bytes()
+        );
+    }
+
+    #[test]
+    fn a_selected_port_counts_its_place_and_callee() {
+        let site = || GuardedPathSiteRef {
+            file: "x".repeat(1000),
+            range: None,
+            call_site_id: None,
+            ast_id: None,
+            snippet: None,
+        };
+        let mut port = ValueTransferSelectedPort {
+            kind: ValueTransferSelectedPortKind::Argument,
+            site: None,
+            written_operand: String::new(),
+            place: None,
+            callee: None,
+            ordinal: Some(0),
+        };
+        let base = port.heap_bytes();
+        port.callee = Some(site());
+        let with_callee = port.heap_bytes();
+        assert!(with_callee >= base + 1000, "{base} {with_callee}");
+        port.place = Some(ContractPlace {
+            port: ContractPort::Receiver,
+            path: vec!["f".repeat(1000)],
+        });
+        assert!(port.heap_bytes() >= with_callee + 1000);
     }
 }

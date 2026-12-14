@@ -63,6 +63,7 @@ pub mod test_support;
 
 mod commonjs;
 mod primary;
+mod shape_preservation;
 mod type_source;
 
 mod knowledge;

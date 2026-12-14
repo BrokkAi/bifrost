@@ -4,12 +4,10 @@ use crate::analyzer::content_identity::WorkspaceContentIdentity;
 use crate::query::{LanguageRule, QueryPathScope};
 #[cfg(debug_assertions)]
 use brokk_bifrost_analysis::analyzer::i_analyzer::record_read_with_ledger_snapshot;
-use brokk_bifrost_analysis::analyzer::languages::{
-    omission_covers_workspace_language, omission_hides_workspace_source,
-};
 use brokk_bifrost_analysis::analyzer::selected_source_gaps::bounded_path_text;
 pub(super) use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
     RefusalCoverage, RefusedSource, record_refused_source_read, refused_source_coverage,
+    refused_source_covers_scope,
 };
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralRecoveredInventoryOutcome;
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralUnreadItemPoint;
@@ -1065,23 +1063,9 @@ pub(super) fn seed_covers_refused_source(
     where_globs: &QueryPathScope,
     present_languages: &std::collections::BTreeSet<Language>,
 ) -> bool {
-    match source.omission() {
-        None => {
-            (languages.is_empty() || languages.contains(&selected_as))
-                && (source.language_wide() || where_globs.matches(&source.path))
-        }
-        Some(_) if source.covers_any_language() => true,
-        Some(omission) => {
-            (source.language_wide() || where_globs.matches(&source.path))
-                && if languages.is_empty() {
-                    omission_hides_workspace_source(present_languages.iter().copied(), omission)
-                } else {
-                    languages.iter().any(|language| {
-                        omission_covers_workspace_language(*language, omission, present_languages)
-                    })
-                }
-        }
-    }
+    refused_source_covers_scope(source, selected_as, languages, present_languages, |path| {
+        where_globs.matches(path)
+    })
 }
 
 /// The `source_admission_refused` gap naming `source`, attributed to its file.

@@ -33,6 +33,7 @@ mod rust_analyzer_semantic_workspace_oracle_value_flow_tests {
             }
         "#;
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("app.rs", source)]);
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         let workspace = fixture.analyzer.clone();
         let oracle = WorkspaceSemanticOracle::new(&workspace);
         let file = ProjectFile::new(fixture.project_root(), "app.rs");

@@ -535,6 +535,8 @@ pub(super) struct JvmContextPreparation {
     qualifier_names_by_demand: HashMap<String, HashSet<String>>,
     package_reference_occurrences: Vec<crate::analyzer::resolution::LoweredPackageReference>,
     package_references: Vec<crate::analyzer::resolution::LoweredPackageReference>,
+    // Every Java type reference can encounter an open same-package rung.
+    java_on_demand_type_lookups: HashMap<SemanticId, SemanticId>,
     // Exact enclosing packaging clauses for each selected Scala occurrence.
     // None means the producer has not certified the clause boundary at this site.
     scala_reference_packages: HashMap<SemanticId, Option<Vec<String>>>,
@@ -686,6 +688,7 @@ impl JvmContextPreparation {
             heap.vec(references);
             heap.add(references.len().saturating_mul(UNCENSUSED_ELEMENT_BYTES));
         }
+        heap.map(&self.java_on_demand_type_lookups);
         heap.btree_set(&self.same_package_lookups);
         heap.map(&self.references_by_name);
         for (name, references) in &self.references_by_name {
@@ -852,6 +855,7 @@ pub(super) struct StoreJvmImportContextSnapshot {
     preparation: Option<JvmContextPreparation>,
     access_policies: super::java_access::JvmAccessPolicyMemo,
     on_demand_ranks: Vec<(SemanticId, super::jvm_demand::JvmBindingPrecedence)>,
+    acquisition_obligations: HashMap<SemanticId, crate::analyzer::resolution::QueryObligation>,
 }
 
 // Policy evaluation runs points on several threads under one request memo.
@@ -896,6 +900,44 @@ impl JvmImportContextSnapshotState for StoreJvmImportContextSnapshot {
         }
         heap.map(&self.access_policies);
         heap.vec(&self.on_demand_ranks);
+        heap.map(&self.acquisition_obligations);
+        for obligation in self.acquisition_obligations.values() {
+            heap.add(
+                obligation.kind.capacity()
+                    + obligation.subject.capacity()
+                    + obligation.detail.capacity(),
+            );
+            if let Some(jvm) = &obligation.jvm_acquisition {
+                heap.add(jvm.gap.dependency_id.capacity() + jvm.spelling.capacity());
+                heap.add(jvm.gap.partial_pack_id.as_ref().map_or(0, String::capacity));
+                use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause;
+                match &jvm.gap.cause {
+                    JvmDependencyGapCause::Unresolved(probes) => {
+                        heap.vec(probes);
+                        for probe in probes {
+                            heap.add(probe.path.capacity());
+                        }
+                    }
+                    JvmDependencyGapCause::ListingOmitted(paths) => {
+                        heap.vec(paths);
+                        for path in paths {
+                            heap.add(path.capacity());
+                        }
+                    }
+                    JvmDependencyGapCause::PartialManifest(path)
+                    | JvmDependencyGapCause::UnparsedPom(path)
+                    | JvmDependencyGapCause::UnreadableProbe(path) => heap.add(path.capacity()),
+                    JvmDependencyGapCause::ArtifactUnread { path, code } => {
+                        heap.add(path.capacity() + code.capacity());
+                    }
+                    JvmDependencyGapCause::MissingRevisionBuildAuthority
+                    | JvmDependencyGapCause::PreparationFailure(_)
+                    | JvmDependencyGapCause::PartialCoverage
+                    | JvmDependencyGapCause::DiscoveryIncomplete { .. }
+                    | JvmDependencyGapCause::PlatformOverride => {}
+                }
+            }
+        }
         // A floor per entry, so the memo's byte cap also bounds its entry count
         // whatever the census misses.
         heap.total().max(JVM_IMPORT_CONTEXT_SNAPSHOT_FLOOR_BYTES)
@@ -1189,6 +1231,13 @@ pub(super) type JvmDeclaredOwnerMemo = ExactReadMemo<
     >,
 >;
 pub(super) type JvmDeclarationPackageMemo = ExactReadMemo<(SemanticId, (u64, u64)), Option<String>>;
+pub(super) type JvmAcquisitionMemo = ExactReadMemo<
+    brokk_bifrost_resolution::operation::services::SelectedJvmSourceSet,
+    (
+        brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead,
+        Arc<dyn std::any::Any + Send + Sync>,
+    ),
+>;
 
 #[derive(Clone)]
 struct JvmOnDemandType {
@@ -1196,6 +1245,21 @@ struct JvmOnDemandType {
     precedence: super::jvm_demand::JvmBindingPrecedence,
     package: String,
     source: Option<SelectedJavaOnDemandSource>,
+}
+
+fn jvm_on_demand_priority(
+    language: Language,
+    default_rank: u32,
+    precedence: super::jvm_demand::JvmBindingPrecedence,
+) -> (u32, u32) {
+    (
+        precedence.rank,
+        if precedence.rank == default_rank && language != Language::Java {
+            precedence.depth
+        } else {
+            u32::MAX
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -1273,6 +1337,8 @@ struct JvmOnDemandObservation {
     /// definition preempted them, or no provider was selected for a name that
     /// needs one.
     unsearched: bool,
+    acquisition_open: bool,
+    authored_acquisition_open: bool,
 }
 
 impl JvmOnDemandObservation {
@@ -1283,6 +1349,8 @@ impl JvmOnDemandObservation {
             lexical: false,
             same_package: false,
             unsearched: false,
+            acquisition_open: false,
+            authored_acquisition_open: false,
         }
     }
 }
@@ -1327,6 +1395,7 @@ struct JvmSimpleTypeNameDecision {
     /// Assembled with inherited member-type tiers: any Open decision keeps a
     /// lower positive choice possible only.
     open_inherited_rank: Option<u32>,
+    acquisition_open: bool,
     /// Some tier value came from the operation's inherited-tier table, so the
     /// answer depends on the walk and its reuse is refused.
     consumed_walk: bool,
@@ -1490,7 +1559,7 @@ impl JvmSimpleTypeNameDecision {
             rank: on_demand_rank,
             contributors: vec![TierContributor {
                 candidates,
-                closure: if closed {
+                closure: if closed && !observed.authored_acquisition_open {
                     ContributorClosure::Closed(TierReceipt {
                         selected_read: "jvm-on-demand-package-plan",
                     })
@@ -1509,6 +1578,7 @@ impl JvmSimpleTypeNameDecision {
             consumed_walk,
             open_inherited_rank: open_inherited_rank
                 .filter(|rank| Some(*rank) == highest_open_rank),
+            acquisition_open: observed.acquisition_open || observed.authored_acquisition_open,
             selected_owner: None,
         }
     }
@@ -1528,14 +1598,18 @@ impl JvmSimpleTypeNameDecision {
             TierDecision::Ambiguous { candidates, .. } if candidates.iter().all(nearer) => {
                 JvmOnDemandTypeChoice::Unavailable
             }
-            TierDecision::Open { .. } if self.open_inherited_rank.is_some() => match &self.lower {
-                JvmOnDemandTypeChoice::Indexed(winner)
-                | JvmOnDemandTypeChoice::Alias(winner)
-                | JvmOnDemandTypeChoice::Intrinsic(winner) => {
-                    JvmOnDemandTypeChoice::Possible(winner.clone())
+            TierDecision::Open { .. }
+                if self.open_inherited_rank.is_some() || self.acquisition_open =>
+            {
+                match &self.lower {
+                    JvmOnDemandTypeChoice::Indexed(winner)
+                    | JvmOnDemandTypeChoice::Alias(winner)
+                    | JvmOnDemandTypeChoice::Intrinsic(winner) => {
+                        JvmOnDemandTypeChoice::Possible(winner.clone())
+                    }
+                    other => other.clone(),
                 }
-                other => other.clone(),
-            },
+            }
             _ => self.lower.clone(),
         }
     }
@@ -1572,6 +1646,31 @@ impl crate::analyzer::resolution::fact_resolution::LexicalAnswerFinalizer
             consumed_walk: false,
             labelled_incomplete: false,
         };
+        if self
+            .operation
+            .java_default_import_competes(reference, &answer, cancellation)?
+        {
+            let label = brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen;
+            let reason = ResolutionIncompleteReason::UnsupportedSemantic(
+                self.operation
+                    .ready
+                    .context_identities
+                    .named_unaudited_semantic(
+                        CanonicalHasher::new(b"java-on-demand-default-competition:v1").finish(),
+                        label,
+                        "Java on-demand imports may compete with java.lang",
+                    ),
+            );
+            let completion = answer
+                .completion()
+                .combine(&ResolutionCompletion::incomplete([reason]));
+            return Ok(FinalizedLexicalAnswer {
+                answer: Arc::new(ResolutionAnswer::new([], [], completion)),
+                withheld: None,
+                consumed_walk: false,
+                labelled_incomplete: true,
+            });
+        }
         if self.operation.jvm_inherited_tier_knowledge.is_none() {
             return Ok(unchanged(answer));
         }
@@ -1815,12 +1914,20 @@ pub(super) fn assert_compatible_scoped_gap_reasons(
             "scoped alias coverage gaps sharing a reason disagree on closure"
         );
     } else {
-        // A package-demand token can represent several references. Only the
-        // representative source reference may differ for one owned reason.
+        // A package-demand token can represent several references, so its
+        // representative source reference can differ for one owned reason.
         let mut previous = previous.clone();
         let mut current = current.clone();
         previous.source_reference = None;
         current.source_reference = None;
+        if previous.kind
+            == brokk_bifrost_store_api::resolution::FrozenLabel::JvmModelDeclaredImport.label()
+            && current.kind == previous.kind
+        {
+            // The reason names the model owner's member boundary, while each
+            // import declaration attaches it through its own source token.
+            previous.source_token = current.source_token;
+        }
         assert_eq!(
             previous, current,
             "scoped gaps sharing a reason disagree on provenance or closure"
@@ -2774,20 +2881,29 @@ impl SelectedResolutionOperation<'_, '_> {
         &self,
         source_language: Language,
         caller_path: &str,
-    ) -> Result<JvmImportContextSnapshotKey> {
-        Ok(JvmImportContextSnapshotKey {
+    ) -> Result<
+        std::result::Result<
+            JvmImportContextSnapshotKey,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        >,
+    > {
+        let providers = match self.try_jvm_external_provider_ids()? {
+            Ok(providers) => providers,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        Ok(Ok(JvmImportContextSnapshotKey {
             language: source_language,
             path: caller_path.to_owned(),
             scope: self.ready.inventory.scope_identity(),
             routing: self.ready.inventory.routing_digest(),
-            providers: self.jvm_external_provider_ids()?.to_vec(),
+            providers: providers.to_vec(),
             model_set: self
                 .ready
                 .model_authority()
                 .map(|authority| authority.active_model_set_hash().to_owned()),
             native_rejection_trace: crate::analyzer::resolution::resolution_diagnostics()
                 .native_rejection_projection_active(),
-        })
+        }))
     }
 
     /// A snapshot is published from, and restored into, only an operation
@@ -2885,6 +3001,17 @@ impl SelectedResolutionOperation<'_, '_> {
                 .iter()
                 .map(|(identity, rank)| (*identity, *rank))
                 .collect(),
+            acquisition_obligations: {
+                let obligations = self.jvm_acquisition_obligations.borrow();
+                scoped_gaps
+                    .iter()
+                    .filter_map(|gap| {
+                        obligations
+                            .get(&gap.reason)
+                            .map(|obligation| (gap.reason, obligation.clone()))
+                    })
+                    .collect()
+            },
         }));
         Ok((context, Ok(snapshot)))
     }
@@ -2961,6 +3088,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 .iter()
                 .map(|(identity, policy)| (*identity, Arc::clone(policy))),
         );
+        self.jvm_acquisition_obligations
+            .borrow_mut()
+            .extend(snapshot.acquisition_obligations.clone());
         let mut ranks = self.jvm_on_demand_type_ranks.borrow_mut();
         for &(identity, rank) in &snapshot.on_demand_ranks {
             ranks.insert(identity, rank);
@@ -2996,7 +3126,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 }
             }
         }
-        if !matches!(context, JvmImportContext::Cancelled) && !cancellation.is_cancelled() {
+        // Unavailable may be an execution-dependent provider stop. Do not
+        // retain it as a negative context for a later lookup in this operation.
+        if matches!(context, JvmImportContext::Ready { .. }) && !cancellation.is_cancelled() {
             self.jvm_file_contexts
                 .borrow_mut()
                 .insert(key, context.clone());
@@ -3616,6 +3748,16 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(None);
         };
+        let mut java_on_demand_type_lookups = HashMap::default();
+        if source_language == Language::Java {
+            for row in &package_reference_occurrences {
+                if row.namespace == ResolutionNamespace::Type {
+                    java_on_demand_type_lookups
+                        .entry(row.reference)
+                        .or_insert(row.lookup);
+                }
+            }
+        }
         let Some(package_plan) = self.jvm_file_package_plan(
             source_language,
             source.fragment(),
@@ -3639,6 +3781,7 @@ impl SelectedResolutionOperation<'_, '_> {
             qualifier_names_by_demand,
             package_reference_occurrences,
             package_references,
+            java_on_demand_type_lookups,
             scala_reference_packages,
             scala_local_package_by_token,
             same_package_lookups,
@@ -5101,6 +5244,57 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut package_bridges = implicit.bridges.clone();
         scoped_gaps.extend(implicit.gaps.iter().cloned());
         same_package_lookups.extend(implicit.same_package_lookups.iter().copied());
+        // Package bridge construction deduplicates shared tokens. Acquisition
+        // obligations instead belong to each original reference occurrence.
+        if source_language == Language::Java {
+            let providers = &prepared.external_providers;
+            let routes = match lookup {
+                Some(name) => prepared
+                    .references_by_name
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(|reference| (reference.token, reference.lookup))
+                    .collect::<BTreeSet<_>>(),
+                None => providers.references_by_route.keys().copied().collect(),
+            };
+            for (token, lookup) in routes {
+                let Some(references) = providers.references_by_route.get(&(token, lookup)) else {
+                    continue;
+                };
+                let recipe = &providers.recipes[&lookup];
+                for &reference in references {
+                    if !unqualified_type_references.contains(&reference) {
+                        continue;
+                    }
+                    let Some(decision) = self.jvm_simple_type_name_decision(
+                        &prepared,
+                        reference,
+                        lookup,
+                        recipe,
+                        cancellation,
+                    )?
+                    else {
+                        return Ok(JvmImportContext::Cancelled);
+                    };
+                    if decision.acquisition_open
+                        && matches!(decision.decision, TierDecision::Open { .. })
+                        && self
+                            .jvm_acquisition_context_gaps(
+                                &prepared,
+                                token,
+                                reference,
+                                recipe,
+                                &mut scoped_gaps,
+                                cancellation,
+                            )?
+                            .is_none()
+                    {
+                        return Ok(JvmImportContext::Cancelled);
+                    }
+                }
+            }
+        }
         let references = match lookup {
             Some(name) => prepared
                 .references_by_name
@@ -5543,6 +5737,18 @@ impl SelectedResolutionOperation<'_, '_> {
             "the recipe spells the lookup the decision answers"
         );
         if let Some(decision) = prepared.simple_type_name_decisions.get(&reference) {
+            if prepared.source.semantic_language() == Language::Java
+                && matches!(
+                    self.ready.jvm_model_services(),
+                    super::JvmModelServices::Available { .. }
+                )
+                && matches!(
+                    self.jvm_acquisition(prepared, cancellation)?,
+                    brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead::Stop
+                )
+            {
+                return Ok(None);
+            }
             debug_assert_eq!(
                 decision.lookup, lookup,
                 "one reference asks one simple-type-name question"
@@ -5678,6 +5884,13 @@ impl SelectedResolutionOperation<'_, '_> {
             on_demand_rank = tiers.on_demand_rank;
             consumed_walk = tiers.consumed_walk;
         }
+        if prepared.source.semantic_language() == Language::Java && observed.acquisition_open {
+            let same_package_tier = nearer.last_mut().expect("Java has a same-package tier");
+            same_package_tier.contributors.push(TierContributor {
+                candidates: Vec::new(),
+                closure: ContributorClosure::Open,
+            });
+        }
         let mut decision = JvmSimpleTypeNameDecision::from_tiers(
             lookup,
             nearer,
@@ -5745,14 +5958,18 @@ impl SelectedResolutionOperation<'_, '_> {
                 let semantic =
                     identities.external_owner_semantic(&owner, &self.ready.shared_names());
                 let proposal = if let SelectedJavaTypeNameWinner::ExplicitImport(token) = &winner {
+                    let winner_recipes = &prepared.binders.iter().find(|binder| {
+                        matches!(&binder.half, SelectedRootPathHalf::Import { token: candidate, .. } if candidate == token)
+                    }).expect("selected import has a binder").recipes;
                     let mut proved_sites = BTreeSet::new();
                     for binder in &prepared.binders {
                         let Some(route) = &binder.route else { continue };
                         let selected = match route.kind {
-                            SelectedImportRouteKind::SingleType => matches!(
-                                &binder.half,
-                                SelectedRootPathHalf::Import { token: candidate, .. } if candidate == token
-                            ),
+                            // Repeated single-type imports of the same path
+                            // contribute separate source sites to one winner.
+                            SelectedImportRouteKind::SingleType => {
+                                binder.recipes == *winner_recipes
+                            }
                             SelectedImportRouteKind::TypeOnDemand => {
                                 binder.recipes.last().is_some_and(|demand| {
                                     demand.namespace() == ResolutionNamespace::Type
@@ -6347,6 +6564,35 @@ impl SelectedResolutionOperation<'_, '_> {
         } else {
             prepared.source_package.as_deref().unwrap_or("")
         };
+        // TEMPORARY (#20744): acquisition reads require analyzer services so
+        // they can be recorded. PR1b must propagate services through every
+        // SelectedJvmRecipe caller and remove this bypass before A-FLIP-J.
+        let (acquisition_open, listing_open) = if language == Language::Java
+            && matches!(
+                self.ready.jvm_model_services(),
+                super::JvmModelServices::Available { .. }
+            ) {
+            use brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead;
+            match self.jvm_acquisition(prepared, cancellation)? {
+                SelectedJvmAcquisitionRead::Complete => (false, false),
+                SelectedJvmAcquisitionRead::Gaps(_) => (true, false),
+                SelectedJvmAcquisitionRead::Open(_) => (true, true),
+                SelectedJvmAcquisitionRead::Stop => return Ok(None),
+            }
+        } else {
+            (false, false)
+        };
+        let authored_acquisition_open = acquisition_open
+            && prepared
+                .binders
+                .iter()
+                .filter(|binder| jvm_on_demand_import(binder))
+                .any(|binder| {
+                    let package = jvm_on_demand_package(binder);
+                    listing_open || (package != "java" && !package.starts_with("java."))
+                });
+        let acquisition_open = acquisition_open
+            && (listing_open || (same_package != "java" && !same_package.starts_with("java.")));
         let same_package_local = if language == Language::Scala {
             scala_token
                 .is_some_and(|token| prepared.scala_local_package_by_token.contains_key(&token))
@@ -6379,6 +6625,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 lexical: has_local_definition,
                 same_package: same_package_local,
                 unsearched: true,
+                acquisition_open,
+                authored_acquisition_open,
             }));
         }
         // With no selected provider, a name that needs one cannot be searched.
@@ -6392,6 +6640,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 lexical: has_local_definition,
                 same_package: same_package_local,
                 unsearched: true,
+                acquisition_open,
+                authored_acquisition_open,
             }));
         }
         let package_coordinate = local.as_ref().and_then(|evidence| {
@@ -6453,16 +6703,7 @@ impl SelectedResolutionOperation<'_, '_> {
         // its external half and is never sent to the external owner reader.
         let default_rank =
             binding_origin_rank(language, BindingOrigin::DefaultImport).expect("default rank");
-        let priority = |precedence: super::jvm_demand::JvmBindingPrecedence| {
-            (
-                precedence.rank,
-                if precedence.rank == default_rank {
-                    precedence.depth
-                } else {
-                    u32::MAX
-                },
-            )
-        };
+        let priority = |precedence| jvm_on_demand_priority(language, default_rank, precedence);
         packages
             .sort_by_key(|(package, precedence, _, _)| (priority(*precedence), package.clone()));
         let mut deciding_rank = packages
@@ -6611,6 +6852,17 @@ impl SelectedResolutionOperation<'_, '_> {
                     self.profile_jvm_read("on_demand_external_type", (&package, recipe.spelling()));
                 }
                 let declared = self.jvm_declared_type(language, &fqn)?;
+                if language == Language::Java
+                    && declared.is_some()
+                    && self.java_external_type_accessible(
+                        &fqn,
+                        &package,
+                        prepared.source_package.as_deref(),
+                        cancellation,
+                    ) == Some(false)
+                {
+                    continue;
+                }
                 let declared = match declared {
                     Some(declared) => declared,
                     None if brokk_bifrost_jvm::intrinsics::implicit_root_type_alias(
@@ -6634,6 +6886,7 @@ impl SelectedResolutionOperation<'_, '_> {
             // default-provider tables prove name absence without acquiring the
             // provider; a mounted positive member still takes precedence.
             if precedence.rank == default_rank
+                && (language != Language::Java || matches!(source, Some(SelectedJavaOnDemandSource::Default)))
                 // Walk the roots highest-first. A root that does not outrank this
                 // candidate ends the walk unblocked (Answer(true)); a higher root
                 // with a candidate of its own blocks it (Answer(false)); a higher
@@ -6778,6 +7031,8 @@ impl SelectedResolutionOperation<'_, '_> {
             lexical: has_local_definition,
             same_package: same_package_local,
             unsearched: false,
+            acquisition_open,
+            authored_acquisition_open,
         }))
     }
 
@@ -6875,6 +7130,128 @@ impl SelectedResolutionOperation<'_, '_> {
             gap.boundary_status =
                 Some(crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed);
             scoped_gaps.push(gap);
+        }
+        Ok(Some(()))
+    }
+
+    fn jvm_acquisition_context_gaps(
+        &self,
+        prepared: &JvmContextPreparation,
+        token: SemanticId,
+        reference: SemanticId,
+        recipe: &ResolutionLookupSemanticRecipe,
+        scoped_gaps: &mut Vec<JvmImportContextGap>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<()>> {
+        use crate::analyzer::resolution::query_obligations::{
+            JvmAcquisitionObligation, JvmAcquisitionTier,
+        };
+        use brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead;
+        let Some(seed) = self
+            .ready
+            .lexical_source()
+            .reference_seed(ResolutionQuery::new(reference), cancellation)?
+        else {
+            return Ok(None);
+        };
+        let Some(site) = seed.site_metadata().filter(|site| site.unqualified() && site.namespace() == ResolutionNamespace::Type && site.site_kind() == brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::TypeReference) else {
+            return Ok(Some(()));
+        };
+        let mut register = |mut gap: JvmImportContextGap, obligation| {
+            gap.boundary_status =
+                Some(crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed);
+            self.jvm_acquisition_obligations
+                .borrow_mut()
+                .insert(gap.reason, obligation);
+            scoped_gaps.push(gap);
+        };
+        let gaps = match self.jvm_acquisition(prepared, cancellation)? {
+            SelectedJvmAcquisitionRead::Complete => return Ok(Some(())),
+            SelectedJvmAcquisitionRead::Stop => return Ok(None),
+            SelectedJvmAcquisitionRead::Open(open) => {
+                let gap = self.jvm_import_context_gap(
+                    JvmImportContextGapSpec {
+                        source: prepared.source.fragment(),
+                        source_token: token,
+                        source_reference: Some(reference),
+                        kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen,
+                        owner: Some(format!(
+                            "acquisition-open:{}:{}",
+                            site.start_byte(),
+                            site.end_byte()
+                        )),
+                        lookup: recipe.clone(),
+                        detail: open.reason.to_owned(),
+                    },
+                    cancellation,
+                )?;
+                register(
+                    gap,
+                    crate::analyzer::resolution::QueryObligation::new(
+                        "jvm-acquisition-open",
+                        "JVM acquisition",
+                        open.reason,
+                    ),
+                );
+                return Ok(Some(()));
+            }
+            SelectedJvmAcquisitionRead::Gaps(gaps) => gaps,
+        };
+        let package = prepared.source_package.as_deref().unwrap_or("");
+        let same_package = package != "java" && !package.starts_with("java.");
+        let authored = prepared
+            .binders
+            .iter()
+            .filter(|binder| jvm_on_demand_import(binder))
+            .any(|binder| {
+                let package = jvm_on_demand_package(binder);
+                package != "java" && !package.starts_with("java.")
+            });
+        for tier in [
+            JvmAcquisitionTier::SamePackage,
+            JvmAcquisitionTier::OnDemand,
+        ] {
+            if (tier == JvmAcquisitionTier::SamePackage && !same_package)
+                || (tier == JvmAcquisitionTier::OnDemand && !authored)
+            {
+                continue;
+            }
+            for dependency in &gaps {
+                let identity = format!(
+                    "{}:{}:{:?}:{:?}:{}:{}",
+                    dependency.dependency_id,
+                    dependency.cause_label(),
+                    dependency.partial_pack_id,
+                    tier,
+                    site.start_byte(),
+                    site.end_byte()
+                );
+                let gap = self.jvm_import_context_gap(
+                    JvmImportContextGapSpec {
+                        source: prepared.source.fragment(),
+                        source_token: token,
+                        source_reference: Some(reference),
+                        kind: brokk_bifrost_store_api::resolution::FrozenLabel::JvmImportOwnerOpen,
+                        owner: Some(identity),
+                        lookup: recipe.clone(),
+                        detail: format!("Java acquisition gap for {}", recipe.spelling()),
+                    },
+                    cancellation,
+                )?;
+                let obligation = crate::analyzer::resolution::QueryObligation::new(
+                    "jvm-acquisition-gap",
+                    dependency.dependency_id.clone(),
+                    dependency.cause_label(),
+                )
+                .with_jvm_acquisition(JvmAcquisitionObligation {
+                    gap: dependency.clone(),
+                    spelling: recipe.spelling().to_owned(),
+                    tier,
+                    start_byte: site.start_byte(),
+                    end_byte: site.end_byte(),
+                });
+                register(gap, obligation);
+            }
         }
         Ok(Some(()))
     }
@@ -8236,7 +8613,15 @@ impl SelectedResolutionOperation<'_, '_> {
             lookups.insert(reference.lookup, target_lookups);
         }
         // Plan authored import peers for provider-free Type lookups, preserving shadows.
-        if !self.jvm_external_provider_ids()?.is_empty() || has_provider_free_type {
+        let providers = match self.try_jvm_external_provider_ids()? {
+            Ok(providers) => providers,
+            Err(
+                brokk_bifrost_resolution::operation::services::ExternalInventoryStop::NotPrepared,
+            ) => {
+                return Ok(None);
+            }
+        };
+        if !providers.is_empty() || has_provider_free_type {
             packages.extend(
                 binders
                     .iter()
@@ -12018,6 +12403,514 @@ pub(super) fn jvm_implicit_package_gap_kind(kind: &str) -> bool {
         kind,
         "jvm-default-import-package-open" | "jvm-pack-package-member"
     )
+}
+
+// An on-demand owner may be a package or a type. A caller package that is a
+// prefix of the owner could still be the member's actual declaring package.
+fn java_package_import_access(caller: &str, owner: &str) -> Option<bool> {
+    if caller == owner {
+        Some(true)
+    } else if caller.is_empty()
+        || owner
+            .strip_prefix(caller)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+    {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+impl SelectedResolutionOperation<'_, '_> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn jvm_acquisition_memo_probe_for_test(
+        &self,
+        path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        Option<(
+            brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead,
+            (usize, usize),
+        )>,
+    > {
+        let Some(prepared) =
+            self.jvm_import_context_preparation(Language::Java, path, cancellation)?
+        else {
+            return Ok(None);
+        };
+        let answer = self.jvm_acquisition(&prepared, cancellation)?;
+        let counts = self.jvm_acquisition_memo.borrow().bounded_counts();
+        Ok(Some((answer, counts)))
+    }
+
+    fn java_external_type_accessible(
+        &self,
+        fqn: &str,
+        provider_package: &str,
+        caller_package: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Option<bool> {
+        use crate::analyzer::semantic_model::overlay::ModelTypeOwnerAnswer;
+        use crate::analyzer::semantic_model::{TypeRef, Visibility};
+        let authority = self.ready.model_authority()?;
+        let models = authority.active_models()?;
+        let nominal = TypeRef::Named {
+            name: fqn.to_owned(),
+            arguments: Vec::new(),
+            nullable: false,
+        };
+        let ModelTypeOwnerAnswer::Unique { declaration, .. } = authority
+            .model_type_owner(
+                "java",
+                &nominal,
+                &models.model_provider_selection(),
+                cancellation,
+            )
+            .ok()?
+        else {
+            return None;
+        };
+        match declaration.visibility {
+            Visibility::Public => Some(true),
+            Visibility::Package => caller_package
+                .and_then(|caller| java_package_import_access(caller, provider_package)),
+            Visibility::Protected if caller_package == Some(provider_package) => Some(true),
+            Visibility::Protected => None,
+            Visibility::Private => Some(false),
+            Visibility::Internal | Visibility::ProtectedInternal => None,
+        }
+    }
+
+    fn jvm_acquisition(
+        &self,
+        prepared: &JvmContextPreparation,
+        cancellation: &CancellationToken,
+    ) -> Result<brokk_bifrost_resolution::operation::services::SelectedJvmAcquisitionRead> {
+        use super::super::selected_read::queries::jvm::{JvmSourceSet, JvmSourceSetProbe};
+        use brokk_bifrost_resolution::operation::services::{
+            SelectedJvmAcquisitionRead, SelectedJvmSourceRole, SelectedJvmSourceSet,
+        };
+        let rows = self
+            .ready
+            .recorded_read()
+            .selection::<JvmSourceSet>(&JvmSourceSetProbe {
+                context: prepared.context_id,
+                file_version: prepared.source_record.file_version_id(),
+                path: prepared.source.persisted_relative_path().to_owned(),
+            })?;
+        let (project, role) = match rows.as_slice() {
+            [(project, role)] if role == "main" => {
+                (Some(*project), Some(SelectedJvmSourceRole::Main))
+            }
+            [(project, role)] if role == "test" => {
+                (Some(*project), Some(SelectedJvmSourceRole::Test))
+            }
+            _ => (None, None),
+        };
+        let source = SelectedJvmSourceSet {
+            context: prepared.context_id,
+            project,
+            role,
+        };
+        let super::JvmModelServices::Available { analyzer, models } =
+            self.ready.jvm_model_services()
+        else {
+            self.ready.refuse_selected_read_reuse();
+            return Ok(SelectedJvmAcquisitionRead::Open(
+                crate::analyzer::semantic_model::FamilyOpen::jvm(
+                    "JVM acquisition service unavailable",
+                ),
+            ));
+        };
+        let Some(recorder) = analyzer.selected_read_recorder() else {
+            analyzer.refuse_read_reuse();
+            return Ok(analyzer.jvm_acquisition(models.as_deref(), source, cancellation));
+        };
+        let cached = self.jvm_acquisition_memo.borrow().get(&source).cloned();
+        if let Some((answer, receipt)) = cached {
+            recorder.recording.replay(receipt.as_ref());
+            return Ok(answer);
+        }
+        let mut answer = None;
+        let mut read = || {
+            answer = Some(analyzer.jvm_acquisition(models.as_deref(), source, cancellation));
+            Ok(())
+        };
+        let (result, receipt) = recorder.recording.capture(&mut read);
+        result?;
+        let answer = answer.expect("successful JVM acquisition read");
+        if !matches!(
+            answer,
+            SelectedJvmAcquisitionRead::Stop | SelectedJvmAcquisitionRead::Open(_)
+        ) && recorder.recording.reusable(receipt.as_ref())
+            && !cancellation.is_cancelled()
+        {
+            let gap_bytes = match &answer {
+                SelectedJvmAcquisitionRead::Gaps(gaps) => gaps.iter().map(|gap| {
+                    use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause;
+                    let probes = match &gap.cause {
+                        JvmDependencyGapCause::Unresolved(probes) => probes.iter().map(|probe| std::mem::size_of_val(probe) + probe.path.as_os_str().len()).sum(),
+                        JvmDependencyGapCause::ArtifactUnread { path, code } => path.as_os_str().len() + code.capacity(),
+                        _ => 0,
+                    };
+                    gap.dependency_id.capacity() + gap.partial_pack_id.as_ref().map_or(0, String::capacity) + std::mem::size_of_val(gap) + probes
+                }).sum(),
+                _ => 0,
+            };
+            let bytes = std::mem::size_of_val(&source)
+                + gap_bytes
+                + recorder.recording.receipt_bytes(receipt.as_ref());
+            self.jvm_acquisition_memo
+                .borrow_mut()
+                .insert_bounded_weighed(source, (answer.clone(), receipt), bytes);
+        }
+        Ok(answer)
+    }
+
+    fn java_default_import_competes(
+        &self,
+        reference: SemanticId,
+        answer: &ResolutionAnswer,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        let Some(ordinal) = reference.ordinal() else {
+            return Ok(false);
+        };
+        let source = self
+            .mount_table()
+            .mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+        if source.semantic_language() != Language::Java || answer.targets().len() != 1 {
+            return Ok(false);
+        }
+        let Some(prepared) = self.jvm_import_context_preparation(
+            Language::Java,
+            source.persisted_relative_path(),
+            cancellation,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(&lookup) = prepared.java_on_demand_type_lookups.get(&reference) else {
+            return Ok(false);
+        };
+        if prepared.same_package_lookups.contains(&lookup) {
+            return Ok(false);
+        }
+        let Some(mut recipes) =
+            self.jvm_lookup_recipes(source.fragment(), [lookup], cancellation)?
+        else {
+            return Ok(false);
+        };
+        let recipe = recipes.pop().expect("one Java lookup");
+        let Some(bindings) =
+            self.jvm_on_demand_bindings(&prepared, lookup, &recipe, cancellation)?
+        else {
+            return Ok(false);
+        };
+        let glob = binding_origin_rank(Language::Java, BindingOrigin::OnDemandImport)
+            .expect("Java glob rank");
+        if bindings
+            .iter()
+            .any(|binding| binding.reference == reference && binding.precedence.rank < glob)
+        {
+            return Ok(false);
+        }
+        let target = answer.targets()[0];
+        let expected = format!("java.lang.{}", recipe.spelling());
+        if super::imports::authored_reference_local_path_evidence(
+            &self.ready,
+            reference,
+            cancellation,
+        )?
+        .is_some_and(|local| local.local_definitions().contains(&target))
+        {
+            return Ok(false);
+        }
+        let Some(endpoints) = self
+            .ready
+            .typed_source()
+            .jvm_access_endpoints(&[target], cancellation)?
+        else {
+            return Ok(false);
+        };
+        let selected = self
+            .ready
+            .context_identities
+            .java_type_name_owner(reference)
+            .filter(|selected| selected.owner == target);
+        let target_node = self
+            .ready
+            .lexical_source()
+            .lookup_definition_node(target, cancellation)?;
+        let authored_bridge = prepared.binders.iter().any(|binder| {
+            let SelectedRootPathHalf::Import { token, .. } = &binder.half else {
+                return false;
+            };
+            jvm_on_demand_import(binder)
+                && bindings
+                    .iter()
+                    .any(|binding| binding.reference == reference && binding.token == *token)
+                && prepared
+                    .imports
+                    .get(&binder.identity)
+                    .is_some_and(|import| {
+                        import.bridges.iter().any(|bridge| {
+                            target_node.is_some()
+                                && Some(bridge.target_fragment.ordinal()) == target.ordinal()
+                                && bridge.target_definition == target_node
+                        })
+                    })
+        });
+        let origin = selected.as_ref().map(|selected| &selected.winner);
+        let implicit = match origin {
+            Some(SelectedJavaTypeNameWinner::OnDemand {
+                source: SelectedJavaOnDemandSource::Default,
+                ..
+            }) => true,
+            Some(SelectedJavaTypeNameWinner::OnDemand {
+                source: SelectedJavaOnDemandSource::AuthoredImport(_),
+                ..
+            }) => false,
+            Some(SelectedJavaTypeNameWinner::ExplicitImport(_)) => return Ok(false),
+            None => {
+                let tiers = answer
+                    .witnesses()
+                    .iter()
+                    .filter(|witness| witness.target == target)
+                    .filter_map(|witness| {
+                        witness
+                            .native_provenance()
+                            .and_then(|provenance| provenance.tier)
+                    })
+                    .collect::<BTreeSet<_>>();
+                if tiers.contains(&PrecedenceTier::ExplicitImport) {
+                    return Ok(false);
+                }
+                if authored_bridge
+                    || (tiers.contains(&PrecedenceTier::WildcardImport)
+                        && !tiers.contains(&PrecedenceTier::DefaultImport))
+                {
+                    false
+                } else if tiers.contains(&PrecedenceTier::DefaultImport)
+                    && !tiers.contains(&PrecedenceTier::WildcardImport)
+                {
+                    true
+                } else {
+                    // Source candidates also carry their exact definition in
+                    // the prepared package plan. Compare the selected target,
+                    // not the target's declared package.
+                    let contains_target = |package: &str| {
+                        prepared
+                            .package_plan
+                            .get(package)
+                            .and_then(|plan| plan.candidates.get(&lookup))
+                            .is_some_and(|candidates| {
+                                candidates.iter().any(|candidate| match candidate {
+                                    JvmPackageCandidate::SourceMount { members, .. } => {
+                                        members.iter().any(|member| member.definition == target)
+                                    }
+                                    JvmPackageCandidate::ExternalMember(_) => false,
+                                })
+                            })
+                    };
+                    let default_target = contains_target("java.lang");
+                    let authored_target = prepared
+                        .binders
+                        .iter()
+                        .filter(|binder| jvm_on_demand_import(binder))
+                        .any(|binder| contains_target(&jvm_on_demand_package(binder)));
+                    match (default_target, authored_target) {
+                        (true, false) => true,
+                        (false, true) | (true, true) => false,
+                        (false, false) => {
+                            // A same-package winner has already beaten the wildcard tier.
+                            // An unknown origin must retain the possible competitor.
+                            let same_package =
+                                prepared.source_package.as_deref().is_some_and(|package| {
+                                    endpoints.iter().any(|endpoint| {
+                                        endpoint.semantic == target
+                                            && endpoint.package.as_deref() == Some(package)
+                                    })
+                                });
+                            return Ok(
+                                !same_package && prepared.binders.iter().any(jvm_on_demand_import)
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        if !implicit {
+            let authored_target = authored_bridge
+                || prepared
+                    .binders
+                    .iter()
+                    .filter(|binder| {
+                        jvm_on_demand_import(binder)
+                            && binder
+                                .recipes
+                                .last()
+                                .is_some_and(|demand| demand.spelling() == recipe.spelling())
+                    })
+                    .any(|binder| {
+                        let SelectedRootPathHalf::Import { token, .. } = &binder.half else {
+                            return false;
+                        };
+                        let package = jvm_on_demand_package(binder);
+                        bindings.iter().any(|binding| {
+                            binding.reference == reference && binding.token == *token
+                        }) && (endpoints.iter().any(|endpoint| {
+                            endpoint.semantic == target
+                                && endpoint.package.as_deref() == Some(package.as_str())
+                        }) || self
+                            .ready
+                            .context_identities
+                            .external_owner_identity(target)
+                            .is_some_and(|owner| {
+                                owner.owner_fqn.as_ref()
+                                    == format!("{package}.{}", recipe.spelling())
+                            }))
+                    });
+            let mut default_source = false;
+            let mut default_candidate_present = false;
+            if let Some(candidates) = prepared
+                .package_plan
+                .get("java.lang")
+                .and_then(|plan| plan.candidates.get(&lookup))
+            {
+                for candidate in candidates {
+                    match candidate {
+                        JvmPackageCandidate::SourceMount { members, .. } => {
+                            for member in members.iter() {
+                                if member.definition == target {
+                                    default_candidate_present = true;
+                                    continue;
+                                }
+                                let relation = JvmDeclarationAccessContext::between(
+                                    prepared.source_package.as_deref(),
+                                    "java.lang",
+                                )
+                                .with_reference(Some(reference));
+                                if matches!(
+                                    self.jvm_declaration_access(
+                                        member.definition,
+                                        relation,
+                                        &ResolutionCompletion::Complete,
+                                        cancellation
+                                    )?,
+                                    JvmDeclarationAccess::Excluded
+                                ) {
+                                    continue;
+                                }
+                                default_candidate_present = true;
+                                default_source = true;
+                            }
+                        }
+                        JvmPackageCandidate::ExternalMember(member) => {
+                            let same_declaration = self
+                                .ready
+                                .context_identities
+                                .external_member_identity(target)
+                                .is_some_and(|(owner, ordinal)| {
+                                    owner == member.member.owner && ordinal == member.member.ordinal
+                                });
+                            if self.java_external_type_accessible(
+                                &expected,
+                                "java.lang",
+                                prepared.source_package.as_deref(),
+                                cancellation,
+                            ) != Some(false)
+                            {
+                                default_candidate_present = true;
+                                if !same_declaration {
+                                    default_source = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // A package-plan declaration for this name is the default
+            // `java.lang` tier's candidate. The external declaration is only
+            // its fallback when no source mount declares the name. Compare
+            // identities so an authored route and the implicit default cannot
+            // compete when both select the same declaration.
+            let declared = if default_candidate_present {
+                None
+            } else {
+                self.jvm_declared_type(Language::Java, &expected)?
+            };
+            let target_owner = self
+                .ready
+                .context_identities
+                .external_owner_identity(target);
+            let declared_is_target = declared
+                .as_ref()
+                .and_then(|declared| declared.owner.as_ref())
+                .is_some_and(|owner| target_owner.as_ref() == Some(owner));
+            let default_external = !declared_is_target
+                && declared.is_some()
+                && self.java_external_type_accessible(
+                    &expected,
+                    "java.lang",
+                    prepared.source_package.as_deref(),
+                    cancellation,
+                ) != Some(false);
+            return Ok(authored_target && (default_source || default_external));
+        }
+        for binder in prepared.binders.iter().filter(|binder| {
+            jvm_on_demand_import(binder)
+                && binder
+                    .recipes
+                    .last()
+                    .is_some_and(|demand| demand.spelling() == recipe.spelling())
+                && jvm_on_demand_package(binder) != "java.lang"
+        }) {
+            let Some(import) = prepared.imports.get(&binder.identity) else {
+                return Ok(true);
+            };
+            let Some(evidence) = import.on_demand.as_ref() else {
+                let package = jvm_on_demand_package(binder);
+                if !import.bridges.is_empty()
+                    || (self
+                        .jvm_declared_type(
+                            Language::Java,
+                            &format!("{package}.{}", recipe.spelling()),
+                        )?
+                        .is_some()
+                        && self.java_external_type_accessible(
+                            &format!("{package}.{}", recipe.spelling()),
+                            &package,
+                            prepared.source_package.as_deref(),
+                            cancellation,
+                        ) != Some(false))
+                {
+                    return Ok(true);
+                }
+                if import
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.pack_completion != ResolutionCompletion::Complete)
+                {
+                    return Ok(true);
+                }
+                // #20744 PR1 closes the remaining unacquired-dependency
+                // wildcard-shadowing gap through acquisition-gap reads.
+                continue;
+            };
+            if evidence.lookup != recipe {
+                continue;
+            }
+            if !matches!(
+                self.classify_java_on_demand_package(evidence),
+                JvmPackageOutcome::ProvenEmpty
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The implicit root, with its language-defined precedence, whose inventory
@@ -16599,6 +17492,7 @@ impl SelectedResolutionOperation<'_, '_> {
         self.jvm_package_uncertainty_memo
             .replace(Default::default());
         self.jvm_package_presence_memo.replace(Default::default());
+        self.jvm_acquisition_obligations.replace(Default::default());
         // External providers are immutable for the operation. Their exact
         // owner and inventory reads survive changes to staged source facts.
         self.jvm_on_demand_type_ranks.replace(Default::default());
@@ -16669,6 +17563,36 @@ pub(in crate::analyzer) fn jvm_lexical_import_head_origin(
 #[cfg(test)]
 mod inherited_decision_tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20744: a type-on-demand owner can be nested in the caller's package"
+    )]
+    fn java_package_access_keeps_a_possible_enclosing_type_open() {
+        assert_eq!(java_package_import_access("p", "q"), Some(false));
+        assert_eq!(java_package_import_access("q", "q"), Some(true));
+        assert_eq!(java_package_import_access("q", "q.Outer"), None);
+        assert_eq!(java_package_import_access("", "Outer"), None);
+        assert_eq!(java_package_import_access("q", "query.Outer"), Some(false));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20734: Java on-demand imports must not lose to implicit roots at nested depth"
+    )]
+    fn java_on_demand_priority_ignores_lexical_depth() {
+        let rank = binding_origin_rank(Language::Java, BindingOrigin::DefaultImport).unwrap();
+        let default = super::super::jvm_demand::JvmBindingPrecedence { rank, depth: 0 };
+        let nested = super::super::jvm_demand::JvmBindingPrecedence { rank, depth: 3 };
+        assert_eq!(
+            jvm_on_demand_priority(Language::Java, rank, default),
+            jvm_on_demand_priority(Language::Java, rank, nested)
+        );
+        assert_ne!(
+            jvm_on_demand_priority(Language::Kotlin, rank, default),
+            jvm_on_demand_priority(Language::Kotlin, rank, nested)
+        );
+    }
 
     #[test]
     fn language_hook_preserves_only_proved_local_dominance() {

@@ -32,6 +32,25 @@ fn unavailable() -> HierarchyAnswer {
     answer
 }
 
+fn hierarchy_with_provider_stop(
+    mut answer: HierarchyAnswer,
+    provider_stopped: bool,
+) -> HierarchyAnswer {
+    if provider_stopped {
+        answer.edges.clear();
+        answer.ambiguous.clear();
+        for reason in &mut answer.open {
+            if let HierarchyOpenReason::OpenAncestorCandidates(candidates) = reason {
+                candidates.clear();
+            }
+        }
+        if answer.open.is_empty() {
+            answer.open = stopped().open;
+        }
+    }
+    answer
+}
+
 struct NativeQuery<'a> {
     direct_ancestors: &'a mut dyn FnMut(&CodeUnit) -> (HierarchyAnswer, HierarchyConversionOutcome),
     member_family_ancestors: &'a mut dyn FnMut(&CodeUnit) -> HierarchyAnswer,
@@ -445,113 +464,136 @@ fn open_native_query(
             caller.semantic_language(),
         )
     };
-    let cold = || operation.jvm_import_context(caller_language, &caller_path, &cancellation);
-    #[cfg(test)]
-    let memo_disabled =
-        IMPORT_TEST_HOOK.with(|hook| hook.borrow().as_ref().is_some_and(|h| h.disabled));
-    #[cfg(not(test))]
-    let memo_disabled = false;
-    #[cfg(test)]
-    import_test_phase("start");
-    let context = if let (Some(analyzer), Some(unit), Some(memo), Some(request)) = (
-        memo_analyzer,
-        root,
-        inner.active_query_request_memo::<RequestHierarchyImports>(),
-        brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request(),
-    ) {
-        if memo_disabled
-            || inner.selected_membership_needs_live_source()
-            || cancellation.is_cancelled()
-        {
-            cold()?
-        } else if let Ok(base) = ancestor_key(inner, analyzer, unit, recipe, request.id()) {
-            let key = FileImportKey {
-                request: base.request,
-                path: caller_path.clone(),
-                snapshots: base.snapshots,
-                generation: base.generation,
-                input_epoch: base.input_epoch,
-                view_stamp: base.view_stamp,
-                models: base.models,
-                trace: brokk_bifrost_analysis::analyzer::store::resolution::resolution_diagnostics(
-                )
-                .native_rejection_projection_active(),
-            };
-            let restored = if cancellation.is_cancelled() {
-                None
-            } else if let Some(entry) = memo.entries.peek(&key) {
+    let (context, provider_stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            inner,
+            || -> Result<jvm_context::JvmImportContext> {
+                let cold =
+                    || operation.jvm_import_context(caller_language, &caller_path, &cancellation);
                 #[cfg(test)]
-                import_test_phase("restore_start");
-                // Restore checks the interned-name maximum with one SQL query on the
-                // operation's pinned inventory reader; no pooled checkout.
-                let restored = operation.restore_jvm_import_context_snapshot(&entry.snapshot)?;
+                let memo_disabled = IMPORT_TEST_HOOK
+                    .with(|hook| hook.borrow().as_ref().is_some_and(|h| h.disabled));
+                #[cfg(not(test))]
+                let memo_disabled = false;
                 #[cfg(test)]
-                import_test_phase("restore_end");
-                match restored {
-                    Ok(context) if !cancellation.is_cancelled() => {
-                        #[cfg(test)]
-                        memo.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        entry.receipt.replay();
-                        Some(context)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(context) = restored {
-                context
-            } else {
-                let (built, receipt) =
-                    brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
-                        analyzer,
-                        || {
-                            let result = operation.jvm_import_context_with_snapshot(
-                                caller_language,
-                                &caller_path,
-                                &cancellation,
-                            );
+                import_test_phase("start");
+                let context = if let (Some(analyzer), Some(unit), Some(memo), Some(request)) = (
+                    memo_analyzer,
+                    root,
+                    inner.active_query_request_memo::<RequestHierarchyImports>(),
+                    brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request(),
+                ) {
+                    if memo_disabled
+                        || inner.selected_membership_needs_live_source()
+                        || cancellation.is_cancelled()
+                    {
+                        cold()?
+                    } else if let Ok(base) =
+                        ancestor_key(inner, analyzer, unit, recipe, request.id())
+                    {
+                        let key = FileImportKey {
+                        request: base.request,
+                        path: caller_path.clone(),
+                        snapshots: base.snapshots,
+                        generation: base.generation,
+                        input_epoch: base.input_epoch,
+                        view_stamp: base.view_stamp,
+                        models: base.models,
+                        trace: brokk_bifrost_analysis::analyzer::store::resolution::resolution_diagnostics(
+                        )
+                        .native_rejection_projection_active(),
+                    };
+                        let restored = if cancellation.is_cancelled() {
+                            None
+                        } else if let Some(entry) = memo.entries.peek(&key) {
                             #[cfg(test)]
-                            IMPORT_TEST_HOOK.with(|hook| {
-                                if let Some(hook) = hook.borrow_mut().as_mut()
-                                    && std::mem::take(&mut hook.fail_once)
-                                {
-                                    analyzer.record_query_failure(StoreError::new(
-                                        "injected import store failure",
-                                    ));
+                            import_test_phase("restore_start");
+                            // Restore checks the interned-name maximum with one SQL query on the
+                            // operation's pinned inventory reader; no pooled checkout.
+                            let restored =
+                                operation.restore_jvm_import_context_snapshot(&entry.snapshot)?;
+                            #[cfg(test)]
+                            import_test_phase("restore_end");
+                            match restored {
+                                Ok(context) if !cancellation.is_cancelled() => {
+                                    #[cfg(test)]
+                                    memo.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    entry.receipt.replay();
+                                    Some(context)
                                 }
-                            });
-                            result
-                        },
-                    );
-                let (context, snapshot) = built?;
-                let complete = matches!(&context, jvm_context::JvmImportContext::Ready { .. });
-                if let Ok(snapshot) = snapshot
-                    && complete
-                    && receipt.request_memo_admissible()
-                    && receipt.reuse_verdict().is_content()
-                    && receipt.unattributed_reads() == 0
-                    && !cancellation.is_cancelled()
-                    && key.generation == inner.project().analysis_generation()
-                    && key.input_epoch
-                        == brokk_bifrost_core::analyzer::project::analyzer_input_epoch()
-                    && key.view_stamp == inner.project().view_stamp()
-                {
-                    drop(
-                        memo.entries
-                            .insert(key, PublishedHierarchyImports { snapshot, receipt }),
-                    );
-                }
-                context
-            }
-        } else {
-            cold()?
-        }
-    } else {
-        cold()?
-    };
-    #[cfg(test)]
-    import_test_phase("end");
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(context) = restored {
+                            context
+                        } else {
+                            let (built, receipt) =
+                                brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
+                                    analyzer,
+                                    || {
+                                        let result = operation.jvm_import_context_with_snapshot(
+                                            caller_language,
+                                            &caller_path,
+                                            &cancellation,
+                                        );
+                                        #[cfg(test)]
+                                        IMPORT_TEST_HOOK.with(|hook| {
+                                            if let Some(hook) = hook.borrow_mut().as_mut()
+                                                && std::mem::take(&mut hook.fail_once)
+                                            {
+                                                analyzer.record_query_failure(StoreError::new(
+                                                    "injected import store failure",
+                                                ));
+                                            }
+                                        });
+                                        result
+                                    },
+                                );
+                            let (context, snapshot) = built?;
+                            let complete =
+                                matches!(&context, jvm_context::JvmImportContext::Ready { .. });
+                            if let Ok(snapshot) = snapshot
+                            && complete
+                            && receipt.request_memo_admissible()
+                            && receipt.reuse_verdict().is_content()
+                            && receipt.unattributed_reads() == 0
+                            && !cancellation.is_cancelled()
+                            && !brokk_bifrost_analysis::analyzer::i_analyzer::provider_stop_recorded()
+                            && key.generation == inner.project().analysis_generation()
+                            && key.input_epoch
+                                == brokk_bifrost_core::analyzer::project::analyzer_input_epoch()
+                            && key.view_stamp == inner.project().view_stamp()
+                        {
+                            drop(
+                                memo.entries
+                                    .insert(key, PublishedHierarchyImports { snapshot, receipt }),
+                            );
+                        }
+                            context
+                        }
+                    } else {
+                        cold()?
+                    }
+                } else {
+                    cold()?
+                };
+                #[cfg(test)]
+                import_test_phase("end");
+                Ok(context)
+            },
+        );
+    if provider_stopped {
+        run(&mut NativeQuery {
+            direct_ancestors: &mut |_| (stopped(), HierarchyConversionOutcome::default()),
+            member_family_ancestors: &mut |_| stopped(),
+            descendants: &mut |_, _| unavailable(),
+            cancellation: &cancellation,
+        });
+        return Ok(());
+    }
+    let context = context?;
     let jvm_context::JvmImportContext::Ready {
         context,
         scoped_gaps,
@@ -596,7 +638,7 @@ fn open_native_query(
                 unit: &CodeUnit,
                 normalize: &mut dyn FnMut(&CodeUnit, &mut Vec<MappedParent>),
             | {
-                let mut resolve = || -> Result<(HierarchyAnswer, HierarchyConversionOutcome)> {
+                let resolve = || -> Result<(HierarchyAnswer, HierarchyConversionOutcome)> {
                     if !unit.is_class() {
                         return Ok((HierarchyAnswer::complete(Vec::new()), HierarchyConversionOutcome::default()));
                     }
@@ -642,8 +684,13 @@ fn open_native_query(
                     }
                     Ok((answer, outcome))
                 };
-                match resolve() {
-                    Ok(answer) => answer,
+                let (result, provider_stopped) =
+                    brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(inner, resolve);
+                match result {
+                    Ok((answer, outcome)) => {
+                        (hierarchy_with_provider_stop(answer, provider_stopped), outcome)
+                    }
+                    Err(_) if provider_stopped => (stopped(), HierarchyConversionOutcome::default()),
                     Err(error) => {
                         inner.record_query_failure(error);
                         (stopped(), HierarchyConversionOutcome::default())
@@ -712,8 +759,11 @@ fn open_native_query(
                     if !descendant_session.observe_cancellation() { answer.open.extend(stopped().open); }
                     Ok(answer)
                 };
-                match resolve() {
-                    Ok(answer) => answer,
+                let (result, provider_stopped) =
+                    brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(inner, resolve);
+                match result {
+                    Ok(answer) => hierarchy_with_provider_stop(answer, provider_stopped),
+                    Err(_) if provider_stopped => stopped(),
                     Err(error) => { inner.record_query_failure(error); stopped() }
                 }
             };
@@ -721,4 +771,50 @@ fn open_native_query(
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_stop_preserves_existing_hierarchy_open_reason() {
+        let answer = hierarchy_with_provider_stop(
+            HierarchyAnswer::incomplete(HierarchyOpenReason::ForwardSatisfactionIncomplete),
+            true,
+        );
+        assert_eq!(
+            answer.open,
+            [HierarchyOpenReason::ForwardSatisfactionIncomplete]
+        );
+        assert!(answer.edges.is_empty());
+        assert!(answer.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn provider_stop_drops_candidates_embedded_in_hierarchy_gaps() {
+        use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {}")
+            .build();
+        let java = crate::analyzer::JavaAnalyzer::new(project.project_dyn());
+        let unit = java
+            .get_declarations(&project.file("App.java"))
+            .into_iter()
+            .next()
+            .unwrap();
+        let answer = hierarchy_with_provider_stop(
+            HierarchyAnswer {
+                edges: vec![unit.clone()],
+                ambiguous: vec![vec![unit.clone()]],
+                open: vec![HierarchyOpenReason::OpenAncestorCandidates(vec![unit])],
+            },
+            true,
+        );
+        assert!(answer.edges.is_empty());
+        assert!(answer.ambiguous.is_empty());
+        assert!(
+            matches!(answer.open.as_slice(), [HierarchyOpenReason::OpenAncestorCandidates(candidates)] if candidates.is_empty())
+        );
+    }
 }

@@ -589,6 +589,9 @@ pub fn code_query_result_fixtures_json() -> Value {
         CodeQueryResultValue::ContractCase {
             value: Box::new(brokk_bifrost_rql_api::structural::results::contract_case_fixture()),
         },
+        CodeQueryResultValue::ValueTransfer {
+            value: Box::new(brokk_bifrost_rql_api::structural::results::value_transfer_fixture()),
+        },
         CodeQueryResultValue::Pair {
             value: Box::new(CodeQueryPair {
                 left: item(CodeQueryResultValue::Pair {

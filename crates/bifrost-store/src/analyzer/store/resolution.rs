@@ -808,6 +808,83 @@ pub struct MemberTypeCoverageHistoryEntry {
     pub golden_digest: &'static str,
 }
 
+/// Append-only records tying JVM bundle identity to its closed-world
+/// node-kind census. A census classification change must rotate the
+/// language's bundle epoch and append an entry here, exactly as
+/// member-type coverage changes append to MEMBER_TYPE_COVERAGE_HISTORY.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeKindCensusHistoryEntry {
+    pub language: Language,
+    pub bundle_epoch: &'static str,
+    pub census_digest: &'static str,
+}
+
+pub const NODE_KIND_CENSUS_HISTORY: &[NodeKindCensusHistoryEntry] = &[
+    NodeKindCensusHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "4c4ae3842864685c72a79b7b3f0274e1a35ab710e674d1d42bb6860d188a682e",
+    },
+    NodeKindCensusHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "17aab74e2a1864cd8fd74528915fa30c081e4b288bb0330df3b7be0a816b06de",
+    },
+    NodeKindCensusHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v80-kotlin-conventions-20451-resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "9081b19e83693b13c56aa4903c705762b97af31f49756e2e738045d1cc0252d3",
+    },
+    NodeKindCensusHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v115-scala-conventions-20451-resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "17aab74e2a1864cd8fd74528915fa30c081e4b288bb0330df3b7be0a816b06de",
+    },
+    NodeKindCensusHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v81-kotlin-destructuring-for-20451-resolution-bundle-kotlin-v80-kotlin-conventions-20451-resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "9081b19e83693b13c56aa4903c705762b97af31f49756e2e738045d1cc0252d3",
+    },
+    NodeKindCensusHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v82-header-recovery-21283-resolution-bundle-kotlin-v81-kotlin-destructuring-for-20451-resolution-bundle-kotlin-v80-kotlin-conventions-20451-resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "9081b19e83693b13c56aa4903c705762b97af31f49756e2e738045d1cc0252d3",
+    },
+    NodeKindCensusHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v116-s4b-pr2-scala-for-comprehension-20451-resolution-bundle-scala-v115-scala-conventions-20451-resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "17aab74e2a1864cd8fd74528915fa30c081e4b288bb0330df3b7be0a816b06de",
+    },
+    NodeKindCensusHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v117-20905-scala-path-lowering-panics-resolution-bundle-scala-v116-s4b-pr2-scala-for-comprehension-20451-resolution-bundle-scala-v115-scala-conventions-20451-resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "17aab74e2a1864cd8fd74528915fa30c081e4b288bb0330df3b7be0a816b06de",
+    },
+    // #20451: Java closed-world producer -- node-kind census, identifier
+    // accounting and annotation element-key gaps; member-type coverage is
+    // unchanged.
+    NodeKindCensusHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v98-20451-s1a-java-closed-world-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "2c4cbe5e851ddbcfdebf4b856c8ec7a202b6dcae8fc5a8a12c8cff63787fed2e",
+    },
+    // #20642: implicit close convention sites do not change this census.
+    // #20964: binary authority changes resolution, not the census.
+    // The merged v101 literal keeps both tokens; neither change alters the
+    // census.
+    NodeKindCensusHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v101-20964-java-binary-authoritative-pairs-20642-implicit-close-v98-20451-s1a-java-closed-world-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "2c4cbe5e851ddbcfdebf4b856c8ec7a202b6dcae8fc5a8a12c8cff63787fed2e",
+    },
+    // #20613 changes record-header gaps, not this census.
+    NodeKindCensusHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v103-20613-record-header-inventory-v101-20964-java-binary-authoritative-pairs-20642-implicit-close-v98-20451-s1a-java-closed-world-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "2c4cbe5e851ddbcfdebf4b856c8ec7a202b6dcae8fc5a8a12c8cff63787fed2e",
+    },
+];
+
 pub const MEMBER_TYPE_COVERAGE_HISTORY: &[MemberTypeCoverageHistoryEntry] = &[
     MemberTypeCoverageHistoryEntry {
         language: Language::Java,
@@ -1070,6 +1147,19 @@ pub const MEMBER_TYPE_COVERAGE_HISTORY: &[MemberTypeCoverageHistoryEntry] = &[
         census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
         golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
     },
+    // Malformed enumeration changes resolution facts, not member-type coverage.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
     // #8380: canonical completion reasons change stored body identity.
     MemberTypeCoverageHistoryEntry {
         language: Language::Scala,
@@ -1099,6 +1189,21 @@ pub const MEMBER_TYPE_COVERAGE_HISTORY: &[MemberTypeCoverageHistoryEntry] = &[
         census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
         golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
     },
+    // #9853 adds enum body definition-unit identities; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #6291: a union catch parameter carries a typed gap instead of no type
+    // slot; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
     // #19158: parenthesized expression targets skip comment extras; member-type coverage is unchanged.
     MemberTypeCoverageHistoryEntry {
         language: Language::Scala,
@@ -1112,6 +1217,108 @@ pub const MEMBER_TYPE_COVERAGE_HISTORY: &[MemberTypeCoverageHistoryEntry] = &[
         bundle_epoch: "resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
         census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
         golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #9281: a literal, parenthesised or explicit-type-argument receiver keeps
+    // its typed receiver; member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #20558: a recovery node inside a callable's formal parameters scopes
+    // its MalformedSyntax gap to the callable's own Executable scope; an
+    // intact sibling lookup stays complete. Member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #20451: Scala closed-world producer -- node-kind census, identifier
+    // accounting and annotation element rows; member-type coverage is
+    // unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v80-kotlin-conventions-20451-resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v81-kotlin-destructuring-for-20451-resolution-bundle-kotlin-v80-kotlin-conventions-20451-resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Kotlin,
+        bundle_epoch: "resolution-bundle-kotlin-v82-header-recovery-21283-resolution-bundle-kotlin-v81-kotlin-destructuring-for-20451-resolution-bundle-kotlin-v80-kotlin-conventions-20451-resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10",
+        census_digest: "5ab89965b3b3ca528f0f9a568bceb8d863386ff9cbda3eb1ed8450391e7709e0",
+        golden_digest: "75b9d0721528c4fcaf343e7ec48411a8c40d2d007fa61446f0aaa8924f09e66e",
+    },
+    // #20569: a brace-delimited scope body whose own delimiter token is
+    // MISSING gaps the innermost enclosing intact scope, so a declaration
+    // across the moved boundary reads incomplete instead of absent.
+    // Member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #20451: Scala convention member rows; member-type coverage is
+    // unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v115-scala-conventions-20451-resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #20451 S4b PR2: for-comprehension steps and boundary gaps;
+    // member-type coverage is unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v116-s4b-pr2-scala-for-comprehension-20451-resolution-bundle-scala-v115-scala-conventions-20451-resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Scala,
+        bundle_epoch: "resolution-bundle-scala-v117-20905-scala-path-lowering-panics-resolution-bundle-scala-v116-s4b-pr2-scala-for-comprehension-20451-resolution-bundle-scala-v115-scala-conventions-20451-resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10",
+        census_digest: "0e40f56ce6d48fbd37976fdf944f0f054bb85fb9016e6608bee10f81de6cd76c",
+        golden_digest: "506545827e2ddccb2e81261a36646c6e4adf72e2c27e47eea31267e11b29388b",
+    },
+    // #20451: Java closed-world producer -- node-kind census, identifier
+    // accounting and annotation element-key gaps; member-type coverage is
+    // unchanged.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v98-20451-s1a-java-closed-world-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #20642: implicit close convention sites do not change this census.
+    // #20964: binary authority changes resolution, not the census.
+    // The merged v101 literal keeps both tokens; neither change alters
+    // member-type coverage.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v101-20964-java-binary-authoritative-pairs-20642-implicit-close-v98-20451-s1a-java-closed-world-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
+    },
+    // #20613 changes record-header gaps, not this census.
+    MemberTypeCoverageHistoryEntry {
+        language: Language::Java,
+        bundle_epoch: "resolution-bundle-java-v103-20613-record-header-inventory-v101-20964-java-binary-authoritative-pairs-20642-implicit-close-v98-20451-s1a-java-closed-world-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10",
+        census_digest: "7a60699d0fda92431adc4ab34d454fb70efffd6fc7a941126e356a85a2dcbb08",
+        golden_digest: "d82c9620cb3de5ee8981574a8418f8ce14a481b4d3888409857439443e793617",
     },
 ];
 
@@ -1246,8 +1453,25 @@ pub fn resolution_bundle_epoch(language: Language) -> &'static str {
         // reaches the JDK resolve instead of stopping as inherited_unresolved.
         // v88 (#17040): creation comments no longer become enclosing receivers.
         // v89 (#17096): resolution walks skip Java comment extras.
+        // v95 (#6291): a union catch parameter carries an UnsupportedTypeSyntax
+        // gap type instead of no type slot; member-type coverage is unchanged.
+        // v96 (#20558): a recovery node inside a callable's formal parameters
+        // scopes its MalformedSyntax gap to that callable's own Executable
+        // scope; member-type coverage is unchanged.
+        // v97 (#20569): a scope body whose own brace delimiter token is
+        // MISSING emits its MalformedSyntax gap in the innermost enclosing
+        // intact scope; member-type coverage is unchanged.
+        // v98 (#20451): Java closed-world producer -- node-kind census,
+        // identifier accounting and annotation element-key gaps; older
+        // bundles lack the rows and gaps.
+        // Node-kind census changes append to NODE_KIND_CENSUS_HISTORY.
+        // v99 (#20642): implicit close convention sites change Java bundles;
+        // member-type coverage and the node-kind census are unchanged.
+        // v100 (#20964): a binary JAR is authoritative for exact binary/source
+        // pairs; member-type coverage and the node-kind census are unchanged.
+        // The merged v101 literal keeps both tokens.
         Language::Java => {
-            "resolution-bundle-java-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10"
+            "resolution-bundle-java-v103-20613-record-header-inventory-v101-20964-java-binary-authoritative-pairs-20642-implicit-close-v98-20451-s1a-java-closed-world-v97-20569-java-missing-scope-delimiter-v96-20558-java-param-error-gap-scope-v95-union-catch-parameter-gap-type-6291-v94-enum-constant-synthetic-identity-9853-v93-12640-java-closure-binders-8380-canonical-completion-reasons-17416-jdk-release-identity-v90-fold-member-type-coverage-15587-17096-java-resolution-comment-extras-17040-java-creation-enclosing-skip-extra-v87-jdk-member-type-absence-14133-v86-array-receiver-object-members-4375-generic-return-substitution-8440-v83-static-import-field-obscures-ambiguous-name-13632-java-final-external-dispatch-10572-protected-external-members-13587-single-type-import-shadows-static-on-demand-13468-interface-redeclared-object-member-13460-inherited-external-call-proof-11379-v77-qualified-super-13044-v76-proven-empty-qualified-type-7892-qualified-receiver-identity-13044-v73-instanceof-pattern-binders-7746-type-parameter-names-12948-generic-creation-prefix-absences-7860-annotated-types-12120-compact-identity-digests-9628-member-type-coverage-9546-reference-execution-context-8870-v63-root-prefix-sites-9002-v61-lexical-head-blockers-9002-v60-fqn-expression-roots-7804-v58-implicit-roots-reland-7027-8387-ranked-synthetic-names-revert-8261-producer-rules-port-6291-2026-10-23-ranked-import-destination-gaps-5969-complete-provider-inventory-absence-above-v49-classified-route-gaps-5658-root-import-publication-suppressed-anonymous-allocation-identity-5701-2026-10"
         }
         Language::Go => lever_label!("resolution-bundle-go", "resolution-bundle-go.tokens"),
         Language::Cpp => lever_label!("resolution-bundle-cpp", "resolution-bundle-cpp.tokens"),
@@ -1312,10 +1536,19 @@ pub fn resolution_bundle_epoch(language: Language) -> &'static str {
         // #6763 v108: an infix operator is a call whose receiver is its
         // receiver operand, so operator references and call facts change for
         // unchanged source; older bundles must be relowered.
+        // v113 (#9281): a literal, parenthesised or explicit-type-argument receiver keeps its typed receiver.
         // v112 (#15754): Scala infix argument lists and adaptation evidence change.
         // v111 (#19158): parenthesized expression targets skip comment extras.
+        // v114 (#20451): Scala closed-world producer -- node-kind census,
+        // identifier accounting and annotation element rows; older bundles
+        // lack the rows and gaps.
+        // Node-kind census changes append to NODE_KIND_CENSUS_HISTORY.
+        // v115 (#20451): Scala convention boundary gaps and direct unary
+        // convention references; older bundles lack these facts.
+        // v116 (#20451 S4b PR2): for-comprehension, interpolator and
+        // derives boundary gaps and no lexical interpolator-prefix reference.
         Language::Scala => {
-            "resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10"
+            "resolution-bundle-scala-v117-20905-scala-path-lowering-panics-resolution-bundle-scala-v116-s4b-pr2-scala-for-comprehension-20451-resolution-bundle-scala-v115-scala-conventions-20451-resolution-bundle-scala-v114-scala-closed-world-producer-20451-resolution-bundle-scala-v113-9281-receiver-prefix-absence-resolution-bundle-scala-v112-15754-infix-tuple-args-v111-19158-paren-unwrap-skip-comment-extras-v110-8380-canonical-completion-reasons-v109-fold-member-type-coverage-15587-infix-operator-calls-6763-v107-protected-external-members-13587-java-interface-redeclared-object-member-13460-v105-parameter-clause-activation-10445-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-lexical-head-blockers-9002-v99-reference-package-contexts-9195-bare-term-bindings-6792-package-alias-demand-9195-v92-implicit-roots-reland-7027-imports-bind-enclosing-scope-8279-8387-ranked-synthetic-names-revert-8261-incomplete-function-type-8200-parent-paths-enclosing-scope-5104-producer-rules-port-6291-2026-10-23-complete-provider-inventory-and-lexical-companion-jvm-aliases-5177-classified-route-gaps-5658-scala-as-instance-of-types-7577-2026-10"
         }
         Language::CSharp => csharp_bundle_epoch(),
         Language::Ruby => lever_label!("resolution-bundle-ruby", "resolution-bundle-ruby.tokens"),
@@ -1328,8 +1561,15 @@ pub fn resolution_bundle_epoch(language: Language) -> &'static str {
         // v72: master's #9546 v71 and #9002's v70 merged; the literal keeps both tokens.
         // v74 (#13587): protected external members are hierarchy candidates;
         // Kotlin keeps target and gap until a declaring origin is recorded.
+        // v79 (#20451): Kotlin closed-world producer -- node-kind census,
+        // identifier accounting, annotation element rows and string-template
+        // interpolation references; older bundles lack the rows and gaps.
+        // v80 (#20451 S3b): Kotlin convention member rows -- operators,
+        // compound assignment, indexing, in/contains and value invoke;
+        // older bundles lack the rows.
+        // Node-kind census changes append to NODE_KIND_CENSUS_HISTORY.
         Language::Kotlin => {
-            "resolution-bundle-kotlin-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10"
+            "resolution-bundle-kotlin-v82-header-recovery-21283-resolution-bundle-kotlin-v81-kotlin-destructuring-for-20451-resolution-bundle-kotlin-v80-kotlin-conventions-20451-resolution-bundle-kotlin-v79-kotlin-closed-world-producer-20451-v78-kotlin-malformed-enumeration-gap-20357-v77-8380-canonical-completion-reasons-v76-fold-member-type-coverage-15587-ordered-plus-17165-v74-protected-external-members-13587-v73-compact-identity-digests-9628-member-type-coverage-9546-root-prefix-sites-9002-v68-lexical-head-blockers-9002-v67-8792-explicit-lambda-parameter-binders-8387-ranked-synthetic-names-incomplete-function-type-8200-producer-rules-port-6291-2026-10-23-narrow-nullable-function-invoke-property-shadowing-above-v59-local-constructor-initialization-above-v58-absolute-class-literal-reflection-above-v57-anonymous-dispatch-this-above-v56-dispatch-this-argument-value-above-v55-intrinsic-root-hierarchy-above-v54-above-v53-native-point-default-implicit-receiver-frames-complete-provider-inventory-absence-above-v52-class-literal-smart-cast-conversion-union-initialization-scope-header-aliases-above-v50-classified-route-gaps-2026-10"
         }
         Language::None => panic!("a resolution bundle needs an analyzable language"),
     }
@@ -1640,6 +1880,8 @@ impl AnalyzerStore {
             "resolution producer epoch is code-owned"
         );
         assert!(!storage_language.is_empty());
+        let is_rust = storage_language == "rust";
+        let rust_epoch = self.conn.rust_resolution_epoch();
         let storage_language = storage_language.to_owned();
         let reconciled = self.conn.reconciled_resolution_epochs();
         self.execute_selection_publication(move |conn| {
@@ -1667,8 +1909,10 @@ impl AnalyzerStore {
                     return Ok(false);
                 }
             }
+            let _rust_write = is_rust.then(|| rust_epoch.enter());
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if read_epoch(&tx)?.as_deref() == Some(producer_epoch) {
+            let stored_epoch = read_epoch(&tx)?;
+            if stored_epoch.as_deref() == Some(producer_epoch) {
                 if has_obsolete_epoch_accounting(&tx, &storage_language, producer_epoch)? {
                     retire_obsolete_epoch_accounting(&tx, &storage_language, producer_epoch)?;
                 }
@@ -1676,31 +1920,45 @@ impl AnalyzerStore {
                 reconciled.mark_resolution_epoch_reconciled(storage_language, producer_epoch);
                 return Ok(false);
             }
+            let has_prior_rows = stored_epoch.is_some()
+                || tx.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_revisions WHERE lang = ?1)
+                         OR EXISTS(SELECT 1 FROM blobs WHERE lang = ?1)
+                         OR EXISTS(SELECT 1 FROM workspace_heads WHERE lang = ?1)",
+                )?.query_row([&storage_language], |row| row.get::<_, bool>(0))?;
             // Retire the language's surface sets first: the epoch triggers
             // recompute admission for every admitted set, and none of these
             // can survive the change.
-            tx.execute(
-                "DELETE FROM surface_sets WHERE blob_id IN (SELECT id FROM blobs WHERE lang=?1)",
-                [&storage_language],
-            )?;
+            if has_prior_rows {
+                tx.execute(
+                    "DELETE FROM surface_sets WHERE blob_id IN (SELECT id FROM blobs WHERE lang=?1)",
+                    [&storage_language],
+                )?;
+            }
             // Install the new epoch before retiring its other obsolete products.
-            tx.execute(
+            let publish_epoch = || tx.execute(
                 "INSERT INTO resolution_producer_epochs(lang, producer_epoch)
                  VALUES(?1, ?2)
                  ON CONFLICT(lang) DO UPDATE SET producer_epoch = excluded.producer_epoch",
                 params![storage_language, producer_epoch],
-            )?;
+            );
+            #[cfg(any(test, feature = "test-support"))]
+            super::test_support::with_source_admission_prepare_audit_scope(publish_epoch)?;
+            #[cfg(not(any(test, feature = "test-support")))]
+            publish_epoch()?;
             // Every summary of this language was derived from bundles of the old
             // epoch; withdraw them so no reader finds one before the next
             // reconcile derives the units again.
             let _cascade = super::sealed_families::CascadeDelete::new(&tx);
-            tx.execute(
-                super::unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL,
-                [&storage_language],
-            )?;
-            if storage_language == "csharp" {
+            if has_prior_rows {
+                tx.execute(
+                    super::unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL,
+                    [&storage_language],
+                )?;
+            }
+            if has_prior_rows && storage_language == "csharp" {
                 super::csharp_compilation::extent::retire_obsolete_epoch(&tx, producer_epoch)?;
-            } else if storage_language == "rust" {
+            } else if has_prior_rows && storage_language == "rust" {
                 tx.execute(
                     "DELETE FROM rust_placement_root_route_publications WHERE lang='rust'",
                     [],
@@ -4027,6 +4285,39 @@ mod tests {
                 (latest.bundle_epoch, latest.census_digest),
                 (resolution_bundle_epoch(language), digest.as_str()),
                 "rotate {language:?}'s resolution bundle epoch and append a member-type coverage history entry"
+            );
+        }
+    }
+
+    #[test]
+    fn node_kind_coverage_epoch_history_is_current_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for entry in NODE_KIND_CENSUS_HISTORY {
+            assert!(
+                seen.insert((entry.language, entry.bundle_epoch)),
+                "duplicate node-kind coverage history entry for {:?} {}",
+                entry.language,
+                entry.bundle_epoch
+            );
+        }
+        let languages: std::collections::HashSet<Language> = NODE_KIND_CENSUS_HISTORY
+            .iter()
+            .map(|entry| entry.language)
+            .collect();
+        for language in languages {
+            let latest = NODE_KIND_CENSUS_HISTORY
+                .iter()
+                .rfind(|entry| entry.language == language)
+                .expect("every history language has a latest entry");
+            let census = brokk_bifrost_jvm::member_type_coverage::node_kind_census_digest(language);
+            let digest = census
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(
+                (latest.bundle_epoch, latest.census_digest),
+                (resolution_bundle_epoch(language), digest.as_str()),
+                "rotate {language:?}'s resolution bundle epoch and append a node-kind coverage history entry"
             );
         }
     }

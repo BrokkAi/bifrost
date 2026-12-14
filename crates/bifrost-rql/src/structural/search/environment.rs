@@ -1342,7 +1342,9 @@ fn environment_incompleteness(
                 // bound. Preserve this engine limit in its own diagnostic code
                 // while Content here records only determinism for cache admission.
                 EnvironmentIncompleteReason::BoundedWorkLimit(_) => Incompleteness::Content,
-                EnvironmentIncompleteReason::BindingRoleUnknown
+                // Unpublished placement is transient and cannot admit a cached result.
+                EnvironmentIncompleteReason::PlacementUnpublished(_)
+                | EnvironmentIncompleteReason::BindingRoleUnknown
                 | EnvironmentIncompleteReason::NoStructuralAdapter
                 | EnvironmentIncompleteReason::FactsUnavailable
                 | EnvironmentIncompleteReason::SyntaxUnavailable
@@ -1366,6 +1368,7 @@ fn incomplete_reason_label(reason: &EnvironmentIncompleteReason) -> String {
     let label = match reason {
         EnvironmentIncompleteReason::BoundedWorkLimit(_) => unreachable!("handled above"),
         EnvironmentIncompleteReason::AxisUnsupported(_) => "axis unsupported",
+        EnvironmentIncompleteReason::PlacementUnpublished(_) => "rust placement unpublished",
         EnvironmentIncompleteReason::NoStructuralAdapter => "no structural adapter",
         EnvironmentIncompleteReason::FactsUnavailable => "no structural facts",
         EnvironmentIncompleteReason::SyntaxUnavailable => "source did not parse",
@@ -1818,6 +1821,22 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    fn rust_placement_incompleteness_is_operational() {
+        use brokk_bifrost_analysis::analyzer::structural::lexical_environment::EnvironmentIncompleteReason;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop;
+        use brokk_bifrost_rql::{DiagnosticExecutionCause, Incompleteness};
+        // Content gaps can be retained; provider stops cannot authorize reuse.
+        assert_eq!(
+            super::environment_incompleteness(&[
+                EnvironmentIncompleteReason::PlacementUnpublished(
+                    ProviderProofStop::RustPlacementUnpublished,
+                )
+            ]),
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+        );
+    }
+
+    #[test]
     #[hardwon("#15379: a binding seed proof cannot discharge mixed or operational inventory gaps")]
     fn binding_seed_gap_requires_only_source_identity_gaps() {
         use EnvironmentIncompleteReason::*;
@@ -1906,6 +1925,14 @@ mod tests {
                     .file("main.rs", &source)
                     .build();
                 let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+                let token = CancellationToken::default();
+                assert!(matches!(
+                    workspace
+                        .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                        .unwrap(),
+                    brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+                ));
+                assert!(workspace.analyzer().all_declarations().next().is_some());
                 let file = project.file("main.rs");
                 let provider = workspace
                     .analyzer()
@@ -2103,6 +2130,14 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::default();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert!(workspace.analyzer().all_declarations().next().is_some());
         let file = project.file("main.rs");
         for _ in 0..2 {
             let result = environment_for_file(workspace.analyzer(), &file);

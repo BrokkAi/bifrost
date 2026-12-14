@@ -123,9 +123,8 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     DispatchReadAttribution, DispatchResult, EvidenceCompleteness, IcfgProvider,
     IcfgProviderBehaviorIdentity, OracleCallContext, OracleLimits, PreparedWorkspaceDispatchPool,
     ProcedureHandle, ProcedureId, ProofStatus, SemanticMemoFill, SemanticOutcome,
-    SemanticProviderError, SemanticRequest, SemanticWork, StableDigest, ValueFlowEndpoint,
-    ValueFlowOracle, ValueFlowSnapshot, WorkspaceIcfgProvider, WorkspaceSemanticOracle,
-    dispatch_read_attribution,
+    SemanticProviderError, SemanticRequest, SemanticWork, StableDigest, ValueFlowOracle,
+    ValueFlowSnapshot, WorkspaceIcfgProvider, WorkspaceSemanticOracle, dispatch_read_attribution,
 };
 use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
 
@@ -215,7 +214,12 @@ pub trait ValueFlowProvider {
         &self,
         _call: &CallSiteHandle,
         _request: &mut SemanticRequest<'_>,
-    ) -> Result<SemanticOutcome<Option<ValueFlowEndpoint>>, Self::Error> {
+    ) -> Result<
+        SemanticOutcome<
+            Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+        >,
+        Self::Error,
+    > {
         Ok(SemanticOutcome::Complete {
             value: None,
             work: Default::default(),
@@ -1190,7 +1194,12 @@ impl ValueFlowProvider for WorkspaceValueFlowProvider<'_> {
         &self,
         call: &CallSiteHandle,
         request: &mut SemanticRequest<'_>,
-    ) -> Result<SemanticOutcome<Option<ValueFlowEndpoint>>, Self::Error> {
+    ) -> Result<
+        SemanticOutcome<
+            Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+        >,
+        Self::Error,
+    > {
         self.oracle.payload_constructor_output(call, request)
     }
     fn selected_executable_procedure(

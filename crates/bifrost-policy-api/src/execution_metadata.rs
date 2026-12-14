@@ -6,7 +6,7 @@ use std::fmt;
 use std::mem::size_of;
 
 const MAX_POLICY_EXECUTION_STAGES: usize = 8;
-const MAX_POLICY_EXECUTION_PROGRESS_IDS: usize = 256;
+const MAX_POLICY_EXECUTION_PROGRESS_IDS: usize = crate::MAX_POLICIES_PER_BATCH;
 
 #[doc(hidden)]
 pub fn tighten_vec<T>(values: &mut Vec<T>) {

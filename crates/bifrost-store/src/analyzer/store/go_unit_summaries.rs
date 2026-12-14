@@ -1173,6 +1173,10 @@ impl UnitSummaryLanguage for RetainedGoUnitSummaries {
     fn profile_digest(&self) -> [u8; 32] {
         self.0.profile_digest()
     }
+    fn stage_schedule_keys(&self, conn: &Connection) -> Result<()> {
+        self.0.stage_schedule_keys(conn)
+    }
+
     fn stage(&self, c: &Connection, s: &WorkspaceSnapshotId) -> Result<()> {
         self.0.stage(c, s)
     }
@@ -1362,6 +1366,17 @@ impl UnitSummaryLanguage for GoUnitSummaries {
 
     fn profile_digest(&self) -> [u8; 32] {
         self.profile
+    }
+
+    fn stage_schedule_keys(&self, conn: &Connection) -> Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO temp.unit_schedule_keys(unit_id, unit_key)
+             SELECT contexts.unit_id, contexts.unit_key
+             FROM temp.go_unit_summary_contexts AS contexts
+             JOIN temp.unit_schedule_units AS scheduled ON scheduled.unit_id = contexts.unit_id",
+        )?
+        .execute([])?;
+        Ok(())
     }
 
     fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
@@ -2071,29 +2086,15 @@ fn go_outputs(
 
 impl BatchSummaryLanguage for GoUnitSummaries {
     type WorkerInput = Option<GoWorkerRows>;
-
-    fn staged_unit_keys(&self, conn: &Connection) -> Result<Vec<(i64, [u8; 32])>> {
-        Ok(conn
-            .prepare_cached(
-                "SELECT unit_id, unit_key FROM temp.go_unit_summary_contexts ORDER BY unit_id",
-            )?
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, Vec<u8>>(1)?.try_into().map_err(|_| {
-                        rusqlite::Error::InvalidColumnType(
-                            1,
-                            "unit_key".into(),
-                            rusqlite::types::Type::Blob,
-                        )
-                    })?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    }
+    type WorkerEnv<'env> = ();
+    type PassContext = ();
+    type TurnPayload = ();
+    type CommitTail = ();
+    type AttestedToken = ();
 
     fn extract_worker_input(
         &self,
+        _context: &Self::PassContext,
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
         producer_epoch: &str,
@@ -2127,6 +2128,8 @@ impl BatchSummaryLanguage for GoUnitSummaries {
                 member_inputs,
                 reusable: Some(lookup),
                 charge: None,
+                topology_reads: None,
+                topology_selections: None,
                 input: None,
             });
         }
@@ -2159,6 +2162,8 @@ impl BatchSummaryLanguage for GoUnitSummaries {
             member_inputs,
             reusable: None,
             charge: None,
+            topology_reads: None,
+            topology_selections: None,
             input: Some(rows),
         })
     }
@@ -2167,13 +2172,13 @@ impl BatchSummaryLanguage for GoUnitSummaries {
         &self,
         input: &PreparedWorkerInput<Option<GoWorkerRows>>,
         reader: &mut SnapshotForeignReader<'_>,
-    ) -> Result<UnitOutputs> {
+    ) -> Result<(UnitOutputs, Self::TurnPayload)> {
         let dependencies = reader.dependencies(&input.unit);
         let rows = input
             .input
             .as_ref()
             .expect("a derived Go unit carries extracted rows");
-        go_outputs(&input.unit, &dependencies, rows)
+        Ok((go_outputs(&input.unit, &dependencies, rows)?, ()))
     }
 
     fn worker_input_bytes(&self, input: &PreparedWorkerInput<Option<GoWorkerRows>>) -> usize {
@@ -2181,8 +2186,8 @@ impl BatchSummaryLanguage for GoUnitSummaries {
             + input.input.as_ref().map_or(0, GoWorkerRows::byte_len)
     }
 
-    fn needs_worker_reads(&self) -> bool {
-        false
+    fn worker_read_mode(&self) -> super::unit_summaries::WorkerReadMode {
+        super::unit_summaries::WorkerReadMode::None
     }
 
     fn derive_batch_without_reads(
@@ -2212,13 +2217,15 @@ impl BatchSummaryLanguage for GoUnitSummaries {
 
 impl BatchSummaryLanguage for RetainedGoUnitSummaries {
     type WorkerInput = Option<GoWorkerRows>;
-
-    fn staged_unit_keys(&self, conn: &Connection) -> Result<Vec<(i64, [u8; 32])>> {
-        self.0.staged_unit_keys(conn)
-    }
+    type WorkerEnv<'env> = ();
+    type PassContext = ();
+    type TurnPayload = ();
+    type CommitTail = ();
+    type AttestedToken = ();
 
     fn extract_worker_input(
         &self,
+        _context: &Self::PassContext,
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
         producer_epoch: &str,
@@ -2226,15 +2233,22 @@ impl BatchSummaryLanguage for RetainedGoUnitSummaries {
         allow_reuse: bool,
         unit_id: i64,
     ) -> Result<PreparedWorkerInput<Option<GoWorkerRows>>> {
-        self.0
-            .extract_worker_input(conn, snapshot, producer_epoch, view, allow_reuse, unit_id)
+        self.0.extract_worker_input(
+            _context,
+            conn,
+            snapshot,
+            producer_epoch,
+            view,
+            allow_reuse,
+            unit_id,
+        )
     }
 
     fn derive_batch(
         &self,
         input: &PreparedWorkerInput<Option<GoWorkerRows>>,
         reader: &mut SnapshotForeignReader<'_>,
-    ) -> Result<UnitOutputs> {
+    ) -> Result<(UnitOutputs, Self::TurnPayload)> {
         self.0.derive_batch(input, reader)
     }
 
@@ -2242,8 +2256,8 @@ impl BatchSummaryLanguage for RetainedGoUnitSummaries {
         self.0.worker_input_bytes(input)
     }
 
-    fn needs_worker_reads(&self) -> bool {
-        false
+    fn worker_read_mode(&self) -> super::unit_summaries::WorkerReadMode {
+        super::unit_summaries::WorkerReadMode::None
     }
 
     fn derive_batch_without_reads(

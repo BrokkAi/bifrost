@@ -247,6 +247,57 @@ fn ignore_membership_reported_content_create_delete_stay_incremental() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+#[hardwon("#20848: workspace updates must retain directory certificates on content edits")]
+fn ignore_membership_certified_link_content_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    std::fs::create_dir_all(root.join("pkg/data")).unwrap();
+    let root = root.canonicalize().unwrap();
+    let repo = git2::Repository::init(&root).unwrap();
+    std::fs::write(root.join("pkg/data/a.py"), "def original(): pass\n").unwrap();
+    std::os::unix::fs::symlink("pkg/data", root.join("link")).unwrap();
+    brokk_bifrost_core::gitblob::test_repo::commit_all(&repo, "initial");
+    age_ignore_test_inputs(&root);
+    let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+    let project =
+        Arc::new(FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap());
+    let mut current =
+        WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+    let changes = |path| BTreeSet::from([ProjectFile::new(&root, path)]);
+    let initial = cache.listing().unwrap();
+    assert!(
+        initial
+            .omissions()
+            .iter()
+            .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+    );
+    let walks = cache.walk_count();
+    std::fs::write(root.join("pkg/data/a.py"), "def edited(): pass\n").unwrap();
+    current = current.update(&changes("pkg/data/a.py"));
+    assert_eq!(cache.walk_count(), walks);
+    let after = cache.listing().unwrap();
+    assert!(Arc::ptr_eq(initial.omissions(), after.omissions()));
+    std::fs::write(root.join("pkg/data/b.py"), "def added(): pass\n").unwrap();
+    current = current.update(&changes("pkg/data/b.py"));
+    assert!(cache.walk_count() > walks);
+    let after = cache.listing().unwrap();
+    let row = after
+        .omissions()
+        .iter()
+        .find(|o| o.path == std::path::Path::new("link"))
+        .unwrap();
+    assert!(
+        row.directory_entries
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|p| p == std::path::Path::new("b.py"))
+    );
+    assert!(rendered(current.analyzer()).contains("added"));
+}
+
 #[test]
 #[hardwon("#12752: an update naming an ignored existing file indexed it")]
 fn ignore_membership_named_ignored_existing_file_is_not_indexed() {

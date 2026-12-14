@@ -44,6 +44,11 @@ use brokk_bifrost_core::analyzer::tree_walk::{
 use brokk_bifrost_core::analyzer::usages::common::node_text;
 use tree_sitter::Node;
 
+pub(super) fn is_kotlin_wildcard(node: Node<'_>, source: &str) -> bool {
+    node.utf8_text(source.as_bytes())
+        .is_ok_and(|text| text == "_")
+}
+
 /// Whether a `this@Label` label names an owner's simple name.
 pub fn kotlin_owner_label_matches(owner_simple_name: &str, label: &str) -> bool {
     owner_simple_name == label
@@ -165,12 +170,27 @@ pub fn kotlin_call_arity(call: Node<'_>) -> usize {
 
 /// Whether `node` is the *label* of a named argument rather than its value.
 ///
-/// `foo(name = 1)` is `(value_argument (simple_identifier) (integer_literal))`; a
-/// positional `foo(name)` is `(value_argument (simple_identifier))`. The label is
-/// therefore the first of two or more named children.
+/// The grammar spells a named argument as `label = value` (after an
+/// optional annotation on the argument): `foo(name = 1)` is
+/// `(value_argument (simple_identifier) "=" (integer_literal))`, while a
+/// positional `foo(name)` has no `=` token. The label is the last named,
+/// non-extra child before the `=` token. Comment extras never count: a
+/// positional argument followed by a comment is not a named argument.
 pub fn kotlin_named_argument_label(argument: Node<'_>, node: Node<'_>) -> bool {
-    let children = named_children(argument);
-    children.len() > 1 && children[0].id() == node.id()
+    if node.is_extra() {
+        return false;
+    }
+    let mut label: Option<Node<'_>> = None;
+    let mut cursor = argument.walk();
+    for child in argument.children(&mut cursor) {
+        if !child.is_named() && child.kind() == "=" {
+            return label.is_some_and(|label| label.id() == node.id());
+        }
+        if child.is_named() && !child.is_extra() && child.kind() == "simple_identifier" {
+            label = Some(child);
+        }
+    }
+    false
 }
 
 /// The receiver expression a `navigation_expression` selects from.
@@ -203,6 +223,19 @@ pub fn kotlin_is_navigation_kind(kind: &str) -> bool {
 pub fn kotlin_navigation_member(navigation: Node<'_>) -> Option<Node<'_>> {
     first_named_child_of_kind(navigation, "navigation_suffix")
         .and_then(|suffix| first_named_child_of_kind(suffix, "simple_identifier"))
+}
+
+/// Receiver and selected name of a bare Kotlin callable reference. A missing
+/// receiver permits both a top-level callable and a constructor reference.
+pub fn kotlin_callable_reference_parts(
+    reference: Node<'_>,
+) -> Option<(Option<Node<'_>>, Node<'_>)> {
+    if reference.kind() != "callable_reference" || selects_class_keyword(reference) {
+        return None;
+    }
+    let member = first_named_child_of_kind(reference, "simple_identifier")?;
+    let receiver = first_named_child_of_kind(reference, "type_identifier");
+    Some((receiver, member))
 }
 
 /// The first anonymous token kind among a node's direct children.
@@ -338,11 +371,12 @@ pub fn kotlin_class_literal_type(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-/// Whether `node`'s last child is the `class` keyword.
+/// Whether `node`'s last non-extra child is the `class` keyword.
 fn selects_class_keyword(node: Node<'_>) -> bool {
-    node.child_count()
-        .checked_sub(1)
-        .and_then(|last| node.child(last))
+    (0..node.child_count())
+        .rev()
+        .filter_map(|index| node.child(index))
+        .find(|child| !child.is_extra())
         .is_some_and(|last| last.kind() == "class")
 }
 

@@ -19,7 +19,7 @@
 //! `sbt.cross_version=binary`; `scalaVersion` declares the Scala library;
 //! each `build.sbt.lock` entry is `locked`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -461,6 +461,11 @@ pub(super) fn sbt_rows(
             normalize_relative_path_from(directory, Path::new(relative))
                 .unwrap_or_else(|| directory.to_path_buf())
         };
+        // `scalaVersion` is one build-global setting, but the loop below
+        // visits both an explicit root project in `.` and the top-level
+        // settings pseudo-project for that same directory. Emit its row
+        // once per owner; each project's own dependencies still emit.
+        let mut scala_version_owners = BTreeSet::<&str>::new();
         for project in build.projects.iter().chain(std::iter::once(&build.root)) {
             let project_directory = base(&project.directory);
             let owner = owner_at(&project_directory);
@@ -508,7 +513,8 @@ pub(super) fn sbt_rows(
                 rows.push(declared);
             }
             if let Some((version, range)) = &build.scala_version
-                && owner.is_some()
+                && let Some(owner_id) = owner
+                && scala_version_owners.insert(owner_id)
             {
                 let library = if binary.as_deref() == Some("3") {
                     "org.scala-lang:scala3-library_3"
@@ -517,7 +523,7 @@ pub(super) fn sbt_rows(
                 };
                 let mut scala = row(
                     input,
-                    owner,
+                    Some(owner_id),
                     MAVEN_ECOSYSTEM,
                     library,
                     DependencyEvidenceKind::Declared,

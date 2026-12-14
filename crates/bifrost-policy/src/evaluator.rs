@@ -1997,6 +1997,7 @@ impl DefaultPolicyEvaluator<'_> {
                     Err(TypestateCompilationFailure::Incomplete {
                         reasons,
                         diagnostic,
+                        incompleteness,
                         message,
                         work,
                     }) => {
@@ -2015,6 +2016,7 @@ impl DefaultPolicyEvaluator<'_> {
                             IncompleteRunCause {
                                 reasons: reasons.into_vec(),
                                 diagnostic_code: diagnostic,
+                                incompleteness,
                             },
                             &message,
                             *work,
@@ -3058,6 +3060,9 @@ fn failed_policy_run(
 struct IncompleteRunCause {
     reasons: Vec<PolicyIncompleteReason>,
     diagnostic_code: Option<CodeQueryDiagnosticCode>,
+    /// The selector's structured cause; types the run diagnostic's execution
+    /// cause when no diagnostic code names one.
+    incompleteness: Option<brokk_bifrost_rql_api::structural::results::Incompleteness>,
 }
 
 fn inconclusive_policy_run_many(
@@ -3074,6 +3079,7 @@ fn inconclusive_policy_run_many(
     let IncompleteRunCause {
         reasons,
         diagnostic_code,
+        incompleteness,
     } = cause;
     // A plan capacity stop is execution-dependent, like the other typestate
     // budget gaps; it must never be retained as a content answer.
@@ -3088,7 +3094,12 @@ fn inconclusive_policy_run_many(
     let diagnostic = incomplete_run_diagnostic(code.clone(), message);
     let diagnostic = match diagnostic_code {
         Some(code) => diagnostic.with_execution_cause(code.inherent_execution_cause()),
-        None => diagnostic,
+        None => match incompleteness {
+            Some(incompleteness) => {
+                diagnostic.with_execution_cause(incompleteness.execution_cause())
+            }
+            None => diagnostic,
+        },
     };
     let retain_diagnostic = budget.max_diagnostics() > 0;
     let mut diagnostics: PolicyDiagnostics = std::iter::once(diagnostic).collect();
@@ -3099,6 +3110,12 @@ fn inconclusive_policy_run_many(
                 diagnostic_code.inherent_execution_cause(),
             ),
             PolicyIncompleteReason::PartialDiscovery,
+        );
+    } else if let Some(incompleteness) = incompleteness {
+        diagnostics.record_typed_cause(
+            &code,
+            PolicyDiagnosticImpact::RunIncomplete,
+            crate::finding::PolicyDiagnosticExecutionCause::Known(incompleteness.execution_cause()),
         );
     } else {
         diagnostics.record_cause(&code, PolicyDiagnosticImpact::RunIncomplete);
@@ -4849,6 +4866,9 @@ fn executable_match_query(
             | QueryValueKind::FlowEndpoint
             | QueryValueKind::FlowWitness
             | QueryValueKind::PointsToCandidate
+            // A value transfer is an analysis row with an open prefix, not an
+            // exact finding anchor, and policy has no proof model for it.
+            | QueryValueKind::ValueTransfer
             | QueryValueKind::TaintFinding => {
             return Err(MatchPolicyRefusal {
                 reason: PolicyFailureReason::InvalidExecutionPlan,
@@ -8435,6 +8455,7 @@ fn match_domain(domain: DetailedCodeQueryDomain) -> Option<MatchResultDomain> {
         | DetailedCodeQueryDomain::ControlRelation
         | DetailedCodeQueryDomain::BranchRelation
         | DetailedCodeQueryDomain::ContractCase
+        | DetailedCodeQueryDomain::ValueTransfer
         | DetailedCodeQueryDomain::GuardedPath
         | DetailedCodeQueryDomain::LoopRelation
         | DetailedCodeQueryDomain::FailureHandlerState
@@ -8979,6 +9000,7 @@ fn weak_finding_digest(
         DetailedCodeQueryKey::ClassSetRow { id }
         | DetailedCodeQueryKey::GuardedPath { path_id: id }
         | DetailedCodeQueryKey::ContractCase { case_id: id }
+        | DetailedCodeQueryKey::ValueTransfer { transfer_id: id }
         | DetailedCodeQueryKey::ResultSubjectUse { id }
         | DetailedCodeQueryKey::AbsentMemberFinding { id }
         | DetailedCodeQueryKey::Directive { id }

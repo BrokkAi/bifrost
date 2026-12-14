@@ -17,7 +17,9 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     ExternalDiscoveryRead, UnverifiableDiscoveryRead,
 };
 use brokk_bifrost_core::analyzer::ProjectFile;
-use brokk_bifrost_core::analyzer::project::Project;
+use brokk_bifrost_core::analyzer::project::{
+    ListingOmissionMatcher, Project, SharedWorkspaceFileListing, WorkspaceFileOmissionReason,
+};
 use brokk_bifrost_core::content_digest::{
     FILE_TIMESTAMP_GRANULARITY, FileIdentity, metadata_change_identity, open_regular_file,
 };
@@ -1019,6 +1021,32 @@ fn is_go_workspace_input(rel_path: &Path) -> bool {
         || rel_path.ends_with(Path::new("vendor/modules.txt"))
 }
 
+// Match omissions against each inventory's file and directory predicates.
+fn go_listing_omissions<'a>(
+    project: &dyn Project,
+    listing: &'a SharedWorkspaceFileListing,
+    dir_may_contain: impl Fn(&Path) -> bool,
+    matches: impl Fn(&Path) -> bool,
+) -> Vec<&'a brokk_bifrost_core::analyzer::project::WorkspaceFileOmission> {
+    let mut matcher = ListingOmissionMatcher::new(listing.omissions());
+    let mut rows: Vec<_> = listing.omissions().iter().collect();
+    rows.sort_unstable();
+    rows.into_iter()
+        .filter(|row| {
+            if matches!(
+                row.reason,
+                WorkspaceFileOmissionReason::Symlink | WorkspaceFileOmissionReason::NonUtf8Name
+            ) && listing
+                .files()
+                .contains(&ProjectFile::new(project.root(), &row.path))
+            {
+                return false;
+            }
+            matcher.omission_may_hide(row, &dir_may_contain, &matches)
+        })
+        .collect()
+}
+
 /// A private, short-lived copy of the project's Go workspace inputs.
 ///
 /// `go env`, `go list` and the cgo probe read a checkout. A tree-backed
@@ -1089,9 +1117,10 @@ fn stage_tree_go_inputs(
         .path()
         .canonicalize()
         .map_err(|error| format!("cannot resolve the private Go workspace: {error}"))?;
-    let files = project
-        .all_files_shared()
+    let listing = project
+        .all_files_with_omissions()
         .map_err(|error| format!("cannot list Go workspace inputs: {error}"))?;
+    let files = listing.files();
     #[cfg(test)]
     let notify_staged_file = || {
         GO_STAGING_FILE_COPIED_HOOK.with(|hook| {
@@ -1149,6 +1178,29 @@ fn stage_tree_go_inputs(
                     .map(|pattern| (package_dir.clone(), pattern)),
             );
         }
+    }
+    let omissions = go_listing_omissions(
+        project,
+        &listing,
+        |_| true,
+        |rel| {
+            is_staged_go_workspace_input(rel)
+            || brokk_bifrost_analysis::analyzer::store::WorkspaceConfigurationInput::is_native_input(
+                brokk_bifrost_core::analyzer::model::Language::Go, rel)
+            || embed_patterns.iter().any(|(package_dir, pattern)| {
+                rel.strip_prefix(package_dir)
+                    .ok()
+                    .and_then(go_embed_relative_path)
+                    .is_some_and(|sub_rel| go_embed_pattern_matches(pattern, &sub_rel))
+            })
+        },
+    );
+    if let Some(omission) = omissions.first() {
+        return Err(format!(
+            "Go workspace input may be omitted at {}: {:?}",
+            omission.path.display(),
+            omission.reason
+        ));
     }
     // A `//go:embed` pattern names files that are not Go build inputs. Without
     // them `go list` reports that the pattern matched no files and marks the
@@ -2697,8 +2749,8 @@ pub(crate) fn append_vendor_activation_rows(
         return;
     }
     let evidence_limits = DependencyFileEvidenceLimits::default();
-    let files = match project.all_files_shared() {
-        Ok(files) => files,
+    let listing = match project.all_files_with_omissions() {
+        Ok(listing) => listing,
         Err(error) => {
             outcome.complete = false;
             push_bounded_diagnostic(
@@ -2709,10 +2761,37 @@ pub(crate) fn append_vendor_activation_rows(
             return;
         }
     };
+    let omissions = go_listing_omissions(
+        project,
+        &listing,
+        |_| true,
+        |path| {
+            brokk_bifrost_go::packages::go_vendor_root(path).is_some()
+                || path.file_name().is_some_and(|name| name == "go.mod")
+        },
+    );
+    for omission in &omissions {
+        outcome.complete = false;
+        push_bounded_diagnostic(
+            outcome,
+            limits,
+            error_diagnostic(
+                "go.vendor_files.omitted",
+                None,
+                format!(
+                    "Go vendor input may be omitted at {}: {:?}",
+                    omission.path.display(),
+                    omission.reason
+                ),
+                limits,
+            ),
+        );
+    }
+    let files = listing.files();
     let mut snapshots = Vec::new();
     // A build file that was not read leaves no row and no gap, so it must
     // also withhold the toolchain floor: it could declare a lower `go` line.
-    let mut unread_build_file = false;
+    let mut unread_build_file = !omissions.is_empty();
     for file in files.iter().filter(|file| {
         brokk_bifrost_go::packages::go_vendor_root(file.rel_path()).is_some()
             || file
@@ -4328,11 +4407,30 @@ fn record_domain_workspace_go_sources(project: &dyn Project, root: &Path) -> boo
         refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
         return false;
     };
-    let Ok(files) = project.all_files_shared() else {
+    let Ok(listing) = project.all_files_with_omissions() else {
         refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
         return false;
     };
-    for file in files.iter() {
+    if !go_listing_omissions(
+        project,
+        &listing,
+        |dir| {
+            rel_root.as_os_str().is_empty()
+                || dir.starts_with(rel_root)
+                || rel_root.starts_with(dir)
+        },
+        |path| {
+            (rel_root.as_os_str().is_empty() || path.starts_with(rel_root))
+                && brokk_bifrost_core::analyzer::model::Language::from_path(path)
+                    == brokk_bifrost_core::analyzer::model::Language::Go
+        },
+    )
+    .is_empty()
+    {
+        refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
+        return false;
+    }
+    for file in listing.files().iter() {
         let rel = file.rel_path();
         if !rel_root.as_os_str().is_empty() && !rel.starts_with(rel_root) {
             continue;
@@ -4352,6 +4450,174 @@ fn record_domain_workspace_go_sources(project: &dyn Project, root: &Path) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: Go discovery overlooked omitted workspace inputs"
+    )]
+    fn go_discovery_listing_omissions_cover_links() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
+        };
+        use std::{path::PathBuf, sync::Arc};
+        let root = tempfile::tempdir().unwrap();
+        for (reason, path, entries, admitted, expected) in [
+            (
+                R::SymlinkToDirectory,
+                "link",
+                Some(vec!["go.mod"]),
+                false,
+                true,
+            ),
+            (
+                R::SymlinkToDirectory,
+                "link",
+                Some(vec!["README.md"]),
+                false,
+                false,
+            ),
+            (R::SymlinkToDirectory, "link", None, false, true),
+            (R::DanglingSymlink, "go.mod", None, false, true),
+            (R::DanglingSymlink, "missing-directory", None, false, false),
+            (R::DanglingSymlink, "notes.txt", None, false, false),
+            (R::DanglingSymlink, "foo.go", None, false, true),
+            (R::UnreadableSymlink, "unknown-link", None, false, true),
+            (R::Symlink, "go.mod", None, true, false),
+            (R::Symlink, "go.sum", None, false, true),
+        ] {
+            let row = WorkspaceFileOmission {
+                path: path.into(),
+                reason,
+                link_target: (reason == R::SymlinkToDirectory && entries.is_some())
+                    .then(|| PathBuf::from("target")),
+                bounded: None,
+                directory_entries: entries.map(|items| {
+                    Arc::from(items.into_iter().map(PathBuf::from).collect::<Vec<_>>())
+                }),
+            };
+            let files = if admitted {
+                vec![PathBuf::from(path)]
+            } else {
+                vec![]
+            };
+            let project = FileSetProject::from_listing(root.path(), files, vec![row]);
+            let listing = project.all_files_with_omissions().unwrap();
+            let omissions = super::go_listing_omissions(
+                &project,
+                &listing,
+                |_| true,
+                super::is_staged_go_workspace_input,
+            );
+            assert_eq!(!omissions.is_empty(), expected, "{reason:?}: {path}");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: admitted non-UTF-8 Go files were mistaken for omitted inputs"
+    )]
+    fn go_discovery_reads_admitted_non_utf8_sources() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, FilesystemProject, Project, WorkspaceFileOmission,
+            WorkspaceFileOmissionReason,
+        };
+        use std::os::unix::ffi::OsStringExt;
+        use std::{ffi::OsString, path::PathBuf};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = PathBuf::from(OsString::from_vec(b"pkg\xff.go".to_vec()));
+        let row = WorkspaceFileOmission {
+            path: path.clone(),
+            reason: WorkspaceFileOmissionReason::NonUtf8Name,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        for admitted in [false, true] {
+            let files = admitted.then(|| path.clone());
+            let project = FileSetProject::from_listing(root.path(), files, vec![row.clone()]);
+            let listing = project.all_files_with_omissions().unwrap();
+            let omissions = super::go_listing_omissions(
+                &project,
+                &listing,
+                |_| true,
+                super::is_staged_go_workspace_input,
+            );
+            assert_eq!(omissions.is_empty(), admitted);
+            if !admitted {
+                assert_eq!(omissions.len(), 1);
+                assert_eq!(omissions[0].path, path);
+                assert_eq!(
+                    omissions[0].reason,
+                    WorkspaceFileOmissionReason::NonUtf8Name
+                );
+            }
+        }
+
+        std::fs::write(root.path().join(&path), "package p\n").unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        assert!(
+            listing
+                .files()
+                .contains(&super::ProjectFile::new(project.root(), &path))
+        );
+        assert!(listing.omissions().iter().any(|omission| {
+            omission.path == path && omission.reason == WorkspaceFileOmissionReason::NonUtf8Name
+        }));
+        assert!(super::record_domain_workspace_go_sources(
+            &project,
+            project.root()
+        ));
+
+        let missing_root = tempfile::tempdir().unwrap();
+        let missing = FileSetProject::from_listing(missing_root.path(), [path], vec![row]);
+        assert!(!super::record_domain_workspace_go_sources(
+            &missing,
+            missing.root()
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: Go vendor discovery silently omitted linked manifests"
+    )]
+    fn vendor_discovery_reports_linked_manifest() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use std::{path::PathBuf, sync::Arc};
+        let root = tempfile::tempdir().unwrap();
+        for (entry, expected) in [("go.mod", true), ("README.md", false), ("foo.go", false)] {
+            let project = FileSetProject::from_listing(
+                root.path(),
+                Vec::<PathBuf>::new(),
+                vec![WorkspaceFileOmission {
+                    path: "link".into(),
+                    reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+                    link_target: Some("target".into()),
+                    bounded: None,
+                    directory_entries: Some(Arc::from([PathBuf::from(entry)])),
+                }],
+            );
+            let mut outcome = super::DependencyDiscoveryOutcome::complete(Vec::new());
+            super::append_vendor_activation_rows(
+                &mut outcome,
+                &super::GoAnalyzerConfig::default(),
+                &project,
+                &Default::default(),
+                None,
+            );
+            assert_eq!(!outcome.complete, expected, "{entry}");
+            assert_eq!(
+                outcome
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "go.vendor_files.omitted"),
+                expected
+            );
+        }
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#19356: synthetic go list testmain under GOCACHE marked Go package context incomplete"

@@ -124,7 +124,9 @@ const QUERY: &str = r#"(call-reachability
     :sinks (language rust (call :callee (name/regex "^selected_sink_[0-9]+$"))))"#;
 
 fn indexed(root: &std::path::Path) -> WorkspaceAnalyzer {
-    WorkspaceAnalyzer::build_persisted(
+    // ChangedFacts::between compares dormant, unleased historical analyzers
+    // across builds (see unit_execution.rs:4350); keep those revisions available.
+    WorkspaceAnalyzer::build_persisted_without_automatic_gc(
         Arc::new(FilesystemProject::new(root).unwrap()),
         AnalyzerConfig::default(),
     )
@@ -171,7 +173,7 @@ fn try_evaluate_with(
     complete: bool,
 ) -> Result<serde_json::Value, WidenReason> {
     let changed = ChangedFacts::between(base, head);
-    assert!(changed.is_complete());
+    assert!(changed.is_complete(), "{changed:#?}");
     let context = PolicyIncrementalContext::new(
         store,
         head,
@@ -273,7 +275,10 @@ fn sink_rows(workspace: &WorkspaceAnalyzer) -> serde_json::Value {
     );
     assert_eq!(
         result.completion,
-        brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete
+        brokk_bifrost_rql_api::structural::results::CodeQueryCompletion::Complete,
+        "diagnostics: {:#?}; gaps: {:#?}",
+        result.diagnostics,
+        result.gap_receipt
     );
     serde_json::to_value(result.rows).unwrap()
 }

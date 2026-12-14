@@ -64,7 +64,18 @@ pub(super) fn seal(
     let mut params = Vec::with_capacity(columns.len() + 1);
     params.push(&key as &dyn ToSql);
     params.extend(columns.iter().map(|(_, value)| *value));
-    let sealed = super::sealed_families::prepare_cached(tx, &sql)?.execute(params.as_slice())?;
+    #[cfg(any(test, feature = "test-support"))]
+    let sealed = if table == "source_fact_manifests" {
+        super::test_support::with_source_admission_prepare_audit_scope(|| {
+            super::sealed_families::prepare_cached(tx, &sql)?.execute(params.as_slice())
+        })?
+    } else {
+        super::sealed_families::prepare_cached(tx, &sql)?.execute(params.as_slice())?
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let mut statement = super::sealed_families::prepare_cached(tx, &sql)?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    let sealed = statement.execute(params.as_slice())?;
     assert_eq!(
         sealed, 1,
         "{table} head {key_column} = {key} was not building when it was sealed"

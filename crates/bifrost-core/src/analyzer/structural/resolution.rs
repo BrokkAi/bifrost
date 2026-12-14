@@ -444,7 +444,8 @@ labelled_enum! {
         UnknownMacroMeaning => "unknown_macro_meaning",
         UnsuffixedIntegerLiteral => "unsuffixed_integer_literal",
         UnsuffixedFloatLiteral => "unsuffixed_float_literal",
-
+    /// Persisted ordinals are positions in this list: append, never reorder.
+        ConventionBoundary => "convention_boundary",
     }
 }
 
@@ -542,6 +543,9 @@ impl ResolutionGapOrigin {
                 }
                 ResolutionGapKind::UnsupportedExpressionType => {
                     ResolutionGapOriginKind::UnsupportedExpressionType
+                }
+                ResolutionGapKind::ConventionBoundary => {
+                    ResolutionGapOriginKind::ConventionBoundary
                 }
             },
             Self::QualifiedReference => ResolutionGapOriginKind::QualifiedReference,
@@ -645,6 +649,9 @@ impl ResolutionGapOrigin {
             ResolutionGapOriginKind::MacroArgument => {
                 Self::Extracted(ResolutionGapKind::MacroArgument)
             }
+            ResolutionGapOriginKind::ConventionBoundary => {
+                Self::Extracted(ResolutionGapKind::ConventionBoundary)
+            }
             ResolutionGapOriginKind::QualifiedReference => Self::QualifiedReference,
             ResolutionGapOriginKind::UnsupportedActivationSourceOrder => {
                 Self::UnsupportedActivation(HoistingClass::SourceOrder)
@@ -722,6 +729,7 @@ pub const fn gap_origin_is_deterministic(origin: &ResolutionGapOrigin) -> bool {
             | ResolutionGapKind::UnexpandedImplMacro
             | ResolutionGapKind::UnsupportedExpressionType
             | ResolutionGapKind::FileProgramEvidence
+            | ResolutionGapKind::ConventionBoundary
             | ResolutionGapKind::CompilationImportsUnenumerated => false,
         },
         ResolutionGapOrigin::QualifiedReference
@@ -1366,5 +1374,59 @@ fn certified_gap_origins_are_exact() {
             gap_origin_is_deterministic(&origin),
             CERTIFIED_GAP_ORIGINS.contains(&origin)
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gap_origin_kind_table_is_pinned() {
+    // A gap origin persists as its position in this table. A kind inserted in
+    // the middle would silently renumber every stored row, so the whole table
+    // is a literal: append new kinds at the end and extend this list.
+    let pinned: &[&str] = &[
+        "unsupported_type_syntax",
+        "unsupported_expression",
+        "unsupported_route",
+        "unsupported_scope_or_binder",
+        "ambiguous_qualified_type",
+        "inferred_type",
+        "postfix_array_dimensions",
+        "ambiguous_numeric_literal",
+        "implicit_constructor",
+        "unsupported_hierarchy_traversal",
+        "unsupported_visibility",
+        "unsupported_implicit_receiver",
+        "unsupported_call_applicability",
+        "unsupported_placement_boundary",
+        "malformed_syntax",
+        "qualified_reference",
+        "unsupported_activation_source_order",
+        "unsupported_activation_scope_wide",
+        "unsupported_activation_declared_head",
+        "missing_binder",
+        "unsupported_member_scope",
+        "unproven_activation",
+        "generated_item_surface",
+        "external_prelude_boundary",
+        "macro_argument",
+        "unexpanded_item_macro",
+        "unexpanded_impl_macro",
+        "unsupported_expression_type",
+        "file_program_evidence",
+        "compilation_imports_unenumerated",
+        "unsupported_literal_receiver",
+        "unknown_macro_meaning",
+        "unsuffixed_integer_literal",
+        "unsuffixed_float_literal",
+        "convention_boundary",
+    ];
+    let actual = ALL_RESOLUTION_GAP_ORIGIN_KINDS
+        .iter()
+        .map(|kind| kind.label())
+        .collect::<Vec<_>>();
+    assert_eq!(actual, pinned);
+    assert_eq!(pinned[34], "convention_boundary");
+    for &kind in ALL_RESOLUTION_GAP_ORIGIN_KINDS {
+        assert_eq!(ResolutionGapOrigin::from_kind(kind).kind(), kind);
     }
 }

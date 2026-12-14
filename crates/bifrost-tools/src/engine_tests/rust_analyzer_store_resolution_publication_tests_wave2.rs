@@ -33,6 +33,36 @@ mod rust_departing_wave2_root_tests {
         .unwrap()
     }
 
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: additive Rust macro-capsule publication bumped the placement write epoch without replacing an existing blob"
+    )]
+    #[test]
+    fn rust_capsule_epoch_only_advances_for_existing_blob_repair() {
+        crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::with_dense_selected_macro_fixture(
+            |store, owner, fixtures| {
+                use brokk_bifrost_store::analyzer::store::resolution_publication::ResolutionCapsuleReferenceOwner;
+                let fixture = fixtures.iter().find(|fixture| fixture.references.iter().all(|row| !matches!(row.reference_owner, ResolutionCapsuleReferenceOwner::HostLocal(_)))).unwrap();
+                let publish = || ready(store.publish_selected_resolution_capsule(owner, &fixture.host_path, prepared_capsule(fixture), &CancellationToken::default()).unwrap()).into_parts().0;
+                let epoch = store.rust_resolution_write_epoch().unwrap();
+                let stamp = store.rust_drop_proof_publication_stamp().unwrap();
+                let first = publish();
+                assert_eq!(store.rust_resolution_write_epoch(), Some(epoch));
+                assert!(store.rust_drop_proof_publication_stamp().unwrap().0 > stamp.0);
+                let repeat = publish();
+                assert_eq!(first.blob_id(), repeat.blob_id());
+                assert_eq!(store.rust_resolution_write_epoch(), Some(epoch));
+                let id = first.blob_id();
+                store.conn.execute_fixture(move |conn| {
+                    conn.execute("UPDATE resolution_fragment_interiors SET publication_state='building' WHERE blob_id=?1", [id]).unwrap();
+                });
+                assert_eq!(store.rust_resolution_write_epoch(), Some(epoch));
+                let repaired = publish();
+                assert_eq!(repaired.blob_oid(), first.blob_oid());
+                assert!(store.rust_resolution_write_epoch().unwrap() > epoch);
+            },
+        );
+    }
+
     #[test]
     fn actual_dense_capsules_publish_distinct_derivations_without_parsed_readiness() {
         crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::with_dense_selected_macro_fixture(

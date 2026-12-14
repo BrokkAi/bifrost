@@ -447,7 +447,9 @@ Receiver wrappers consume the structured facts exposed by the selected adapter. 
 
 Every terminal query domain publishes a row schema: ordered field names,
 scalar types, nullability, and the accepted public labels of constrained enum
-fields. `(filter :where (...) QUERY)` reads that schema and retains a row only
+fields. The `structural_match`, `declaration`, `call_site`,
+`call_shape`, and `call_binding` domains expose their workspace-relative `path`
+as a string field for filters, projections, and relational policy joins. `(filter :where (...) QUERY)` reads that schema and retains a row only
 when every predicate holds:
 
 ```lisp

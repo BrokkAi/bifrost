@@ -1,114 +1,103 @@
 //! MCP `compute_cognitive_complexity` handler. Walks the language's
 //! tree-sitter AST via [`IAnalyzer::compute_cognitive_complexities`] and
-//! flags functions whose score exceeds the threshold. Output format
+//! flags functions whose score exceeds the threshold. The Markdown report
 //! mirrors brokk-core's `CodeQualityToolsMcp.computeCognitiveComplexity`
-//! byte-for-byte (`- <fqName>: <complexity>`, no source-path suffix).
+//! (`- <fqName>: <complexity>`, no source-path suffix); the structured rows
+//! and paging live in [`crate::code_quality::complexity_rows`].
 
-use crate::code_quality::MAX_REPORT_LINES;
-
-use crate::code_quality::ReportLines;
-
-use crate::code_quality::append_ambiguous_path_notes;
-
-use crate::code_quality::resolve_project_files;
-
-use crate::searchtools::summaries::SummaryIncompleteReason;
-
+use crate::code_quality::complexity_rows::{
+    ComplexityParams, ComplexityResult, ComplexitySkipReason, ComplexityTool, FileInventory,
+    FunctionComplexityRow, ScoredUnit, complexity_report,
+};
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
-
-use brokk_bifrost_analysis::path_utils::AmbiguousPathInput;
-use serde::{Deserialize, Serialize};
+use brokk_bifrost_core::analyzer::model::{CodeUnit, ProjectFile};
+use std::collections::HashMap;
 
 const DEFAULT_COGNITIVE_THRESHOLD: i32 = 15;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComputeCognitiveComplexityParams {
-    pub file_paths: Vec<String>,
-    #[serde(default)]
-    pub threshold: i32,
-}
+pub type ComputeCognitiveComplexityParams = ComplexityParams;
+pub type ComputeCognitiveComplexityResult = ComplexityResult;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ComputeCognitiveComplexityResult {
-    pub report: String,
-    /// `true` when input or output was clipped: either more than
-    /// `MAX_FILE_PATHS` paths were supplied, or the report hit
-    /// `MAX_REPORT_LINES` flagged functions.
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub ambiguous_paths: Vec<AmbiguousPathInput>,
-    /// Always serialized. `false` when any read behind the report failed or
-    /// was refused, so a declaration the walk could not see is not read as
-    /// one without a finding (#12929).
-    pub complete: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub incomplete_reason: Option<SummaryIncompleteReason>,
-}
-
-crate::code_quality::impl_read_completed_report!(ComputeCognitiveComplexityResult);
-
+/// `Err` is an invalid argument (`limit: 0`).
 pub fn compute_cognitive_complexity(
     analyzer: &dyn IAnalyzer,
     params: ComputeCognitiveComplexityParams,
-) -> ComputeCognitiveComplexityResult {
-    crate::code_quality::with_read_completion(analyzer, || {
-        cognitive_complexity_report(analyzer, params)
-    })
+) -> Result<ComputeCognitiveComplexityResult, String> {
+    compute_cognitive_complexity_with_cancellation(analyzer, params, None)
 }
 
-/// The report before its scope's read completion is folded in.
-fn cognitive_complexity_report(
+pub fn compute_cognitive_complexity_with_cancellation(
     analyzer: &dyn IAnalyzer,
     params: ComputeCognitiveComplexityParams,
-) -> ComputeCognitiveComplexityResult {
-    let limit = if params.threshold > 0 {
-        params.threshold
-    } else {
-        DEFAULT_COGNITIVE_THRESHOLD
-    };
-    let resolved = resolve_project_files(analyzer, params.file_paths);
-    let mut truncated = resolved.input_truncated;
-    let ambiguous_paths = resolved.ambiguous_paths.clone();
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<ComputeCognitiveComplexityResult, String> {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        cancellation,
+        || {
+            complexity_report(
+                analyzer,
+                params.clone(),
+                &ComplexityTool {
+                    label: "Cognitive complexity",
+                    none_noun: "cognitive complexity",
+                    default_threshold: DEFAULT_COGNITIVE_THRESHOLD,
+                    score_file,
+                    report_line,
+                },
+                cancellation,
+            )
+        },
+        |outcome, _| {
+            if let Ok(result) = outcome {
+                crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                    result,
+                    crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+                );
+            }
+        },
+    )
+}
 
-    let mut lines = ReportLines::new();
-    lines.line(format!("Cognitive complexity (threshold: {limit}):"));
-    append_ambiguous_path_notes(&mut lines, &ambiguous_paths);
-    let mut found_any = false;
-    let mut report_full = false;
-
-    'outer: for file in &resolved.files {
-        for (cu, complexity) in analyzer.compute_cognitive_complexities(file) {
-            if cu.is_synthetic() {
-                continue;
-            }
-            if (complexity as i32) <= limit {
-                continue;
-            }
-            if lines.len() > MAX_REPORT_LINES {
-                truncated = true;
-                report_full = true;
-                break 'outer;
-            }
-            lines.line(format!("- {fq}: {complexity}", fq = cu.fq_name()));
-            found_any = true;
-        }
+/// Scores the placed functions of `inventory`, as cyclomatic does. The
+/// analyzer returns one physical score per declaration, so a function mounted
+/// at several module paths is scored once and reported under each placed
+/// identity. The analyzer returns no score, and no reason, for a file it cannot
+/// read, parse or configure: a placed function without a score is "not
+/// computed" (reported per unit, so test exclusion can drop it first), never a
+/// complexity of zero.
+fn score_file(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    inventory: &FileInventory,
+) -> Vec<ScoredUnit> {
+    if inventory.functions.is_empty() {
+        return Vec::new();
     }
-
-    let report = if found_any {
-        if report_full {
-            lines.line(format!(
-                "(report truncated at {MAX_REPORT_LINES} flagged functions)"
-            ));
-        }
-        lines.build()
-    } else {
-        format!("No methods exceeded the cognitive complexity threshold of {limit}.")
-    };
-    ComputeCognitiveComplexityResult {
-        report,
-        truncated,
-        ambiguous_paths,
-        complete: true,
-        incomplete_reason: None,
+    let mut physical_scores: HashMap<CodeUnit, u32> = HashMap::new();
+    for (unit, score) in analyzer.compute_cognitive_complexities(file) {
+        physical_scores
+            .entry(unit.physical_unit().clone())
+            .or_insert(score);
     }
+    inventory
+        .functions
+        .iter()
+        .map(|unit| match physical_scores.get(unit.physical_unit()) {
+            Some(&score) => ScoredUnit {
+                unit: unit.clone(),
+                score: Some(score),
+                issue: None,
+            },
+            None => ScoredUnit {
+                unit: unit.clone(),
+                score: None,
+                issue: Some(ComplexitySkipReason::NotComputed),
+            },
+        })
+        .collect()
+}
+
+fn report_line(row: &FunctionComplexityRow) -> String {
+    format!("- {}: {}", row.fqn, row.score)
 }

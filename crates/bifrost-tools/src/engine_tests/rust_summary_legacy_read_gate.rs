@@ -41,6 +41,7 @@ fn warm_summary_derivation_and_incremental_update() {
         .file("app/src/lib.rs", "pub use dep::Item;\npub mod nested { pub use dep::Value; }\n")
         .build();
     let warm = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&warm);
     let initial = summaries(&warm);
     assert_eq!(
         initial.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -56,6 +57,7 @@ fn warm_summary_derivation_and_incremental_update() {
     app.write("pub use dep::Item;\npub struct WarmApp;\npub mod nested { pub use dep::Value; }\n")
         .unwrap();
     let warmed = warm.update(&BTreeSet::from([dep.clone(), app]));
+    crate::engine_tests::prepare_rust_resolution(&warmed);
     let derived = summaries(&warmed);
     assert_eq!(derived.len(), 2);
     for name in ["app", "dep"] {
@@ -67,6 +69,7 @@ fn warm_summary_derivation_and_incremental_update() {
 
     dep.write("pub struct Item;\npub struct WarmDep;\npub struct Added;\nimpl super::Value for Item { fn value(&self) -> u8 { 3 } }\n").unwrap();
     let updated = warmed.update(&BTreeSet::from([dep]));
+    crate::engine_tests::prepare_rust_resolution(&updated);
     let incremental = summaries(&updated);
     assert_eq!(incremental.len(), 2);
     assert_ne!(
@@ -277,6 +280,7 @@ fn populated_0596_upgrade_reconciles_and_preserves_incremental_and_historical_be
         .file("app/src/lib.rs", B)
         .build();
     let old_workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&old_workspace);
     let historical = old_workspace
         .analyzer()
         .selected_workspace_snapshots_for_reads()
@@ -285,6 +289,7 @@ fn populated_0596_upgrade_reconciles_and_preserves_incremental_and_historical_be
     let a = project.file("dep/src/lib.rs");
     a.write(A1).unwrap();
     let old_head = old_workspace.update(&BTreeSet::from([a.clone()]));
+    crate::engine_tests::prepare_rust_resolution(&old_head);
     let current = old_head
         .analyzer()
         .selected_workspace_snapshots_for_reads()
@@ -307,7 +312,7 @@ fn populated_0596_upgrade_reconciles_and_preserves_incremental_and_historical_be
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            599
+            brokk_bifrost_core::cache_db::cache_db_schema_version()
         );
         assert_eq!(
             conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
@@ -362,6 +367,8 @@ fn populated_0596_upgrade_reconciles_and_preserves_incremental_and_historical_be
     )
     .unwrap();
     let cold = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&recovered);
+    crate::engine_tests::prepare_rust_resolution(&cold);
     fn lookup(
         workspace: &WorkspaceAnalyzer,
         file: brokk_bifrost_core::analyzer::ProjectFile,
@@ -422,12 +429,14 @@ fn populated_0596_upgrade_reconciles_and_preserves_incremental_and_historical_be
     ).unwrap();
     a.write(A2).unwrap();
     let edited = recovered.update(&BTreeSet::from([a]));
+    crate::engine_tests::prepare_rust_resolution(&edited);
     let edited_b_summary: i64 = upgraded.read_conn().unwrap().query_row(
         "SELECT v.summary_id FROM resolution_unit_summary_versions AS v JOIN rust_resolution_unit_summary_contexts AS c USING(summary_id) WHERE c.crate_name='app' AND v.valid_until IS NULL",
         [], |row| row.get(0),
     ).unwrap();
     assert_ne!(b_summary, edited_b_summary, "dependent B must rederive");
     let rebuilt = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&rebuilt);
     assert_eq!(
         lookup(&edited, project.file("app/src/lib.rs")),
         lookup(&rebuilt, project.file("app/src/lib.rs"))

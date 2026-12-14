@@ -2620,8 +2620,8 @@ mod jvm_extraction_tests {
         );
         assert_eq!(
             store.replacement_cost_lookup_queries_for_test(),
-            1,
-            "replacement roots must be fetched once as an ordinal-preserving set"
+            2,
+            "one presence preflight and one ordinal-preserving cascade-cost lookup"
         );
         assert_eq!(store.replacement_cost_fallback_queries_for_test(), 0);
         assert_eq!(
@@ -2713,7 +2713,8 @@ mod jvm_extraction_tests {
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
         assert_eq!(stats.transactions, 1);
         assert_eq!(stats.committed_blobs, REPLACEMENTS);
-        assert_eq!(store.replacement_cost_lookup_queries_for_test(), 1);
+        // One presence preflight, then one batched cascade-cost lookup.
+        assert_eq!(store.replacement_cost_lookup_queries_for_test(), 2);
         assert_eq!(
             store.replacement_cost_fallback_queries_for_test(),
             REPLACEMENTS
@@ -2871,7 +2872,8 @@ mod jvm_extraction_tests {
             ],
             "the ordinal-bearing VALUES relation must preserve order and duplicates"
         );
-        assert_eq!(store.replacement_cost_lookup_queries_for_test(), 1);
+        // One presence preflight, then one batched cascade-cost lookup.
+        assert_eq!(store.replacement_cost_lookup_queries_for_test(), 2);
         assert_eq!(store.replacement_cost_fallback_queries_for_test(), 0);
 
         let mut physical_cost_statement = conn
@@ -2923,7 +2925,8 @@ mod jvm_extraction_tests {
             },
             "a migrated parsed row without payload cost must use the legacy aggregate"
         );
-        assert_eq!(store.replacement_cost_lookup_queries_for_test(), 1);
+        // One presence preflight, then one batched cascade-cost lookup.
+        assert_eq!(store.replacement_cost_lookup_queries_for_test(), 2);
     }
     #[brokk_bifrost_test_macros::hardwon(
         "6098a8148fbc: concurrent cache repairs duplicated persistent writes for the same blob"

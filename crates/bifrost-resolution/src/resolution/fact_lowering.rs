@@ -1070,9 +1070,14 @@ pub(super) fn lower_file_resolution_facts_with_identities(
     let source_gap_sources = gap_sources
         .iter()
         .copied()
+        // A name-keyed convention boundary is reverse coverage only. It states
+        // nothing about the references or declarations at its own site.
+        .filter(|source| {
+            !matches!(source.origin, LoweringGapOrigin::Extracted(kind) if kind.is_convention_call())
+        })
         .filter(|source| {
             source.origin != LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedRoute)
-                || !index.route_gaps_by_site.get(&source.site).into_iter().flatten().any(|route| {
+                || !index.route_gaps(source.site, ResolutionGapKind::UnsupportedRoute).iter().any(|route| {
                     matches!(*route, ResolutionRouteGap::UnknownAlias { owner, .. } if !matches!(owner, ResolutionRouteOwner::DeclarationAccess(_)))
                 })
         })
@@ -1840,10 +1845,8 @@ fn lower_root_import_paths(
             .and_then(|route| route.bound_name);
         let open_destination = index.structured_import(import.fact.site).is_some()
             && index
-                .route_gaps_by_site
-                .get(&import.fact.site)
-                .into_iter()
-                .flatten()
+                .route_gaps(import.fact.site, ResolutionGapKind::UnsupportedRoute)
+                .iter()
                 .any(|route| {
                     matches!(
                         route,
@@ -2435,7 +2438,10 @@ pub struct FactIndex<'facts> {
     root_exports: Vec<ResolutionRootExportFact>,
     // Both indexes belong to this immutable file's lowering and are dropped
     // with it. Repeated point/export reads must not rescan all ordinary gaps.
-    route_gaps_by_site: HashMap<ResolutionSiteId, Vec<ResolutionRouteGap>>,
+    // Keyed by the gap's kind as well as its site: a site can carry gaps of
+    // several kinds, and each kind lowers only against its own routes.
+    route_gaps_by_site_and_kind:
+        HashMap<(ResolutionSiteId, ResolutionGapKind), Vec<ResolutionRouteGap>>,
     publishing_route_gaps_by_scope: HashMap<ResolutionScopeId, Vec<&'facts ResolutionGapFact>>,
     // File-local exact export obligations and their validated declaration endpoints.
     unproven_exports: HashMap<
@@ -2488,6 +2494,13 @@ impl<'facts> FactIndex<'facts> {
                     .expect("binding eligibility names an existing call")
             })
             .collect()
+    }
+
+    /// The classified routes of the gaps of one kind at one site.
+    fn route_gaps(&self, site: ResolutionSiteId, kind: ResolutionGapKind) -> &[ResolutionRouteGap] {
+        self.route_gaps_by_site_and_kind
+            .get(&(site, kind))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn lexical_reference_gap(
@@ -2940,11 +2953,11 @@ impl<'facts> FactIndex<'facts> {
     #[doc(hidden)]
     pub fn new(language: Language, facts: &'facts FileResolutionFacts) -> Self {
         let mut unproven_exports: HashMap<_, UnprovenExportFacts<'_>> = HashMap::default();
-        let mut route_gaps_by_site: HashMap<_, Vec<_>> = HashMap::default();
+        let mut route_gaps_by_site_and_kind: HashMap<_, Vec<_>> = HashMap::default();
         let mut publishing_route_gaps_by_scope: HashMap<_, Vec<_>> = HashMap::default();
         for gap in &facts.gaps {
             assert_eq!(
-                gap.kind == ResolutionGapKind::UnsupportedRoute,
+                gap.kind == ResolutionGapKind::UnsupportedRoute || gap.kind.is_convention_call(),
                 gap.route().is_some(),
                 "only route gaps carry required classified coordinates"
             );
@@ -2961,8 +2974,8 @@ impl<'facts> FactIndex<'facts> {
                         .gaps
                         .push(gap);
                 }
-                route_gaps_by_site
-                    .entry(gap.site)
+                route_gaps_by_site_and_kind
+                    .entry((gap.site, gap.kind))
                     .or_default()
                     .push(route.clone());
                 if let ResolutionRouteGap::UnknownBinder {
@@ -3551,7 +3564,7 @@ impl<'facts> FactIndex<'facts> {
         }
         Self {
             scope_continuations,
-            route_gaps_by_site,
+            route_gaps_by_site_and_kind,
             publishing_route_gaps_by_scope,
             unproven_exports,
             names,
@@ -4477,6 +4490,31 @@ fn alias_route_surface_node_identity(
     }
 }
 
+/// One reverse candidate gap per routed namespace and endpoint, keyed by the
+/// spelling's lookup identity: only targets that can be spelled `name` are
+/// affected.
+fn push_name_keyed_reverse_frontiers(
+    frontiers: &mut Vec<LoweringCoverageFrontier>,
+    identities: &mut ResolutionIdentityCatalogBuilder,
+    language: Language,
+    name: &str,
+    namespaces: &[ResolutionNamespace],
+    endpoints: &[BindingNodeId],
+) {
+    for &namespace in namespaces {
+        for &(_, namespace) in lookup_routes(namespace) {
+            let lookup = identities.lookup_semantic(language, namespace, name);
+            for &endpoint in endpoints {
+                frontiers.push(LoweringCoverageFrontier::Candidate {
+                    direction: LoweredCandidateDirection::Reverse,
+                    endpoint,
+                    lookup: Some(lookup),
+                });
+            }
+        }
+    }
+}
+
 fn classified_route_frontiers(
     identities: &mut ResolutionIdentityCatalogBuilder,
     language: Language,
@@ -4494,31 +4532,40 @@ fn classified_route_frontiers(
             namespace,
         } => {
             if let Some(terminal) = terminal {
-                for &namespace in namespace
-                    .as_ref()
-                    .map(std::slice::from_ref)
-                    .unwrap_or(&namespaces)
-                {
-                    for &(_, namespace) in lookup_routes(namespace) {
-                        let lookup =
-                            identities.lookup_semantic(language, namespace, index.name(terminal));
-                        for endpoint in [
-                            identities.source_scope_node(scope),
-                            BindingNodeId::universal_root(),
-                        ] {
-                            frontiers.push(LoweringCoverageFrontier::Candidate {
-                                direction: LoweredCandidateDirection::Reverse,
-                                endpoint,
-                                lookup: Some(lookup),
-                            });
-                        }
-                    }
-                }
+                let endpoints = [
+                    identities.source_scope_node(scope),
+                    BindingNodeId::universal_root(),
+                ];
+                push_name_keyed_reverse_frontiers(
+                    &mut frontiers,
+                    identities,
+                    language,
+                    index.name(terminal),
+                    namespace
+                        .as_ref()
+                        .map(std::slice::from_ref)
+                        .unwrap_or(&namespaces),
+                    &endpoints,
+                );
             } else {
                 frontiers.push(LoweringCoverageFrontier::CandidateInventory {
                     direction: LoweredCandidateDirection::Reverse,
                 });
             }
+        }
+        ResolutionRouteGap::ConventionCall { name, namespace } => {
+            // A boundary has no lexical scope in which its name is looked up,
+            // and a scope endpoint would be invisible to every reader of the
+            // universal root. It names no positioned reference either, so it
+            // never opens enumeration.
+            push_name_keyed_reverse_frontiers(
+                &mut frontiers,
+                identities,
+                language,
+                index.name(name),
+                std::slice::from_ref(&namespace),
+                &[BindingNodeId::universal_root()],
+            );
         }
         ResolutionRouteGap::UnprovenExport {
             scope,
@@ -4662,6 +4709,20 @@ fn classified_route_frontiers(
     frontiers
 }
 
+/// Whether the origin's coverage is described by the site's classified route
+/// gaps rather than by the lexical rules of its kind.
+fn source_is_route_gap(source: GapSource) -> bool {
+    match source.origin {
+        LoweringGapOrigin::Extracted(kind) => {
+            kind == ResolutionGapKind::UnsupportedRoute || kind.is_convention_call()
+        }
+        LoweringGapOrigin::QualifiedReference
+        | LoweringGapOrigin::UnsupportedActivation(_)
+        | LoweringGapOrigin::MissingBinder
+        | LoweringGapOrigin::ExternalPreludeBoundary => false,
+    }
+}
+
 fn lower_coverage_gaps(
     identities: &mut ResolutionIdentityCatalogBuilder,
     language: Language,
@@ -4701,11 +4762,15 @@ fn lower_coverage_gaps(
             ));
             continue;
         }
-        if source.origin == LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedRoute) {
-            let routes = index
-                .route_gaps_by_site
-                .get(&source.site)
-                .expect("point route gap has classified producer facts");
+        if source_is_route_gap(source) {
+            let LoweringGapOrigin::Extracted(kind) = source.origin else {
+                unreachable!("only extracted gaps are route gaps");
+            };
+            let routes = index.route_gaps(source.site, kind);
+            assert!(
+                !routes.is_empty(),
+                "point route gap has classified producer facts"
+            );
             let mut frontiers = Vec::new();
             for route in routes {
                 // Exact import routes carry destination obligations on
@@ -4768,7 +4833,11 @@ fn lower_coverage_gaps(
                     });
                 }
                 if let Some(slots) = index.type_slots_by_site.get(&source.site)
-                    && !matches!(route, ResolutionRouteGap::UnknownAlias { .. })
+                    && !matches!(
+                        route,
+                        ResolutionRouteGap::UnknownAlias { .. }
+                            | ResolutionRouteGap::ConventionCall { .. }
+                    )
                 {
                     for &slot in slots {
                         frontiers.push(LoweringCoverageFrontier::Type {
@@ -7349,6 +7418,153 @@ mod tests {
             }
             assert_eq!(actual, expected, "semantic-only gap at {site:?}");
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn convention_call_gap_lowers_to_name_keyed_universal_root_rows_only() {
+        let name = ResolutionNameId::new(0);
+        let facts = FileResolutionFacts {
+            names: vec![ResolutionNameFact {
+                id: name,
+                spelling: "next".into(),
+            }],
+            scopes: vec![scope(0, None, 0, 100)],
+            sites: vec![
+                site(0, 0, ResolutionSiteKind::UnsupportedRoute, 20),
+                site(1, 0, ResolutionSiteKind::UnsupportedRoute, 40),
+            ],
+            gaps: vec![
+                ResolutionGapFact::convention_call(
+                    ResolutionSiteId::new(0),
+                    ResolutionGapKind::ConventionBoundary,
+                    name,
+                    ResolutionNamespace::Callable,
+                ),
+                ResolutionGapFact::unsupported_route(
+                    ResolutionSiteId::new(1),
+                    ResolutionRouteGap::OmittedReference {
+                        scope: ResolutionScopeId::new(0),
+                        terminal: Some(name),
+                        namespace: Some(ResolutionNamespace::Callable),
+                    },
+                ),
+            ],
+            ..FileResolutionFacts::default()
+        };
+        let (lowered, identities) =
+            crate::resolution::lower_lexical_for_test(fragment(), Language::Java, &facts);
+        let scope_endpoint = identities
+            .node_for_identity(scope_head_node_identity(ResolutionScopeId::new(0)))
+            .expect("the lexical scope is registered");
+        let frontiers_at = |site: u32| {
+            lowered
+                .gaps()
+                .iter()
+                .filter(|gap| gap.site() == ResolutionSiteId::new(site))
+                .map(LoweredCoverageGap::frontier)
+                .collect::<Vec<_>>()
+        };
+        let convention = frontiers_at(0);
+        assert!(
+            convention.iter().all(|frontier| matches!(
+                frontier,
+                LoweringCoverageFrontier::Candidate {
+                    direction: LoweredCandidateDirection::Reverse,
+                    endpoint,
+                    lookup: Some(_),
+                } if *endpoint == BindingNodeId::universal_root()
+            )) && convention.len() == 1,
+            "a convention gap is one name-keyed reverse row at the universal root: {convention:?}"
+        );
+        let omitted = frontiers_at(1);
+        assert!(
+            omitted.contains(&LoweringCoverageFrontier::Enumeration)
+                && omitted.iter().any(|frontier| matches!(
+                    frontier,
+                    LoweringCoverageFrontier::Candidate { endpoint, .. } if *endpoint == scope_endpoint
+                ))
+                && omitted.iter().any(|frontier| matches!(
+                    frontier,
+                    LoweringCoverageFrontier::Candidate { endpoint, .. } if *endpoint == BindingNodeId::universal_root()
+                )),
+            "an omitted reference keeps its scope row, universal row and enumeration: {omitted:?}"
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn gaps_of_different_kinds_at_one_site_keep_their_own_routes() {
+        // One site carries a convention gap and an omitted-reference route.
+        // Each persisted origin lowers against its own route only: the
+        // convention gap keeps exactly its one name-keyed row, and the omitted
+        // reference keeps its scope row, universal row and enumeration row.
+        let (next, omitted) = (ResolutionNameId::new(0), ResolutionNameId::new(1));
+        let facts = FileResolutionFacts {
+            names: ["next", "zzz"]
+                .into_iter()
+                .zip([next, omitted])
+                .map(|(spelling, id)| ResolutionNameFact {
+                    id,
+                    spelling: spelling.into(),
+                })
+                .collect(),
+            scopes: vec![scope(0, None, 0, 100)],
+            sites: vec![site(0, 0, ResolutionSiteKind::UnsupportedRoute, 20)],
+            gaps: vec![
+                ResolutionGapFact::convention_call(
+                    ResolutionSiteId::new(0),
+                    ResolutionGapKind::ConventionBoundary,
+                    next,
+                    ResolutionNamespace::Callable,
+                ),
+                ResolutionGapFact::unsupported_route(
+                    ResolutionSiteId::new(0),
+                    ResolutionRouteGap::OmittedReference {
+                        scope: ResolutionScopeId::new(0),
+                        terminal: Some(omitted),
+                        namespace: Some(ResolutionNamespace::Callable),
+                    },
+                ),
+            ],
+            ..FileResolutionFacts::default()
+        };
+        let (lowered, _) =
+            crate::resolution::lower_lexical_for_test(fragment(), Language::Java, &facts);
+        let frontiers = |kind: ResolutionGapKind| {
+            lowered
+                .gaps()
+                .iter()
+                .filter(|gap| gap.origin() == LoweringGapOrigin::Extracted(kind))
+                .map(LoweredCoverageGap::frontier)
+                .collect::<Vec<_>>()
+        };
+        let convention = frontiers(ResolutionGapKind::ConventionBoundary);
+        assert_eq!(convention.len(), 1, "{convention:?}");
+        assert!(
+            matches!(
+                convention[0],
+                LoweringCoverageFrontier::Candidate {
+                    direction: LoweredCandidateDirection::Reverse,
+                    endpoint,
+                    lookup: Some(_),
+                } if endpoint == BindingNodeId::universal_root()
+            ),
+            "{convention:?}"
+        );
+        let route = frontiers(ResolutionGapKind::UnsupportedRoute);
+        assert!(
+            route.contains(&LoweringCoverageFrontier::Enumeration),
+            "{route:?}"
+        );
+        assert_eq!(
+            route
+                .iter()
+                .filter(|frontier| matches!(frontier, LoweringCoverageFrontier::Candidate { .. }))
+                .count(),
+            2,
+            "the omitted reference keeps exactly its scope row and universal row: {route:?}"
+        );
     }
 
     #[cfg(test)]

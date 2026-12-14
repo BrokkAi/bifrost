@@ -8,6 +8,33 @@ pub use brokk_bifrost_core::analyzer::tree_walk::last_named_child;
 use brokk_bifrost_core::analyzer::usages::common::{node_text, same_node};
 use tree_sitter::Node;
 
+/// The Go grammar's statement supertype includes the nested simple-statement
+/// supertype. The kind ids are expanded once from the pinned grammar, so a
+/// newly added statement defaults to an unknown binding rather than silently
+/// falling out, and the per-node check on the producer's walk is a set lookup.
+pub fn go_is_statement(node: Node<'_>) -> bool {
+    static STATEMENT_KINDS: std::sync::LazyLock<std::collections::HashSet<u16>> =
+        std::sync::LazyLock::new(|| {
+            let language: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
+            let statement = language.id_for_node_kind("_statement", true);
+            assert!(language.node_kind_is_supertype(statement));
+            let mut kinds = std::collections::HashSet::new();
+            let mut pending = vec![statement];
+            while let Some(supertype) = pending.pop() {
+                for &subtype in language.subtypes_for_supertype(supertype) {
+                    if language.node_kind_is_supertype(subtype) {
+                        pending.push(subtype);
+                    } else {
+                        kinds.insert(subtype);
+                    }
+                }
+            }
+            assert!(!kinds.is_empty());
+            kinds
+        });
+    STATEMENT_KINDS.contains(&node.kind_id())
+}
+
 /// Whether `node` (a `parameter_declaration`) is the receiver of a method
 /// declaration (`func (f *T) m()`), so its binding is the same-owner receiver.
 pub fn is_method_receiver_parameter(node: Node<'_>) -> bool {

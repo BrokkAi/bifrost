@@ -1,3 +1,6 @@
+//! Hierarchy-dependent Python negative proofs must use the validated typed reader.
+//! Bare hierarchy accessors must not support negative proofs outside the adapter.
+
 use crate::analyzer::python::native_request::{
     PythonNativeOpen, PythonNativeRequest, open_python_native_request,
 };
@@ -18,6 +21,7 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
 use brokk_bifrost_core::analyzer::capabilities::{
     HierarchyAnswer, HierarchyOpenReason, UnreadMemberFamilyAncestor,
 };
+use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
 use brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason;
 
 use brokk_bifrost_semantic::analyzer::semantic::type_flow::ClassIdentity;
@@ -70,7 +74,7 @@ use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LO
 
 use brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope;
 
-use brokk_bifrost_core::analyzer::capabilities::build_direct_descendant_index;
+use brokk_bifrost_core::analyzer::capabilities::build_direct_descendant_index_in_query;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -185,12 +189,7 @@ fn hierarchy_stop_reason(
         HierarchyStop::Unavailable { .. } | HierarchyStop::Provider(_) => {
             operational_hierarchy_stop()
         }
-        HierarchyStop::Cancelled(_) => QueryReadIncomplete::ProofStopped {
-            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
-                "python_hierarchy_request_stopped",
-            ),
-            scope: QueryReadIncomplete::GLOBAL_STOP,
-        },
+        HierarchyStop::Cancelled(_) => QueryReadIncomplete::Cancelled,
         HierarchyStop::Cyclic(_) => QueryReadIncomplete::ProofStopped {
             stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content(
                 "resolution_cyclic_expansion",
@@ -212,8 +211,40 @@ fn hierarchy_stop_reason(
     }
 }
 
+/// Classify only the producer's stop enum, never a diagnostic label.
+fn deterministic_hierarchy_stop(
+    stop: &brokk_bifrost_analysis::analyzer::resolution::HierarchyStop,
+) -> bool {
+    use brokk_bifrost_analysis::analyzer::resolution::HierarchyStop;
+    match stop {
+        HierarchyStop::Cyclic(_) | HierarchyStop::Deterministic(_) => true,
+        HierarchyStop::Unavailable { .. }
+        | HierarchyStop::Provider(_)
+        | HierarchyStop::Cancelled(_) => false,
+    }
+}
+
+// Only this producer stop has been established to describe a local endpoint.
+// Every other operational stop aborts the entire provisional index.
+fn local_index_stop(stop: &brokk_bifrost_analysis::analyzer::resolution::HierarchyStop) -> bool {
+    use brokk_bifrost_analysis::analyzer::resolution::HierarchyStop;
+    use brokk_bifrost_resolution::resolution::RootUnavailableReason;
+    match stop {
+        HierarchyStop::Unavailable { reason, .. } => match reason {
+            RootUnavailableReason::MissingSourceProvenance => true,
+            RootUnavailableReason::IncompletePreparation => false,
+        },
+        HierarchyStop::Cancelled(_)
+        | HierarchyStop::Cyclic(_)
+        | HierarchyStop::Provider(_)
+        | HierarchyStop::Deterministic(_) => false,
+    }
+}
+
 enum NativeHierarchy {
     Ready(Box<PythonClassHierarchy>),
+    /// The class has no identity in the selected crosswalk. A PEP 695 alias
+    /// is the known deterministic case; consumers gate on a proven alias.
     Unavailable(PythonHierarchyReason),
     Stopped(PythonHierarchyReason),
 }
@@ -285,7 +316,7 @@ impl PythonAnalyzer {
                 },
             ),
             Err(PythonHierarchyReason::UnresolvedBase) => {
-                NativeHierarchy::Unavailable(PythonHierarchyReason::UnresolvedBase)
+                NativeHierarchy::Stopped(PythonHierarchyReason::UnresolvedBase)
             }
             Err(reason) => NativeHierarchy::Stopped(reason),
         }
@@ -349,12 +380,12 @@ impl PythonAnalyzer {
                 NativeHierarchy::Stopped(PythonHierarchyReason::VisitLimit)
             }
             Ok(BoundedResolution::Unavailable { .. }) => {
-                NativeHierarchy::Unavailable(PythonHierarchyReason::UnknownMemberSurface)
+                NativeHierarchy::Stopped(PythonHierarchyReason::UnknownMemberSurface)
             }
             Ok(BoundedResolution::Complete {
                 value: SelectedResolutionOperationOutcome::Unavailable(_),
                 ..
-            }) => NativeHierarchy::Unavailable(PythonHierarchyReason::UnresolvedBase),
+            }) => NativeHierarchy::Stopped(PythonHierarchyReason::UnresolvedBase),
             Ok(BoundedResolution::Complete { .. }) => {
                 NativeHierarchy::Stopped(PythonHierarchyReason::UnresolvedBase)
             }
@@ -627,7 +658,7 @@ impl PythonAnalyzer {
         &self,
         class: &CodeUnit,
         session: &ResolutionSession,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Vec<String>, QueryReadIncomplete> {
         let spellings = (|| {
             let prepared = session
                 .query(|| {
@@ -673,12 +704,14 @@ impl PythonAnalyzer {
             };
             // A stable projection stop does not certify a failed source read.
             // Record this failure here so direct bases and full MRO agree.
-            self.record_hierarchy_stop(QueryReadIncomplete::ProofStopped {
+            let reason = QueryReadIncomplete::ProofStopped {
                 stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::PythonHierarchyBaseFactsUnavailable, cause),
                 scope: QueryReadIncomplete::GLOBAL_STOP,
-            });
+            };
+            self.record_hierarchy_stop(reason.clone());
+            return Err(reason);
         }
-        spellings
+        Ok(spellings.expect("the source read produced spellings"))
     }
 
     // Only decorator forms that cannot pass a replacement class positionally
@@ -792,13 +825,21 @@ impl PythonAnalyzer {
             );
         };
         debug_assert_eq!(root.owner, projection.root);
-        let Some(spellings) = self.written_base_spellings(class, session) else {
-            return open(
-                PythonHierarchyOutcome::Incomplete,
-                PythonHierarchyReason::UnresolvedBase,
-                Vec::new(),
-                basis,
-            );
+        let spellings = match self.written_base_spellings(class, session) {
+            Ok(spellings) => spellings,
+            Err(reason) => {
+                let reason = if reason.belongs_to_leader_request() || cancellation.is_cancelled() {
+                    PythonHierarchyReason::Cancelled
+                } else {
+                    PythonHierarchyReason::UnresolvedBase
+                };
+                return open(
+                    PythonHierarchyOutcome::Incomplete,
+                    reason,
+                    Vec::new(),
+                    basis,
+                );
+            }
         };
 
         // Selected models name the language-fixed `object` and supply the
@@ -1321,26 +1362,53 @@ impl PythonAnalyzer {
 /// uncertainty the native hierarchy request reported, in a cloneable form.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DirectAncestors {
-    edges: Vec<CodeUnit>,
+    pub(crate) edges: Vec<CodeUnit>,
     ambiguous: Vec<Vec<CodeUnit>>,
     open: Vec<HierarchyOpenReason>,
 }
 
-impl DirectAncestors {
-    fn truncated() -> Self {
-        Self {
-            open: vec![HierarchyOpenReason::MemberFamily(
-                MemberFamilyReason::HierarchyTruncated,
-            )],
-            ..Default::default()
-        }
-    }
+#[derive(Debug, Clone)]
+pub(crate) enum DirectRead {
+    Ready(DirectAncestors),
+    Partial(PartialAncestors),
+    Truncated(QueryReadIncomplete),
+}
 
-    fn to_answer(&self) -> HierarchyAnswer {
+#[derive(Debug, Clone)]
+pub(crate) struct PartialAncestors {
+    answer: DirectAncestors,
+    stop: QueryReadIncomplete,
+}
+
+impl PartialAncestors {
+    fn positive_answer(&self) -> HierarchyAnswer {
+        let mut answer = self.answer.ready_answer();
+        let reason = HierarchyOpenReason::MemberFamily(MemberFamilyReason::HierarchyTruncated);
+        if !answer.open.contains(&reason) {
+            answer.open.push(reason);
+        }
+        answer
+    }
+}
+
+impl DirectAncestors {
+    fn ready_answer(&self) -> HierarchyAnswer {
         HierarchyAnswer {
             edges: self.edges.clone(),
             ambiguous: self.ambiguous.clone(),
             open: self.open.clone(),
+        }
+    }
+}
+
+impl DirectRead {
+    fn trait_answer(&self) -> HierarchyAnswer {
+        match self {
+            Self::Ready(answer) => answer.ready_answer(),
+            Self::Partial(answer) => answer.positive_answer(),
+            Self::Truncated(_) => HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+                MemberFamilyReason::HierarchyTruncated,
+            )),
         }
     }
 }
@@ -1358,7 +1426,9 @@ struct PythonHierarchyQuery<'a, 'r> {
 
 impl brokk_bifrost_core::analyzer::capabilities::HierarchyQuery for PythonHierarchyQuery<'_, '_> {
     fn direct_ancestors(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
-        self.python.direct_ancestors_through(unit, self.read)
+        self.python
+            .direct_ancestors_through(unit, self.read)
+            .trait_answer()
     }
     fn direct_descendants(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
         self.python.get_direct_descendants(unit)
@@ -1378,6 +1448,375 @@ impl brokk_bifrost_core::analyzer::capabilities::HierarchyQuery for PythonHierar
     }
 }
 
+/// A walk retains direct answers only after the selected operation validates.
+pub(crate) enum WalkRead {
+    Ready {
+        answer: HierarchyAnswer,
+        direct_by_owner: HashMap<CodeUnit, DirectAncestors>,
+    },
+    Partial(PartialWalk),
+    Truncated(QueryReadIncomplete),
+}
+
+pub(crate) struct PartialWalk {
+    answer: HierarchyAnswer,
+}
+
+impl PartialWalk {
+    pub(crate) fn positive_edges(&self) -> &[CodeUnit] {
+        &self.answer.edges
+    }
+}
+
+// Any operational stop truncates the walk. Otherwise any partial owner makes
+// the walk partial; only a walk of exclusively ready owners is ready.
+#[derive(Default)]
+struct WalkCapture {
+    direct_by_owner: HashMap<CodeUnit, DirectAncestors>,
+    partial: bool,
+    stop: Option<QueryReadIncomplete>,
+}
+
+struct CapturingHierarchyQuery<'a, 'r, 's> {
+    inner: PythonHierarchyQuery<'a, 'r>,
+    capture: &'s mut WalkCapture,
+    index_stopped: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl brokk_bifrost_core::analyzer::capabilities::HierarchyQuery
+    for CapturingHierarchyQuery<'_, '_, '_>
+{
+    fn direct_ancestors(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
+        let read = if self.index_stopped.is_some() && self.capture.stop.is_none() {
+            let reader_scope = AnalyzerQueryScope::capturing_read_incompleteness(self.inner.python);
+            let result = (self.inner.read)(unit);
+            let reader_failed = reader_scope.store_error().is_some();
+            let reader_causes = reader_scope.captured_read_incompleteness();
+            drop(reader_scope);
+            #[cfg(any(test, feature = "test-support"))]
+            let result = self.inner.python.inject_hierarchy_stop(unit, result);
+            let independent_stop = reader_causes
+                .iter()
+                .find(|reason| reason.belongs_to_leader_request())
+                .or_else(|| {
+                    reader_causes
+                        .iter()
+                        .find(|reason| reason.is_execution_dependent())
+                })
+                .cloned()
+                .or_else(|| reader_failed.then(operational_hierarchy_stop));
+            if let Some(stop) = independent_stop {
+                if let Some(stopped) = &self.index_stopped {
+                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.capture.stop = Some(stop.clone());
+                self.inner.python.record_query_incomplete(stop);
+                return HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+                    MemberFamilyReason::HierarchyTruncated,
+                ));
+            }
+            if matches!(result, Ok(PythonHierarchyRead::Unavailable))
+                && self.inner.python.proven_index_type_alias(unit)
+            {
+                return HierarchyAnswer::incomplete(HierarchyOpenReason::UnreadAncestor(
+                    UnreadMemberFamilyAncestor {
+                        name: unit.fq_name(),
+                        inventory: None,
+                    },
+                ));
+            }
+            if let Ok(PythonHierarchyRead::Stopped {
+                stop,
+                hierarchy: Some(hierarchy),
+            }) = &result
+                && local_index_stop(stop)
+            {
+                #[cfg(test)]
+                WALK_TEST_DIRECT_READS.with(|count| count.set(count.get() + 1));
+                match self.inner.python.local_index_projection(unit, hierarchy) {
+                    Ok(answer) => {
+                        #[cfg(test)]
+                        WALK_TEST_LOCAL_INDEX_HITS.with(|hits| hits.set(hits.get() + 1));
+                        // This reason belongs to one owner, not the selected
+                        // operation. Its reason-backed execution dependence
+                        // forbids retention, while a later abort still vetoes
+                        // the entire provisional index.
+                        self.inner
+                            .python
+                            .record_query_incomplete(operational_hierarchy_stop());
+                        return answer;
+                    }
+                    Err(stop) => {
+                        if let Some(stopped) = &self.index_stopped {
+                            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        self.capture.stop = Some(stop.clone());
+                        self.inner.python.record_query_incomplete(stop);
+                        return HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+                            MemberFamilyReason::HierarchyTruncated,
+                        ));
+                    }
+                }
+            }
+            let mut result = Some(result);
+            self.inner.python.direct_ancestors_through(unit, &mut |_| {
+                result.take().expect("direct read is used once")
+            })
+        } else {
+            self.inner
+                .python
+                .direct_ancestors_through(unit, self.inner.read)
+        };
+        let answer = read.trait_answer();
+        match read {
+            DirectRead::Ready(direct) => {
+                if self.index_stopped.is_none() {
+                    self.capture.direct_by_owner.insert(unit.clone(), direct);
+                }
+            }
+            DirectRead::Partial(_) => {
+                self.capture.partial = true;
+            }
+            DirectRead::Truncated(stop) => {
+                if let Some(stopped) = &self.index_stopped {
+                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if matches!(stop, QueryReadIncomplete::Cancelled) {
+                    self.capture.stop = Some(stop);
+                } else {
+                    self.capture.stop.get_or_insert(stop);
+                }
+            }
+        }
+        answer
+    }
+    fn direct_descendants(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
+        self.inner.python.get_direct_descendants(unit)
+    }
+    fn member_family_ancestors(
+        &mut self,
+        unit: &CodeUnit,
+    ) -> brokk_bifrost_core::analyzer::capabilities::MemberFamilyAncestors {
+        self.inner.python.member_family_ancestors(unit)
+    }
+}
+
+// The stopped sentinel is private to the index builder: its `.ok()` turns it
+// into an early return while the capture retains the actual stop receipt.
+struct IndexHierarchyQuery<'a> {
+    inner: &'a mut dyn brokk_bifrost_core::analyzer::capabilities::HierarchyQuery,
+    stopped: &'a std::sync::atomic::AtomicBool,
+}
+
+impl brokk_bifrost_core::analyzer::capabilities::HierarchyQuery for IndexHierarchyQuery<'_> {
+    fn direct_ancestors(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
+        self.inner.direct_ancestors(unit)
+    }
+    fn direct_descendants(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
+        self.inner.direct_descendants(unit)
+    }
+    fn member_family_ancestors(
+        &mut self,
+        unit: &CodeUnit,
+    ) -> brokk_bifrost_core::analyzer::capabilities::MemberFamilyAncestors {
+        self.inner.member_family_ancestors(unit)
+    }
+    fn direct_ancestors_within(
+        &mut self,
+        unit: &CodeUnit,
+        scope: &DescendantIndexScope<'_>,
+    ) -> Result<HierarchyAnswer, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
+        use std::sync::atomic::Ordering;
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err(brokk_bifrost_core::analyzer::capabilities::Cancelled);
+        }
+        let answer = self.inner.direct_ancestors_within(unit, scope)?;
+        if self.stopped.load(Ordering::Relaxed) {
+            Err(brokk_bifrost_core::analyzer::capabilities::Cancelled)
+        } else {
+            Ok(answer)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static WALK_TEST_MODE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    pub(super) static WALK_TEST_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static WALK_TEST_DIRECT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALK_TEST_LOCAL_INDEX_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct CapturingHierarchyProvider<'a> {
+    python: &'a PythonAnalyzer,
+    capture: std::sync::Mutex<WalkCapture>,
+    index_stopped: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl TypeHierarchyProvider for CapturingHierarchyProvider<'_> {
+    fn get_direct_ancestors(&self, unit: &CodeUnit) -> HierarchyAnswer {
+        self.python.get_direct_ancestors(unit)
+    }
+    fn get_direct_descendants(&self, unit: &CodeUnit) -> HierarchyAnswer {
+        self.python.get_direct_descendants(unit)
+    }
+    fn with_hierarchy_query(
+        &self,
+        run: &mut dyn FnMut(&mut dyn brokk_bifrost_core::analyzer::capabilities::HierarchyQuery),
+    ) {
+        let cancellation = self
+            .python
+            .inner
+            .active_query_cancellation()
+            .unwrap_or_default();
+        let mut capture = self.capture.lock().expect("walk capture lock");
+        let opened = self.python.open_hierarchy_request(&cancellation);
+        match opened {
+            Ok(mut request) => {
+                let mut ran = false;
+                #[cfg(test)]
+                let injected = WALK_TEST_MODE.with(|mode| match mode.get() {
+                    Some("pre-cancel") => {
+                        WALK_TEST_HITS.with(|hits| hits.set(hits.get() + 1));
+                        Some(Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            brokk_bifrost_analysis::analyzer::resolution::cancelled_completion(),
+                        )))
+                    }
+                    Some("fail-third") => {
+                        let count = WALK_TEST_HITS.with(|hits| {
+                            let next = hits.get() + 1;
+                            hits.set(next);
+                            next
+                        });
+                        (count == 3).then(|| {
+                            Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                                "injected third selection refusal",
+                            ))
+                        })
+                    }
+                    Some("pre-error") => {
+                        WALK_TEST_HITS.with(|hits| hits.set(hits.get() + 1));
+                        Some(Err(
+                            brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                                "injected selection refusal",
+                            ),
+                        ))
+                    }
+                    _ => None,
+                });
+                #[cfg(not(test))]
+                let injected = None;
+                let result = if let Some(result) = injected {
+                    result
+                } else {
+                    (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                        .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                            ran = true;
+                            run(&mut CapturingHierarchyQuery {
+                                inner: PythonHierarchyQuery {
+                                    python: self.python,
+                                    read,
+                                },
+                                capture: &mut capture,
+                                index_stopped: self.index_stopped.clone(),
+                            });
+                        })
+                };
+                #[cfg(test)]
+                let result = if ran {
+                    use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+                        SelectedResolutionStale, SelectedResolutionUnavailable,
+                    };
+                    WALK_TEST_MODE.with(|mode| match mode.get() {
+                        Some("post-stale") => Ok(SelectedResolutionOperationOutcome::Stale(
+                            SelectedResolutionStale::MountInventoryChanged,
+                        )),
+                        Some("post-unavailable") => {
+                            Ok(SelectedResolutionOperationOutcome::Unavailable(
+                                SelectedResolutionUnavailable::MissingWorkspaceSnapshot {
+                                    storage_language: "python".into(),
+                                },
+                            ))
+                        }
+                        Some("post-error") => {
+                            Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                                "injected post-callback store failure",
+                            ))
+                        }
+                        Some("post-cancel") => Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            brokk_bifrost_analysis::analyzer::resolution::cancelled_completion(),
+                        )),
+                        _ => result,
+                    })
+                } else {
+                    result
+                };
+                match result {
+                    Ok(SelectedResolutionOperationOutcome::Native(())) => {
+                        assert!(ran, "a successful selected operation must run its callback");
+                    }
+                    Ok(SelectedResolutionOperationOutcome::Cancelled(_)) => {
+                        capture.stop = Some(QueryReadIncomplete::Cancelled)
+                    }
+                    Ok(SelectedResolutionOperationOutcome::Unavailable(_)) => {
+                        capture.stop.get_or_insert_with(operational_hierarchy_stop);
+                    }
+                    Ok(SelectedResolutionOperationOutcome::Stale(_)) => {
+                        capture.stop.get_or_insert(QueryReadIncomplete::ProofStopped {
+                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot("python_hierarchy_request_stopped"),
+                            scope: QueryReadIncomplete::GLOBAL_STOP,
+                        });
+                    }
+                    Err(error) => {
+                        self.python.record_query_failure(error);
+                        capture.stop.get_or_insert_with(operational_hierarchy_stop);
+                    }
+                }
+                if !ran {
+                    // The shared traversal requires exactly one callback even
+                    // when the selected operation refuses before entry.
+                    capture.stop.get_or_insert_with(operational_hierarchy_stop);
+                    if let Some(stopped) = &self.index_stopped {
+                        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    run(&mut CapturingHierarchyQuery {
+                        inner: PythonHierarchyQuery {
+                            python: self.python,
+                            read: &mut |_| Ok(PythonHierarchyRead::Unavailable),
+                        },
+                        capture: &mut capture,
+                        index_stopped: self.index_stopped.clone(),
+                    });
+                }
+            }
+            Err(reason) => {
+                capture.stop = Some(if matches!(reason, PythonHierarchyReason::Cancelled) {
+                    QueryReadIncomplete::Cancelled
+                } else {
+                    operational_hierarchy_stop()
+                });
+                if let Some(stopped) = &self.index_stopped {
+                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                run(&mut CapturingHierarchyQuery {
+                    inner: PythonHierarchyQuery {
+                        python: self.python,
+                        read: &mut |_| Ok(PythonHierarchyRead::Unavailable),
+                    },
+                    capture: &mut capture,
+                    index_stopped: self.index_stopped.clone(),
+                });
+            }
+        }
+        if cancellation.is_cancelled() {
+            capture.stop = Some(QueryReadIncomplete::Cancelled);
+        }
+        if let Some(reason) = &capture.stop {
+            self.python.record_query_incomplete(reason.clone());
+        }
+    }
+}
+
 /// A class, the identity of the models its ancestors were resolved with, and
 /// the project generation they were read at (a live overlay advances it on an
 /// edit without a new analyzer or epoch).
@@ -1387,7 +1826,12 @@ pub(crate) type AncestorKey = (
     u64,
 );
 
-pub(crate) fn weight_direct_ancestors(_key: &AncestorKey, value: &Arc<DirectAncestors>) -> u32 {
+pub(crate) fn weight_direct_ancestors(_key: &AncestorKey, value: &Arc<DirectRead>) -> u32 {
+    let value = match value.as_ref() {
+        DirectRead::Ready(value) => value,
+        DirectRead::Partial(value) => &value.answer,
+        DirectRead::Truncated(_) => return size_of::<DirectRead>() as u32,
+    };
     let units = |units: &[CodeUnit]| {
         units
             .iter()
@@ -1406,24 +1850,150 @@ pub(crate) fn weight_direct_ancestors(_key: &AncestorKey, value: &Arc<DirectAnce
 }
 
 impl PythonAnalyzer {
-    /// A class's own bases read through `read`, which answers from a native
-    /// operation the caller already holds (see `with_python_direct_bases`). A
-    /// read that stops records why and leaves the answer open.
-    pub(crate) fn direct_ancestors_through(
+    fn proven_index_type_alias(&self, unit: &CodeUnit) -> bool {
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(self);
+        let proven = (|| {
+            let prepared =
+                crate::analyzer::python::type_flow::current_indexed_prepared(self, unit.source())?;
+            let ranges = self.ranges(unit);
+            if ranges.len() != 1 {
+                return None;
+            }
+            let range = &ranges[0];
+            let node = prepared
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(range.start_byte, range.end_byte)?;
+            if node.kind() != "type_alias_statement"
+                || node.start_byte() != range.start_byte
+                || node.end_byte() != range.end_byte
+            {
+                return None;
+            }
+            let mut left = node.child_by_field_name("left")?;
+            while left.kind() == "type" {
+                left = left.named_child(0)?;
+            }
+            if left.kind() == "generic_type" {
+                left = left.named_child(0)?;
+            }
+            if left.kind() != "identifier"
+                || left.utf8_text(prepared.source().as_bytes()).ok()? != unit.terminal_name()
+            {
+                return None;
+            }
+            self.indexed_source_matches(unit.source(), prepared.source())
+                .then_some(())
+        })()
+        .is_some();
+        proven && scope.captured_read_incompleteness().is_empty()
+    }
+
+    pub(crate) fn validated_ancestors(&self, unit: &CodeUnit) -> WalkRead {
+        let provider = CapturingHierarchyProvider {
+            python: self,
+            capture: std::sync::Mutex::new(WalkCapture::default()),
+            index_stopped: None,
+        };
+        let answer = provider.get_ancestors(unit);
+        let capture = provider.capture.into_inner().expect("walk capture lock");
+        match capture.stop {
+            Some(stop) => WalkRead::Truncated(stop),
+            None if capture.partial => WalkRead::Partial(PartialWalk { answer }),
+            None => WalkRead::Ready {
+                answer,
+                direct_by_owner: capture.direct_by_owner,
+            },
+        }
+    }
+
+    pub(super) fn validated_descendant_index(
+        &self,
+        scope: &DescendantIndexScope<'_>,
+    ) -> Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex> {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = CapturingHierarchyProvider {
+            python: self,
+            capture: std::sync::Mutex::new(WalkCapture::default()),
+            index_stopped: Some(Arc::clone(&stopped)),
+        };
+        let mut index = None;
+        provider.with_hierarchy_query(&mut |query| {
+            if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut adapter = IndexHierarchyQuery {
+                    inner: query,
+                    stopped: &stopped,
+                };
+                index = build_direct_descendant_index_in_query(self, &mut adapter, scope);
+            }
+        });
+        let capture = provider.capture.into_inner().expect("index capture lock");
+        if capture.stop.is_some() {
+            // A deterministic stop also vetoes the provisional index, and its
+            // receipt carries no execution dependence, so join the verdict
+            // beside the ambient channel.
+            let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+            // dual-write: verdict
+            brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+            self.join_reuse_verdict(verdict);
+            None
+        } else {
+            index
+        }
+    }
+
+    // Only the index consumes these edges, and only after the enclosing
+    // selected operation validates. They never form a DirectRead payload.
+    fn local_index_projection(
         &self,
         unit: &CodeUnit,
-        read: &mut dyn FnMut(
-            &CodeUnit,
-        ) -> brokk_bifrost_analysis::analyzer::store::Result<
-            PythonHierarchyRead,
-        >,
-    ) -> HierarchyAnswer {
-        if !unit.is_class() {
-            return DirectAncestors::default().to_answer();
+        hierarchy: &PythonClassHierarchy,
+    ) -> Result<HierarchyAnswer, QueryReadIncomplete> {
+        let cancellation = self.inner.active_query_cancellation().unwrap_or_default();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(self);
+        let session = ResolutionSession::unbounded();
+        let read = session.with_call_cancellation(&cancellation, || {
+            self.ancestors_of(unit, hierarchy, &session)
+        });
+        let failed = scope.store_error().is_some();
+        let causes = scope.captured_read_incompleteness();
+        drop(scope);
+        if cancellation.is_cancelled()
+            || causes
+                .iter()
+                .any(QueryReadIncomplete::belongs_to_leader_request)
+        {
+            return Err(QueryReadIncomplete::Cancelled);
         }
-        let result = read(unit);
-        #[cfg(any(test, feature = "test-support"))]
-        let result = match (&self.hierarchy_stop_for_test, result) {
+        if let Some(reason) = causes
+            .into_iter()
+            .find(QueryReadIncomplete::is_execution_dependent)
+        {
+            return Err(reason);
+        }
+        if failed {
+            return Err(operational_hierarchy_stop());
+        }
+        let answer = match read {
+            Ok(DirectRead::Ready(answer)) => answer,
+            Ok(DirectRead::Truncated(reason)) => return Err(reason),
+            Ok(DirectRead::Partial(_)) => return Err(operational_hierarchy_stop()),
+            Err(_) => return Err(QueryReadIncomplete::Cancelled),
+        };
+        let mut answer = answer.ready_answer();
+        answer.open.push(HierarchyOpenReason::MemberFamily(
+            MemberFamilyReason::HierarchyTruncated,
+        ));
+        Ok(answer)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn inject_hierarchy_stop(
+        &self,
+        unit: &CodeUnit,
+        result: brokk_bifrost_analysis::analyzer::store::Result<PythonHierarchyRead>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<PythonHierarchyRead> {
+        match (&self.hierarchy_stop_for_test, result) {
             (Some((name, label)), Ok(PythonHierarchyRead::Ready(hierarchy)))
                 if unit.short_name() == *name =>
             {
@@ -1437,61 +2007,125 @@ impl PythonAnalyzer {
                 })
             }
             (_, result) => result,
-        };
-        match result {
-            Ok(PythonHierarchyRead::Ready(hierarchy)) => {
-                self.ancestors_of(unit, &hierarchy, &ResolutionSession::unbounded())
+        }
+    }
+
+    /// A class's own bases read through `read`, which answers from a native
+    /// operation the caller already holds (see `with_python_direct_bases`). A
+    /// read that stops records why and leaves the answer open.
+    pub(crate) fn direct_ancestors_through(
+        &self,
+        unit: &CodeUnit,
+        read: &mut dyn FnMut(
+            &CodeUnit,
+        ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            PythonHierarchyRead,
+        >,
+    ) -> DirectRead {
+        if !unit.is_class() {
+            return DirectRead::Ready(DirectAncestors::default());
+        }
+        #[cfg(test)]
+        WALK_TEST_DIRECT_READS.with(|count| count.set(count.get() + 1));
+        let result = read(unit);
+        #[cfg(test)]
+        if let Some(reason) = WALK_TEST_MODE.with(|mode| match mode.get() {
+            Some("boundary-budget") => Some(QueryReadIncomplete::BudgetRefusal),
+            Some("boundary-unavailable") => Some(operational_hierarchy_stop()),
+            Some("boundary-cancel") => Some(QueryReadIncomplete::Cancelled),
+            Some("index-stop-second") if WALK_TEST_DIRECT_READS.with(|count| count.get()) == 2 => {
+                Some(QueryReadIncomplete::BudgetRefusal)
             }
-            Ok(PythonHierarchyRead::Unavailable) => Self::unavailable_ancestors(unit),
-            Ok(PythonHierarchyRead::Stopped { stop, hierarchy }) => {
-                let mut answer = hierarchy
-                    .as_ref()
-                    .map(|hierarchy| {
-                        self.ancestors_of(unit, hierarchy, &ResolutionSession::unbounded())
-                    })
-                    .unwrap_or_default();
-                for reason in self.stopped_ancestors(hierarchy_stop_reason(&stop)).open {
-                    if !answer.open.contains(&reason) {
-                        answer.open.push(reason);
-                    }
+            Some("index-stop-third") if WALK_TEST_DIRECT_READS.with(|count| count.get()) == 3 => {
+                Some(QueryReadIncomplete::BudgetRefusal)
+            }
+            _ => None,
+        }) {
+            WALK_TEST_HITS.with(|hits| hits.set(hits.get() + 1));
+            self.record_query_incomplete(reason.clone());
+            return DirectRead::Truncated(reason);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        let result = self.inject_hierarchy_stop(unit, result);
+        let cancellation = self.inner.active_query_cancellation().unwrap_or_default();
+        let session = ResolutionSession::unbounded();
+        let answer = match result {
+            Ok(PythonHierarchyRead::Ready(hierarchy)) => session
+                .with_call_cancellation(&cancellation, || {
+                    self.ancestors_of(unit, &hierarchy, &session)
+                })
+                .unwrap_or(DirectRead::Truncated(QueryReadIncomplete::Cancelled)),
+            Ok(PythonHierarchyRead::Unavailable) => {
+                if self.proven_index_type_alias(unit) {
+                    DirectRead::Ready(Self::unavailable_alias_ancestors(unit))
+                } else {
+                    DirectRead::Truncated(operational_hierarchy_stop())
                 }
-                answer
+            }
+            Ok(PythonHierarchyRead::Stopped { stop, hierarchy }) => {
+                if deterministic_hierarchy_stop(&stop) {
+                    match hierarchy {
+                        Some(hierarchy) => match self.ancestors_of(unit, &hierarchy, &session) {
+                            DirectRead::Ready(answer) => DirectRead::Partial(PartialAncestors {
+                                answer,
+                                stop: hierarchy_stop_reason(&stop),
+                            }),
+                            other => other,
+                        },
+                        None => DirectRead::Truncated(hierarchy_stop_reason(&stop)),
+                    }
+                } else {
+                    DirectRead::Truncated(hierarchy_stop_reason(&stop))
+                }
             }
             Err(error) => {
                 self.record_query_failure(error);
-                self.stopped_ancestors(operational_hierarchy_stop())
+                DirectRead::Truncated(operational_hierarchy_stop())
             }
+        };
+        brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(self, &session);
+        let answer = if cancellation.is_cancelled() {
+            DirectRead::Truncated(QueryReadIncomplete::Cancelled)
+        } else {
+            answer
+        };
+        match &answer {
+            DirectRead::Partial(partial) => self.record_query_incomplete(partial.stop.clone()),
+            DirectRead::Truncated(reason) => self.record_query_incomplete(reason.clone()),
+            DirectRead::Ready(_) => {}
         }
-        .to_answer()
+        answer
     }
 
     /// Direct workspace ancestors, projected from the same native request as
     /// the MRO. A base that is not definitely bound keeps the answer open.
-    fn native_direct_ancestors(&self, code_unit: &CodeUnit) -> DirectAncestors {
+    fn native_direct_ancestors(&self, code_unit: &CodeUnit) -> DirectRead {
         let cancellation = self.inner.active_query_cancellation().unwrap_or_default();
-        if !code_unit.is_class() {
-            return DirectAncestors::default();
+        if !code_unit.is_class() && !cancellation.is_cancelled() {
+            return DirectRead::Ready(DirectAncestors::default());
         }
-        match self.open_hierarchy_request(&cancellation) {
+        let answer = match self.open_hierarchy_request(&cancellation) {
             Ok(mut request) => self.direct_ancestors_in(&mut request, code_unit, &cancellation),
-            Err(PythonHierarchyReason::UnresolvedBase) => Self::unavailable_ancestors(code_unit),
+            Err(PythonHierarchyReason::Cancelled) => {
+                DirectRead::Truncated(QueryReadIncomplete::Cancelled)
+            }
             Err(_) => self.stopped_ancestors(operational_hierarchy_stop()),
+        };
+        let answer = if cancellation.is_cancelled() {
+            DirectRead::Truncated(QueryReadIncomplete::Cancelled)
+        } else {
+            answer
+        };
+        if let DirectRead::Truncated(reason) = &answer {
+            // A stopped direct read must never become a reusable memo entry,
+            // even if an earlier deterministic reason is also in its receipt.
+            let verdict = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+            // dual-write: verdict
+            brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+            self.join_reuse_verdict(verdict);
+            self.record_query_incomplete(reason.clone());
         }
-    }
-
-    fn unavailable_ancestors(unit: &CodeUnit) -> DirectAncestors {
-        // PEP 695 aliases are class-shaped CodeUnits but TypeAliasType values,
-        // so they deliberately have no class crosswalk. Keep the answer open
-        // without claiming that the request was cancelled or budget-stopped.
-        DirectAncestors {
-            open: vec![HierarchyOpenReason::UnreadAncestor(
-                UnreadMemberFamilyAncestor {
-                    name: unit.fq_name().to_owned(),
-                    inventory: None,
-                },
-            )],
-            ..Default::default()
-        }
+        answer
     }
 
     /// Preserve the producer classification so receipts retain only stable stops.
@@ -1507,9 +2141,24 @@ impl PythonAnalyzer {
         self.record_query_incomplete(reason);
     }
 
-    fn stopped_ancestors(&self, reason: QueryReadIncomplete) -> DirectAncestors {
-        self.record_hierarchy_stop(reason);
-        DirectAncestors::truncated()
+    fn stopped_ancestors(&self, reason: QueryReadIncomplete) -> DirectRead {
+        self.record_hierarchy_stop(reason.clone());
+        DirectRead::Truncated(reason)
+    }
+
+    /// A PEP 695 type alias is a class-shaped CodeUnit with no nominal class
+    /// crosswalk. Its missing hierarchy is deterministic content, so keep the
+    /// answer open instead of reporting an operational provider stop.
+    fn unavailable_alias_ancestors(unit: &CodeUnit) -> DirectAncestors {
+        DirectAncestors {
+            open: vec![HierarchyOpenReason::UnreadAncestor(
+                UnreadMemberFamilyAncestor {
+                    name: unit.fq_name().to_owned(),
+                    inventory: None,
+                },
+            )],
+            ..Default::default()
+        }
     }
 
     /// The class's own bases on a held request: no base is expanded.
@@ -1518,16 +2167,31 @@ impl PythonAnalyzer {
         request: &mut PythonNativeRequest<'_>,
         code_unit: &CodeUnit,
         cancellation: &CancellationToken,
-    ) -> DirectAncestors {
+    ) -> DirectRead {
         if !code_unit.is_class() {
-            return DirectAncestors::default();
+            return DirectRead::Ready(DirectAncestors::default());
         }
         let session = Self::hierarchy_session(cancellation);
         let answer = self.direct_ancestors_in_session(request, code_unit, cancellation, &session);
         // The session's stops mark the ambient capture; its verdict joins the
         // same capture explicitly.
         brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(self, &session);
-        answer
+        if cancellation.is_cancelled() {
+            DirectRead::Truncated(QueryReadIncomplete::Cancelled)
+        } else {
+            match session.finish(()) {
+                BoundedResolution::Cancelled { .. } => {
+                    DirectRead::Truncated(QueryReadIncomplete::Cancelled)
+                }
+                BoundedResolution::Exceeded { .. } => {
+                    DirectRead::Truncated(QueryReadIncomplete::BudgetRefusal)
+                }
+                BoundedResolution::Unavailable { .. } => {
+                    DirectRead::Truncated(operational_hierarchy_stop())
+                }
+                BoundedResolution::Complete { .. } => answer,
+            }
+        }
     }
 
     fn direct_ancestors_in_session(
@@ -1536,7 +2200,7 @@ impl PythonAnalyzer {
         code_unit: &CodeUnit,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> DirectAncestors {
+    ) -> DirectRead {
         let hierarchy = match self.hierarchy_in(
             request,
             code_unit,
@@ -1547,7 +2211,19 @@ impl PythonAnalyzer {
             },
         ) {
             NativeHierarchy::Ready(hierarchy) => hierarchy,
-            NativeHierarchy::Unavailable(_) => return Self::unavailable_ancestors(code_unit),
+            NativeHierarchy::Unavailable(_) => {
+                if self.proven_index_type_alias(code_unit) {
+                    return DirectRead::Ready(Self::unavailable_alias_ancestors(code_unit));
+                }
+                return self.stopped_ancestors(operational_hierarchy_stop());
+            }
+            NativeHierarchy::Stopped(PythonHierarchyReason::Cancelled) => {
+                return DirectRead::Truncated(QueryReadIncomplete::Cancelled);
+            }
+            NativeHierarchy::Stopped(PythonHierarchyReason::VisitLimit) => {
+                self.record_query_incomplete(QueryReadIncomplete::BudgetRefusal);
+                return DirectRead::Truncated(QueryReadIncomplete::BudgetRefusal);
+            }
             NativeHierarchy::Stopped(_) => {
                 return self.stopped_ancestors(operational_hierarchy_stop());
             }
@@ -1562,17 +2238,25 @@ impl PythonAnalyzer {
         code_unit: &CodeUnit,
         hierarchy: &PythonClassHierarchy,
         session: &ResolutionSession,
-    ) -> DirectAncestors {
+    ) -> DirectRead {
         // Native handoff records projection stops; the held reader takes the
         // stop out of the projection and records it alongside this answer.
-        let mut answer = if hierarchy.projection.stop.is_some() {
-            DirectAncestors::truncated()
-        } else {
-            DirectAncestors::default()
+        let mut stop = hierarchy.projection.stop.as_ref().map(|stop| {
+            (
+                deterministic_hierarchy_stop(stop),
+                hierarchy_stop_reason(stop),
+            )
+        });
+        let spellings = match self.written_base_spellings(code_unit, session) {
+            Ok(spellings) => spellings,
+            Err(reason) => {
+                // A stable projection stop cannot certify an unavailable
+                // source read. Preserve its typed operational cause.
+                stop = Some((false, reason));
+                Vec::new()
+            }
         };
-        let Some(spellings) = self.written_base_spellings(code_unit, session) else {
-            return DirectAncestors::truncated();
-        };
+        let mut answer = DirectAncestors::default();
         let root = hierarchy
             .projection
             .nodes
@@ -1695,7 +2379,33 @@ impl PythonAnalyzer {
                 })
             }));
         }
-        answer
+        let session_stop = match session.finish(()) {
+            BoundedResolution::Cancelled { .. } => Some(QueryReadIncomplete::Cancelled),
+            BoundedResolution::Exceeded { .. } => Some(QueryReadIncomplete::BudgetRefusal),
+            BoundedResolution::Unavailable { .. } => Some(operational_hierarchy_stop()),
+            BoundedResolution::Complete { .. } => None,
+        };
+        if session
+            .cancellation()
+            .is_some_and(|token| token.is_cancelled())
+            || matches!(session_stop, Some(QueryReadIncomplete::Cancelled))
+        {
+            stop = Some((false, QueryReadIncomplete::Cancelled));
+        } else if let Some(session_stop) = session_stop
+            && stop
+                .as_ref()
+                .is_none_or(|(deterministic, _)| *deterministic)
+        {
+            stop = Some((false, session_stop));
+        }
+        match stop {
+            Some((true, reason)) => DirectRead::Partial(PartialAncestors {
+                answer,
+                stop: reason,
+            }),
+            Some((false, reason)) => DirectRead::Truncated(reason),
+            None => DirectRead::Ready(answer),
+        }
     }
 }
 
@@ -1758,7 +2468,7 @@ impl TypeHierarchyProvider for PythonAnalyzer {
         let memos = self.memos();
         let Ok(view) = brokk_bifrost_analysis::analyzer::i_analyzer::pin_request_model_view(self)
         else {
-            return self.native_direct_ancestors(code_unit).to_answer();
+            return self.native_direct_ancestors(code_unit).trait_answer();
         };
         let ancestors = super::cache::read_budgeted_memo(
             self,
@@ -1771,7 +2481,7 @@ impl TypeHierarchyProvider for PythonAnalyzer {
             || Arc::new(self.native_direct_ancestors(code_unit)),
             weight_direct_ancestors,
         );
-        ancestors.to_answer()
+        ancestors.trait_answer()
     }
 
     fn get_direct_descendants(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
@@ -1821,9 +2531,9 @@ impl TypeHierarchyProvider for PythonAnalyzer {
                 code_unit,
                 &brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(
                     self.inner.analyzer_store().retention_budget(),
-                    "python.direct_descendant_index",
+                    "python.direct_descendant_index.unpinned",
                 ),
-                || build_direct_descendant_index(self, self, scope),
+                || self.validated_descendant_index(scope),
                 |_| {},
             );
         };
@@ -1837,7 +2547,7 @@ impl TypeHierarchyProvider for PythonAnalyzer {
                     code_unit,
                     memo,
                     (scope.variant(), descendant_view),
-                    || build_direct_descendant_index(self, self, scope),
+                    || self.validated_descendant_index(scope),
                     |_| {},
                     Some(|index: &brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex| {
                         self.descendants_covering_read(index, scope.cancellation())
@@ -2178,6 +2888,435 @@ mod secondary_stop_tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    fn later_index_abort_discards_earlier_local_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class ABase: pass\nclass BChild(ABase): pass\nclass CStop: pass\nclass DAfter: pass\n",
+        )
+        .unwrap();
+        let mut python =
+            PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        let cancellation = CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let units = python.get_all_declarations();
+        let unit = |name: &str| units.iter().find(|unit| unit.short_name() == name).unwrap();
+        let scope = DescendantIndexScope::whole_workspace(&cancellation);
+        for mode in ["pre-error", "pre-cancel"] {
+            WALK_TEST_MODE.with(|value| value.set(Some(mode)));
+            WALK_TEST_DIRECT_READS.with(|count| count.set(0));
+            let receipt = AnalyzerQueryScope::capturing_read_incompleteness(&python);
+            assert!(python.validated_descendant_index(&scope).is_none());
+            assert_eq!(WALK_TEST_DIRECT_READS.with(|count| count.get()), 0);
+            if mode == "pre-cancel" {
+                assert!(
+                    receipt
+                        .captured_read_incompleteness()
+                        .contains(&QueryReadIncomplete::Cancelled)
+                );
+            } else {
+                assert!(receipt.store_error().is_some());
+            }
+            WALK_TEST_MODE.with(|value| value.set(None));
+        }
+        python.set_hierarchy_stop_for_test(Some(("BChild".into(), None)));
+        WALK_TEST_LOCAL_INDEX_HITS.with(|hits| hits.set(0));
+        let control = python
+            .validated_descendant_index(&scope)
+            .expect("local stop retains available index");
+        let answer = control.answer(unit("ABase"));
+        assert!(answer.edges.contains(unit("BChild")), "{answer:?}");
+        assert!(!answer.is_complete());
+        assert_eq!(WALK_TEST_LOCAL_INDEX_HITS.with(|hits| hits.get()), 1);
+        let receipt = AnalyzerQueryScope::capturing_read_incompleteness(&python);
+        WALK_TEST_LOCAL_INDEX_HITS.with(|hits| hits.set(0));
+        WALK_TEST_DIRECT_READS.with(|count| count.set(0));
+        WALK_TEST_MODE.with(|mode| mode.set(Some("index-stop-third")));
+        let stopped = python.validated_descendant_index(&scope);
+        WALK_TEST_MODE.with(|mode| mode.set(None));
+        assert!(
+            stopped.is_none(),
+            "later abort must discard the whole index"
+        );
+        assert_eq!(WALK_TEST_LOCAL_INDEX_HITS.with(|hits| hits.get()), 1);
+        assert_eq!(WALK_TEST_DIRECT_READS.with(|count| count.get()), 3);
+        assert!(
+            receipt
+                .captured_read_incompleteness()
+                .contains(&QueryReadIncomplete::BudgetRefusal)
+        );
+        drop(receipt);
+        for mode in [
+            "post-stale",
+            "post-unavailable",
+            "post-error",
+            "post-cancel",
+        ] {
+            WALK_TEST_LOCAL_INDEX_HITS.with(|hits| hits.set(0));
+            WALK_TEST_MODE.with(|value| value.set(Some(mode)));
+            let receipt = AnalyzerQueryScope::capturing_read_incompleteness(&python);
+            assert!(
+                python.validated_descendant_index(&scope).is_none(),
+                "{mode} must veto every provisional edge"
+            );
+            assert_eq!(
+                WALK_TEST_LOCAL_INDEX_HITS.with(|hits| hits.get()),
+                1,
+                "{mode} must follow the local projection"
+            );
+            if mode == "post-error" {
+                assert!(receipt.store_error().is_some());
+            }
+            if mode == "post-cancel" {
+                assert!(
+                    receipt
+                        .captured_read_incompleteness()
+                        .contains(&QueryReadIncomplete::Cancelled)
+                );
+            }
+            WALK_TEST_MODE.with(|value| value.set(None));
+        }
+    }
+
+    #[test]
+    fn full_native_adapter_keeps_session_cancellation_with_live_outer_token() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("model.py"), "class Child: pass\n").unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        let outer = CancellationToken::new();
+        python.prepare_native_environment_for_test(&outer).unwrap();
+        let units = python.get_all_declarations();
+        let child = units
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        let NativeHierarchy::Ready(hierarchy) =
+            python.native_class_hierarchy(child, &outer, &ResolutionSession::unbounded())
+        else {
+            panic!("prepared hierarchy");
+        };
+        let inner = CancellationToken::new();
+        inner.cancel();
+        let session = ResolutionSession::bounded_with_total_work(
+            INTERACTIVE_TYPE_LOOKUP_BUDGET,
+            MAX_PYTHON_C3_WORK,
+            Some(&inner),
+        );
+        let answer =
+            python.answer_from_native(child, &hierarchy, &outer, &session, DecoratorPolicy::Strict);
+        assert!(!outer.is_cancelled());
+        assert_eq!(answer.reason, Some(PythonHierarchyReason::Cancelled));
+    }
+
+    #[test]
+    fn alias_open_candidate_survives_query_and_certificate_first() {
+        for certificate_first in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(
+                temp.path().join("model.py"),
+                "class Base: pass\nclass Child(Base): pass\ntype Alias[T] = list[T]\n",
+            )
+            .unwrap();
+            let python =
+                PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+            python
+                .prepare_native_environment_for_test(&CancellationToken::new())
+                .unwrap();
+            let units = python.get_all_declarations();
+            let unit = |name: &str| units.iter().find(|unit| unit.short_name() == name).unwrap();
+            if certificate_first {
+                assert!(
+                    python
+                        .descendants_authority_digest_in(
+                            &python.memos(),
+                            (None, python.inner.project().analysis_generation())
+                        )
+                        .is_some()
+                );
+            }
+            let answer = python.get_direct_descendants(unit("Base"));
+            assert!(answer.edges.contains(unit("Child")), "{answer:?}");
+            assert!(answer.open.iter().any(|reason| matches!(reason, HierarchyOpenReason::OpenAncestorCandidates(candidates) if candidates.contains(unit("Alias")))), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn stopped_index_aborts_remaining_reads_with_original_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class A: pass\nclass B: pass\nclass C: pass\nclass D: pass\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let scope = DescendantIndexScope::whole_workspace(&cancellation);
+        let receipt = AnalyzerQueryScope::capturing_read_incompleteness(&python);
+        WALK_TEST_MODE.with(|mode| mode.set(Some("index-stop-second")));
+        WALK_TEST_DIRECT_READS.with(|count| count.set(0));
+        assert!(python.validated_descendant_index(&scope).is_none());
+        WALK_TEST_MODE.with(|mode| mode.set(None));
+        assert_eq!(WALK_TEST_DIRECT_READS.with(|count| count.get()), 2);
+        assert!(
+            receipt
+                .captured_read_incompleteness()
+                .contains(&QueryReadIncomplete::BudgetRefusal)
+        );
+        assert!(
+            !receipt
+                .captured_read_incompleteness()
+                .contains(&QueryReadIncomplete::Cancelled)
+        );
+    }
+
+    #[test]
+    fn typed_direct_projection_and_session_stops_discard_edges() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Base: pass\nclass Child(Base): pass\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        let cancellation = CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let declarations = python.get_all_declarations();
+        let child = declarations
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        let NativeHierarchy::Ready(mut hierarchy) =
+            python.native_class_hierarchy(child, &cancellation, &ResolutionSession::unbounded())
+        else {
+            panic!("fixture must resolve the hierarchy");
+        };
+        let DirectRead::Ready(control) =
+            python.ancestors_of(child, &hierarchy, &ResolutionSession::unbounded())
+        else {
+            panic!("complete fixture must be ready");
+        };
+        assert_eq!(control.edges.len(), 1);
+        let exhausted =
+            ResolutionSession::bounded_with_total_work(INTERACTIVE_TYPE_LOOKUP_BUDGET, 0, None);
+        assert!(matches!(
+            python.ancestors_of(child, &hierarchy, &exhausted),
+            DirectRead::Truncated(_)
+        ));
+        hierarchy.projection.stop =
+            Some(HierarchyStop::Deterministic("resolution_cyclic_expansion"));
+        assert!(matches!(
+            python.ancestors_of(child, &hierarchy, &ResolutionSession::unbounded()),
+            DirectRead::Partial(_)
+        ));
+        cancellation.cancel();
+        let session = PythonAnalyzer::hierarchy_session(&cancellation);
+        assert!(matches!(
+            python.ancestors_of(child, &hierarchy, &session),
+            DirectRead::Truncated(QueryReadIncomplete::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn selected_refusal_before_callback_is_not_a_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Base: pass\nclass Child(Base): pass\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let units = python.get_all_declarations();
+        let child = units
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        let WalkRead::Ready { answer, .. } = python.validated_ancestors(child) else {
+            panic!("control must be ready");
+        };
+        assert_eq!(answer.edges.len(), 1);
+        for (mode, cancelled) in [("pre-cancel", true), ("pre-error", false)] {
+            WALK_TEST_MODE.with(|slot| slot.set(Some(mode)));
+            WALK_TEST_HITS.with(|slot| slot.set(0));
+            let answer = python.validated_ancestors(child);
+            WALK_TEST_MODE.with(|slot| slot.set(None));
+            assert_eq!(WALK_TEST_HITS.with(|slot| slot.get()), 1);
+            match answer {
+                WalkRead::Truncated(QueryReadIncomplete::Cancelled) if cancelled => {}
+                WalkRead::Truncated(_) if !cancelled => {}
+                _ => panic!("refusal must discard the walk"),
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_second_owner_discards_the_clean_first_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Root: pass\nclass Base(Root): pass\nclass Child(Base): pass\n",
+        )
+        .unwrap();
+        let mut python =
+            PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let units = python.get_all_declarations();
+        let child = units
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        assert!(matches!(
+            python.validated_ancestors(child),
+            WalkRead::Ready { .. }
+        ));
+        python.set_hierarchy_stop_for_test(Some(("Base".into(), None)));
+        WALK_TEST_DIRECT_READS.with(|count| count.set(0));
+        assert!(matches!(
+            python.validated_ancestors(child),
+            WalkRead::Truncated(_)
+        ));
+        assert_eq!(
+            WALK_TEST_DIRECT_READS.with(|count| count.get()),
+            2,
+            "first and second owners must be read"
+        );
+    }
+
+    #[test]
+    fn cancellation_at_open_and_after_unavailable_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("model.py"), "class Child: pass\n").unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let units = python.get_all_declarations();
+        let child = units
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        assert!(matches!(
+            python.validated_ancestors(child),
+            WalkRead::Ready { .. }
+        ));
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        {
+            let _scope = AnalyzerQueryScope::with_cancellation(&python, &cancellation);
+            assert!(matches!(
+                python.validated_ancestors(child),
+                WalkRead::Truncated(QueryReadIncomplete::Cancelled)
+            ));
+        }
+        let later = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::with_cancellation(&python, &later);
+        let mut called = false;
+        let answer = python.direct_ancestors_through(child, &mut |_| {
+            called = true;
+            later.cancel();
+            Ok(PythonHierarchyRead::Unavailable)
+        });
+        assert!(called);
+        assert!(matches!(
+            answer,
+            DirectRead::Truncated(QueryReadIncomplete::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn direct_answers_are_reused_for_every_owner_in_cold_and_warm_walks() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Root: pass\nclass Base(Root): pass\nclass Child(Base): pass\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let units = python.get_all_declarations();
+        let child = units
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        for _ in 0..2 {
+            WALK_TEST_DIRECT_READS.with(|count| count.set(0));
+            let WalkRead::Ready {
+                answer,
+                direct_by_owner,
+            } = python.validated_ancestors(child)
+            else {
+                panic!("control must be ready");
+            };
+            assert_eq!(answer.edges.len(), 2);
+            assert_eq!(WALK_TEST_DIRECT_READS.with(|count| count.get()), 3);
+            for owner in std::iter::once(child).chain(answer.edges.iter()) {
+                assert!(direct_by_owner.contains_key(owner));
+            }
+            assert_eq!(
+                WALK_TEST_DIRECT_READS.with(|count| count.get()),
+                3,
+                "reconciliation must not read native bases again"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_native_hierarchy_with_unavailable_written_source_is_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Base: pass\nclass Child(Base): pass\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        let cancellation = CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let units = python.get_all_declarations();
+        let child = units
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        let NativeHierarchy::Ready(hierarchy) =
+            python.native_class_hierarchy(child, &cancellation, &ResolutionSession::unbounded())
+        else {
+            panic!("control native read");
+        };
+        assert!(matches!(
+            python.ancestors_of(child, &hierarchy, &ResolutionSession::unbounded()),
+            DirectRead::Ready(_)
+        ));
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("other.py"), "class Other: pass\n").unwrap();
+        let foreign =
+            PythonAnalyzer::from_project(TestProject::new(other.path(), Language::Python));
+        let foreign_units = foreign.get_all_declarations();
+        let missing = foreign_units
+            .iter()
+            .find(|unit| unit.short_name() == "Other")
+            .unwrap();
+        assert!(matches!(
+            python.ancestors_of(missing, &hierarchy, &ResolutionSession::unbounded()),
+            DirectRead::Truncated(_)
+        ));
+        assert!(python.local_index_projection(missing, &hierarchy).is_err());
+    }
+
+    #[test]
     #[hardwon(
         "#12288: a deterministic stop plus an operational ancestor-read failure retained an empty stable answer"
     )]
@@ -2215,8 +3354,14 @@ mod secondary_stop_tests {
         #[allow(clippy::result_large_err)]
         let read = |session: &ResolutionSession| {
             let _request = AnalyzerQueryScope::capturing_read_incompleteness(&python);
-            let models =
-                brokk_bifrost_analysis::analyzer::i_analyzer::request_model_input_identity(&python);
+            let _model_free = AnalyzerQueryScope::with_semantic_model_input(
+                &python,
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree,
+            );
+            let view =
+                brokk_bifrost_analysis::analyzer::i_analyzer::pin_request_model_view(&python)
+                    .expect("model-free view is memoizable");
+            let models = view.identity();
             python.memos().direct_descendant_index.read(
                 &super::super::memo_attribution(&python),
                 |(memo, _)| {
@@ -2237,7 +3382,7 @@ mod secondary_stop_tests {
                                         Some(if unit == child {
                                             python
                                                 .ancestors_of(unit, &hierarchy, session)
-                                                .to_answer()
+                                                .trait_answer()
                                         } else {
                                             HierarchyAnswer::complete(Vec::new())
                                         })
@@ -2301,6 +3446,55 @@ mod memo_generation_tests {
     use super::*;
     use brokk_bifrost_core::analyzer::CodeUnitIndex;
     use brokk_bifrost_core::analyzer::project::{TestProject, advance_analyzer_input_epoch};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21302: the unpinned descendant fallback re-registered python.direct_descendant_index with a different key type and panicked"
+    )]
+    fn pending_descendants_do_not_collide_with_pinned_region() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::pin_request_model_view;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            SemanticModelActivationInput, SemanticModelActivationRead, SemanticModelWarmStage,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Base:\n    pass\n\nclass Child(Base):\n    pass\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let base = python
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.short_name() == "Base")
+            .unwrap();
+        assert!(pin_request_model_view(&python).is_ok());
+        assert!(format!("{:?}", python.get_direct_descendants(&base)).contains("Child"));
+        let budget = python.inner.analyzer_store().retention_budget();
+        let pending = SemanticModelActivationRead::reduce(SemanticModelActivationInput::Pending {
+            analyzer: &python,
+            stage: SemanticModelWarmStage::AcquisitionPending,
+            pending_acquisitions: &[],
+            shipped_pack_acquisition: None,
+        });
+        let _scope = AnalyzerQueryScope::with_semantic_model_activation_read(&python, pending);
+        assert!(pin_request_model_view(&python).is_err());
+        for _ in 0..3 {
+            let _answer = python.get_direct_descendants(&base);
+            assert!(
+                budget
+                    .snapshot()
+                    .regions
+                    .iter()
+                    .all(|region| region.name != "python.direct_descendant_index.unpinned")
+            );
+        }
+    }
 
     #[test]
     fn an_in_place_input_change_rebuilds_the_descendant_memo_once() {
@@ -2370,6 +3564,113 @@ mod crosswalk_reuse_tests {
     use brokk_bifrost_store::analyzer::store::AnalyzerStore;
     use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::hierarchy_crosswalk_builds_for_test;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21150: a failed request was reported as hierarchy cancellation")]
+    fn crosswalk_distinguishes_request_failure_from_cancellation() {
+        use brokk_bifrost_analysis::analyzer::resolution::HierarchyStop;
+        use brokk_bifrost_analysis::analyzer::store::StoreError;
+
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "src/models.py",
+                "class Base:\n    pass\n\nclass Child(Base):\n    pass\n",
+            )
+            .build();
+        let directory = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap();
+        let context = store_context_from_store(
+            fixture.project_dyn().as_ref(),
+            std::sync::Arc::new(store),
+            false,
+        );
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            fixture.project_dyn(),
+            Default::default(),
+            context,
+        )
+        .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let class = python
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_class() && unit.fq_name().to_string().ends_with("Child"))
+            .expect("child class");
+
+        for warm in [false, true] {
+            let scope = AnalyzerQueryScope::new(python);
+            let cancellation = CancellationToken::new();
+            let mut request = python.open_hierarchy_request(&cancellation).unwrap();
+            if warm {
+                let outcome = (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                    .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                        assert!(matches!(
+                            read(&class).unwrap(),
+                            PythonHierarchyRead::Ready(_)
+                        ));
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    SelectedResolutionOperationOutcome::Native(())
+                ));
+            }
+            python.record_query_failure(StoreError::new("original crosswalk failure"));
+            let mut visited = false;
+            let outcome = (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                    visited = true;
+                    match read(&class).unwrap() {
+                        PythonHierarchyRead::Stopped {
+                            stop: HierarchyStop::Provider(ResolutionCompletion::Complete),
+                            ..
+                        } => {}
+                        PythonHierarchyRead::Stopped { stop, .. } => {
+                            panic!("warm={warm}: {stop:?}")
+                        }
+                        PythonHierarchyRead::Ready(_) => panic!("warm={warm}: ready"),
+                        PythonHierarchyRead::Unavailable => panic!("warm={warm}: unavailable"),
+                    }
+                })
+                .unwrap();
+            assert!(visited && !cancellation.is_cancelled());
+            assert!(matches!(
+                outcome,
+                SelectedResolutionOperationOutcome::Native(())
+            ));
+            assert!(
+                scope
+                    .request_store_error()
+                    .expect("original request receipt")
+                    .to_string()
+                    .contains("original crosswalk failure")
+            );
+        }
+
+        let _scope = AnalyzerQueryScope::new(python);
+        let cancellation = CancellationToken::new();
+        let mut request = python.open_hierarchy_request(&cancellation).unwrap();
+        let mut visited = false;
+        let outcome = (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+            .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                cancellation.cancel();
+                visited = true;
+                assert!(matches!(
+                    read(&class).unwrap(),
+                    PythonHierarchyRead::Stopped {
+                        stop: HierarchyStop::Cancelled(_),
+                        ..
+                    }
+                ));
+            })
+            .unwrap();
+        assert!(visited);
+        assert!(matches!(
+            outcome,
+            SelectedResolutionOperationOutcome::Cancelled(_)
+        ));
+    }
 
     #[test]
     #[hardwon("#14616: every class question re-projected its file's whole hierarchy crosswalk")]

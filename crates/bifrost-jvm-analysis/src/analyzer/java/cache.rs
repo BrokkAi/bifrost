@@ -56,8 +56,10 @@ impl StatementFactsEntries {
 
 pub(crate) struct JavaMemoCaches {
     budget_bytes: u64,
-    pub(crate) resolved_imports:
-        crate::analyzer::jvm::hierarchy::DerivedMemo<ProjectFile, HashMap<String, CodeUnit>>,
+    pub(crate) resolved_imports: crate::analyzer::jvm::hierarchy::DerivedMemo<
+        ProjectFile,
+        Result<HashMap<String, CodeUnit>, brokk_bifrost_jvm::ExternalDataStop>,
+    >,
     pub(crate) source_facts: crate::analyzer::jvm::hierarchy::JvmSourceFactsCache<
         brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts,
     >,

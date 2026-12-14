@@ -103,6 +103,7 @@ mod rust_departing_tests_tests {
                 "pub fn leaf() -> i32 { 7 }\npub async fn scheduled() -> i32 { leaf() }\n",
             )],
         );
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         // This fixture bypasses the production semantic choke points, so it
         // ensures the stored IR the ICFG query reads directly.
         let ensure = fixture

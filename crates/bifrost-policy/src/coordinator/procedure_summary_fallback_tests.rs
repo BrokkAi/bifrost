@@ -161,6 +161,13 @@ fn language_scoped_summary_match_evidence_is_byte_identical() {
         .file("src/lib.rs", "pub fn Open(name: &str) -> &str { name }\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let cancellation = brokk_bifrost_core::CancellationToken::new();
+    assert!(matches!(
+        workspace
+            .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+    ));
     let analyzer = workspace.analyzer();
     assert!(analyzer.has_complete_symbol_lookup_index());
     let members = HashSet::from(["Open".to_owned()]);
@@ -179,10 +186,20 @@ fn language_scoped_summary_match_evidence_is_byte_identical() {
         Language::JavaScript,
         Language::TypeScript,
     ];
-    let scoped_members = languages
-        .into_iter()
-        .map(|language| (language.config_label().to_owned(), members.clone()))
-        .collect();
+    let mut scoped_members = BTreeMap::<String, HashMap<String, HashSet<String>>>::new();
+    for unit in &legacy_candidates {
+        let language = brokk_bifrost_analysis::analyzer::common::language_for_file(unit.source());
+        if languages.contains(&language)
+            && let Some((owner, member)) = modeled_procedure_owner_and_member(unit)
+        {
+            scoped_members
+                .entry(language.config_label().to_owned())
+                .or_default()
+                .entry(member)
+                .or_default()
+                .insert(owner);
+        }
+    }
     let candidates = procedure_summary_candidate_declarations(analyzer, &scoped_members);
     assert!(candidates.iter().all(|unit| {
         brokk_bifrost_analysis::analyzer::common::language_for_file(unit.source()) != Language::Rust
@@ -384,4 +401,187 @@ fn forwarding_scoped_identifier_lookup_queries_once_under_a_ledger() {
         1,
         "candidate queries under the ledger: {statements:#?}"
     );
+}
+
+#[test]
+fn procedure_summary_owner_prefilter_skips_unreachable_candidates() {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::{
+        CodeUnitIndex, CodeUnitType, DeclarationInfo, EmptyAnalyzer, Project, ProjectFile, Range,
+        TestProject,
+    };
+    use brokk_bifrost_core::analyzer::model::SignatureMetadata;
+    use brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct CountingAnalyzer {
+        inner: EmptyAnalyzer,
+        units: BTreeSet<CodeUnit>,
+        declares: Arc<AtomicUsize>,
+        metadata: Arc<AtomicUsize>,
+    }
+    impl CodeUnitIndex for CountingAnalyzer {
+        fn project(&self) -> &dyn Project {
+            self.inner.project()
+        }
+        fn languages(&self) -> BTreeSet<Language> {
+            [Language::JavaScript, Language::Ruby].into_iter().collect()
+        }
+        fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+            Box::new(self.units.iter().cloned())
+        }
+        fn has_complete_symbol_lookup_index(&self) -> bool {
+            true
+        }
+        fn lookup_candidates_by_identifier_for_language(
+            &self,
+            _language: Language,
+            _identifier: &str,
+        ) -> BTreeSet<CodeUnit> {
+            self.units.clone()
+        }
+        fn declares(&self, _file: &ProjectFile, _unit: &CodeUnit) -> bool {
+            self.declares.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn signature_metadata(&self, _unit: &CodeUnit) -> Vec<SignatureMetadata> {
+            self.metadata.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+        fn search_definitions(&self, _pattern: &str, _auto_quote: bool) -> BTreeSet<CodeUnit> {
+            BTreeSet::new()
+        }
+        fn enclosing_code_unit(&self, _file: &ProjectFile, _range: &Range) -> Option<CodeUnit> {
+            None
+        }
+        fn enclosing_code_unit_for_lines(
+            &self,
+            _file: &ProjectFile,
+            _start: usize,
+            _end: usize,
+        ) -> Option<CodeUnit> {
+            None
+        }
+        fn get_skeleton(&self, _unit: &CodeUnit) -> Option<String> {
+            None
+        }
+        fn get_skeleton_header(&self, _unit: &CodeUnit) -> Option<String> {
+            None
+        }
+        fn get_sources(&self, _unit: &CodeUnit, _comments: bool) -> BTreeSet<String> {
+            BTreeSet::new()
+        }
+    }
+    impl IAnalyzer for CountingAnalyzer {
+        fn update_with_listing(
+            &self,
+            _changed: &BTreeSet<ProjectFile>,
+            _listing: Option<&SharedWorkspaceFileListing>,
+        ) -> Self {
+            self.clone()
+        }
+        fn update_all(&self) -> Self {
+            self.clone()
+        }
+        fn is_access_expression(&self, _file: &ProjectFile, _start: usize, _end: usize) -> bool {
+            false
+        }
+        fn find_nearest_declaration(
+            &self,
+            _file: &ProjectFile,
+            _start: usize,
+            _end: usize,
+            _ident: &str,
+        ) -> Option<DeclarationInfo> {
+            None
+        }
+    }
+
+    let root = std::env::current_dir().unwrap();
+    let js = ProjectFile::new(&root, "good.js");
+    let wrong_file = ProjectFile::new(&root, "wrong.js");
+    let good = CodeUnit::new(js.clone(), CodeUnitType::Function, "", "run");
+    let wrong = CodeUnit::new(wrong_file, CodeUnitType::Function, "", "run");
+    let non_callable = CodeUnit::new(js.clone(), CodeUnitType::Class, "", "run");
+    let synthetic = good.with_synthetic(true);
+    let analyzer = CountingAnalyzer {
+        inner: EmptyAnalyzer::new(Arc::new(TestProject::new(&root, Language::JavaScript))),
+        units: [good.clone(), wrong, non_callable, synthetic]
+            .into_iter()
+            .collect(),
+        declares: Arc::new(AtomicUsize::new(0)),
+        metadata: Arc::new(AtomicUsize::new(0)),
+    };
+    let (owner, member) = modeled_procedure_owner_and_member(&good).unwrap();
+    let targets = BTreeMap::from([(
+        "javascript".to_owned(),
+        HashMap::from([
+            (member, HashSet::from([owner])),
+            (
+                "another".to_owned(),
+                HashSet::from(["unrelated".to_owned()]),
+            ),
+        ]),
+    )]);
+    let candidates = procedure_summary_candidate_declarations(&analyzer, &targets);
+    assert_eq!(candidates, BTreeSet::from([good]));
+    assert_eq!(
+        analyzer.declares.load(Ordering::SeqCst),
+        1,
+        "duplicate lookups must declare once"
+    );
+    assert_eq!(analyzer.metadata.load(Ordering::SeqCst), 0);
+    for unit in candidates {
+        modeled_procedure_key_for_unit(&analyzer, &unit);
+    }
+    assert_eq!(analyzer.metadata.load(Ordering::SeqCst), 1);
+
+    let wrong_targets = BTreeMap::from([(
+        "javascript".to_owned(),
+        HashMap::from([("run".to_owned(), HashSet::from(["missing".to_owned()]))]),
+    )]);
+    analyzer.declares.store(0, Ordering::SeqCst);
+    analyzer.metadata.store(0, Ordering::SeqCst);
+    let candidates = procedure_summary_candidate_declarations(&analyzer, &wrong_targets);
+    for unit in candidates {
+        modeled_procedure_key_for_unit(&analyzer, &unit);
+    }
+    assert_eq!(analyzer.declares.load(Ordering::SeqCst), 0);
+    assert_eq!(analyzer.metadata.load(Ordering::SeqCst), 0);
+
+    use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
+    let mut fq = FqName::new();
+    for (name, kind) in [
+        ("Outer", SegmentKind::Type),
+        ("Inner", SegmentKind::Type),
+        ("run", SegmentKind::Member),
+    ] {
+        fq.push(segment_interner().intern(name, kind));
+    }
+    let ruby = CodeUnit::from_fq(
+        ProjectFile::new(&root, "owner.rb"),
+        CodeUnitType::Function,
+        fq,
+        0,
+        None,
+        false,
+    );
+    let joined = ruby_member_owner(&ruby).unwrap();
+    assert_eq!(joined, "Outer::Inner");
+    let (_, ruby_member) = modeled_procedure_owner_and_member(&ruby).unwrap();
+    let ruby_analyzer = CountingAnalyzer {
+        units: BTreeSet::from([ruby.clone()]),
+        ..analyzer.clone()
+    };
+    ruby_analyzer.declares.store(0, Ordering::SeqCst);
+    let ruby_targets = BTreeMap::from([(
+        "ruby".to_owned(),
+        HashMap::from([(ruby_member, HashSet::from([joined]))]),
+    )]);
+    assert_eq!(
+        procedure_summary_candidate_declarations(&ruby_analyzer, &ruby_targets),
+        BTreeSet::from([ruby])
+    );
+    assert_eq!(ruby_analyzer.declares.load(Ordering::SeqCst), 1);
 }

@@ -199,7 +199,7 @@ protocol details.
 | Instructions | Routing text for the selected toolsets. A named-workspace server adds a sentence that tells the agent to set `workspace`. |
 | Resources | One resource: `bifrost://agent-guidance/agents.md` (`text/markdown`), the text shown on [Agent Instructions](/agents/) |
 | Annotations | Every tool has `readOnlyHint: true`, except `refresh`, `update_paths`, `update_to_revision`, and `activate_workspace`, which have `readOnlyHint: false`. Every tool has `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`. |
-| Output schemas | JSON Schema 2020-12 `outputSchema` for `query_code`, `query_code_diagnostics`, `search_symbols`, `get_definitions_by_location`, `get_symbol_locations`, `get_symbol_ancestors`, `get_active_workspace`, `update_paths`, `update_to_revision`, `list_function_sources`, `analyze_diff`, `score_diff`, `blast_radius`, `cyclomatic_complexity`, `missing_tests`, `list_policies`, `report_test_assertion_smells`, and `report_structural_clone_smells`. Other tools return `structuredContent` without a published schema. |
+| Output schemas | JSON Schema 2020-12 `outputSchema` for `query_code`, `query_code_diagnostics`, `search_symbols`, `get_definitions_by_location`, `get_symbol_locations`, `get_symbol_ancestors`, `get_active_workspace`, `update_paths`, `update_to_revision`, `list_function_sources`, `analyze_diff`, `score_diff`, `blast_radius`, `cyclomatic_complexity`, `missing_tests`, `list_policies`, `report_test_assertion_smells`, `report_structural_clone_smells`, `compute_cyclomatic_complexity`, and `compute_cognitive_complexity`. Other tools return `structuredContent` without a published schema. |
 | Cache hints (`2026-07-28` clients) | `tools/list` is `private` for five minutes. The agent-guidance resource is `public` for one hour. Tool results are not cacheable. |
 
 ## Result conventions
@@ -809,10 +809,23 @@ across all pages, including groups that span pages.
 `total_records`. `diagnostic_page` gives `next_cursor`, `remaining`, and
 `unavailable_reason`; a null cursor means no next page is available.
 `answer_completion` describes the whole query answer, including diagnostics
-on later pages. `truncated` retains its result-row meaning. When there are at
-most 15 diagnostics, the diagnostics and rendered text are unchanged; the
-inventory fields are still present. The `profile` result has the same paging
-fields; `explain` is planning-only and has no diagnostic inventory.
+on later pages. `truncated` retains its result-row meaning. Compaction changes
+only the rendered text block: `structuredContent`, including every diagnostic
+record and every inventory field, is unchanged. In that text, the diagnostics
+rendered on that page whose messages share at least 512 bytes of leading and
+trailing text in common print the shared prefix and suffix once, then one
+framed block per diagnostic carrying its own distinct text, so no reason or
+site is dropped. Each block states its label and its own length in UTF-8 bytes
+and ends with a newline, so a reader takes the block by that byte count rather
+than by looking for the next label, even when a block holds newlines or text
+shaped like another block. For a diagnostic in such a factored group, shared
+prefix + that diagnostic's block text + shared suffix rebuilds the whole
+message byte for byte; a diagnostic that is not factored keeps its plain
+line. Grouping covers only the diagnostics rendered on that page; a later
+page returns its diagnostic records as structured JSON, so a page never
+factors a diagnostic it does not show. The `profile` result
+has the same paging fields; `explain` is planning-only and has no diagnostic
+inventory.
 MCP profile envelopes use format `bifrost_code_query_profile/v3`; the CLI profile
 remains `bifrost_code_query_profile/v2`. See
 [Explain and Profile CodeQuery](/code-query-explain-profile/) for the other
@@ -866,10 +879,10 @@ workspace snapshot.
 
 | Argument | Type | Required | Default | Bounds | CLI flag | Meaning |
 | --- | --- | --- | --- | --- | --- | --- |
-| `policy_packs` | array of strings | One selector or `policy_files` is required | - | 1 to 256 items; 256 bytes each; no duplicates | `--policy-pack` | Built-in pack IDs. |
+| `policy_packs` | array of strings | One selector or `policy_files` is required | - | 1 to 1,024 items; 256 bytes each; no duplicates | `--policy-pack` | Built-in pack IDs. |
 | `policy_categories` | array of strings | As above | - | As above | `--policy-category` | Built-in categories. |
 | `policy_ids` | array of strings | As above | - | As above | `--policy-id` | Built-in policy IDs. The only way to select an opt-in policy. |
-| `policy_files` | array of strings | As above | - | 1 to 256 items; 1,024 bytes each; no duplicates | `--policy-file` | Workspace-relative `.rqlp` files, evaluated in the same batch. |
+| `policy_files` | array of strings | As above | - | 1 to 1,024 items; 1,024 bytes each; no duplicates | `--policy-file` | Workspace-relative `.rqlp` files, evaluated in the same batch. |
 | `sources` | array of strings | No | Whole workspace | No count limit | `--sources` (repeatable) | Files, directories, or globs selecting a scoped workspace, using the CLI's path normalization. Paths outside the workspace are refused. |
 | `selected_roots` | array of strings | No | Whole workspace (absent differs from `[]`) | Workspace-relative file paths; 1 to 1,024 bytes each | - | Selects files on the active resident workspace. A run reports file-anchored findings only when their primary path is selected. Omitting the field reports whole-workspace results. An empty array selects no file anchors. Cannot be combined with `sources`, `diff_base`, or `diff_scoped`. Per-run streaming is unavailable for these requests. Read the final response for the complete report. |
 | `inline_suppression_prefix` | string | No | `bifrost` | 1 to 32 ASCII letters, digits, underscores or hyphens | `--inline-suppression-prefix` | Prefix before `: ignore` in inline suppression comments. |
@@ -880,8 +893,8 @@ workspace snapshot.
 | `scope_file` | string | No | `.bifrost/policy-scope.json` | 1 to 1,024 bytes | `--scope-file` | Directory-scope file. |
 | `diff_base` | string | No | - | 1 to 256 bytes | `--diff-base` | Git revision. Bifrost also evaluates that revision, labels each finding new or persisting, and only new findings count toward `fail_on`. |
 | `incremental` | boolean | No | `true` | - | `--no-incremental` sets false | Reuse verified policy units from the analyzer cache. Findings and status are the same either way. |
-| `policy_cost_hints` | object | No | Empty | At most 256 entries; non-empty keys, non-negative integer milliseconds | `--policy-cost-hints <path>` (JSON file) | Parallel batches start unknown policies first, then hinted policies from longest to shortest; hints never change the report. |
-| `policy_deadlines_ms` | object | No | Empty | At most 256 entries; non-empty keys, integer milliseconds of at least 1 | `--policy-deadlines-ms <path>` (JSON file) | The most time the call may spend on each listed policy: preparing it and evaluating it, not counting time it waits for a worker. A policy that reaches its limit ends `inconclusive` with reason `rule_deadline_exceeded`, the exit status is 2, and `execution.timed_out_policy_ids` lists it; the other policies continue. The request budget still bounds the whole call. |
+| `policy_cost_hints` | object | No | Empty | At most 1,024 entries; non-empty keys, non-negative integer milliseconds | `--policy-cost-hints <path>` (JSON file) | Parallel batches start unknown policies first, then hinted policies from longest to shortest; hints never change the report. |
+| `policy_deadlines_ms` | object | No | Empty | At most 1,024 entries; non-empty keys, integer milliseconds of at least 1 | `--policy-deadlines-ms <path>` (JSON file) | The most time the call may spend on each listed policy: preparing it and evaluating it, not counting time it waits for a worker. A policy that reaches its limit ends `inconclusive` with reason `rule_deadline_exceeded`, the exit status is 2, and `execution.timed_out_policy_ids` lists it; the other policies continue. The request budget still bounds the whole call. |
 | `stream_runs` | boolean | No | `false` | Needs a `progressToken` | - | Send each policy's run when that policy finishes, before the result, as a `notifications/progress` whose `_meta["io.bifrost/policy-run"]` is `{policy_id, progress, run}`. `progress` is `completed`, `interrupted`, `timed_out` or `pending`. A streamed run is not yet reviewed: suppressions, the scope file, the baseline and the `diff_base` classification appear only in the final report, which stays authoritative. Delivery is best effort. A call run as an MCP task streams nothing. |
 | `include_stage_timings` | boolean | No | `false` | - | `--policy-timings` (CLI reports per-policy time instead) | Add a `stage_timings` field with wall-clock time per stage. |
 
@@ -1094,6 +1107,27 @@ or `ambiguous`), `not_found`, `ranking_mode_used`, and `complete`. When a
 graph mode is cancelled or runs out of time, `complete` is false and the
 ranking falls back to history and imports.
 
+### file_graph
+
+Return the indexed workspace's fast file-to-file dependency graph in one
+call. This is the coarse direct file graph (imports and structured direct
+file dependencies), not the exact symbol-level `usage_graph`.
+
+This tool takes no arguments and returns the whole indexed workspace.
+
+Output: `files`, `edges` (`from`, `to`), `complete`, and `incomplete`
+when non-empty. `files` includes isolates with no edges, so a zero-edge
+file stays distinguishable from an unread or excluded file.
+
+Edges run from the dependent or importing file to the imported or
+dependency target and are sorted and deduplicated with no self-edges.
+Coverage is language-specific: Rust edges cover `use` imports and explicit
+external `mod` declarations such as `mod child;`, not path-only qualified
+references without `use`. A Go import links the importing file to every
+file of the imported package, and files in the same Go package have no
+edges between them. Check `complete` and `incomplete` before treating a
+missing edge as proof of absence.
+
 ## text toolset
 
 These tools read files directly. `.bifrostignore` does not hide files from
@@ -1213,7 +1247,7 @@ claim from such a result.
 
 ## slopcop toolset
 
-These tools return a Markdown `report`. Every tool except
+These tools return a Markdown `report` (the two complexity tools also return structured rows, described below). Every tool except
 `analyze_git_hotspots` also returns a `truncated` flag, which is true when a
 count limit such as `max_findings` or `max_files` removed output.
 `analyze_git_hotspots` states truncation inside the report text.
@@ -1236,25 +1270,92 @@ clean answer only when `complete` is true. `report_test_assertion_smells` and
 `structured.completion`: `analysis_complete` is false and `incomplete_reason`
 names the label.
 
-### compute_cyclomatic_complexity
+### compute_cyclomatic_complexity and compute_cognitive_complexity
+
+Both tools take the same arguments and return the same result shape. They
+differ in the scorer, the default `threshold`, and the `report` line format.
 
 | Argument | Type | Required | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `file_paths` | array of strings | Yes | - | Files to analyze. |
-| `threshold` | integer | No | `10` | Flag functions whose complexity exceeds this value. |
+| `file_paths` | array of strings | No | `[]` | Files, directories or globs, with the selector rules of `usage_graph.paths`. Omitted or empty selects every analyzed file in the workspace. There is no cap on the number of paths or files. |
+| `threshold` | integer | No | `10` (cyclomatic), `15` (cognitive) | Flag functions whose score exceeds this value. A value of 0 or less uses the default. |
+| `include_tests` | boolean | No | `false` | Keep functions classified as tests, in both `functions` and `report`. |
+| `include_all` | boolean | No | `false` | List every analyzed function in `functions`, not only those above `threshold`. |
+| `limit` | integer | No | unlimited | Maximum `functions` rows per call, at least 1. `limit: 0` is an invalid-parameters error. |
+| `offset` | integer | No | `0` | Matching rows to skip. |
 
-The score is 1 plus each `if`, `while`, `for`, `switch`, `case`, `catch`,
-`&&`, `||`, and `?` in the function.
-
-### compute_cognitive_complexity
-
-| Argument | Type | Required | Default | Meaning |
-| --- | --- | --- | --- | --- |
-| `file_paths` | array of strings | Yes | - | Files to analyze. |
-| `threshold` | integer | No | `15` | Flag functions whose cognitive complexity exceeds this value. |
-
-Supports Java, Python, Rust, Ruby, Go, C and C++, JavaScript and JSX,
+The cyclomatic score is 1 plus each `if`, `while`, `for`, `switch`, `case`,
+`catch`, `&&`, `||`, and `?` in the function's own source. Overloads of one name
+in a file are scored separately. A body larger than 1,000,000 bytes is not
+scanned and scores 1; the file is then listed in `skipped_files` as
+`oversized_source` and the result is incomplete. The cognitive scorer supports
+Java, Kotlin, Python, Rust, Ruby, Go, C and C++, JavaScript and JSX,
 TypeScript and TSX, PHP, Scala, and C#.
+
+Result fields:
+
+- `functions`: one row per listed function, ordered by score (highest first),
+  then `path`, `start_line` (rows without one last) and `declaration_id`, so
+  repeated calls on one snapshot page consistently. A row has `declaration_id`,
+  `fqn`, `name`, `path`, `language`, `kind`, `signature` (when known),
+  `start_line` and `end_line` (one-based, from the declaration's primary range;
+  `null` when unavailable), `score`, `exceeds_threshold`, and `is_test`.
+- `summary`: `files_analyzed`, `functions_analyzed`, `functions_over_threshold`,
+  `test_functions_excluded` and `functions_matching`. These count the whole
+  selection, not the page.
+- `page`: `offset`, `returned`, `total` (equal to `summary.functions_matching`),
+  `next_offset` and `truncated`. `page.truncated` is true exactly when
+  `next_offset` is present (more pages follow); pass it as `offset` to read the
+  next page. Pages are computed
+  per call, so a workspace change between calls can shift rows.
+- `scope`: `whole_workspace`, and when `file_paths` were given, the resolved
+  `paths`, `unmatched_paths` (selectors that name no file or directory, and
+  globs that match no workspace file), `indeterminate_paths` (selectors whose
+  workspace path could not be classified), `refused_paths` (relative selectors that
+  resolve outside the workspace, for example through an escaping symlink, or
+  name an analyzer-owned path such as
+  `.git/config`, shown with an `(analyzer-owned <class> path)` suffix; they are
+  not read) and `invalid_paths` (blank selectors and uncompilable globs). A
+  selector that selects nothing makes the result incomplete
+  (`incomplete_reason: source_unavailable`), also when other selectors in the
+  same call matched and were scored. An absolute path equal to the workspace
+  root selects the whole workspace, like `.`. An absolute path outside the
+  active workspace is not a selector: the call fails with invalid parameters, as
+  for `usage_graph.paths`.
+- `report`: Markdown list of functions over the threshold, at most 500 lines,
+  in path and line order (the first 500 in that order when it is cut). The
+  top-level `truncated` is true when the report hit that limit or `functions`
+  omits any matching row (`page.returned < page.total`), including the rows
+  before a non-zero `offset` on the last page. It can be true when
+  `page.truncated` is false.
+- `skipped_files`: `{path, reason}` for files not fully scored. `reason` is
+  `unsupported_language` (a non-code or unsupported-language file named in
+  `file_paths`; directory and glob selectors skip non-code files silently),
+  `no_analyzer` (a supported-language file that the selection covers, whether
+  named, matched by a glob or directory, or in the whole workspace, but that is
+  not in the analyzer index; files the workspace ignores are not listed),
+  `source_unavailable`, `not_computed` (the scorer returned no score for a
+  declared function; test functions excluded by `include_tests: false` are not
+  counted) or `oversized_source`. Every reason other
+  than `unsupported_language` makes the result incomplete.
+- `complete` is always present and `incomplete_reason` follows the slopcop
+  conventions above. A test-region read that fails while tests are excluded
+  keeps the function with `is_test: null` and reports the result incomplete.
+
+`declaration_id` is `CodeUnit::declaration_id()`, the same `decl:v1:` value as
+`usage_graph` node `id` and `list_function_sources` `declaration_id`, so rows
+join to graph nodes. Synthetic declarations are not listed, as in
+`usage_graph`. Two cases do not join: `usage_graph` merges a C++ or C#
+declaration and its definition into one node whose `id` is the first of them
+by path and line, while a row carries the id of the exact declaration it
+scored; and Java files outside any named module root are not `usage_graph`
+nodes but are listed here.
+
+A function is a test when its file is test-like (test directory or file name
+convention, or a Rust module reachable only from test-gated code) or the
+declaration lies in a structurally detected test region (for example
+`#[cfg(test)]`). Excluded test functions are counted in
+`summary.test_functions_excluded`.
 
 ### report_comment_density_for_code_unit
 
@@ -1361,7 +1462,7 @@ This tool returns the same `structured` object as
 | `high_complexity_threshold` | integer | No | `10` | Cyclomatic complexity that counts as high. |
 
 Completeness: `complete` and `incomplete_reason` are as for
-[compute_cyclomatic_complexity](#compute_cyclomatic_complexity).
+[compute_cyclomatic_complexity](#compute_cyclomatic_complexity-and-compute_cognitive_complexity).
 
 ### report_dead_code_and_unused_abstraction_smells
 
@@ -1380,7 +1481,7 @@ Find likely dead Rust declarations and abstractions with only one caller.
 
 Ambiguous results and limit hits are reported as skipped evidence, not as
 findings. `complete` and `incomplete_reason` are as for
-[compute_cyclomatic_complexity](#compute_cyclomatic_complexity); `truncated`
+[compute_cyclomatic_complexity](#compute_cyclomatic_complexity-and-compute_cognitive_complexity); `truncated`
 and `completion` (the source inventory) keep reporting the caps and the
 inventory.
 

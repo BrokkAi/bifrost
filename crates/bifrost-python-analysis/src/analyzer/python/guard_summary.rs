@@ -12,7 +12,6 @@ use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::condit
 
 use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::python::narrowing_annotation;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
@@ -88,19 +87,11 @@ use brokk_bifrost_analysis::analyzer::semantic_model::bind_semantic_model_argume
 
 use brokk_bifrost_analysis::analyzer::semantic_model::semantic_model_callable_family_id;
 
-use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest;
+use crate::analyzer::python::NativeImportedSymbol;
 
-use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
+use crate::analyzer::python::python_native_imported_symbol;
 
-use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
-
-use crate::analyzer::usages::get_definition::python::PythonDefinitionProvider;
-
-use crate::analyzer::usages::get_definition::python::python_external_imported_symbol_bounded;
-
-use brokk_bifrost_analysis::analyzer::usages::get_definition::resolve_call_target_batch_with_source;
-
-use brokk_bifrost_core::analyzer::usages::receiver_analysis::INTERACTIVE_TYPE_LOOKUP_BUDGET;
+use crate::analyzer::usages::get_definition::python::PythonDefinitionBatchOperation;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
@@ -109,8 +100,6 @@ use brokk_bifrost_core::analyzer::model::CodeUnit;
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 use brokk_bifrost_core::analyzer::model::Language;
-
-use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 use brokk_bifrost_python::diagnostics::is_python_builtin_or_constant;
@@ -187,36 +176,35 @@ fn guard_call_outcome(
     });
 
     let function = call_node.child_by_field_name("function")?;
-    let caller_source = prepared.source();
-    let root = prepared.tree().root_node();
-    match exact_callee(workspace, &file, caller_source, root, function)? {
-        GuardCallee::Workspace => {
+    // One native operation serves every lookup this guard needs: the callee,
+    // and the annotation head of a workspace helper in another file.
+    let python = python_analyzer(workspace);
+    let _scope = AnalyzerQueryScope::new(python);
+    let mut operation = PythonDefinitionBatchOperation::new(python);
+    match exact_callee(workspace, &mut operation, &file, &prepared, function)? {
+        GuardCallee::Unmodeled => return Some(CallGuardOutcome::Unmodeled { values }),
+        GuardCallee::Workspace(target) => {
             assert!(
                 call.receiver.is_none(),
                 "a workspace-name callee is an identifier, which has no receiver"
             );
             // A return annotation that names a predicate form is the function's
             // own contract, so it decides the call even without a body summary.
-            if let Some((semantics, target)) =
-                workspace_annotation_target(adapter, workspace, &file, caller_source, function)
-            {
-                return Some(match single_positional_value(call) {
-                    Some(value) => predicate_refinement_outcome(
-                        adapter, workspace, atoms, value, semantics, target,
-                    ),
-                    None => CallGuardOutcome::Unmodeled { values },
-                });
+            match workspace_annotation_target(adapter, workspace, &mut operation, &target) {
+                AnnotationContract::Open => return Some(CallGuardOutcome::Unmodeled { values }),
+                AnnotationContract::Form(semantics, class) => {
+                    return Some(match single_positional_value(call) {
+                        Some(value) => predicate_refinement_outcome(
+                            adapter, workspace, atoms, value, semantics, class,
+                        ),
+                        None => CallGuardOutcome::Unmodeled { values },
+                    });
+                }
+                AnnotationContract::Absent => {}
             }
             if let Some(argument) = narrowed
-                && let Some(verdicts) = workspace_summary_verdicts(
-                    workspace,
-                    &file,
-                    caller_source,
-                    function,
-                    call,
-                    atoms,
-                    member_lookup,
-                )
+                && let Some(verdicts) =
+                    workspace_summary_verdicts(workspace, &target, call, atoms, member_lookup)
             {
                 return Some(CallGuardOutcome::Narrowed {
                     value: argument.value,
@@ -244,9 +232,13 @@ enum GuardCallee {
     /// An exactly bound external callable: an imported symbol this file's
     /// import binder places, or an unshadowed builtin.
     External { module: String, member: String },
-    /// A uniquely bound module-scope name that is not external. The workspace
-    /// summary may still read its body.
-    Workspace,
+    /// The uniquely bound workspace declaration the native lookup selected.
+    /// The workspace summary may still read its body.
+    Workspace(CodeUnit),
+    /// The native lookup left the callee open, or an identifier the binder
+    /// places has no definition: the call constrains its arguments in a way
+    /// this adapter cannot name.
+    Unmodeled,
 }
 
 /// The callee a guard condition names, when the engine can say which callable
@@ -259,11 +251,13 @@ enum GuardCallee {
 /// class set.
 fn exact_callee(
     workspace: &WorkspaceAnalyzer,
+    operation: &mut PythonDefinitionBatchOperation<'_>,
     file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    source: &str,
-    root: Node<'_>,
+    prepared: &PreparedSyntaxTree,
     function: Node<'_>,
 ) -> Option<GuardCallee> {
+    let source = prepared.source();
+    let root = prepared.tree().root_node();
     // For `module.predicate(value)` the name that must not be rebound is the
     // module's.
     let binder = match function.kind() {
@@ -276,11 +270,29 @@ fn exact_callee(
     if unbound_at_reference(binder, source, MAX_BINDING_NODES)?
         && unique_module_binding(root, node_text(binder, source)?, source).is_some()
     {
-        return match external_callee(workspace, file, source, root, function) {
-            Some((module, member)) => Some(GuardCallee::External { module, member }),
-            // An attribute callee is in scope only when the import binder
-            // places it, which is what proves the qualifier is a module.
-            None => (function.kind() == "identifier").then_some(GuardCallee::Workspace),
+        return match python_native_imported_symbol(
+            workspace.analyzer(),
+            file,
+            source,
+            prepared.tree(),
+            function,
+            operation,
+        ) {
+            NativeImportedSymbol::External { module, member, .. } => {
+                Some(GuardCallee::External { module, member })
+            }
+            // An attribute callee names a workspace function only through a
+            // module qualifier, which this guard does not summarize.
+            NativeImportedSymbol::Workspace(target) => {
+                (function.kind() == "identifier").then_some(GuardCallee::Workspace(target))
+            }
+            NativeImportedSymbol::Open(_) => Some(GuardCallee::Unmodeled),
+            // The binder places the name, so a missing definition leaves an
+            // identifier call unmodeled. An attribute of a non-module is a
+            // method call on its receiver and constrains nothing here.
+            NativeImportedSymbol::NotBound => {
+                (function.kind() == "identifier").then_some(GuardCallee::Unmodeled)
+            }
         };
     }
     // A builtin needs no module binding: the name resolves to `builtins` when
@@ -298,9 +310,7 @@ fn exact_callee(
 /// Summarize a uniquely resolved single-parameter workspace helper.
 fn workspace_summary_verdicts(
     workspace: &WorkspaceAnalyzer,
-    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    caller_source: &str,
-    function: Node<'_>,
+    target: &CodeUnit,
     call: &SemanticCallSite,
     atoms: &[&ClassIdentity],
     member_lookup: &dyn Fn(&ClassIdentity, &str) -> MemberLookup,
@@ -308,11 +318,10 @@ fn workspace_summary_verdicts(
     if call.arguments.len() != 1 {
         return None;
     }
-    let target = resolve_workspace_function(workspace, file, caller_source, function)?;
     let python = python_analyzer(workspace);
     let target_prepared = current_indexed_prepared(python, target.source())?;
-    let target_function = target_function_node(python, &target_prepared, &target)?;
-    if !ordinary_workspace_function(&target, target_function) {
+    let target_function = target_function_node(python, &target_prepared, target)?;
+    if !ordinary_workspace_function(target, target_function) {
         return None;
     }
     let target_name = target_function.child_by_field_name("name")?;
@@ -509,39 +518,62 @@ fn predicate_refinement_outcome(
 
 /// A workspace predicate states its outcome in its own return annotation,
 /// `-> TypeIs[C]` or `-> TypeGuard[C]`, where the special form is the one this
-/// file's import binder proves. `None` means the callee has no such annotation.
-/// Otherwise the annotation is the contract: a target the class domain cannot
-/// decide yields `None` for the class, which the caller reports as unmodeled.
+/// file's import binder proves. `Absent` means the callee has no such
+/// annotation. Otherwise the annotation is the contract: a target the class
+/// domain cannot decide yields `None` for the class, which the caller reports
+/// as unmodeled. A head the native lookup leaves open may be such a form, so
+/// it is `Open`, never `Absent`.
+enum AnnotationContract {
+    Form(CsmiConditionalTypeSemantics, Option<ClassIdentity>),
+    Absent,
+    Open,
+}
+
 fn workspace_annotation_target(
     adapter: &PythonTypeFlowAdapter,
     workspace: &WorkspaceAnalyzer,
-    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    source: &str,
-    function: Node<'_>,
-) -> Option<(CsmiConditionalTypeSemantics, Option<ClassIdentity>)> {
-    let target = resolve_workspace_function(workspace, file, source, function)?;
+    operation: &mut PythonDefinitionBatchOperation<'_>,
+    target: &CodeUnit,
+) -> AnnotationContract {
     let python = python_analyzer(workspace);
-    let target_prepared = current_indexed_prepared(python, target.source())?;
-    let target_function = target_function_node(python, &target_prepared, &target)?;
-    let (head, argument) =
-        subscripted_return_annotation(target_function.child_by_field_name("return_type")?)?;
-    let (module, member) = external_callee(
-        workspace,
+    let Some(target_prepared) = current_indexed_prepared(python, target.source()) else {
+        return AnnotationContract::Absent;
+    };
+    let Some(target_function) = target_function_node(python, &target_prepared, target) else {
+        return AnnotationContract::Absent;
+    };
+    let Some((head, argument)) = target_function
+        .child_by_field_name("return_type")
+        .and_then(subscripted_return_annotation)
+    else {
+        return AnnotationContract::Absent;
+    };
+    let (module, member) = match python_native_imported_symbol(
+        workspace.analyzer(),
         target.source(),
         target_prepared.source(),
-        target_prepared.tree().root_node(),
+        target_prepared.tree(),
         head,
-    )?;
-    let semantics = conditional_special_form_semantics(&format!("{module}.{member}"))?;
+        operation,
+    ) {
+        NativeImportedSymbol::External { module, member, .. } => (module, member),
+        NativeImportedSymbol::Open(_) => return AnnotationContract::Open,
+        NativeImportedSymbol::Workspace(_) | NativeImportedSymbol::NotBound => {
+            return AnnotationContract::Absent;
+        }
+    };
+    let Some(semantics) = conditional_special_form_semantics(&format!("{module}.{member}")) else {
+        return AnnotationContract::Absent;
+    };
     let class = predicate_annotation_class(
         adapter,
         workspace,
-        &target,
+        target,
         &target_prepared,
         target_function,
         argument,
     );
-    Some((semantics, class))
+    AnnotationContract::Form(semantics, class)
 }
 
 /// The class a workspace predicate annotation names. The annotation is a
@@ -768,62 +800,12 @@ fn predicate_target_symbol<'target>(
     Some((std::sync::Arc::clone(symbol), arguments))
 }
 
-/// The external module member a callee names, proved through this file's
-/// import binder. This covers both `import module` plus `module.member(...)`
-/// and `from module import member` plus `member(...)`.
-fn external_callee(
-    workspace: &WorkspaceAnalyzer,
-    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    source: &str,
-    root: Node<'_>,
-    callee: Node<'_>,
-) -> Option<(String, String)> {
-    let python = python_analyzer(workspace);
-    let scope = AnalyzerQueryScope::new(python);
-    let session = ResolutionSession::bounded(INTERACTIVE_TYPE_LOOKUP_BUDGET, None);
-    let support = PythonDefinitionProvider::new(python, &session);
-    python_external_imported_symbol_bounded(&support, scope.token(), file, source, root, callee)
-}
-
 // Point mappings and expression-value mappings can differ for the same AST
 // call. The call's result ValueId is the semantic identity tested by the guard.
 fn exact_call_site(calls: &[SemanticCallSite], subject: ValueId) -> Option<&SemanticCallSite> {
     let mut matches = calls.iter().filter(|call| call.result == Some(subject));
     let call = matches.next()?;
     matches.next().is_none().then_some(call)
-}
-
-fn resolve_workspace_function(
-    workspace: &WorkspaceAnalyzer,
-    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
-    source: &str,
-    function: Node<'_>,
-) -> Option<CodeUnit> {
-    let scope = AnalyzerQueryScope::new(workspace.analyzer());
-    let request = DefinitionLookupRequest {
-        file: file.clone(),
-        line: None,
-        column: None,
-        start_byte: Some(function.start_byte()),
-        end_byte: Some(function.end_byte()),
-    };
-    let outcomes = resolve_call_target_batch_with_source(
-        workspace.analyzer(),
-        scope.token(),
-        vec![request],
-        file.clone(),
-        Arc::<str>::from(source),
-        None,
-    );
-    let [outcome] = outcomes.as_slice() else {
-        return None;
-    };
-    if outcome.outcome.status != DefinitionLookupStatus::Resolved
-        || outcome.outcome.definitions.len() != 1
-    {
-        return None;
-    }
-    outcome.outcome.definitions.first().cloned()
 }
 
 fn ordinary_workspace_function(target: &CodeUnit, node: Node<'_>) -> bool {

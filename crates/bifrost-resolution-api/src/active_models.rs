@@ -1959,7 +1959,11 @@ impl ResolvedActiveSemanticModels {
                     .into_iter()
                     .flatten()
                     .filter_map(|summary| {
-                        if summary.result_contracts.is_empty() {
+                        if summary.result_contracts.is_empty()
+                            && (summary.completeness
+                                == brokk_bifrost_semantic_model::analyzer::semantic_model::Completeness::Complete
+                                || summary.normal_continuation_absent)
+                        {
                             return None;
                         }
                         let (_, member) = authored_procedure_target_identity_for_pack(

@@ -82,6 +82,20 @@ pub fn is_absent_entry_error(error: &std::io::Error) -> bool {
         || (cfg!(windows) && error.kind() == std::io::ErrorKind::InvalidFilename)
 }
 
+/// Whether Win32 cannot represent any component of this workspace-relative
+/// path as a live file name because it contains `:`.
+///
+/// A colon separates an NTFS alternate data stream from its base file, so a
+/// spelling such as `enum_probe::E` can never name source and the project
+/// refuses to probe it. It can still be a symbol spelling or an analyzer-owned
+/// coordinate, so a literal resolver reports it absent rather than refused.
+pub fn is_windows_alternate_data_stream_path(path: &Path) -> bool {
+    cfg!(windows)
+        && path.components().any(|component| {
+            matches!(component, Component::Normal(name) if name.as_encoded_bytes().contains(&b':'))
+        })
+}
+
 pub fn rel_path_string(file: &ProjectFile) -> String {
     file.rel_path().to_string_lossy().replace('\\', "/")
 }

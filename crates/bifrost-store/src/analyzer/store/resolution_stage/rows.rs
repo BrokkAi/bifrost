@@ -379,7 +379,7 @@ CREATE TEMP TABLE IF NOT EXISTS selected_resolution_stage_semantic_coordinates(
  CHECK((runtime_key IS NULL)<>(shared_id IS NULL)),
  PRIMARY KEY(producer_id,dense_key)
 ) WITHOUT ROWID, STRICT;
-CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_semantic_identity ON selected_resolution_stage_semantic_coordinates(host_ordinal,identity_digest);
+CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_semantic_identity ON selected_resolution_stage_semantic_coordinates(host_ordinal,identity_digest,shared_id,runtime_key);
 CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_semantic_runtime ON selected_resolution_stage_semantic_coordinates(runtime_key,shared_id,host_ordinal);
 CREATE TEMP TABLE IF NOT EXISTS selected_resolution_stage_node_coordinates(
  host_ordinal INTEGER NOT NULL,
@@ -388,7 +388,7 @@ CREATE TEMP TABLE IF NOT EXISTS selected_resolution_stage_node_coordinates(
  identity_digest BLOB NOT NULL CHECK(length(identity_digest)=32), source_scope INTEGER,
  PRIMARY KEY(producer_id,dense_key)
 ) WITHOUT ROWID, STRICT;
-CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_node_identity ON selected_resolution_stage_node_coordinates(host_ordinal,identity_digest);
+CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_node_identity ON selected_resolution_stage_node_coordinates(host_ordinal,identity_digest,runtime_key);
 CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_node_runtime ON selected_resolution_stage_node_coordinates(runtime_key,host_ordinal);
 CREATE TEMP TABLE IF NOT EXISTS selected_resolution_stage_path_coordinates(
  host_ordinal INTEGER NOT NULL,
@@ -397,7 +397,7 @@ CREATE TEMP TABLE IF NOT EXISTS selected_resolution_stage_path_coordinates(
  identity_digest BLOB NOT NULL CHECK(length(identity_digest)=32),
  PRIMARY KEY(producer_id,dense_key)
 ) WITHOUT ROWID, STRICT;
-CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_path_identity ON selected_resolution_stage_path_coordinates(host_ordinal,identity_digest);
+CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_path_identity ON selected_resolution_stage_path_coordinates(host_ordinal,identity_digest,runtime_key);
 CREATE INDEX IF NOT EXISTS temp.selected_resolution_stage_path_runtime ON selected_resolution_stage_path_coordinates(host_ordinal,runtime_key);
 CREATE TEMP TABLE IF NOT EXISTS selected_resolution_stage_allocation_counters(
  host_ordinal INTEGER NOT NULL CHECK(host_ordinal>=0),

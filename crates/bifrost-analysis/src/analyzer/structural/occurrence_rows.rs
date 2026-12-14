@@ -163,6 +163,8 @@ pub struct OccurrenceRow {
     /// Facts-arena node id; the AST identity is `(content_identity, node)`.
     pub node: u32,
     pub range: Range,
+    pub start_column: usize,
+    pub end_column: usize,
     pub role: OccurrenceRole,
     pub class: OccurrenceClass,
     pub namespace: Namespace,
@@ -282,6 +284,8 @@ pub enum OccurrenceIncompleteReason {
     NoStructuralAdapter,
     /// The analyzer holds no structural facts for the file.
     FactsUnavailable,
+    /// Rust placement is unavailable for the rows' enclosing declarations.
+    PlacementUnpublished(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,7 +318,8 @@ impl OccurrenceCompleteness {
                             role: unsupported, ..
                         } => *unsupported == role,
                         OccurrenceIncompleteReason::NoStructuralAdapter
-                        | OccurrenceIncompleteReason::FactsUnavailable => true,
+                        | OccurrenceIncompleteReason::FactsUnavailable
+                        | OccurrenceIncompleteReason::PlacementUnpublished(_) => true,
                     })
             }
         }
@@ -539,6 +544,8 @@ fn occurrences_for_file_scoped(
         return Err(OccurrencesCancelled);
     }
 
+    let scope =
+        crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
     let language = language_for_file(file);
     let Some(spec) = structural_spec_for(language) else {
         return Ok(unavailable(OccurrenceIncompleteReason::NoStructuralAdapter));
@@ -584,6 +591,9 @@ fn occurrences_for_file_scoped(
         cancellation,
     )?;
 
+    if let Some(stop) = scope.captured_rust_placement_stop() {
+        reasons.push(OccurrenceIncompleteReason::PlacementUnpublished(stop));
+    }
     Ok(OccurrenceFileResult {
         rows,
         completeness: completeness(support, reasons),
@@ -631,6 +641,7 @@ fn classify_rows(
     let content_identity = facts.source_identity();
     let source = facts.source();
     let mut rows = Vec::new();
+    let mut emitted = Vec::new();
     let mut ambiguous = std::collections::HashMap::<OccurrenceRole, Vec<u32>>::new();
     for node in 0..facts.nodes().len() {
         let node = u32::try_from(node).expect("facts arena node count fits in u32");
@@ -666,6 +677,7 @@ fn classify_rows(
         }
         let normalized = facts.node(node);
         let declared_kind = declared_fact_kind(facts, node);
+        let first_row = rows.len();
         for &role in roles {
             if selected_roles.is_some_and(|selected| !selected.contains(&role)) {
                 continue;
@@ -687,6 +699,8 @@ fn classify_rows(
                 content_identity,
                 node,
                 range: normalized.range,
+                start_column: 0,
+                end_column: 0,
                 role,
                 class: role.class(),
                 namespace,
@@ -699,6 +713,50 @@ fn classify_rows(
                 forward_candidates: Vec::new(),
                 candidates: None,
             });
+        }
+        if rows.len() > first_row {
+            emitted.push((
+                first_row,
+                rows.len(),
+                normalized.range.start_byte,
+                normalized.range.end_byte,
+            ));
+        }
+    }
+    let mut cursor =
+        brokk_bifrost_core::text_utils::LineColumnCursor::new(source, facts.line_starts());
+    let mut previous = 0;
+    let ordered = emitted.iter().all(|&(_, _, start, end)| {
+        let valid = previous <= start && start <= end;
+        previous = end;
+        valid
+    });
+    if ordered {
+        for &(first, end_row, start, end) in &emitted {
+            let (_, start_column) = cursor.position(start);
+            let (_, end_column) = cursor.position(end);
+            for row in &mut rows[first..end_row] {
+                row.start_column = start_column;
+                row.end_column = end_column;
+            }
+        }
+    } else {
+        let mut endpoints = Vec::with_capacity(emitted.len().saturating_mul(2));
+        for (slot, &(_, _, start, end)) in emitted.iter().enumerate() {
+            endpoints.push((start, slot, false));
+            endpoints.push((end, slot, true));
+        }
+        endpoints.sort_unstable_by_key(|&(offset, _, _)| offset);
+        for (offset, slot, is_end) in endpoints {
+            let (_, column) = cursor.position(offset);
+            let (first, end_row, _, _) = emitted[slot];
+            for row in &mut rows[first..end_row] {
+                if is_end {
+                    row.end_column = column;
+                } else {
+                    row.start_column = column;
+                }
+            }
         }
     }
     let mut ambiguous: Vec<_> = ambiguous.into_iter().collect();

@@ -20,22 +20,62 @@ mod incremental;
 mod state_tests;
 
 #[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static ROOT_ROUTE_MEASUREMENTS: RefCell<Option<Vec<(UnitKey, String)>>> = const { RefCell::new(None) };
+type RootRouteMeasurements = HashMap<usize, (std::sync::Weak<()>, Vec<(UnitKey, String)>)>;
+
+#[cfg(any(test, feature = "test-support"))]
+static ROOT_ROUTE_MEASUREMENTS: LazyLock<std::sync::Mutex<RootRouteMeasurements>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn take_rust_root_route_measurements_for_test(
+    conn_key: usize,
+    lifetime: std::sync::Weak<()>,
+) -> Vec<(UnitKey, String)> {
+    let mut records = ROOT_ROUTE_MEASUREMENTS.lock().unwrap();
+    records.retain(|_, (owner, _)| owner.strong_count() > 0);
+    if let Some((owner, collected)) = records.get_mut(&conn_key)
+        && std::sync::Weak::ptr_eq(owner, &lifetime)
+    {
+        return std::mem::take(collected);
+    }
+    records.insert(conn_key, (lifetime, Vec::new()));
+    Vec::new()
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(super) fn take_rust_root_route_measurements_for_test() -> Vec<(UnitKey, String)> {
-    ROOT_ROUTE_MEASUREMENTS.with(|records| {
-        let mut records = records.borrow_mut();
-        match records.take() {
-            Some(collected) => collected,
-            None => {
-                *records = Some(Vec::new());
-                Vec::new()
-            }
-        }
-    })
+fn record_root_route_measurement(conn_key: usize, unit: UnitKey, path: &str) {
+    if let Some((owner, records)) = ROOT_ROUTE_MEASUREMENTS.lock().unwrap().get_mut(&conn_key)
+        && owner.strong_count() > 0
+    {
+        records.push((unit, path.to_owned()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn root_route_measurements_are_isolated_by_store() {
+    let first = super::AnalyzerStore::open_ephemeral().unwrap();
+    let second = super::AnalyzerStore::open_ephemeral().unwrap();
+    assert!(
+        first
+            .take_rust_root_route_measurements_for_test()
+            .is_empty()
+    );
+    assert!(
+        second
+            .take_rust_root_route_measurements_for_test()
+            .is_empty()
+    );
+    record_root_route_measurement(first.conn.conn_key(), [1; 32], "first.rs");
+    record_root_route_measurement(second.conn.conn_key(), [2; 32], "second.rs");
+    assert_eq!(
+        first.take_rust_root_route_measurements_for_test(),
+        vec![([1; 32], "first.rs".into())]
+    );
+    assert_eq!(
+        second.take_rust_root_route_measurements_for_test(),
+        vec![([2; 32], "second.rs".into())]
+    );
 }
 
 type UnitKey = [u8; 32];
@@ -263,26 +303,39 @@ const REVOKE_BLOB_PUBLICATIONS: &str = "DELETE FROM rust_placement_root_route_pu
 /// summaries derived from it. Discard that blob's placement products as well.
 pub(super) fn revoke_blob(conn: &Connection, blob: i64) -> Result<()> {
     let _cascade = super::sealed_families::CascadeDelete::new(conn);
-    let keys = conn
-        .prepare_cached(BLOB_PUBLICATION_KEYS)?
-        .query_map([blob], |row| {
+    let select = || -> rusqlite::Result<Vec<(String, String, i64, i64)>> {
+        let mut statement = conn.prepare_cached(BLOB_PUBLICATION_KEYS)?;
+        let rows = statement.query_map([blob], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut revoke = sealed_families::prepare_cached(conn, REVOKE_BLOB_PUBLICATIONS)?;
-    for (workspace, lang, generation, revision) in keys {
-        revoke.execute(params![workspace, lang, generation, revision])?;
-    }
-    sealed_families::prepare_cached(
-        conn,
-        "DELETE FROM rust_placement_root_route_seals WHERE blob_id=?1",
-    )?
-    .execute([blob])?;
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let keys = super::test_support::with_blob_summary_invalidation_prepare_audit_scope(select)?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    let keys = select()?;
+    let revoke = || -> rusqlite::Result<()> {
+        let mut statement = sealed_families::prepare_cached(conn, REVOKE_BLOB_PUBLICATIONS)?;
+        for (workspace, lang, generation, revision) in keys {
+            statement.execute(params![workspace, lang, generation, revision])?;
+        }
+        Ok(())
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::with_blob_summary_invalidation_prepare_audit_scope(revoke)?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    revoke()?;
+    let delete_sql = "DELETE FROM rust_placement_root_route_seals WHERE blob_id=?1";
+    let delete = || sealed_families::prepare_cached(conn, delete_sql)?.execute([blob]);
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::with_blob_cascade_prepare_audit_scope(delete)?;
+    #[cfg(not(any(test, feature = "test-support")))]
+    delete()?;
     Ok(())
 }
 
@@ -3531,11 +3584,7 @@ fn publish_file(
     // Even a file with no root references depends on its owner.
     let _ = authority.unit(&unit)?;
     #[cfg(any(test, feature = "test-support"))]
-    ROOT_ROUTE_MEASUREMENTS.with(|records| {
-        if let Some(records) = records.borrow_mut().as_mut() {
-            records.push((unit, rel_path.to_owned()));
-        }
-    });
+    record_root_route_measurement(super::candidate_isolation::conn_key(conn), unit, rel_path);
 
     let mut source_count = 0usize;
     let mut payload_bytes = 128 + rel_path.len();

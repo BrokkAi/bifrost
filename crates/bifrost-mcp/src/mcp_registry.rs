@@ -109,6 +109,16 @@ fn append_named_toolset(
         };
         if resolution.seen.insert(name.to_string()) {
             resolution.descriptors.push(descriptor);
+        } else if let Some(existing) = resolution
+            .descriptors
+            .iter()
+            .find(|item| item.get("name").and_then(Value::as_str) == Some(name))
+            && crate::mcp_common::workspace_readiness(existing)
+                != crate::mcp_common::workspace_readiness(&descriptor)
+        {
+            return Err(format!(
+                "tool descriptor `{name}` has conflicting workspace readiness requirements"
+            ));
         }
     }
     Ok(())

@@ -84,6 +84,13 @@ fn jvm_candidate_shadows(
     right: &JvmBindingCandidate,
 ) -> bool {
     use crate::analyzer::resolution::precedence::{BindingScopeRelation, Shadowing};
+    if language == Language::Java
+        && left.precedence.rank == right.precedence.rank
+        && Some(left.precedence.rank)
+            == binding_origin_rank(language, BindingOrigin::OnDemandImport)
+    {
+        return false;
+    }
     if language != Language::Scala {
         return (left.precedence.rank, left.precedence.depth)
             < (right.precedence.rank, right.precedence.depth);
@@ -190,6 +197,9 @@ pub(super) fn jvm_import_binding_shadows(
             // The default JVM policy retains its old rank-then-depth order.
             // Scala's equal-rank scopes are a partial order instead.
             language != Language::Scala
+                && !(language == Language::Java
+                    && Some(left.precedence.rank)
+                        == binding_origin_rank(language, BindingOrigin::OnDemandImport))
                 && left.precedence.rank == right.precedence.rank
                 && left.precedence.depth < right.precedence.depth
         }
@@ -1481,11 +1491,15 @@ impl JvmDemandState<'_, '_, '_> {
                         else {
                             return Ok(Some(BTreeSet::new()));
                         };
-                        // This closed receiver's member is not a name bound by
-                        // that import. Its package frontier cannot supply it.
-                        if !bindings
-                            .iter()
-                            .any(|binding| binding.token == gap.source_token)
+                        // A model-owner reason may have several import
+                        // attachments. Discharge it only when none of those
+                        // attachments can bind this member.
+                        if !bindings.iter().any(|binding| binding.token == gap.source_token)
+                            && (gap.kind
+                                != brokk_bifrost_store_api::resolution::FrozenLabel::JvmModelDeclaredImport.label()
+                                || gaps.iter().filter(|other| other.reason == gap.reason).all(|other| {
+                                    !bindings.iter().any(|binding| binding.token == other.source_token)
+                                }))
                         {
                             completed_provider_reasons.insert(gap.reason);
                         }
@@ -1763,10 +1777,32 @@ impl JvmDemandState<'_, '_, '_> {
                         && root_lookup.spelling() == gap.lookup.spelling())
             })
             .filter_map(|gap| {
+                if let Some(obligation) = self
+                    .operation
+                    .jvm_acquisition_obligations
+                    .borrow()
+                    .get(&gap.reason)
+                    .cloned()
+                {
+                    let pending =
+                        crate::analyzer::resolution::query_obligations::PendingQueryObligation {
+                            reason: gap.reason,
+                            obligation,
+                            target_reference: gap.source_reference,
+                        };
+                    assert!(
+                        pending.target_reference.is_some(),
+                        "JVM acquisition obligations are occurrence-local"
+                    );
+                    if !source.pending_query_obligations.contains(&pending) {
+                        source.pending_query_obligations.push(pending);
+                    }
+                }
                 if gap.kind == "jvm-default-import-package-open" {
                     let pending =
                         crate::analyzer::resolution::query_obligations::PendingQueryObligation {
                             reason: gap.reason,
+                            target_reference: None,
                             obligation: crate::analyzer::resolution::QueryObligation::new(
                                 gap.kind,
                                 gap.owner.clone().expect("default import package owner"),
@@ -3222,7 +3258,7 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
                             semantic: reason,
                             status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
                          provenance: None,},
-                        pending: obligation.map(|obligation| crate::analyzer::resolution::query_obligations::PendingQueryObligation { reason, obligation }),
+                        pending: obligation.map(|obligation| crate::analyzer::resolution::query_obligations::PendingQueryObligation { reason, obligation, target_reference: None }),
                     }),
                 });
                 Ok(())
@@ -5306,6 +5342,7 @@ impl JvmHalfRows<'_, '_, '_> {
                     crate::analyzer::resolution::query_obligations::PendingQueryObligation {
                         reason,
                         obligation,
+                        target_reference: None,
                     }
                 }),
             },

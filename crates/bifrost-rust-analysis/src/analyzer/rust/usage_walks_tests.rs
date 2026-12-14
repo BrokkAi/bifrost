@@ -28,13 +28,12 @@ mod tests {
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
     use brokk_bifrost_core::analyzer::model::ProjectFile;
     use brokk_bifrost_rust::graph_support::{RustCargoRouteError, with_usage_read_frame};
-    use brokk_bifrost_rust::usage::{
-        Domain, RustMacroInvocationResolution, RustMacroInvocationRoute, RustSymbolIdentity,
-        RustSymbolNamespace,
-    };
+    use brokk_bifrost_rust::route_cache::{MacroEscapeKind, Walked};
+    use brokk_bifrost_rust::rust_paths::{Domain, RustSymbolIdentity, RustSymbolNamespace};
+    use brokk_bifrost_rust::usage::{RustMacroInvocationResolution, RustMacroInvocationRoute};
     use brokk_bifrost_rust::usage::{usage_binding_seeds, usage_importers};
     use brokk_bifrost_rust::usage_includes::RustIncludeRoutes;
-    use brokk_bifrost_rust::usage_walks::{MacroEscapeKind, RustUsageWalks, Walked};
+    use brokk_bifrost_rust::usage_walks::RustUsageWalks;
     use brokk_bifrost_test_macros::hardwon;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +43,9 @@ mod tests {
         crate::analyzer::rust::test_support::CertifiedFixture,
         RustAnalyzer,
     ) {
-        crate::analyzer::rust::test_support::certified_project(files)
+        let (fixture, analyzer) = crate::analyzer::rust::test_support::certified_project(files);
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
+        (fixture, analyzer)
     }
 
     use brokk_bifrost_core::analyzer::project::{Project, TestProject};
@@ -333,7 +334,7 @@ mod tests {
                 let declarations = analyzer.declarations(&selected);
                 STANDALONE_DECLARATION_PARENTS.with(|standalone| {
                     standalone.set(true);
-                    let result = brokk_bifrost_rust::usage_queries::rust_declaration_facts(
+                    let result = brokk_bifrost_rust::declaration_rows::rust_declaration_facts(
                         &analyzer,
                         &selected,
                         &declarations,
@@ -386,6 +387,7 @@ mod tests {
         )
         .expect("move declaration into an inline module");
         let updated = analyzer.update(&BTreeSet::from([selected.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let _scope = AnalyzerQueryScope::new(&updated);
         let facts = updated
             .rust_declaration_facts_of(&selected)
@@ -439,7 +441,7 @@ mod tests {
                 .is_some()
         );
         let (result, ledger) = capture_query_reads(&analyzer, || {
-            brokk_bifrost_rust::usage_queries::rust_declaration_facts(
+            brokk_bifrost_rust::declaration_rows::rust_declaration_facts(
                 &analyzer,
                 &local,
                 &declarations,
@@ -492,7 +494,7 @@ mod tests {
         assert!(declarations.len() >= 6);
 
         let polls = std::cell::Cell::new(0usize);
-        let full = brokk_bifrost_rust::usage_queries::rust_declaration_facts(
+        let full = brokk_bifrost_rust::declaration_rows::rust_declaration_facts(
             &analyzer,
             &selected,
             &declarations,
@@ -516,7 +518,7 @@ mod tests {
             .unwrap();
         let parent_entry_poll = props_polls.get() + 2;
         let seen = std::cell::Cell::new(0usize);
-        let cancelled = brokk_bifrost_rust::usage_queries::rust_declaration_facts(
+        let cancelled = brokk_bifrost_rust::declaration_rows::rust_declaration_facts(
             &analyzer,
             &selected,
             &declarations,
@@ -597,6 +599,7 @@ mod tests {
         let analyzer = RustAnalyzer::new(std::sync::Arc::new(UncertifiedProject(
             TestProject::new(_temp.path(), Language::Rust),
         )));
+        crate::analyzer::rust::test_support::attempt_rust_for_test(&analyzer);
         let selected = file(&analyzer, "src/lib.rs");
         let _scope = AnalyzerQueryScope::new(&analyzer);
         DECLARATION_FACT_DERIVATIONS.with(|count| count.set(0));
@@ -1014,7 +1017,7 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
             "a fresh walker can retain the healthy answer"
         );
         let repeat = fresh.probed_module_files_from_segments(&root, &["service".to_owned()]);
-        assert!(brokk_bifrost_rust::usage_walks::Walked::ptr_eq(
+        assert!(brokk_bifrost_rust::route_cache::Walked::ptr_eq(
             &healthy, &repeat
         ));
     }
@@ -1566,6 +1569,7 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
             .write("use crate::service::Widget;\npub fn take(_: Widget) {}\n")
             .expect("rewrite the consumer");
         let updated = analyzer.update(&BTreeSet::from([consumer.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let updated_scope = AnalyzerQueryScope::new(&updated);
         updated.reset_full_declaration_scan_count_for_test();
 
@@ -2004,7 +2008,7 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
         let consumer = file(&analyzer, "app/src/consumer.rs");
         for local in ["dep", "d"] {
             assert!(edges.iter().any(|edge| edge.importer == app_root
-                && matches!(&edge.kind, brokk_bifrost_rust::usage::RustImportEdgeKind::Namespace { local_name } if local_name == local)), "{edges:?}");
+                && matches!(&edge.kind, brokk_bifrost_rust::rust_paths::RustImportEdgeKind::Namespace { local_name } if local_name == local)), "{edges:?}");
         }
         assert!(
             edges.iter().any(|edge| edge.importer == consumer),
@@ -2052,10 +2056,10 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
     }
 
     fn fixture_edge_binds(
-        edge: &brokk_bifrost_rust::usage::RustImportEdge,
+        edge: &brokk_bifrost_rust::rust_paths::RustImportEdge,
         identity: &RustSymbolIdentity,
     ) -> bool {
-        use brokk_bifrost_rust::usage::RustImportEdgeKind;
+        use brokk_bifrost_rust::rust_paths::RustImportEdgeKind;
         edge.target_file == identity.file
             && edge.target_module == identity.module
             && match &edge.kind {
@@ -2287,6 +2291,7 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
         });
 
         let updated = analyzer.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let after = with_usage_read_frame(&updated, || {
             let updated_scope = AnalyzerQueryScope::new(&updated);
             RustUsageWalks::new(&updated, updated_scope.token())
@@ -2303,7 +2308,7 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
     #[test]
     #[hardwon("#15442: point and file-wide routes agree on raw names and indirect globs")]
     fn point_routes_preserve_raw_imports_and_indirect_globs() {
-        use brokk_bifrost_rust::usage::RustReferenceNamespace::Value;
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace::Value;
 
         let (_fixture, analyzer) = project(&[
             (
@@ -2419,7 +2424,7 @@ mod hidden { use crate::other::Thing; }include!("generated.rs");"#,
     #[test]
     #[hardwon("#15442: projected declaration lookup keeps all cfg alternatives of one identity")]
     fn projected_glob_preserves_order_of_duplicate_cfg_declarations() {
-        use brokk_bifrost_rust::usage::RustReferenceNamespace::Value;
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace::Value;
 
         const SOURCE: &str = "mod source; pub use crate::source::*; pub fn run() { same(); }";
         let (_fixture, analyzer) = project(&[
@@ -2459,7 +2464,7 @@ mod nested { pub fn same() {} }
     #[test]
     #[hardwon("#15442: point routes expanded unrelated imports and whole globbed export cycles")]
     fn point_origin_routes_project_the_export_cycle() {
-        use brokk_bifrost_rust::usage::RustReferenceNamespace::{
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace::{
             Any, Macro, PathPrefix, Type, Value,
         };
 
@@ -2606,7 +2611,7 @@ pub fn query() { target(); let _ = source::target; }
         "#15442: the bare fallback must see file-wide imports outside the point's extent or namespace"
     )]
     fn first_segment_fallback_guard_preserves_the_file_wide_bucket() {
-        use brokk_bifrost_rust::usage::RustReferenceNamespace::{Type, Value};
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace::{Type, Value};
 
         const SOURCE: &str = r#"
 mod target;
@@ -2678,7 +2683,7 @@ pub fn query() {}
     #[test]
     #[hardwon("#15442: a point skips unrelated import failures and preserves relevant ones")]
     fn point_origin_routes_keep_only_relevant_import_failures() {
-        use brokk_bifrost_rust::usage::RustReferenceNamespace::Macro;
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace::Macro;
 
         for (import, relevant) in [
             ("use crate::child::Other;", false),
@@ -2748,7 +2753,7 @@ pub fn query() {}
     )]
     fn projected_glob_reads_follow_selected_target_changes() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
-        use brokk_bifrost_rust::usage::RustReferenceNamespace::Value;
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace::Value;
 
         const MANIFEST: &str = "[package]\nname='glob-currency'\nversion='0.1.0'\nedition='2021'\n";
         const SOURCE: &str = "mod child; use crate::child::*; pub fn query() {}";
@@ -2807,7 +2812,7 @@ pub fn query() {}
     #[test]
     #[hardwon("#15442: an annotated glob target still supplies its authored declarations")]
     fn projected_glob_preserves_authored_bindings_in_annotated_modules() {
-        use brokk_bifrost_rust::usage::RustReferenceNamespace::Value;
+        use brokk_bifrost_rust::rust_paths::RustReferenceNamespace::Value;
         const SOURCE: &str = "mod child; use crate::child::*; pub fn query() { visible(); }";
         let (_fixture, analyzer) = project(&[
             (
@@ -2979,6 +2984,7 @@ pub fn query() {}
         );
 
         let updated = analyzer.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let updated_scope = AnalyzerQueryScope::new(&updated);
         // Warm the Cargo routes in this query scope: the constructor's own
         // cancellation point is not what this test is about, and a cold build
@@ -3415,6 +3421,7 @@ pub fn query() {}
             Language::Rust,
         )));
         let incomplete_analyzer = RustAnalyzer::new(uncertified);
+        crate::analyzer::rust::test_support::attempt_rust_for_test(&incomplete_analyzer);
         let inc_inner = file(&incomplete_analyzer, "src/outer/inner.rs");
         let inc_other = file(&incomplete_analyzer, "src/other.rs");
         with_usage_read_frame(&incomplete_analyzer, || {
@@ -3464,6 +3471,7 @@ pub fn query() {}
             let analyzer = RustAnalyzer::new(std::sync::Arc::new(UncertifiedProject(
                 TestProject::new(fixture.root(), Language::Rust),
             )));
+            crate::analyzer::rust::test_support::attempt_rust_for_test(&analyzer);
             let app_lib = file(&analyzer, "app/src/lib.rs");
             let trapped_file = file(&analyzer, "loose/trapped.rs");
             let scope = AnalyzerQueryScope::new(&analyzer);
@@ -4176,6 +4184,7 @@ pub fn query() {}
             let analyzer = RustAnalyzer::new(std::sync::Arc::new(UncertifiedProject(
                 TestProject::new(fixture.root(), Language::Rust),
             )));
+            crate::analyzer::rust::test_support::attempt_rust_for_test(&analyzer);
             let app_lib = file(&analyzer, "app/src/lib.rs");
             let scope = AnalyzerQueryScope::new(&analyzer);
             with_usage_read_frame(&analyzer, || {
@@ -4485,7 +4494,7 @@ mod deep {
 
             let early_visible = walks.macro_visible_ranges_of(early_m).expect("early m");
             let lib_visible = walks.macro_visible_ranges_of(lib_m).expect("lib m");
-            let scopes_in = |visible: &brokk_bifrost_rust::usage::RustMacroScopeRanges,
+            let scopes_in = |visible: &brokk_bifrost_rust::rust_paths::RustMacroScopeRanges,
                              target: &ProjectFile| {
                 let mut mods: Vec<Vec<String>> = visible
                     .keys()

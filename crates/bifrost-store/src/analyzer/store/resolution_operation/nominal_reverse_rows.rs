@@ -2,6 +2,7 @@
 //! Candidate rows are provisional; each selected file-scoped forward
 //! operation confirms every returned reference.
 
+use super::jvm_gap_reader::GapOpenReason;
 use super::nominal_reverse::*;
 pub use super::nominal_reverse::{
     NominalReverseCandidateOutcome, NominalReverseCandidateSet, NominalReverseConfirmed,
@@ -105,6 +106,19 @@ WHERE mount.storage_language=?2 AND mount.semantic_language=?3
     )
   )
 "#;
+
+/// JVM nominal reverse candidate arms beyond the shared lexical, root and
+/// qualified arms. Mount discovery above already matches
+/// `resolution_reference_lookup_identities`, so a convention
+/// (`SyntheticReference`) site whose only published evidence is a lookup
+/// identity row is discovered; this arm is what actually nominates its site.
+/// Both `jvm_reverse_candidate_mounts` callers share this list: the main
+/// nomination in `nominal_reverse_candidate_sites` and the subclass walk in
+/// `jvm_reverse_subclass_source_paths`, whose `extends` mention can likewise
+/// exist only as a lookup identity. Nomination stays provisional in both
+/// cases; forward confirmation decides every returned reference.
+pub(crate) const JVM_REVERSE_CANDIDATE_ARMS: &[&str] =
+    &[super::reverse_candidates::REVERSE_LOOKUP_IDENTITY_ARM_SQL];
 
 const JVM_REVERSE_REFERENCE_SEMANTIC_SQL: &str = "SELECT semantic_key FROM main.resolution_semantic_sites WHERE blob_id=?1 AND source_site=?2 AND semantic_role='reference'";
 
@@ -241,6 +255,27 @@ impl SelectedResolutionOperation<'_, '_> {
             ReverseEvidenceOrigin::Nomination,
             families.completion,
         );
+        let Some(gap_open) = self.jvm_gap_open_mounts(&families.gap_keys, cancellation)? else {
+            return Ok(NominalReverseCandidateOutcome::Cancelled);
+        };
+        for open in gap_open.mounts {
+            evidence.enumeration.record(
+                ReverseSubject::Context(ReverseContextWitness::new(
+                    self,
+                    open.ordinal,
+                    open.blob_id,
+                )),
+                ReverseEvidenceOrigin::Inventory,
+                ResolutionCompletion::incomplete([match open.reason {
+                    GapOpenReason::Gap { reason, origin } => {
+                        ResolutionIncompleteReason::from_coverage_gap(reason, origin)
+                    }
+                    GapOpenReason::Unreadable => {
+                        ResolutionIncompleteReason::UnsupportedSemantic(target_semantic)
+                    }
+                }]),
+            );
+        }
         let mut spellings = vec![target.terminal_name().to_owned()];
         for route in families.nominations {
             if !spellings.contains(&route.member_name) {
@@ -713,7 +748,13 @@ impl SelectedResolutionOperation<'_, '_> {
                 qualified: row.5,
             })
             .collect::<Vec<_>>();
-        let Some(groups) = read_reverse_candidates(self, &keys, cancellation)? else {
+        let Some(groups) = super::reverse_candidates::read_reverse_candidates_with_arms(
+            self,
+            &keys,
+            JVM_REVERSE_CANDIDATE_ARMS,
+            cancellation,
+        )?
+        else {
             return Ok(None);
         };
         let mut result = Vec::with_capacity(mounts.len());
@@ -1076,12 +1117,47 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let completion = nominal_reverse_completion(&evidence, cancellation);
         let references = reducer.references;
+        let mut convention_bound_units = HashMap::default();
+        {
+            let mut targets: Vec<_> = references.iter().filter(|reference| {
+                reference.locator.storage_language == "kotlin"
+                    && reference.answer.site_metadata().is_some_and(|metadata| {
+                        metadata.site_kind() == brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ConventionReference
+                    })
+            }).flat_map(|reference| reference.answer.binding().targets().iter().copied()).collect();
+            targets.sort_unstable();
+            targets.dedup();
+            if !targets.is_empty() {
+                match native_units::project_native_definition_units(
+                    &self.ready,
+                    &targets,
+                    cancellation,
+                    &ResolutionSession::unbounded(),
+                )? {
+                    native_units::SelectedNativeDefinitions::Ready(units) => {
+                        for (semantic, definition) in units {
+                            if let native_units::SelectedNativeDefinition::Unit(unit) = definition {
+                                convention_bound_units.insert(semantic, unit);
+                            }
+                        }
+                    }
+                    native_units::SelectedNativeDefinitions::Unavailable => {}
+                    native_units::SelectedNativeDefinitions::Cancelled => {
+                        return Ok((
+                            SelectedResolutionOperationOutcome::Cancelled(cancelled_completion()),
+                            self.drain_consumed_root_presence(),
+                        ));
+                    }
+                }
+            }
+        }
         let root_reads = self.drain_consumed_root_presence();
         let result = self.ready.finish(
             NominalReverseConfirmed {
                 equivalent_targets: candidates.equivalent_targets,
                 target: target_semantic,
                 references,
+                convention_bound_units,
                 completion: completion.clone(),
                 candidate_inventory_complete,
                 peer_language_inventory_open,
@@ -1324,5 +1400,122 @@ impl ReverseFileEvaluator for NominalReverseAdapter {
                 cancellation,
                 metrics,
             )
+    }
+}
+
+#[cfg(test)]
+mod lookup_identity_arm_tests {
+    use super::super::reverse_candidates::ReverseNominationRoute;
+    use super::super::{
+        SelectedResolutionLanguage, SelectedResolutionOperationInput,
+        SelectedResolutionOperationOpenOutcome,
+    };
+    use crate::analyzer::resolution::ResolutionLookupSemanticRecipe;
+    use crate::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_core::analyzer::resolution_facts::{ResolutionNamespace, ResolutionSiteId};
+    use brokk_bifrost_core::cancellation::CancellationToken;
+
+    /// The fixture Java file's only evidence for the target name is a
+    /// `resolution_reference_lookup_identities` row (the convention-site
+    /// shape): no `resolution_paths` row and no qualified route names it.
+    /// Drive the real JVM nomination entry both callers share
+    /// (`jvm_reverse_candidate_mounts`, used by
+    /// `nominal_reverse_candidate_sites` and by the subclass walk in
+    /// `jvm_reverse_subclass_source_paths`) and assert the site is
+    /// nominated, so reverting that reader to the no-arm shared SQL
+    /// fails here. Query-plan shape for the armed SQL is pinned by
+    /// `reverse_candidates_with_lookup_inventory` in
+    /// `planner_statistics.rs`, not inline here.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20451: JVM convention (SyntheticReference) sites published lookup identities but nominal reverse nomination read only lexical and qualified arms"
+    )]
+    fn jvm_lookup_identity_only_site_is_nominated_through_candidate_mounts() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(
+                store,
+                Language::Java,
+            );
+        let recipe = ResolutionLookupSemanticRecipe::new(
+            Language::Java,
+            ResolutionNamespace::Type,
+            "Target20451",
+        );
+        let digest = recipe.name_digest();
+        store.conn.execute_fixture(move |conn| {
+            let blob: i64 = conn
+                .query_row(
+                    "SELECT id FROM blobs WHERE lang='java'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_identities(id,identity_digest) VALUES(555,?1)",
+                [digest.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_sites(blob_id,site,role,namespace) VALUES(?1,42,0,0)",
+                [blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_semantic_sites(blob_id,source_site,namespace,semantic_role,semantic_key) VALUES(?1,42,'value','reference',1007)",
+                [blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_reference_lookup_identities(blob_id,semantic_key,identity_id) VALUES(?1,1007,555)",
+                [blob],
+            )
+            .unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("fixture.java"), "").unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Java);
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("java", Language::Java)];
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected JVM fixture operation must open Ready");
+        };
+        let lookup = {
+            let shared = operation.ready.shared_names();
+            recipe.semantic(&shared)
+        };
+        assert_eq!(
+            lookup.shared_name_id().expect("shared lookup").get(),
+            555,
+            "the recipe must intern to the fixture identity row"
+        );
+        let mounts = operation
+            .jvm_reverse_candidate_mounts(lookup, 0, "java", "java", &cancellation)
+            .unwrap()
+            .expect("candidate read must not be cancelled");
+        assert_eq!(
+            mounts.len(),
+            1,
+            "lookup-identity-only mount must be nominated"
+        );
+        assert_eq!(mounts[0].path, "fixture.java");
+        assert_eq!(
+            mounts[0].sites,
+            vec![(ResolutionSiteId::new(42), ReverseNominationRoute::Lookup)],
+            "the lookup-identity-only site must be nominated as a Lookup route"
+        );
     }
 }

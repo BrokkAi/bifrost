@@ -4,6 +4,7 @@ mod call_conversion;
 mod clones;
 pub(crate) mod diagnostics;
 mod hierarchy;
+pub(crate) use hierarchy::scala_hierarchy_relation;
 pub(crate) mod imports;
 #[doc(hidden)]
 pub mod language;
@@ -1864,7 +1865,10 @@ impl ScalaAnalyzer {
 
     pub(crate) fn external_declaration_acquisition(
         &self,
-    ) -> crate::analyzer::jvm::authority::JvmExternalAcquisition {
+    ) -> Result<
+        crate::analyzer::jvm::authority::JvmExternalAcquisition,
+        brokk_bifrost_jvm::ExternalDataStop,
+    > {
         let acquisition = crate::analyzer::jvm::external::acquire_external_declaration_index(
             self,
             &self.external_index,
@@ -1874,21 +1878,23 @@ impl ScalaAnalyzer {
             ),
             &self.java_config,
             self.inner.analyzer_store().as_ref(),
-        );
+        )?;
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&acquisition.index);
-        acquisition
+        Ok(acquisition)
     }
 
-    pub(crate) fn external_declaration_index(&self) -> Arc<JvmExternalDeclarationIndex> {
+    pub(crate) fn external_declaration_index(
+        &self,
+    ) -> Result<Arc<JvmExternalDeclarationIndex>, brokk_bifrost_jvm::ExternalDataStop> {
         let index = crate::analyzer::jvm::external::get_or_build_external_declaration_index(
             self,
             &self.external_index,
             (Language::Scala, WorkspaceFactFamily::ScalaExternalIndex),
             &self.java_config,
             self.inner.analyzer_store().as_ref(),
-        );
+        )?;
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&index);
-        index
+        Ok(index)
     }
 
     /// The external declaration surface Scala resolution reads: the shared
@@ -1901,8 +1907,11 @@ impl ScalaAnalyzer {
     pub(crate) fn external_declarations(
         &self,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    ) -> JvmExternalDeclarations<'_> {
-        JvmExternalDeclarations::acquired(self.external_declaration_acquisition(), packs)
+    ) -> Result<JvmExternalDeclarations<'_>, brokk_bifrost_jvm::ExternalDataStop> {
+        Ok(JvmExternalDeclarations::acquired(
+            self.external_declaration_acquisition()?,
+            packs,
+        ))
     }
 
     /// How far a lookup for `name` from `file` could see past the workspace,
@@ -1941,26 +1950,29 @@ impl ScalaAnalyzer {
         file: &ProjectFile,
         name: &str,
     ) -> (BoundaryStatus, Option<String>) {
-        let type_evidence = self
-            .external_type_name(token, packs.clone(), file, name)
-            .map(|fqn| brokk_bifrost_analysis::analyzer::languages::ExternalTypeBoundaryEvidence::Indexed(Some(fqn)))
-            .unwrap_or(brokk_bifrost_analysis::analyzer::languages::ExternalTypeBoundaryEvidence::Unresolved);
-        // A member spelling leaves the workspace exactly as its owner type
-        // does, so the member tier runs where the type tier found nothing
-        // (#1900). A member the surface does not declare changes nothing.
-        // One ladder answers here and in the resolver's own boundary gate, so
-        // a trace and a definition cannot disagree about a spelling (#2287).
+        let type_evidence = match self.external_type_name(token, packs.clone(), file, name) {
+            Ok(Some(fqn)) => return (BoundaryStatus::ExternalIndexed, Some(fqn)),
+            Ok(None) => brokk_bifrost_analysis::analyzer::languages::ExternalTypeBoundaryEvidence::Unresolved,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
+        let member = match self.resolve_member_name_with_external(token, packs, file, name) {
+            Ok(Some(member)) => {
+                return (
+                    BoundaryStatus::ExternalIndexed,
+                    Some(member.fqn().to_owned()),
+                );
+            }
+            Ok(None) => None,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
+        let index = match self.external_declaration_index() {
+            Ok(index) => index,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
         brokk_bifrost_analysis::analyzer::languages::classify_jvm_external_boundary_evidence(
             type_evidence,
-            || {
-                self.resolve_member_name_with_external(token, packs, file, name)
-                    .map(|member| member.fqn().to_owned())
-            },
-            || {
-                self.external_declaration_index()
-                    .production_diagnostic_count()
-                    > 0
-            },
+            || member,
+            || index.production_diagnostic_count() > 0,
         )
     }
 
@@ -1982,11 +1994,12 @@ impl ScalaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         spelling: &str,
-    ) -> Option<String> {
-        let external = self.external_declarations(packs);
+    ) -> Result<Option<String>, brokk_bifrost_jvm::ExternalDataStop> {
+        let external = self.external_declarations(packs)?;
         let package_name = self.inner.package_name_of(file).unwrap_or_default();
-        self.external_type_spelling(token, &external, file, &package_name, spelling)
-            .map(|ty| ty.fqn().to_owned())
+        Ok(self
+            .external_type_spelling(token, &external, file, &package_name, spelling)
+            .map(|ty| ty.fqn().to_owned()))
     }
 
     /// The external type a written Scala type spelling names, read through the
@@ -2133,20 +2146,28 @@ impl ScalaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
-    ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
+    ) -> Result<
+        Option<crate::analyzer::jvm::external::JvmExternalMember>,
+        brokk_bifrost_jvm::ExternalDataStop,
+    > {
         let normalized = raw_name.trim();
         if normalized.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let external = self.external_declarations(packs);
+        let external = self.external_declarations(packs)?;
         let recorder = QueryGapRecorder::new(self);
         if external.empty_surface(&recorder) {
-            return None;
+            return Ok(None);
         }
         let package_name = self.inner.package_name_of(file).unwrap_or_default();
-        external.resolve_member_spelling(&recorder, normalized, &package_name, |owner_spelling| {
-            self.external_type_spelling(token, &external, file, &package_name, owner_spelling)
-        })
+        Ok(external.resolve_member_spelling(
+            &recorder,
+            normalized,
+            &package_name,
+            |owner_spelling| {
+                self.external_type_spelling(token, &external, file, &package_name, owner_spelling)
+            },
+        ))
     }
 
     /// Whether a bare Scala type name is declared in `file` itself or anywhere
@@ -3025,8 +3046,15 @@ impl IAnalyzer for ScalaAnalyzer {
     /// See `JavaAnalyzer::warm_query_indexes`; the three JVM analyzers share
     /// one dependency universe and one reason not to build it under a
     /// diagnostic.
+    fn warm_jvm_external_inventory(&self) {
+        self.warm_query_indexes();
+    }
+
     fn warm_query_indexes(&self) {
-        self.external_declaration_index();
+        match self.external_declaration_index() {
+            Ok(_) => (),
+            Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared) => (),
+        }
     }
 
     fn query_indexes_warm(&self) -> bool {
@@ -3038,8 +3066,10 @@ impl IAnalyzer for ScalaAnalyzer {
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
         let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(self);
         Some(
-            self.external_declaration_index()
-                .dispatch_behavior_identity(),
+            crate::analyzer::jvm::external::external_identity_or_unprepared(
+                self.external_declaration_index(),
+                Language::Scala,
+            ),
         )
     }
 
@@ -3440,6 +3470,10 @@ impl brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver
 }
 
 impl LanguageSupport for ScalaSupport {
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+    }
+
     fn workspace_import_resolver<'a>(
         &self,
         workspace: &'a brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
@@ -3735,11 +3769,7 @@ impl LanguageSupport for ScalaSupport {
         attribution.relations = context
             .owner_path
             .windows(2)
-            .map(|pair| {
-                crate::analyzer::usages::get_definition::scala::scala_hierarchy_relation(
-                    scala, &pair[0], &pair[1],
-                )
-            })
+            .map(|pair| scala_hierarchy_relation(scala, &pair[0], &pair[1]))
             .collect();
         let owner = context
             .owner_path
@@ -3761,7 +3791,8 @@ impl LanguageSupport for ScalaSupport {
         &self,
         analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
         models: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, brokk_bifrost_resolution::operation::services::ExternalInventoryStop>
+    {
         crate::analyzer::jvm::external::scala_inventory_providers(analyzer, models)
     }
 
@@ -3902,14 +3933,14 @@ impl LanguageSupport for ScalaSupport {
     }
 
     fn definition_call_reference_candidate(&self, node: tree_sitter::Node<'_>) -> bool {
-        crate::analyzer::usages::get_definition::scala::scala_call_reference_candidate(node)
+        syntax::scala_call_reference_candidate(node)
     }
 
     fn definition_call_callee<'tree>(
         &self,
         node: tree_sitter::Node<'tree>,
     ) -> Option<tree_sitter::Node<'tree>> {
-        crate::analyzer::usages::get_definition::scala::scala_callee_node_for_call(node)
+        syntax::scala_callee_node_for_call(node)
     }
 
     fn definition_call_signature_context(
@@ -3919,10 +3950,7 @@ impl LanguageSupport for ScalaSupport {
     ) -> Option<
         brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::CallSignatureContext,
     > {
-        crate::analyzer::usages::get_definition::scala::scala_call_signature_context_for_node(
-            node,
-            byte_offset,
-        )
+        syntax::scala_call_signature_context_for_node(node, byte_offset)
     }
 
     fn definition_nested_callable(&self, node: tree_sitter::Node<'_>) -> bool {
@@ -3959,6 +3987,23 @@ impl LanguageSupport for ScalaSupport {
             strategy: Some(&SCALA_USAGE_STRATEGY),
             bulk: Some(&ScalaDeadCodeBulk),
         }
+    }
+
+    fn dead_code_coverage(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        candidates: &[CodeUnit],
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
+    > {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+
+        let _ = resolve_analyzer::<ScalaAnalyzer>(analyzer).ok_or_else(|| {
+            brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                "resolved Scala analyzer unavailable for dead-code vetoes",
+            )
+        })?;
+        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates)
     }
 
     fn structural_receiver(&self) -> Option<&'static dyn StructuralReceiverResolver> {
@@ -4906,7 +4951,9 @@ mod external_receipt_budget_tests {
             &analyzer,
             &analyzer.external_index,
             || {
-                analyzer.external_declaration_index();
+                analyzer
+                    .external_declaration_index()
+                    .expect("external provider available");
             },
         );
         let tiny = ScalaAnalyzer::new_with_config(

@@ -875,6 +875,7 @@ pub(super) struct PipelineScalarRow<'a> {
     other: OnceCell<CodeQueryResultItem>,
     render_sources: Option<&'a std::cell::RefCell<ScalarSourceCache>>,
     native_id: OnceCell<String>,
+    row_path: OnceCell<String>,
     facts: OnceCell<Option<Arc<FileFacts>>>,
     declaration_ids: OnceCell<(String, Option<String>)>,
     target_id: OnceCell<Option<String>>,
@@ -890,6 +891,7 @@ impl<'a> PipelineScalarRow<'a> {
             other: OnceCell::new(),
             render_sources: None,
             native_id: OnceCell::new(),
+            row_path: OnceCell::new(),
             facts: OnceCell::new(),
             declaration_ids: OnceCell::new(),
             target_id: OnceCell::new(),
@@ -1211,6 +1213,9 @@ impl<'a> PipelineScalarRow<'a> {
         use CodeQueryRowScalarRef as Scalar;
         match &self.row.value {
             PipelineValue::CallSite(site) => match name {
+                "path" => Some(Scalar::String(
+                    self.row_path.get_or_init(|| rel_path_string(&site.0.file)),
+                )),
                 "caller_id" | "callee_id" => {
                     let (caller, callee) = self.declaration_ids.get_or_init(|| {
                         let caller =
@@ -1322,6 +1327,9 @@ impl<'a> PipelineScalarRow<'a> {
                     _ => unreachable!("registered call-argument scalar {name}"),
                 }
             }
+            PipelineValue::CallBinding(value) if name == "path" => Some(Scalar::String(
+                self.row_path.get_or_init(|| rel_path_string(value.file())),
+            )),
             PipelineValue::CallBinding(value) => self.binding_field(value, name),
             _ => unreachable!("other scalar rows use their existing projector"),
         }
@@ -2202,6 +2210,22 @@ mod tests {
                         "native dedup identity: {source} {detail:?}"
                     );
                     let merged = merge_unit_rows(&query, units);
+                    for item in &merged.items {
+                        if item.projected_field_names.is_empty()
+                            && domain.is_row_envelope_path_field("path")
+                        {
+                            assert!(
+                                !item
+                                    .fields
+                                    .iter()
+                                    .any(|field| field.name.as_ref() == "path")
+                            );
+                            assert!(matches!(
+                                item.field("path"),
+                                Ok(Some(CodeQueryRowScalarRef::String(path))) if path == item.path.as_ref()
+                            ));
+                        }
+                    }
                     assert_eq!(merged.completion(), whole.result.completion());
                     assert_eq!(merged.truncated, whole.result.truncated);
                     assert_eq!(

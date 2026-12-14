@@ -415,6 +415,7 @@ fn gap_detail_keys_are_classified_and_name_no_foreign_coordinate() {
     let mut seen_dense = BTreeSet::new();
     for (case, fixture) in census_fixtures() {
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -471,6 +472,7 @@ fn forwarded_inventory_json_has_one_object_per_key_and_the_count_lives_in_refere
             continue;
         }
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -758,6 +760,7 @@ fn path_invoked_macros_share_the_empty_key_and_no_model_discharges_their_gaps() 
             .write(FORWARDED_GENERATOR_MODEL)
             .unwrap();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let registration = register_workspace_semantic_models(
             fixture.root(),
@@ -848,6 +851,7 @@ fn the_invocation_reader_counts_published_sites_and_never_reads_unavailable_as_z
             .unwrap()
             .1;
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -1095,6 +1099,7 @@ fn permuting_declaration_or_dependency_order_changes_no_count_or_digest() {
             .iter()
             .map(|fixture| {
                 let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+                crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
                 let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                     workspace.store().unwrap().as_ref(),
                 );
@@ -1256,8 +1261,10 @@ fn chain_edits_leave_the_incremental_store_equal_to_a_fresh_one_and_the_golden_p
             .map(|(name, (_, digest))| (name, digest))
             .collect::<BTreeMap<_, _>>()
     };
-    let baseline_answers =
-        chain_answers(&chain_fixture().workspace_analyzer(AnalyzerConfig::default()));
+    let baseline_fixture = chain_fixture();
+    let baseline_workspace = baseline_fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(baseline_workspace.analyzer());
+    let baseline_answers = chain_answers(&baseline_workspace);
     assert!(
         baseline_answers.contains("hits=[")
             && !baseline_answers.contains("hits=[]")
@@ -1269,6 +1276,7 @@ fn chain_edits_leave_the_incremental_store_equal_to_a_fresh_one_and_the_golden_p
         for (label, text) in CHAIN_EDITS {
             let fixture = chain_fixture();
             let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let before = live_summaries(&workspace);
             let before_interface = interface_states(&workspace);
             let before_digests = digests(&workspace);
@@ -1282,6 +1290,7 @@ fn chain_edits_leave_the_incremental_store_equal_to_a_fresh_one_and_the_golden_p
             ))
             .unwrap();
             workspace = workspace.update(&BTreeSet::from([file]));
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             brokk_bifrost_analysis::analyzer::store::rust_crates::assert_rust_barrier_direct_edges_match_legacy(
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref()),
             ).unwrap();
@@ -1307,6 +1316,7 @@ fn chain_edits_leave_the_incremental_store_equal_to_a_fresh_one_and_the_golden_p
                 before_interface[edited].interface != after_interface[edited].interface
             );
             let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
             let (after_digests, fresh_digests) = (digests(&workspace), digests(&fresh));
             assert_eq!(
                 after_digests, fresh_digests,
@@ -1377,6 +1387,7 @@ fn a_literal_only_edit_in_a_leaves_no_stale_blob_in_a_dependents_summary_rows() 
         ],
     );
     let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     // (crate name -> (rel_path, blob_oid) of every member of its live summary)
     let members = |workspace: &WorkspaceAnalyzer| -> BTreeMap<String, Vec<(String, String)>> {
         let live = live_summaries(workspace);
@@ -1423,6 +1434,7 @@ fn a_literal_only_edit_in_a_leaves_no_stale_blob_in_a_dependents_summary_rows() 
         )
         .unwrap();
     workspace = workspace.update(&BTreeSet::from([a_file]));
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let (members_after, digests_after) = (members(&workspace), digests(&workspace));
     // The report's premises: A has a new blob, and no output moved.
     assert_ne!(members_before["a"], members_after["a"], "A has a new blob");
@@ -1487,6 +1499,7 @@ fn a_literal_only_edit_in_a_leaves_no_stale_blob_in_a_dependents_summary_rows() 
     }
     // The incremental store equals a fresh one of the same bytes, and the answers agree.
     let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
     assert_eq!(digests(&workspace), digests(&fresh), "fresh-store outputs");
 }
 
@@ -1529,6 +1542,7 @@ fn gap_reference_rows_match_the_golden_for_every_census_fixture() {
     let mut rendered = String::new();
     for (case, fixture) in census_fixtures().into_iter().chain(multiplicity_fixtures()) {
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -1579,6 +1593,7 @@ fn export_and_trait_endpoint_rows_keep_foreign_locality_in_one_form() {
     let mut foreign_endpoints = 0;
     for (case, fixture) in census_fixtures() {
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -1670,6 +1685,7 @@ fn invocation_reader_separates_decided_inventory_keys() {
     let source = "use external::unknown; unknown!(); unknown!(); macro_rules! unknown { ($($item:item)*) => { $( #[cfg(all())] $item )* }; } unknown! { use external::Thing; }";
     let fixture = crates_fixture("root", &["kernel"], "", &[("kernel", &[], source)]);
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -1734,6 +1750,7 @@ edition = "2021"
         .file("src/b.rs", "unknown!();")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     )

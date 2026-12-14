@@ -1481,6 +1481,12 @@ impl ExhaustedTaintLane {
 enum TaintBatchError {
     BudgetExhausted(ExhaustedTaintLane),
     SemanticBudgetRefused(String),
+    /// A semantic provider stop that is not a budget refusal. Its typed cause
+    /// reaches the failure diagnostic instead of an internal error's `Other`.
+    SemanticOperational {
+        message: String,
+        cause: brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause,
+    },
     RefinementTerminated(SolverTermination),
     SourceCoverageIncomplete(brokk_bifrost_flow_api::taint::error::IcfgTaintIncomplete),
     /// One Output unit's discovery was refused by the shared semantic budget.
@@ -2366,13 +2372,14 @@ impl ProductionTaintPolicyEvaluator {
                                     record_source_coverage_incomplete(payload, cause);
                                 }
                             }
-                            TaintBatchError::Internal(message)
-                            | TaintBatchError::SemanticBudgetRefused(message) => {
+                            TaintBatchError::Internal(_)
+                            | TaintBatchError::SemanticBudgetRefused(_)
+                            | TaintBatchError::SemanticOperational { .. } => {
                                 merge.envelopes.remove(&plan.policy_id);
                                 merge.certainty_reasons.remove(&plan.policy_id);
                                 payloads.insert(
                                     plan.policy_id.clone(),
-                                    prepared_failure_payload(message, PolicyWorkReport::default()),
+                                    batch_failure_payload(&failure, PolicyWorkReport::default()),
                                 );
                             }
                             TaintBatchError::UnitBudgetStop(_) => unreachable!(
@@ -7081,7 +7088,9 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
         call: &CallSiteHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<
-        SemanticOutcome<Option<brokk_bifrost_analysis::analyzer::semantic::ValueFlowEndpoint>>,
+        SemanticOutcome<
+            Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+        >,
         Self::Error,
     > {
         self.oracle
@@ -18516,6 +18525,14 @@ fn classify_discovery_failure(
     if is_region_budget_exhausted(failure) {
         return TaintBatchError::SemanticBudgetRefused(failure.to_string());
     }
+    if let TaintPolicyCompileError::SemanticOperational(error) = failure {
+        return TaintBatchError::SemanticOperational {
+            message: failure.to_string(),
+            cause: error
+                .execution_cause()
+                .expect("a semantic operational error carries its cause"),
+        };
+    }
     TaintBatchError::Internal(failure.to_string())
 }
 
@@ -18529,6 +18546,15 @@ fn composition_batch_error(
             if error.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget) =>
         {
             classify_discovery_failure(&TaintPolicyCompileError::SemanticOperational(error), per_anchor, cancelled, || None)
+        }
+        compose::ComposeError::SemanticProvider(ref provider_error) => {
+            match provider_error.execution_cause() {
+                Some(cause) => TaintBatchError::SemanticOperational {
+                    message: error.to_string(),
+                    cause,
+                },
+                None => TaintBatchError::Internal(error.to_string()),
+            }
         }
         error => TaintBatchError::Internal(error.to_string()),
     }
@@ -26946,6 +26972,36 @@ fn prepared_failure_payload(message: &str, work: PolicyWorkReport) -> TaintProje
     }
 }
 
+/// The failed payload of a batch that produced nothing. A semantic stop keeps
+/// its typed execution cause on the failure diagnostic, as the compile-failure
+/// path does; an internal error keeps `Other`.
+fn batch_failure_payload(
+    failure: &TaintBatchError,
+    work: PolicyWorkReport,
+) -> TaintProjectionPayload {
+    use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+    let (message, cause) = match failure {
+        TaintBatchError::Internal(message) => (message, None),
+        TaintBatchError::SemanticBudgetRefused(message) => {
+            (message, Some(DerivationExecutionCause::Budget))
+        }
+        TaintBatchError::SemanticOperational { message, cause } => (message, Some(*cause)),
+        other => unreachable!("{other:?} does not fail its batch"),
+    };
+    let payload = prepared_failure_payload(message, work);
+    match cause {
+        None => payload,
+        Some(cause) => TaintProjectionPayload {
+            diagnostics: vec![
+                super::projection::failed_projection_diagnostic(message)
+                    .with_execution_cause(Some(cause)),
+            ]
+            .into(),
+            ..payload
+        },
+    }
+}
+
 fn prepared_compile_failure_payload(failure: TaintPolicyCompileFailure) -> TaintProjectionPayload {
     let TaintPolicyCompileFailure { error, work } = failure;
     let message = error.to_string();
@@ -32529,12 +32585,52 @@ pub fn input() -> &'static str { query_value() }
                 DerivationExecutionCause::Budget =>
                     matches!(batch, TaintBatchError::SemanticBudgetRefused(_))
                         && matches!(direct, TaintBatchError::SemanticBudgetRefused(_)),
-                DerivationExecutionCause::Provider =>
-                    matches!(batch, TaintBatchError::Internal(_))
-                        && matches!(direct, TaintBatchError::Internal(_)),
+                DerivationExecutionCause::Provider => [&batch, &direct].into_iter().all(|error| {
+                    matches!(
+                        error,
+                        TaintBatchError::SemanticOperational {
+                            cause: DerivationExecutionCause::Provider,
+                            ..
+                        }
+                    )
+                }),
                 _ => unreachable!(),
             });
         }
+    }
+
+    #[test]
+    #[hardwon("#19057: a taint batch's semantic stop reported its failure with cause `other`")]
+    fn batch_failure_keeps_the_semantic_stop_execution_cause() {
+        use super::{PolicyWorkReport, TaintBatchError, batch_failure_payload};
+        use crate::finding::PolicyDiagnosticExecutionCause;
+        use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+        let causes = |failure: TaintBatchError| {
+            batch_failure_payload(&failure, PolicyWorkReport::default())
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.execution_cause())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            causes(TaintBatchError::SemanticBudgetRefused("refused".to_owned())),
+            [PolicyDiagnosticExecutionCause::Known(Some(
+                DerivationExecutionCause::Budget
+            ))]
+        );
+        assert_eq!(
+            causes(TaintBatchError::SemanticOperational {
+                message: "stopped".to_owned(),
+                cause: DerivationExecutionCause::Provider,
+            }),
+            [PolicyDiagnosticExecutionCause::Known(Some(
+                DerivationExecutionCause::Provider
+            ))]
+        );
+        assert_eq!(
+            causes(TaintBatchError::Internal("broken".to_owned())),
+            [PolicyDiagnosticExecutionCause::Other]
+        );
     }
 
     #[test]
@@ -37912,6 +38008,7 @@ pub fn run() {
             .file("src/lib.rs", "type Alias<'a> = &'a mut usize; struct Data { value: usize } fn owned(n: usize) {} fn aggregate(n: Data) {} fn shared(n: &usize) {} fn mutable(n: &mut usize) {} fn raw(n: *mut usize) {} fn alias(n: Alias<'_>) {} fn tuple(n: (usize,)) {} fn array(n: [usize; 1]) {} fn mutable_tuple(n: (&mut usize,)) {} fn mutable_array(n: [&mut usize; 1]) {} struct RefData { value: &'static mut usize } fn mutable_aggregate(n: RefData) {} struct RawData { value: *mut usize } fn shared_raw(n: &RawData) {} fn heap(n: Box<usize>) {} fn cell(n: core::cell::Cell<usize>) {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let mut request = SemanticRequest::new(&mut budget, &cancellation);
@@ -44745,6 +44842,7 @@ mod procedure_definition_index_tests {
         let workspace =
             project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
         let file = project.file("src/lib.rs");
+        crate::test_support::ensure_test_semantic_ir(&workspace);
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
         let mut request = SemanticRequest::new(&mut budget, &cancellation);

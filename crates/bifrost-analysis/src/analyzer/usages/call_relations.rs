@@ -915,6 +915,11 @@ pub fn callee_binding_source_checks_for_test() -> usize {
 pub struct SpecialDispatchMemos {
     tree: HashMap<usize, Arc<dyn std::any::Any + Send + Sync>>,
     named: HashMap<(usize, String), NamedDispatchMemo>,
+    /// One language hook's owned, session-scoped admission or cache. Unlike
+    /// `tree`, this slot is not keyed by a file's syntax; the hook that fills
+    /// it owns the meaning. It must be ordinary owned `Send + Sync` data:
+    /// the dispatch session can move between threads.
+    session_value: Option<SessionDispatchValue>,
 }
 
 struct NamedDispatchMemo {
@@ -922,7 +927,47 @@ struct NamedDispatchMemo {
     charge: brokk_bifrost_core::retention_budget::AllocationCharge,
 }
 
+struct SessionDispatchValue {
+    value: Arc<dyn std::any::Any + Send + Sync>,
+    charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
 impl SpecialDispatchMemos {
+    /// The language hook's owned session value, when it installed one.
+    #[doc(hidden)]
+    pub fn session_value<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.session_value
+            .as_ref()
+            .and_then(|entry| Arc::clone(&entry.value).downcast::<T>().ok())
+    }
+
+    /// Install the language hook's owned session value, replacing an earlier
+    /// one. The value must not borrow the analyzer. It is charged through the
+    /// same retention budget as named memos; an uncharged value is left for
+    /// the caller to use request-only and is not retained. Returns whether the
+    /// value was charged and retained.
+    #[doc(hidden)]
+    pub fn set_session_value<T: Send + Sync + 'static>(
+        &mut self,
+        value: Arc<T>,
+        payload_bytes: usize,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> bool {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        let bytes = payload_bytes
+            .saturating_add(allocation_size(
+                std::mem::size_of::<T>() + 2 * std::mem::size_of::<usize>(),
+            ))
+            .saturating_add(2 * std::mem::size_of::<usize>());
+        let charge = AllocationCharge::acquire(budget, bytes);
+        let retained = charge.is_charged();
+        // A refused replacement drops the earlier value (and its charge): the
+        // caller recomputes rather than keep a stale admission.
+        self.session_value = retained.then_some(SessionDispatchValue { value, charge });
+        retained
+    }
+
     pub fn get(&self, tree: &usize) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
         self.tree.get(tree)
     }
@@ -981,8 +1026,58 @@ impl SpecialDispatchMemos {
             .sum()
     }
 
-    fn discard_named(&mut self) {
+    fn session_retained_bytes(&self) -> usize {
+        self.session_value
+            .as_ref()
+            .map_or(0, |entry| entry.charge.bytes() as usize)
+    }
+
+    fn discard_optional(&mut self) {
         self.named = HashMap::default();
+        // Dropping the value drops its charge with it; the next qualified site
+        // recomputes the admission, so an eviction never reuses admitted inputs.
+        self.session_value = None;
+    }
+}
+
+/// The exact caller source bytes a dispatch session parsed, bound to the
+/// prepared tree's raw source identity and the file.
+///
+/// The session carries its immutable `Arc<str>` here instead of rehashing the
+/// whole file per site. The proof accepts it only when the dispatched `&str` is
+/// the same live backing allocation, the file matches, and the prepared tree's
+/// source oid still equals the selected mount oid.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct CallDispatchSourceWitness {
+    source: Arc<str>,
+    file: ProjectFile,
+    source_oid: git2::Oid,
+}
+
+impl CallDispatchSourceWitness {
+    #[doc(hidden)]
+    pub fn new(source: Arc<str>, file: ProjectFile, source_oid: git2::Oid) -> Self {
+        Self {
+            source,
+            file,
+            source_oid,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn source(&self) -> &Arc<str> {
+        &self.source
+    }
+
+    #[doc(hidden)]
+    pub fn file(&self) -> &ProjectFile {
+        &self.file
+    }
+
+    #[doc(hidden)]
+    pub fn source_oid(&self) -> git2::Oid {
+        self.source_oid
     }
 }
 
@@ -995,6 +1090,10 @@ pub struct CallDispatchLanguageRequest<'a> {
     pub file: &'a ProjectFile,
     #[doc(hidden)]
     pub source: &'a str,
+    /// The session's immutable exact source and prepared identity, when the
+    /// caller has one. A bare `&str` caller leaves this `None`.
+    #[doc(hidden)]
+    pub source_witness: Option<&'a CallDispatchSourceWitness>,
     #[doc(hidden)]
     pub tree: &'a tree_sitter::Tree,
     pub macro_inventory: Option<&'a brokk_bifrost_rust::macro_matcher::MacroDefinitionInventory>,
@@ -1513,6 +1612,79 @@ pub fn request_for_callee_range(file: &ProjectFile, range: Range) -> DefinitionL
 }
 
 pub use crate::analyzer::semantic::call_relations::CallRelationWork;
+
+pub fn scan_limit_label(limit: CallRelationScanLimit) -> &'static str {
+    match limit {
+        CallRelationScanLimit::Files => "files",
+        CallRelationScanLimit::SourceBytes => "source_bytes",
+    }
+}
+
+pub fn selection_reason_label(reason: &CallRelationSelectionReason) -> &'static str {
+    use CallRelationSelectionReason as Reason;
+    match reason {
+        Reason::NestedRustOperation => "nested_rust_operation",
+        Reason::CatalogInputUnavailable => "catalog_input_unavailable",
+        Reason::NativeDemandUnavailable { .. } => "native_demand_unavailable",
+        Reason::JvmContextUnavailable { .. } => "jvm_context_unavailable",
+        Reason::GoContextUnavailable { .. } => "go_context_unavailable",
+        Reason::MissingWorkspaceSnapshot { .. } => "missing_workspace_snapshot",
+        Reason::MissingProducerEpoch { .. } => "missing_producer_epoch",
+        Reason::MissingBlob { .. } => "missing_blob",
+        Reason::BlobGenerationMismatch { .. } => "blob_generation_mismatch",
+        Reason::IncompleteParsedBlob { .. } => "incomplete_parsed_blob",
+        Reason::MissingInterior { .. } => "missing_interior",
+        Reason::IncompleteInterior { .. } => "incomplete_interior",
+        Reason::InteriorOwnershipMismatch { .. } => "interior_ownership_mismatch",
+        Reason::MissingTransientReplacement { .. } => "missing_transient_replacement",
+        Reason::MissingTransientOverlayInput { .. } => "missing_transient_overlay_input",
+        Reason::MissingDefinitionUnit { reason, .. } => match reason {
+            CallRelationMissingDefinition::Unprojected { .. } => "missing_definition_unprojected",
+            CallRelationMissingDefinition::Uncertified => "missing_definition_uncertified",
+            CallRelationMissingDefinition::Universe => "missing_definition_universe",
+            CallRelationMissingDefinition::Unplaced => "missing_definition_unplaced",
+        },
+        Reason::NativeContextPublication { .. } => "native_context_publication",
+        Reason::WorkspaceRevision { .. } => "workspace_revision",
+        Reason::AnalysisGeneration { .. } => "analysis_generation",
+        Reason::ProducerEpoch { .. } => "producer_epoch",
+        Reason::MountInventoryChanged => "mount_inventory_changed",
+        Reason::TransientAnalysisGeneration => "transient_analysis_generation",
+        Reason::TransientOverlayChanged { .. } => "transient_overlay_changed",
+    }
+}
+
+pub fn completion_kind_label(kind: CallRelationCompletionReasonKind) -> &'static str {
+    match kind {
+        CallRelationCompletionReasonKind::ProviderPublicationChanged => {
+            "jvm_provider_publication_changed"
+        }
+        CallRelationCompletionReasonKind::Cancelled => "cancelled",
+        CallRelationCompletionReasonKind::CyclicExpansion => "cyclic_expansion",
+        CallRelationCompletionReasonKind::CyclicPrefixDependency => "cyclic_prefix_dependency",
+        CallRelationCompletionReasonKind::InconsistentPrecedence => "inconsistent_precedence",
+        CallRelationCompletionReasonKind::OpenBoundary => "open_boundary",
+        CallRelationCompletionReasonKind::UnsupportedSemantic => "unsupported_semantic",
+        CallRelationCompletionReasonKind::RustUnownedReverseCaller => "rust_unowned_reverse_caller",
+        CallRelationCompletionReasonKind::ReceiverBudgetExhausted => "receiver_budget_exhausted",
+        CallRelationCompletionReasonKind::TimeBudgetExceeded => "time_budget_exceeded",
+        CallRelationCompletionReasonKind::UnmountedFile => "unmounted_file",
+        CallRelationCompletionReasonKind::ReceiverSubclassObligation => {
+            "receiver_subclass_obligation"
+        }
+        CallRelationCompletionReasonKind::Unclassified => "unclassified",
+        CallRelationCompletionReasonKind::OverlayFrontierUnknown => "overlay_frontier_unknown",
+        CallRelationCompletionReasonKind::InactiveCfgTarget => "inactive_cfg_target",
+    }
+}
+
+pub fn receiver_gap_label(gap: CallRelationReceiverGap) -> &'static str {
+    match gap {
+        CallRelationReceiverGap::MissingOrigin => "missing_origin",
+        CallRelationReceiverGap::UnresolvedReceiver => "unresolved_receiver",
+        CallRelationReceiverGap::AmbiguousReceiver => "ambiguous_receiver",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CallRelationScanLimit {
@@ -2485,6 +2657,16 @@ impl CallRelationRead {
         self.0.observation
     }
 }
+struct ReadCausesDisplay<'a>(&'a [CallRelationRead]);
+impl std::fmt::Display for ReadCausesDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::ReadCauseDisplay;
+        f.debug_list()
+            .entries(self.0.iter().map(|read| ReadCauseDisplay(read.as_ref())))
+            .finish()
+    }
+}
+
 impl std::ops::Deref for CallRelationRead {
     type Target = crate::analyzer::QueryReadIncomplete;
     fn deref(&self) -> &Self::Target {
@@ -2615,6 +2797,398 @@ impl LocatedCallRelationDiagnostic {
     ) -> Self {
         self.location.extend(locations);
         self
+    }
+}
+
+struct Operand<'a, T: ?Sized>(&'a T);
+
+impl std::fmt::Display for Operand<'_, Range> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let r = self.0;
+        write!(
+            f,
+            "bytes {}..{}, lines {}..{}",
+            r.start_byte, r.end_byte, r.start_line, r.end_line
+        )
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationCanonicalTarget> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            CallRelationCanonicalTarget::Declaration {
+                name,
+                signature,
+                path,
+            } => {
+                write!(f, "declaration(name={name:?}, signature=")?;
+                match signature {
+                    Some(s) => write!(f, "{s:?}")?,
+                    None => f.write_str("none")?,
+                }
+                write!(f, ", path={path:?})")
+            }
+            CallRelationCanonicalTarget::Named { name } => write!(f, "named({name:?})"),
+            CallRelationCanonicalTarget::Unavailable => f.write_str("unavailable"),
+        }
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationCompletionReason> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = self.0;
+        write!(f, "{}(target=", completion_kind_label(reason.kind))?;
+        match &reason.target {
+            Some(target) => write!(f, "{}", Operand(target))?,
+            None => f.write_str("none")?,
+        }
+        f.write_str(", boundary=")?;
+        match reason.boundary {
+            Some(boundary) => f.write_str(boundary.label())?,
+            None => f.write_str("none")?,
+        }
+        f.write_str(")")
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationCompletion> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            CallRelationCompletion::Complete => f.write_str("complete"),
+            CallRelationCompletion::Incomplete(reasons) => {
+                write!(f, "incomplete({})", OperandList(reasons))
+            }
+        }
+    }
+}
+
+fn completion_reasons(completion: &CallRelationCompletion) -> &[CallRelationCompletionReason] {
+    match completion {
+        CallRelationCompletion::Complete => &[],
+        CallRelationCompletion::Incomplete(reasons) => reasons,
+    }
+}
+fn completion_summary(completion: &CallRelationCompletion) -> String {
+    match completion {
+        CallRelationCompletion::Complete => "completion=complete".to_owned(),
+        CallRelationCompletion::Incomplete(reasons) => {
+            let kinds = reasons
+                .iter()
+                .map(|reason| completion_kind_label(reason.kind))
+                .collect::<std::collections::BTreeSet<_>>();
+            format!(
+                "completion_kinds=[{}]",
+                kinds.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        }
+    }
+}
+fn completion_state(completion: &CallRelationCompletion) -> &'static str {
+    match completion {
+        CallRelationCompletion::Complete => "complete",
+        CallRelationCompletion::Incomplete(_) => "incomplete",
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationReceiverDisposition> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let channels = match self.0.channels {
+            CallRelationReceiverChannels::None => "none",
+            CallRelationReceiverChannels::SelfReceiver => "self_receiver",
+            CallRelationReceiverChannels::External => "external",
+            CallRelationReceiverChannels::SelfAndExternal => "self_and_external",
+        };
+        write!(
+            f,
+            "receiver(target={}, channels={channels}, gap={})",
+            Operand(&self.0.target),
+            self.0.gap.map(receiver_gap_label).unwrap_or("none")
+        )
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationUsageFailure> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "usage(name={:?}, strategy={:?}, reason={:?})",
+            self.0.fq_name, self.0.strategy, self.0.reason_kind
+        )
+    }
+}
+impl<T: ?Sized> std::fmt::Debug for Operand<'_, T>
+where
+    for<'a> Operand<'a, T>: std::fmt::Display,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::fmt::Display
+    for Operand<'_, brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisWork>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let w = self.0;
+        write!(
+            f,
+            "work(setup_nodes={}, summary_expansions={}, resolution_rounds={}, scope_nodes={}, hierarchy_order_steps={})",
+            w.setup_nodes,
+            w.summary_expansions,
+            w.resolution_rounds,
+            w.scope_nodes,
+            w.hierarchy_order_steps
+        )
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationLimits> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let l = self.0;
+        let b = &l.receiver_budget;
+        write!(
+            f,
+            "limits(max_files={}, max_source_bytes={}, max_candidates={}, receiver_budget=budget(context_depth={}, max_targets={}, max_summary_expansions={}, max_resolution_rounds={}, max_hierarchy_order_work={}, max_hierarchy_order_steps={}))",
+            l.max_files,
+            l.max_source_bytes,
+            l.max_candidates,
+            b.context_depth,
+            b.max_targets,
+            b.max_summary_expansions,
+            b.max_resolution_rounds,
+            b.max_hierarchy_order_work,
+            b.max_hierarchy_order_steps
+        )
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationSelectionReason> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use CallRelationSelectionReason as R;
+        let label = selection_reason_label(self.0);
+        match self.0 {
+            R::NativeDemandUnavailable { language, path }
+            | R::JvmContextUnavailable { language, path }
+            | R::MissingBlob { language, path }
+            | R::BlobGenerationMismatch { language, path }
+            | R::IncompleteParsedBlob { language, path }
+            | R::MissingInterior { language, path }
+            | R::IncompleteInterior { language, path }
+            | R::InteriorOwnershipMismatch { language, path }
+            | R::MissingTransientReplacement { language, path }
+            | R::MissingTransientOverlayInput { language, path }
+            | R::TransientOverlayChanged { language, path } => {
+                write!(f, "{label}(language={language:?}, path={path:?})")
+            }
+            R::GoContextUnavailable { path } => write!(f, "{label}(path={path:?})"),
+            R::MissingWorkspaceSnapshot { language }
+            | R::MissingProducerEpoch { language }
+            | R::NativeContextPublication { language }
+            | R::WorkspaceRevision { language }
+            | R::AnalysisGeneration { language }
+            | R::ProducerEpoch { language } => write!(f, "{label}(language={language:?})"),
+            R::MissingDefinitionUnit {
+                reason,
+                language,
+                path,
+            } => {
+                write!(f, "{label}(language={language:?}, path={path:?}, reason=")?;
+                match reason {
+                    CallRelationMissingDefinition::Unprojected { paths } => {
+                        f.write_str("unprojected(paths=[")?;
+                        for (index, path) in paths.iter().enumerate() {
+                            if index > 0 {
+                                f.write_str(", ")?;
+                            }
+                            write!(f, "{:?}", path.as_str())?;
+                        }
+                        f.write_str("])")?;
+                    }
+                    CallRelationMissingDefinition::Uncertified => f.write_str("uncertified")?,
+                    CallRelationMissingDefinition::Universe => f.write_str("universe")?,
+                    CallRelationMissingDefinition::Unplaced => f.write_str("unplaced")?,
+                }
+                f.write_str(")")
+            }
+            R::NestedRustOperation
+            | R::CatalogInputUnavailable
+            | R::MountInventoryChanged
+            | R::TransientAnalysisGeneration => f.write_str(label),
+        }
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationInventoryReason> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use CallRelationInventoryReason as R;
+        match self.0 {
+            R::AxisUnsupported(axis) => write!(f, "axis_unsupported(axis={})", axis.label()),
+            R::UsageAnalysisFailed { kind } => write!(f, "usage_analysis_failed(kind={kind:?})"),
+            R::OccurrenceRowsIncomplete { uncovered_roles } => {
+                f.write_str("occurrence_rows_incomplete(uncovered_roles=[")?;
+                for (i, role) in uncovered_roles.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(role.label())?;
+                }
+                f.write_str("])")
+            }
+            R::InverseIndexOpenSite {
+                reason_kind,
+                file,
+                line,
+                macro_name,
+            } => {
+                write!(
+                    f,
+                    "inverse_index_open_site(reason_kind={reason_kind:?}, file={file:?}, line={line}, macro_name="
+                )?;
+                match macro_name {
+                    Some(name) => write!(f, "{name:?}")?,
+                    None => f.write_str("none")?,
+                }
+                f.write_str(")")
+            }
+            R::SelectedInverseUnavailable { kind } => {
+                write!(f, "selected_inverse_unavailable(kind={kind:?})")
+            }
+            R::InactiveCfgTarget {
+                file,
+                line,
+                cfg_predicate,
+            } => {
+                write!(f, "inactive_cfg_target(file={file:?}, line=")?;
+                match line {
+                    Some(line) => write!(f, "{line}")?,
+                    None => f.write_str("none")?,
+                }
+                write!(f, ", predicate={cfg_predicate:?})")
+            }
+            other => f.write_str(match other {
+                R::NoStructuralAdapter => "no_structural_adapter",
+                R::UsageListingTruncated => "usage_listing_truncated",
+                R::Cancelled => "cancelled",
+                R::TimeBudgetExceeded => "time_budget_exceeded",
+                R::ReceiverBudgetExhausted => "receiver_budget_exhausted",
+                R::ReferenceEnumerationIncomplete => "reference_enumeration_incomplete",
+                R::ForwardResolutionIncomplete => "forward_resolution_incomplete",
+                R::ForwardAdmissionIncomplete => "forward_admission_incomplete",
+                R::ForwardMetadataIncomplete => "forward_metadata_incomplete",
+                R::InverseIndexReferenceEnumerationIncomplete => {
+                    "inverse_index_reference_enumeration_incomplete"
+                }
+                R::InverseIndexResolutionIncomplete => "inverse_index_resolution_incomplete",
+                R::RustUnownedReverseCaller => "rust_unowned_reverse_caller",
+                R::InverseIndexQueryObligationsOutstanding => {
+                    "inverse_index_query_obligations_outstanding"
+                }
+                R::InverseIndexAdmissionIncomplete => "inverse_index_admission_incomplete",
+                R::InverseIndexMetadataIncomplete => "inverse_index_metadata_incomplete",
+                R::InverseIndexTargetUncovered => "inverse_index_target_uncovered",
+                R::AxisUnsupported(_)
+                | R::UsageAnalysisFailed { .. }
+                | R::OccurrenceRowsIncomplete { .. }
+                | R::InverseIndexOpenSite { .. }
+                | R::SelectedInverseUnavailable { .. }
+                | R::InactiveCfgTarget { .. } => unreachable!(),
+            }),
+        }
+    }
+}
+impl std::fmt::Display for Operand<'_, crate::analyzer::selected_source_gaps::RefusedSourceClass> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::analyzer::selected_source_gaps::RefusedSourceClass as R;
+        use brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode as C;
+        match self.0 {
+            R::Content(code) => write!(
+                f,
+                "content(code={})",
+                match code {
+                    C::Binary => "binary",
+                    C::ProofRejected => "proof_rejected",
+                    C::StructuralLine => "structural_line",
+                    C::Budget => "budget",
+                }
+            ),
+            R::PathEvidenceDenial => f.write_str("path_evidence_denial"),
+            R::ListingOmission => f.write_str("listing_omission"),
+            R::UnpublishedSource => f.write_str("unpublished_source"),
+        }
+    }
+}
+struct OptionalOperand<'a, T>(&'a Option<T>);
+impl<T> std::fmt::Display for OptionalOperand<'_, T>
+where
+    for<'a> Operand<'a, T>: std::fmt::Display,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(value) => write!(f, "{}", Operand(value)),
+            None => f.write_str("none"),
+        }
+    }
+}
+struct OptionalNumber<'a, T>(&'a Option<T>);
+impl<T: std::fmt::Display> std::fmt::Display for OptionalNumber<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(value) => write!(f, "{value}"),
+            None => f.write_str("none"),
+        }
+    }
+}
+struct RelativePath<'a>(&'a ProjectFile);
+impl std::fmt::Display for RelativePath<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Slashes<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+        impl std::fmt::Write for Slashes<'_, '_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                for c in s.chars() {
+                    self.0.write_char(if c == '\\' { '/' } else { c })?;
+                }
+                Ok(())
+            }
+        }
+        use std::fmt::Write as _;
+        write!(Slashes(f), "{}", self.0.rel_path().display())
+    }
+}
+impl std::fmt::Display for Operand<'_, CallRelationDiagnosticLocation> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::DebugText;
+        write!(
+            f,
+            "site(path={}, range={})",
+            DebugText(RelativePath(&self.0.file)),
+            Operand(&self.0.range.expect("call range"))
+        )
+    }
+}
+struct CfgLocation<'a>(&'a str, Option<u32>);
+impl std::fmt::Display for CfgLocation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "file={:?}, line=", self.0)?;
+        match self.1 {
+            Some(line) => write!(f, "{line}"),
+            None => f.write_str("none"),
+        }
+    }
+}
+struct OptionalString<'a>(&'a Option<String>);
+impl std::fmt::Display for OptionalString<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(s) => write!(f, "{s:?}"),
+            None => f.write_str("none"),
+        }
+    }
+}
+struct OperandList<'a, T>(&'a [T]);
+impl<T> std::fmt::Display for OperandList<'_, T>
+where
+    for<'a> Operand<'a, T>: std::fmt::Display,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[")?;
+        for (i, item) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}", Operand(item))?;
+        }
+        f.write_str("]")
     }
 }
 
@@ -2812,18 +3386,23 @@ impl CallRelationDiagnostic {
         if self.incomplete_reads.is_empty() {
             message
         } else {
-            let mut kinds = self
+            let kinds = self
                 .incomplete_reads
                 .iter()
                 .map(|read| read.label())
-                .collect::<Vec<_>>();
-            kinds.sort_unstable();
-            kinds.dedup();
+                .collect::<std::collections::BTreeSet<_>>();
             brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
-                format_args!("{message}; read causes: {:?}", self.incomplete_reads),
+                format_args!(
+                    "{message}; read causes: {}",
+                    ReadCausesDisplay(&self.incomplete_reads)
+                ),
                 &format!("read_cause_kinds={kinds:?}"),
-                format_args!("{message}"),
-                self.incomplete_reads.iter(),
+                format_args!("read causes: {message}"),
+                self.incomplete_reads.iter().map(|read| {
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ReadCauseDisplay(
+                        read.as_ref(),
+                    )
+                }),
             )
         }
     }
@@ -2839,21 +3418,25 @@ impl CallRelationDiagnostic {
         match &self.facts.payload {
             SourceAdmissionRefused { path, class, owner } => match owner {
                 Some(owner) if path.is_empty() => brokk_bifrost_core::bounded_prose!(
-                    "source admission refused for {owner:?}: {class:?}"
+                    "source admission refused for {owner:?}: {}",
+                    Operand(class)
                 ),
                 Some(owner) => brokk_bifrost_core::bounded_prose!(
-                    "source admission refused {path} ({owner:?}): {class:?}"
+                    "source admission refused {path} ({owner:?}): {}",
+                    Operand(class)
                 ),
-                None => {
-                    brokk_bifrost_core::bounded_prose!("source admission refused {path}: {class:?}")
-                }
+                None => brokk_bifrost_core::bounded_prose!(
+                    "source admission refused {path}: {}",
+                    Operand(class)
+                ),
             },
             IncomingScanGrantRefused {
                 target,
                 path,
                 limit,
             } => brokk_bifrost_core::bounded_prose!(
-                "incoming call scan grant refused {limit:?} for {target} in {path}"
+                "incoming call scan grant refused {} for {target} in {path}",
+                scan_limit_label(*limit)
             ),
             BudgetFileOmitted => {
                 brokk_bifrost_core::bounded_prose!("call relation budget omitted {}", loc().file)
@@ -2918,45 +3501,37 @@ impl CallRelationDiagnostic {
                 "found {total} call candidates for {target}, retaining the first {limit}"
             ),
             IncomingAmbiguous { target, signature } | IncomingUnproven { target, signature } => {
-                let target_file = loc().file.rel_path().to_string_lossy().replace('\\', "/");
-                let sites = self
-                    .location
-                    .iter()
-                    .skip(1)
-                    .map(|location| {
-                        (
-                            crate::path_utils::rel_path_string(&location.file),
-                            location.range.expect("call range"),
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                let target_file = RelativePath(&loc().file);
+                let sites = &self.location[1..];
+                let signature = OptionalString(signature);
+                let sites = OperandList(sites);
                 if matches!(&self.facts.payload, IncomingAmbiguous { .. }) {
                     brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                         format_args!(
-                            "incoming call target identity was ambiguous for {target} {signature:?} in {target_file} at {sites:?}; all candidates are unproven"
+                            "incoming call target identity was ambiguous for {target} {signature} in {target_file} at {sites}; all candidates are unproven"
                         ),
                         format_args!(
-                            "incoming call target identity was ambiguous for {target} {signature:?} in {target_file}; all candidates are unproven"
+                            "incoming call target identity was ambiguous for {target} {signature} in {target_file}; all candidates are unproven"
                         ),
-                        sites.iter(),
+                        self.location.iter().skip(1).map(Operand),
                     )
                 } else {
                     brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                         format_args!(
-                            "incoming call target identity was unproven for {target} {signature:?} in {target_file} at {sites:?}"
+                            "incoming call target identity was unproven for {target} {signature} in {target_file} at {sites}"
                         ),
                         format_args!(
-                            "incoming call target identity was unproven for {target} {signature:?} in {target_file}"
+                            "incoming call target identity was unproven for {target} {signature} in {target_file}"
                         ),
-                        sites.iter(),
+                        self.location.iter().skip(1).map(Operand),
                     )
                 }
             }
             UsageIncomplete { diagnostics } => {
                 brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-                    format_args!("Usage analysis is incomplete: {diagnostics:?}"),
+                    format_args!("Usage analysis is incomplete: {}", OperandList(diagnostics)),
                     format_args!("Usage analysis is incomplete"),
-                    diagnostics.iter(),
+                    diagnostics.iter().map(Operand),
                 )
             }
             Failure { reason } => match reason {
@@ -2985,40 +3560,60 @@ impl CallRelationDiagnostic {
                 }
             },
             RustInventory { completion } => {
-                brokk_bifrost_core::bounded_prose!(
-                    "caller source reference inventory: {completion:?}"
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
+                    format_args!("caller source reference inventory: {}", Operand(completion)),
+                    &completion_summary(completion),
+                    format_args!(
+                        "caller source reference inventory: {}",
+                        completion_state(completion)
+                    ),
+                    completion_reasons(completion).iter().map(Operand),
                 )
             }
             RustShape { coverage } => {
-                brokk_bifrost_core::bounded_prose!("call shape is {coverage:?} at {:?}", range())
+                brokk_bifrost_core::bounded_prose!(
+                    "call shape is {} at {}",
+                    coverage.label(),
+                    Operand(&range())
+                )
             }
             GoShape { coverage } => {
-                brokk_bifrost_core::bounded_prose!("Go call shape is {coverage:?} at {:?}", range())
+                brokk_bifrost_core::bounded_prose!(
+                    "Go call shape is {} at {}",
+                    coverage.label(),
+                    Operand(&range())
+                )
             }
             RustStructuredReferenceUnavailable => {
                 brokk_bifrost_core::bounded_prose!(
-                    "call has no structured callee reference at {:?}",
-                    range()
+                    "call has no structured callee reference at {}",
+                    Operand(&range())
                 )
             }
             RustReferenceUnavailable => {
-                brokk_bifrost_core::bounded_prose!("call has no native reference at {:?}", range())
+                brokk_bifrost_core::bounded_prose!(
+                    "call has no native reference at {}",
+                    Operand(&range())
+                )
             }
             RustCanonicalOwnerUnavailable => {
-                brokk_bifrost_core::bounded_prose!("call has no canonical owner at {:?}", range())
+                brokk_bifrost_core::bounded_prose!(
+                    "call has no canonical owner at {}",
+                    Operand(&range())
+                )
             }
             RustTargetUnavailable => brokk_bifrost_core::bounded_prose!(
-                "call at {:?} has no complete callable unit projection",
-                range()
+                "call at {} has no complete callable unit projection",
+                Operand(&range())
             ),
             GoStructuredReferenceUnavailable => brokk_bifrost_core::bounded_prose!(
-                "Go call has no structured callee reference at {:?}",
-                range()
+                "Go call has no structured callee reference at {}",
+                Operand(&range())
             ),
             GoSelectedReferenceUnavailable => {
                 brokk_bifrost_core::bounded_prose!(
-                    "call has no selected native reference at {:?}",
-                    loc().range
+                    "call has no selected native reference at {}",
+                    OptionalOperand(&loc().range)
                 )
             }
             GoCanonicalOwnerUnavailable => brokk_bifrost_core::bounded_prose!(
@@ -3036,115 +3631,152 @@ impl CallRelationDiagnostic {
                 namespace,
                 targets,
                 completion,
-            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
                 format_args!(
-                    "call at {}..{} has no workspace target and no exact external proof; site kind {site_kind:?}, namespace {namespace:?}, targets {targets:?}, completion {completion:?}",
+                    "call at {}..{} has no workspace target and no exact external proof; site kind {}, namespace {}, targets {}, completion {}",
                     range().start_byte,
-                    range().end_byte
+                    range().end_byte,
+                    site_kind.label(),
+                    namespace.label(),
+                    OperandList(targets),
+                    Operand(completion)
                 ),
+                &completion_summary(completion),
                 format_args!(
-                    "call at {}..{} has no workspace target and no exact external proof; site kind {site_kind:?}, namespace {namespace:?}, completion {completion:?}",
+                    "call at {}..{} has no workspace target and no exact external proof; site kind {}, namespace {}, completion {}",
                     range().start_byte,
-                    range().end_byte
+                    range().end_byte,
+                    site_kind.label(),
+                    namespace.label(),
+                    completion_state(completion)
                 ),
-                targets.iter(),
+                targets.iter().map(Operand),
             ),
-            NativeUnavailable { reason } => brokk_bifrost_core::bounded_prose!("{reason:?}"),
-            NativeStale { reason } => brokk_bifrost_core::bounded_prose!("{reason:?}"),
+            NativeUnavailable { reason } => {
+                brokk_bifrost_core::bounded_prose!("{}", Operand(reason))
+            }
+            NativeStale { reason } => brokk_bifrost_core::bounded_prose!("{}", Operand(reason)),
             RustAmbiguous { targets } => {
                 brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                     format_args!(
-                        "native call at {:?} has ambiguous canonical targets: {targets:?}",
-                        range()
+                        "native call at {} has ambiguous canonical targets: {}",
+                        Operand(&range()),
+                        OperandList(targets)
                     ),
                     format_args!(
-                        "native call at {:?} has ambiguous canonical targets",
-                        range()
+                        "native call at {} has ambiguous canonical targets",
+                        Operand(&range())
                     ),
-                    targets.iter(),
+                    targets.iter().map(Operand),
                 )
             }
             RustSelectedAmbiguous { targets } => {
                 brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                     format_args!(
-                        "selected Rust call for {} at {} {:?} has ambiguous targets: {targets:?}",
+                        "selected Rust call for {} at {} {} has ambiguous targets: {}",
                         self.context,
-                        crate::path_utils::rel_path_string(&loc().file),
-                        range()
+                        RelativePath(&loc().file),
+                        Operand(&range()),
+                        OperandList(targets)
                     ),
                     format_args!(
-                        "selected Rust call for {} at {} {:?} has ambiguous targets",
+                        "selected Rust call for {} at {} {} has ambiguous targets",
                         self.context,
-                        crate::path_utils::rel_path_string(&loc().file),
-                        range()
+                        RelativePath(&loc().file),
+                        Operand(&range())
                     ),
-                    targets.iter(),
+                    targets.iter().map(Operand),
                 )
             }
             RustIncomplete {
                 completion,
                 receivers,
-            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
                 format_args!(
-                    "call resolution at {:?}: {completion:?}; receiver dispositions: {receivers:?}",
-                    range()
+                    "call resolution at {}: {}; receiver dispositions: {}",
+                    Operand(&range()),
+                    Operand(completion),
+                    OperandList(receivers)
                 ),
-                format_args!("RustIncomplete call relation evidence"),
-                receivers.iter(),
+                &completion_summary(completion),
+                format_args!(
+                    "call resolution at {}: {}",
+                    Operand(&range()),
+                    completion_state(completion)
+                ),
+                receivers.iter().map(Operand),
             ),
             RustSelectedIncomplete {
                 completion,
                 receivers,
-            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
                 format_args!(
-                    "selected Rust call for {} at {} {:?} has incomplete call-target evidence: {completion:?}; receiver dispositions: {receivers:?}",
+                    "selected Rust call for {} at {} {} has incomplete call-target evidence: {}; receiver dispositions: {}",
                     self.context,
-                    crate::path_utils::rel_path_string(&loc().file),
-                    range()
+                    RelativePath(&loc().file),
+                    Operand(&range()),
+                    Operand(completion),
+                    OperandList(receivers)
                 ),
-                format_args!("RustSelectedIncomplete call relation evidence"),
-                receivers.iter(),
+                &completion_summary(completion),
+                format_args!(
+                    "selected Rust call for {} at {} {}: {}",
+                    self.context,
+                    RelativePath(&loc().file),
+                    Operand(&range()),
+                    completion_state(completion)
+                ),
+                receivers.iter().map(Operand),
             ),
             RustExternalTerminal => brokk_bifrost_core::bounded_prose!(
-                "native call at {:?} reaches a declared external terminal",
-                range()
+                "native call at {} reaches a declared external terminal",
+                Operand(&range())
             ),
             RustCandidateBound { .. } => {
                 brokk_bifrost_core::bounded_prose!(
-                    "call at {:?} exceeds its candidate bound",
-                    range()
+                    "call at {} exceeds its candidate bound",
+                    Operand(&range())
                 )
             }
             RustBudget { limit, work } => {
                 brokk_bifrost_core::bounded_prose!(
-                    "native outgoing resolution exceeded {limit:?} after {work:?}"
+                    "native outgoing resolution exceeded {} after {}",
+                    limit.as_str(),
+                    Operand(work)
                 )
             }
             GoBudget { limit, work } => {
                 brokk_bifrost_core::bounded_prose!(
-                    "native Go outgoing resolution exceeded {limit:?} after {work:?}"
+                    "native Go outgoing resolution exceeded {} after {}",
+                    limit.as_str(),
+                    Operand(work)
                 )
             }
             RustIncomingBudget { limits } => {
                 brokk_bifrost_core::bounded_prose!(
-                    "selected Rust incoming call projection exceeded limits {limits:?}"
+                    "selected Rust incoming call projection exceeded {}",
+                    Operand(limits)
                 )
             }
             RustIncomingOmitted { lane, count } => brokk_bifrost_core::bounded_prose!(
                 "{count} incoming call sites kept unproven because the {lane} budget stopped their binding recheck"
             ),
             RustTargetNotCallable { target } => {
-                brokk_bifrost_core::bounded_prose!("native call target is not callable: {target:?}")
+                brokk_bifrost_core::bounded_prose!(
+                    "native call target is not callable: {}",
+                    Operand(target)
+                )
             }
             GoAmbiguous { targets } => {
                 brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                     format_args!(
-                        "Go call at {}..{} has ambiguous canonical targets: {targets:?}",
+                        "Go call at {}..{} has ambiguous canonical targets: {}",
                         range().start_byte,
-                        range().end_byte
+                        range().end_byte,
+                        OperandList(targets)
                     ),
                     format_args!("GoAmbiguous call relation evidence"),
-                    targets.iter(),
+                    targets.iter().map(Operand),
                 )
             }
             GoCandidateBound { .. } => brokk_bifrost_core::bounded_prose!(
@@ -3155,14 +3787,22 @@ impl CallRelationDiagnostic {
             GoIncomplete {
                 completion,
                 receivers,
-            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+            } => brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
                 format_args!(
-                    "call resolution at {}..{}: {completion:?}; receiver dispositions: {receivers:?}",
+                    "call resolution at {}..{}: {}; receiver dispositions: {}",
                     range().start_byte,
-                    range().end_byte
+                    range().end_byte,
+                    Operand(completion),
+                    OperandList(receivers)
                 ),
-                format_args!("GoIncomplete call relation evidence"),
-                receivers.iter(),
+                &completion_summary(completion),
+                format_args!(
+                    "call resolution at {}..{}: {}",
+                    range().start_byte,
+                    range().end_byte,
+                    completion_state(completion)
+                ),
+                receivers.iter().map(Operand),
             ),
             GoExternalReceiver { target } => {
                 brokk_bifrost_core::bounded_prose!(
@@ -3206,9 +3846,10 @@ impl CallRelationDiagnostic {
                     _ => "Java",
                 };
                 brokk_bifrost_core::bounded_prose!(
-                    "selected {language} call at {} {:?} has no callable owner; enclosing: {enclosing:?}",
-                    crate::path_utils::rel_path_string(&loc().file),
-                    range()
+                    "selected {language} call at {} {} has no callable owner; enclosing: {}",
+                    RelativePath(&loc().file),
+                    Operand(&range()),
+                    OptionalOperand(enclosing)
                 )
             }
             GoSourceUnavailable => {
@@ -3258,22 +3899,27 @@ impl CallRelationDiagnostic {
                 )
             }
             JavaBindingCount { count, enclosing } => brokk_bifrost_core::bounded_prose!(
-                "selected Java binding target count is {count:?} at {} {:?}; enclosing: {enclosing:?}",
-                crate::path_utils::rel_path_string(&loc().file),
-                range()
+                "selected Java binding target count is {} at {} {}; enclosing: {}",
+                OptionalNumber(count),
+                RelativePath(&loc().file),
+                Operand(&range()),
+                OptionalOperand(enclosing)
             ),
             JavaCallerIncomplete { kind } => brokk_bifrost_core::bounded_prose!(
-                "Java caller identity is incomplete at {:?}: {kind}",
-                range()
+                "Java caller identity is incomplete at {}: {kind}",
+                Operand(&range())
             ),
             RustInventoryIncomplete { target, reason } => brokk_bifrost_core::bounded_prose!(
-                "selected Rust reverse call inventory for {target} is incomplete: {reason:?}"
+                "selected Rust reverse call inventory for {target} is incomplete: {}",
+                Operand(reason)
             ),
             GoInventoryIncomplete { target, reason } => brokk_bifrost_core::bounded_prose!(
-                "selected Go incoming-call inventory is incomplete for {target}: {reason:?}"
+                "selected Go incoming-call inventory is incomplete for {target}: {}",
+                Operand(reason)
             ),
             JavaInventoryIncomplete { target, reason } => brokk_bifrost_core::bounded_prose!(
-                "selected Java incoming-call inventory is incomplete for {target}: {reason:?}"
+                "selected Java incoming-call inventory is incomplete for {target}: {}",
+                Operand(reason)
             ),
             RustInactiveCfgTarget {
                 target,
@@ -3281,10 +3927,7 @@ impl CallRelationDiagnostic {
                 line,
                 cfg_predicate,
             } => {
-                let loc = match line {
-                    Some(l) => format!("{file}:{l}"),
-                    None => file.clone(),
-                };
+                let loc = CfgLocation(file, *line);
                 brokk_bifrost_core::bounded_prose!(
                     "target {target} is inactive under the selected Rust cfg (#[cfg({cfg_predicate})] at {loc}); callers under that configuration were not enumerated"
                 )
@@ -3295,10 +3938,7 @@ impl CallRelationDiagnostic {
                 line,
                 cfg_predicate,
             } => {
-                let loc = match line {
-                    Some(l) => format!("{file}:{l}"),
-                    None => file.clone(),
-                };
+                let loc = CfgLocation(file, *line);
                 brokk_bifrost_core::bounded_prose!(
                     "candidate call site to {target} at {loc} is inactive under the selected Rust cfg (#[cfg({cfg_predicate})])"
                 )
@@ -3808,6 +4448,9 @@ fn canonical_incomplete_read_digest(read: &crate::analyzer::QueryReadIncomplete)
         Read::Attributed(_) => unreachable!("base_cause unwraps Attributed"),
         Read::Cancelled => {
             hasher.field("kind", &[0]);
+        }
+        Read::ProviderNotPrepared => {
+            hasher.field("kind", &[11]);
         }
         Read::BudgetRefusal => {
             hasher.field("kind", &[10]);
@@ -7321,6 +7964,7 @@ impl CallDispatchSession {
         };
         self.retained_syntax_bytes()
             .saturating_add(self.special_dispatch_memos.named_retained_bytes())
+            .saturating_add(self.special_dispatch_memos.session_retained_bytes())
             .saturating_add(automatic)
             .saturating_add(cpp_lookup_cache_bytes(&self.cpp_dispatch_cache))
     }
@@ -7342,7 +7986,7 @@ impl CallDispatchSession {
     }
 
     pub(crate) fn discard_optional_special_memos(&mut self) {
-        self.special_dispatch_memos.discard_named();
+        self.special_dispatch_memos.discard_optional();
     }
 
     pub(crate) fn discard_optional_retention(&mut self) {
@@ -7757,11 +8401,19 @@ impl CallDispatchSession {
         let special_dispatch_memos = &mut self.special_dispatch_memos;
         let mut dispatch_special =
             |macro_proof_request: Option<&dyn super::call_conversion::ConversionProofRequest>| {
+                let source_witness = syntax.macro_source().map(|source| {
+                    CallDispatchSourceWitness::new(
+                        Arc::clone(&self.exact_source),
+                        self.file.clone(),
+                        source.prepared.source_oid(),
+                    )
+                });
                 let language_request = CallDispatchLanguageRequest {
                     analyzer,
                     token: macro_proof_request.map_or(token, |proof| proof.token()),
                     file: &self.file,
                     source: &self.exact_source,
+                    source_witness: source_witness.as_ref(),
                     tree,
                     macro_inventory: syntax.macro_inventory(tree),
                     macro_source: syntax.macro_source(),
@@ -7972,20 +8624,11 @@ impl CallDispatchSession {
                 outcome,
                 Some(&site),
                 self.prefetched_expansions.get(&callee_key),
-                definition_session.as_deref_mut(),
+                definition_session,
             ),
             max_candidates,
             self.language,
             Some(&site),
-        );
-        refine_resolved_call_target_proofs(
-            &mut lookup,
-            self.language,
-            analyzer,
-            token,
-            &self.file,
-            &site,
-            definition_session,
         );
         refine_selector_call_target_at_call(
             &mut lookup,
@@ -8205,6 +8848,13 @@ impl CallRelationService {
         let mut lookups = vec![None; call_spans.len()];
         let mut resolvable = Vec::with_capacity(call_spans.len());
         let mut special_dispatch_memos = SpecialDispatchMemos::default();
+        let source_witness = syntax.macro_source().map(|source| {
+            CallDispatchSourceWitness::new(
+                Arc::clone(&exact_source),
+                file.clone(),
+                source.prepared.source_oid(),
+            )
+        });
         for (index, call_span) in call_spans.iter().enumerate() {
             let tree = syntax.tree(call_span);
             if let Some(lookup) = language_support_for_hook(language, "call_relation_provider")
@@ -8214,6 +8864,7 @@ impl CallRelationService {
                         token,
                         file,
                         source: &exact_source,
+                        source_witness: source_witness.as_ref(),
                         tree,
                         macro_inventory: syntax.macro_inventory(tree),
                         macro_source: syntax.macro_source(),
@@ -8296,15 +8947,6 @@ impl CallRelationService {
                 limits.max_candidates,
                 language,
                 Some(&site),
-            );
-            refine_resolved_call_target_proofs(
-                &mut lookup,
-                language,
-                analyzer,
-                token,
-                file,
-                &site,
-                Some(&mut definition_session),
             );
             if language == Language::Go {
                 refine_selector_call_target_at_call(
@@ -8439,7 +9081,9 @@ impl CallRelationService {
             limits.max_source_bytes,
         );
         assert_eq!(queries.len(), legacy.len());
-        for ((index, target), query) in indices.into_iter().zip(&legacy).zip(queries) {
+        for ((index, target), (query, provider_stop, stopped_work)) in
+            indices.into_iter().zip(&legacy).zip(queries)
+        {
             answers[index] = Some(Self::project_incoming_query(
                 analyzer,
                 token,
@@ -8447,6 +9091,8 @@ impl CallRelationService {
                 limits,
                 cancellation,
                 query,
+                provider_stop,
+                stopped_work,
             ));
         }
         let is_cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
@@ -8480,13 +9126,25 @@ impl CallRelationService {
                             result.caller_inventory == CallerInventoryCoverage::Complete;
                         result.inventory_incomplete_only_by_content_refusals = result.inventory_incomplete_only_by_source_refusals && gaps.iter().all(|source| matches!(source.class, crate::analyzer::selected_source_gaps::RefusedSourceClass::Content(_)));
                         result.caller_inventory = CallerInventoryCoverage::Incomplete;
-                        add_source_refusal_diagnostics(
-                            analyzer,
-                            target,
-                            &mut result,
-                            &gaps,
-                            cancellation,
-                        );
+                        let (_, stopped) = crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+                            add_source_refusal_diagnostics(
+                                analyzer,
+                                target,
+                                &mut result,
+                                &gaps,
+                                cancellation,
+                            );
+                        });
+                        if stopped {
+                            result.sites.clear();
+                            result.dispatch_candidates.clear();
+                            result.external_terminal_sites.clear();
+                            result.truncated = true;
+                            result.caller_inventory = CallerInventoryCoverage::Incomplete;
+                            result.inventory_incomplete_only_by_source_refusals = false;
+                            result.inventory_incomplete_only_by_content_refusals = false;
+                            Self::record_incoming_provider_stop(&mut result.diagnostics, target);
+                        }
                     }
                 }
                 // Checked when the answer is published, after the refusal
@@ -8820,6 +9478,24 @@ impl CallRelationService {
         None
     }
 
+    fn record_incoming_provider_stop(
+        diagnostics: &mut Vec<CallRelationDiagnostic>,
+        target: &CodeUnit,
+    ) {
+        diagnostics.push(CallRelationDiagnostic::analysis_failed(
+            CallRelationDiagnosticPayload::UsageIncomplete {
+                diagnostics: vec![CallRelationUsageFailure {
+                    fq_name: target.fq_name().to_string(),
+                    strategy: "provider_admission".to_owned(),
+                    reason_kind: "semantic_evidence_unavailable".to_owned(),
+                }],
+            },
+            target.fq_name().to_string(),
+            "semantic_incomplete".to_owned(),
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)] // Carries the admitted query and its stop receipt into projection.
     fn project_incoming_query(
         analyzer: &dyn IAnalyzer,
         token: QueryToken<'_>,
@@ -8827,6 +9503,8 @@ impl CallRelationService {
         limits: CallRelationLimits,
         cancellation: Option<&CancellationToken>,
         query: super::finder::QueryResult,
+        provider_stop: Option<crate::analyzer::QueryReadIncomplete>,
+        stopped_work: usize,
     ) -> CallRelationResult {
         let mut budget_refusals = Vec::new();
         if query.candidate_files_budget_exhausted {
@@ -8847,10 +9525,14 @@ impl CallRelationService {
         let mut work = CallRelationWork {
             scanned_files: query.candidate_files.len(),
             scanned_source_bytes: query.scanned_source_bytes,
-            examined_candidates: 0,
+            examined_candidates: stopped_work,
         };
         let query_cancelled = query.completion == UsageQueryCompletion::Cancelled;
         let (mut hits, mut truncated, mut diagnostics) = call_hits(query.result, target);
+        if provider_stop.is_some() {
+            truncated = true;
+            Self::record_incoming_provider_stop(&mut diagnostics, target);
+        }
         if query.source_bytes_truncated {
             diagnostics.push(CallRelationDiagnostic::new(
                 CallRelationDiagnosticCode::ScanGrantRefused(CallRelationScanLimit::SourceBytes),
@@ -8872,8 +9554,9 @@ impl CallRelationService {
         truncated |= query.candidate_files_truncated || query.source_bytes_truncated;
         let mut syntax_cache = CallSyntaxCache::default();
         let mut sites = Vec::new();
-        let mut cancelled = query_cancelled;
-        truncated |= query_cancelled;
+        let mut cancelled =
+            query_cancelled || cancellation.is_some_and(CancellationToken::is_cancelled);
+        truncated |= cancelled;
         let mut omitted = 0usize;
         // call_hits flattens HashMaps, so its order varies between runs. Sort
         // before the cap so the retained candidates are the same on every run.
@@ -8920,7 +9603,12 @@ impl CallRelationService {
             ) {
                 continue;
             }
-            work.examined_candidates = work.examined_candidates.saturating_add(1);
+            if stopped_work == 0 {
+                work.examined_candidates = work.examined_candidates.saturating_add(1);
+            }
+            if provider_stop.is_some() {
+                continue;
+            }
             match project_incoming_call_hit(analyzer, &mut syntax_cache, target, hit, proof) {
                 Ok(site) => sites.push(site),
                 Err(IncomingCallOmission::KeywordLabel) => {}
@@ -8936,11 +9624,13 @@ impl CallRelationService {
             truncated = true;
             append_incoming_projection_omission(&mut diagnostics, target, omitted);
         }
-        if language_support_for_hook(
-            language_for_file(target.source()),
-            "incoming_call_target_proof",
-        )
-        .is_some_and(|support| support.refine_legacy_incoming_overload_families())
+        if !cancelled
+            && provider_stop.is_none()
+            && language_support_for_hook(
+                language_for_file(target.source()),
+                "incoming_call_target_proof",
+            )
+            .is_some_and(|support| support.refine_legacy_incoming_overload_families())
         {
             let (refined, target_lookup_truncated) = refine_incoming_call_targets(
                 analyzer,
@@ -8958,23 +9648,28 @@ impl CallRelationService {
         // Usage graphs intentionally suppress references enclosed by the target
         // itself. Recover those exact recursive edges from the target's own
         // outgoing relation so incoming and outgoing traversal stay symmetric.
-        if !cancelled {
-            let recursive = Self::outgoing_bounded(
-                analyzer,
-                token,
-                target,
-                CallRelationLimits {
-                    receiver_budget: limits.receiver_budget,
-                    max_files: limits.max_files.saturating_sub(work.scanned_files),
-                    max_source_bytes: limits
-                        .max_source_bytes
-                        .saturating_sub(work.scanned_source_bytes),
-                    max_candidates: limits
-                        .max_candidates
-                        .saturating_sub(work.examined_candidates),
-                },
-                cancellation,
-            );
+        let mut recovery_stopped = false;
+        if !cancelled && provider_stop.is_none() {
+            let (recursive, stopped) =
+                crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+                    Self::outgoing_bounded(
+                        analyzer,
+                        token,
+                        target,
+                        CallRelationLimits {
+                            receiver_budget: limits.receiver_budget,
+                            max_files: limits.max_files.saturating_sub(work.scanned_files),
+                            max_source_bytes: limits
+                                .max_source_bytes
+                                .saturating_sub(work.scanned_source_bytes),
+                            max_candidates: limits
+                                .max_candidates
+                                .saturating_sub(work.examined_candidates),
+                        },
+                        cancellation,
+                    )
+                });
+            recovery_stopped = stopped;
             work.add(recursive.work);
             for refusal in recursive.budget_refusals {
                 refusal.record(&mut budget_refusals);
@@ -9012,6 +9707,13 @@ impl CallRelationService {
                 .with_count(omitted),
             );
         }
+        if recovery_stopped {
+            sites.clear();
+            truncated = true;
+            Self::record_incoming_provider_stop(&mut diagnostics, target);
+        }
+        cancelled |= cancellation.is_some_and(CancellationToken::is_cancelled);
+        truncated |= cancelled;
         CallRelationDiagnostic::deduplicate(&mut diagnostics);
         CallRelationResult {
             sites,
@@ -10483,31 +11185,6 @@ fn apply_dispatch_outcome_with_flags(
     }
 }
 
-/// Let the language that owns a resolved call refine target proof from its
-/// structured receiver evidence.
-fn refine_resolved_call_target_proofs<'a>(
-    lookup: &mut CallDispatchLookup,
-    language: Language,
-    analyzer: &'a dyn IAnalyzer,
-    token: QueryToken<'_>,
-    file: &ProjectFile,
-    site: &ExternalCalleeSite<'_>,
-    definition_session: Option<&mut (dyn super::get_definition::DefinitionDispatchSession + 'a)>,
-) {
-    if lookup.status != Some(DefinitionLookupStatus::Resolved) || lookup.targets.is_empty() {
-        return;
-    }
-    match definition_session {
-        // The retained operation's resolver refines through its own receipt.
-        Some(session) => {
-            session.refine_resolved_call_targets(token, file, site, &mut lookup.targets);
-        }
-        None => language_support_for_hook(language, "refine_resolved_call_targets")
-            .expect("every resolved call language has registered support")
-            .refine_resolved_call_targets(analyzer, token, file, site, &mut lookup.targets),
-    }
-}
-
 /// The canonical owner of a Java method-invocation object that the definition
 /// resolver proved to be a type qualifier.
 ///
@@ -11648,6 +12325,148 @@ pub fn native_incoming_preflight(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12527: overflow keeps completion kinds and whole receiver and target records"
+    )]
+    fn completion_overflow_keeps_kinds_and_details() {
+        use super::*;
+        let reason = CallRelationCompletionReason {
+            kind: CallRelationCompletionReasonKind::UnsupportedSemantic,
+            target: Some(CallRelationCanonicalTarget::Named {
+                name: "long target ".repeat(30),
+            }),
+            boundary: None,
+        };
+        let cancelled = CallRelationCompletionReason {
+            kind: CallRelationCompletionReasonKind::Cancelled,
+            ..reason.clone()
+        };
+        let reasons: Vec<_> = (0..40)
+            .map(|i| {
+                if i % 2 == 0 {
+                    reason.clone()
+                } else {
+                    cancelled.clone()
+                }
+            })
+            .collect();
+        let completion = CallRelationCompletion::Incomplete(reasons.clone());
+        let file = ProjectFile::new(std::env::temp_dir(), "source.rs");
+        let range = Range {
+            start_byte: 1,
+            end_byte: 2,
+            start_line: 3,
+            end_line: 4,
+        };
+        let short = |name: &str| CallRelationCanonicalTarget::Named { name: name.into() };
+        let receivers = vec![
+            CallRelationReceiverDisposition {
+                target: short("first"),
+                channels: CallRelationReceiverChannels::None,
+                gap: None,
+            },
+            CallRelationReceiverDisposition {
+                target: short("second"),
+                channels: CallRelationReceiverChannels::None,
+                gap: None,
+            },
+        ];
+        let targets = vec![short("first"), short("second")];
+        let retained = |text: &str| -> (usize, usize, String) {
+            let total = text
+                .split_once("total_items=")
+                .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .expect("total count")
+                .parse()
+                .expect("numeric total count");
+            let (prefix, omitted) = text
+                .rsplit_once("], omitted_items=")
+                .expect("omission count");
+            let items = prefix
+                .split_once("retained_items=[")
+                .expect("retained items")
+                .1
+                .to_owned();
+            (
+                total,
+                omitted.parse().expect("numeric omission count"),
+                items,
+            )
+        };
+        let message = |payload: CallRelationDiagnosticPayload| {
+            CallRelationDiagnostic::new(
+                CallRelationDiagnosticCode::AnalysisFailed,
+                payload.at(&file, Some(range)),
+                "target".into(),
+            )
+            .message()
+            .as_str()
+            .to_owned()
+        };
+        // Long completion reasons must not starve the receiver or target
+        // records; their kinds stay in the finite summary.
+        let receiver_text = receivers
+            .iter()
+            .map(|receiver| format!("{}", Operand(receiver)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let target_text = targets
+            .iter()
+            .map(|target| format!("{}", Operand(target)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (payload, expected) in [
+            (
+                CallRelationDiagnosticPayload::RustIncomplete {
+                    completion: completion.clone(),
+                    receivers: receivers.clone(),
+                },
+                &receiver_text,
+            ),
+            (
+                CallRelationDiagnosticPayload::GoIncomplete {
+                    completion: completion.clone(),
+                    receivers: receivers.clone(),
+                },
+                &receiver_text,
+            ),
+            (
+                CallRelationDiagnosticPayload::GoNoWorkspaceTarget {
+                    site_kind: brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ValueReference,
+                    namespace: brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Value,
+                    targets: targets.clone(),
+                    completion: completion.clone(),
+                },
+                &target_text,
+            ),
+        ] {
+            let text = message(payload);
+            assert!(
+                text.contains("completion_kinds=[cancelled, unsupported_semantic]"),
+                "{text}"
+            );
+            assert_eq!(retained(&text), (2, 0, expected.clone()), "{text}");
+        }
+        // Inventory has only completion reasons, so they are the records.
+        let text = message(CallRelationDiagnosticPayload::RustInventory { completion });
+        assert!(
+            text.contains("completion_kinds=[cancelled, unsupported_semantic]"),
+            "{text}"
+        );
+        let (total, omitted, items) = retained(&text);
+        assert_eq!(total, reasons.len(), "{text}");
+        assert!(omitted > 0 && omitted < total, "{text}");
+        assert_eq!(
+            items,
+            reasons[..total - omitted]
+                .iter()
+                .map(|reason| format!("{}", Operand(reason)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#17890: ambiguous external selector candidates must not silently exclude a target"
@@ -11758,6 +12577,63 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn cancelled_token_wins_over_stopped_incoming_projection() {
+        use crate::analyzer::usages::finder::QueryResult;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete};
+
+        let analyzer = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let temp = tempfile::tempdir().unwrap();
+        let target = CodeUnit::new(
+            ProjectFile::new(temp.path(), "test.py"),
+            CodeUnitType::Function,
+            "",
+            "target",
+        );
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let query = QueryResult {
+            candidate_files_budget_exhausted: false,
+            completion: UsageQueryCompletion::Complete,
+            candidate_files: Default::default(),
+            candidate_files_truncated: false,
+            source_bytes_truncated: false,
+            source_byte_refusal: None,
+            unavailable_sources: Vec::new(),
+            refused_sources: Vec::new(),
+            scanned_source_bytes: 0,
+            candidate_files_sample: None,
+            result: FuzzyResult::Incomplete {
+                hits_by_overload: Default::default(),
+                unproven_by_overload: Default::default(),
+                unproven_total_by_overload: Default::default(),
+                diagnostics: Vec::new(),
+            },
+            proof_authority: UsageProofAuthority::Legacy,
+            graph_failure: None,
+            advisory_diagnostics: Vec::new(),
+        };
+        let result = CallRelationService::project_incoming_query(
+            &analyzer,
+            scope.token(),
+            &target,
+            CallRelationLimits {
+                receiver_budget: Default::default(),
+                max_files: 10,
+                max_source_bytes: 1000,
+                max_candidates: 10,
+            },
+            Some(&cancellation),
+            query,
+            Some(QueryReadIncomplete::ProviderNotPrepared),
+            0,
+        );
+        assert!(result.cancelled, "{result:#?}");
+        assert!(result.truncated, "{result:#?}");
+        assert!(result.sites.is_empty(), "{result:#?}");
+    }
+
+    #[test]
     fn provider_stop_digest_preserves_legacy_bytes() {
         use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
         let read = crate::analyzer::QueryReadIncomplete::ProofStopped {
@@ -11820,6 +12696,61 @@ mod tests {
         );
         assert!(session.retained_bytes() >= syntax + 2048);
         session.discard_optional_special_memos();
+        assert_eq!(session.retained_bytes(), syntax);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "8a77c7e2bef8: cached session admission bypassed dispatch-session retention accounting"
+    )]
+    fn session_admission_is_charged_and_eviction_returns_its_bytes() {
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(temp.path(), "src/lib.rs");
+        let mut session = CallRelationService::dispatch_session_retained_across_calls(
+            file,
+            Arc::from("fn a() {}"),
+        );
+        let syntax = session.retained_bytes();
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        let admission = Arc::new(vec![0u8; 2048]);
+        assert!(session.special_dispatch_memos.set_session_value(
+            Arc::clone(&admission),
+            2048,
+            &budget,
+        ));
+        assert!(
+            session
+                .special_dispatch_memos
+                .session_value::<Vec<u8>>()
+                .is_some()
+        );
+        let charged = session.retained_bytes();
+        assert!(
+            charged >= syntax + 2048,
+            "cached admission must report its bytes: {charged} vs {syntax}"
+        );
+        session.discard_optional_special_memos();
+        assert!(
+            session
+                .special_dispatch_memos
+                .session_value::<Vec<u8>>()
+                .is_none()
+        );
+        assert_eq!(session.retained_bytes(), syntax);
+
+        assert!(!session.special_dispatch_memos.set_session_value(
+            Arc::clone(&admission),
+            2048,
+            &RetentionBudget::retain_nothing(),
+        ));
+        assert!(
+            session
+                .special_dispatch_memos
+                .session_value::<Vec<u8>>()
+                .is_none()
+        );
         assert_eq!(session.retained_bytes(), syntax);
     }
 

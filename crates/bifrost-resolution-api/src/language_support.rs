@@ -114,6 +114,15 @@ pub trait StoreLanguageSupport: Send + Sync {
         false
     }
 
+    /// Whether a variable (runtime value) reading of a qualified name
+    /// obscures the type reading of the same spelling, so a proved runtime
+    /// qualifier value discharges the direct type route. Java obscures a
+    /// type name by a variable of the same name (JLS 6.4.2); other
+    /// languages keep both readings.
+    fn variable_obscures_type_name(&self) -> bool {
+        false
+    }
+
     /// Selected module authority for an OwnModule definition anchor. A language
     /// without this policy cannot have persisted module-anchored declarations.
     fn selected_definition_module_anchor(

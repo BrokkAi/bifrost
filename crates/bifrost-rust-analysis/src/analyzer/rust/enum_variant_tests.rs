@@ -141,6 +141,7 @@ fn vortex_bench() {}
     let rust = RustAnalyzer::new(project.project_dyn());
     let file = project.file("src/lib.rs");
     let _ = rust.get_analyzed_files();
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let declarations = rust.declarations(&file);
     let field = |short_name: &str| {
         declarations

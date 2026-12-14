@@ -91,6 +91,23 @@ pub fn report_comment_density_for_code_unit(
     analyzer: &dyn IAnalyzer,
     params: ReportCommentDensityForCodeUnitParams,
 ) -> ReportCommentDensityForCodeUnitResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || report_comment_density_for_code_unit_once(analyzer, params.clone()),
+        |result, _| {
+            crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                result,
+                crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+            )
+        },
+    )
+}
+
+fn report_comment_density_for_code_unit_once(
+    analyzer: &dyn IAnalyzer,
+    params: ReportCommentDensityForCodeUnitParams,
+) -> ReportCommentDensityForCodeUnitResult {
     let cap = if params.max_lines > 0 {
         params.max_lines
     } else {
@@ -192,6 +209,23 @@ fn comment_density_for_code_unit_report(
 /// Unsupported files and missing files produce single-line placeholders so the
 /// output stays useful when callers pass mixed lists.
 pub fn report_comment_density_for_files(
+    analyzer: &dyn IAnalyzer,
+    params: ReportCommentDensityForFilesParams,
+) -> ReportCommentDensityForFilesResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || report_comment_density_for_files_once(analyzer, params.clone()),
+        |result, _| {
+            crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                result,
+                crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+            )
+        },
+    )
+}
+
+fn report_comment_density_for_files_once(
     analyzer: &dyn IAnalyzer,
     params: ReportCommentDensityForFilesParams,
 ) -> ReportCommentDensityForFilesResult {

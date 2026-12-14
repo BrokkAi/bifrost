@@ -477,11 +477,11 @@ mod tests {
             arena.reference_answers.insert(
                 meta,
                 ClosedQueryValue::new(
-                    Arc::new(ResolutionAnswer::new(
+                    AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                         vec![meta],
                         vec![],
                         ResolutionCompletion::Complete,
-                    )),
+                    ))),
                     QueryObligations::empty(),
                 ),
             );
@@ -1025,6 +1025,7 @@ impl FactEvaluation<'_, '_> {
                     let answer = self
                         .hierarchy
                         .effective_reference_answer(reference, &mut cursor.obligations)
+                        .answer
                         .clone();
                     self.query_obligations
                         .node(QueryNode::Hierarchy(subject))

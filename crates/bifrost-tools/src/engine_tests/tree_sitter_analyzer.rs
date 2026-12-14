@@ -2906,7 +2906,9 @@ mod tests {
     #[test]
     fn issue_1748_double_colon_spellings_do_not_seek_for_rust() {
         let (_temp, project) = rust_scoped_lookup_project();
-        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(project);
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
 
         analyzer.reset_definition_candidate_row_read_count_for_test();
         analyzer.reset_structural_miss_spelling_count_for_test();
@@ -2987,7 +2989,9 @@ mod tests {
     #[test]
     fn issue_1748_dotted_rust_spellings_are_all_still_sought() {
         let (_temp, project) = rust_scoped_lookup_project();
-        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(project);
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
 
         analyzer.reset_definition_candidate_row_read_count_for_test();
         analyzer.reset_structural_miss_spelling_count_for_test();
@@ -3022,7 +3026,9 @@ mod tests {
         )
             .expect("write Rust fixture");
         let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
-        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(project);
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
 
         let target = analyzer
             .declarations(&file)
@@ -4188,8 +4194,10 @@ mod tests {
         assert!(files.len() > SOURCE_SNAPSHOT_FILE_STATE_INDEX_CAPACITY);
 
         let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
-        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
-        analyzer.get_all_declarations();
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(project);
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = &rust.inner;
+        assert!(!analyzer.get_all_declarations().is_empty());
         let outside = files
             .iter()
             .find(|file| analyzer.source_snapshot_file_state(file).is_none())
@@ -4458,10 +4466,11 @@ mod tests {
                 "pub struct Target;\npub fn use_target() { let _ = Target; }\n",
             )
             .build();
-        let analyzer = TreeSitterAnalyzer::new(
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(
             fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
         let scope = AnalyzerQueryScope::for_identifier_candidate_memo(&analyzer);
         let run_lookup = |identifier, limit| {
             let _site_scope = AnalyzerQueryScope::new(&analyzer);
@@ -4527,10 +4536,11 @@ mod tests {
                 "pub struct Target;\npub fn use_target() { let _ = Target; }\n",
             )
             .build();
-        let analyzer = TreeSitterAnalyzer::new(
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(
             fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
         let _scope = AnalyzerQueryScope::new(&analyzer);
         let memo = analyzer.definition_lookup_memo().expect("request memo");
         memo.reset_placement_memo_fills_for_test();
@@ -4589,10 +4599,11 @@ mod tests {
 
         // The memoized answer equals what an unused request computes, so the
         // memo cannot change declarations or completeness.
-        let fresh = TreeSitterAnalyzer::new(
+        let fresh_rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(
             fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&fresh_rust);
+        let fresh = fresh_rust.inner;
         let cold = fresh.lookup_declarations_by_fqn_limited("Target", 100, || true);
         assert_eq!(
             first, cold,
@@ -4968,23 +4979,23 @@ mod tests {
                 "pub struct Target;\npub fn use_target() { let _ = Target; }\n",
             )
             .build();
-        let fresh = TreeSitterAnalyzer::new(
-            fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
-        );
+        let fresh_rust =
+            brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&fresh_rust);
+        let fresh = &fresh_rust.inner;
         let cold_three = fresh.lookup_declarations_by_fqn_limited("Target", 3, || true);
         assert!(cold_three.complete);
 
-        let analyzer = TreeSitterAnalyzer::new(
-            fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
-        );
-        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let rust =
+            brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = &rust.inner;
+        let _scope = AnalyzerQueryScope::new(analyzer);
         let memo = analyzer.definition_lookup_memo().expect("request memo");
         let identity = PlacementMemoIdentity::default();
         let mut narrow_fills = 0;
         let narrow = memo.limited_fqn_declarations(
-            &analyzer,
+            analyzer,
             LimitedFqnRequest {
                 identity,
                 language: Language::Rust,
@@ -5006,7 +5017,7 @@ mod tests {
 
         let mut wide_fills = 0;
         let wide = memo.limited_fqn_declarations(
-            &analyzer,
+            analyzer,
             LimitedFqnRequest {
                 identity,
                 language: Language::Rust,
@@ -5028,7 +5039,7 @@ mod tests {
         );
         assert_eq!(wide_fills, 1, "the wider lookup must recompute");
         let _ = memo.limited_fqn_declarations(
-            &analyzer,
+            analyzer,
             LimitedFqnRequest {
                 identity,
                 language: Language::Rust,
@@ -5046,7 +5057,7 @@ mod tests {
         );
         assert_eq!(wide_fills, 1, "a same-cap repeat must hit the entry");
         let _ = memo.limited_fqn_declarations(
-            &analyzer,
+            analyzer,
             LimitedFqnRequest {
                 identity,
                 language: Language::Rust,
@@ -5155,10 +5166,11 @@ mod tests {
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file("src/lib.rs", "pub struct Target;\n")
             .build();
-        let analyzer = TreeSitterAnalyzer::new(
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(
             fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
         let cancelled = CancellationToken::new();
         let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancelled);
         let first = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
@@ -5187,10 +5199,11 @@ mod tests {
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file("src/lib.rs", "pub struct Target;\n")
             .build();
-        let analyzer = TreeSitterAnalyzer::new(
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(
             fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
         let cancelled = CancellationToken::new();
         let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancelled);
         let first = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
@@ -5286,10 +5299,11 @@ mod tests {
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file("src/lib.rs", "pub struct Target;\n")
             .build();
-        let analyzer = TreeSitterAnalyzer::new(
+        let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(
             fixture.project_dyn() as Arc<dyn Project>,
-            RustAdapter::for_tests(),
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
         let cancelled = CancellationToken::new();
         let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &cancelled);
         let first = analyzer.lookup_declarations_by_fqn_limited("Target", 100, || true);
@@ -6769,7 +6783,11 @@ mod tests {
                 .file("src/main.rs", source)
                 .build();
             let file = project.file("src/main.rs");
-            let analyzer = TreeSitterAnalyzer::new(project.project_dyn(), RustAdapter::for_tests());
+            let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(
+                project.project_dyn(),
+            );
+            crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+            let analyzer = rust.inner;
             let target = analyzer
                 .lookup_candidates_by_identifier("target")
                 .into_iter()
@@ -7497,6 +7515,11 @@ mod tests {
             None,
         )
         .expect("Rust analyzer");
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .reconcile_rust_crates_unless_current(&analyzer.selected_workspace_snapshots()["rust"])
+        .expect("prepare Rust topology");
 
         let current_configuration = |analyzer: &TreeSitterAnalyzer<RustAdapter>| -> Vec<u8> {
             let snapshot = analyzer.selected_workspace_snapshots()["rust"].clone();
@@ -7659,22 +7682,15 @@ mod tests {
                 &[Language::Rust],
             );
             context.workspace_listing_complete = context.workspace_snapshot.is_some();
-            let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            let rust = brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new_with_config_store_context(
                 Arc::clone(&project),
-                RustAdapter::for_tests(),
                 AnalyzerConfig::default(),
                 context,
                 None,
             )
             .expect("Rust analyzer");
-            // This low-level fixture bypasses the production workspace open.
-            // Publish the selected Cargo topology before asking for names.
-            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
-                analyzer.analyzer_store().as_ref(),
-            )
-            .reconcile_rust_crates_unless_current(&analyzer.selected_workspace_snapshots()["rust"])
-            .expect("reconcile selected fixture topology");
-            analyzer
+            crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+            rust.inner
         };
         let configuration_at =
             |snapshot: &brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId,
@@ -7758,7 +7774,7 @@ mod tests {
                                  name: &str,
                                  expected_file: &ProjectFile| {
             let definitions = analyzer.get_definitions(name);
-            assert_eq!(definitions.len(), 1, "{definitions:?}");
+            assert_eq!(definitions.len(), 1, "{name}: {definitions:?}");
             let definition = definitions.first().expect("one definition");
             assert_eq!(definition.source(), expected_file);
             assert_eq!(definition.fq_name_str(), name);
@@ -7838,6 +7854,11 @@ mod tests {
             .write(manifest_a_v2)
             .expect("updated Cargo manifest");
         let updated_a = analyzer_a.update(&BTreeSet::from([manifest_a.clone()]));
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated_a.analyzer_store().as_ref(),
+        )
+        .reconcile_rust_crates_unless_current(&updated_a.selected_workspace_snapshots()["rust"])
+        .expect("prepare updated Rust topology");
         let a_updated = updated_a.selected_workspace_snapshots()["rust"].clone();
         assert_eq!(a_updated.revision, a_initial.revision + 1);
         assert_eq!(
@@ -9181,7 +9202,10 @@ mod tests {
             .collect::<String>();
         file.write(&source).expect("source");
         let base: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Rust));
-        let analyzer = TreeSitterAnalyzer::new(Arc::clone(&base), RustAdapter::for_tests());
+        let rust =
+            brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer::new(Arc::clone(&base));
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
+        let analyzer = rust.inner;
         let units = analyzer.location_declarations(&file);
         assert_eq!(units.len(), 20, "{units:?}");
 
@@ -9483,6 +9507,10 @@ mod tests {
         let patterns =
             SearchSymbolPatternBatch::compile(vec!["diagnostic_.*".to_string()], false, None);
 
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+                &analyzer,
+            );
         let candidates = analyzer.search_symbol_candidates(&patterns, Some(&cancellation));
 
         assert!(!candidates.complete, "{candidates:#?}");
@@ -9565,9 +9593,8 @@ mod tests {
     }
 
     /// #11801: every language shares one parse pool, so two languages whose
-    /// batches run at once on a single worker must both finish. Each batch's
-    /// producer parks that worker on its bounded channel while the persist
-    /// consumer, which runs on the batch's own thread, drains it.
+    /// batches run at once on a single worker must both finish. Each batch
+    /// dispatches bounded leaf tasks while its own thread consumes results.
     #[test]
     fn two_languages_finish_on_one_shared_parse_worker() {
         build_java_and_cpp_on_one_worker(None);
@@ -9585,12 +9612,9 @@ mod tests {
         build_java_and_cpp_on_one_worker(Some(slow));
     }
 
-    /// A persist consumer that started another parse batch would wait on
-    /// workers that its own producers hold blocked on `send` to it. The batch
-    /// refuses to start there.
-    #[cfg(debug_assertions)]
+    /// A persist consumer can start a batch on the same single-worker pool.
     #[test]
-    fn a_persist_consumer_cannot_start_another_parse_batch() {
+    fn a_persist_consumer_can_start_another_parse_batch() {
         let _pool =
             brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::override_parse_pool_for_test(1);
         let inner_temp = tempfile::tempdir().expect("temp dir");
@@ -9639,25 +9663,246 @@ mod tests {
                     outer_store,
                     Some(progress),
                 )
-                .map(|_| ())
+                .map(|analyzer| analyzer.state.persistence_stats.committed_blobs)
             }));
-            done.send(outcome.err())
-                .expect("test thread waits for the build");
+            done.send(outcome).expect("test thread waits for the build");
         });
-        let payload = result
+        let committed = result
             .recv_timeout(std::time::Duration::from_secs(120))
-            .expect("the refused nested batch must fail the build, not hang it")
-            .expect("starting a batch from a persist consumer must panic");
+            .expect("nested batch must finish without hanging")
+            .expect("nested batch must not panic")
+            .expect("outer analyzer must initialize");
+        assert_eq!(committed, SHARED_POOL_FILES);
+    }
+
+    #[test]
+    fn a_parse_worker_cannot_start_another_parse_batch() {
+        let _pool =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::override_parse_pool_for_test(1);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let file = temp_file(&root, "src/Inner.java");
+        file.write("package demo; class Inner {}\n")
+            .expect("Java source");
+        let analyzer = TreeSitterAnalyzer::new(
+            Arc::new(TestProject::new(&root, Language::Java)) as Arc<dyn Project>,
+            JavaAdapter,
+        );
+        let (done, result) = std::sync::mpsc::channel();
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::spawn_parse_pool_probe_for_test(
+            move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    analyzer.persist_live_blobs(&[file]);
+                }));
+                done.send(outcome.err())
+                    .expect("test thread waits for probe");
+            },
+        );
+        let payload = result
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("parse worker probe must finish")
+            .expect("a parse worker must not start a batch");
         let message = payload
             .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| {
-                payload
-                    .downcast_ref::<&str>()
-                    .map(|message| (*message).to_owned())
-            })
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
             .unwrap_or_default();
-        assert!(message.contains("persist consumer"), "{message}");
+        assert!(message.contains("parse worker"), "{message}");
+    }
+
+    fn shared_pool_java_project(root: &std::path::Path, count: usize) -> Arc<dyn Project> {
+        for index in 0..count {
+            temp_file(root, &format!("src/Type{index}.java"))
+                .write(format!("package demo; class Type{index} {{}}\n"))
+                .expect("Java source");
+        }
+        Arc::new(TestProject::new(root, Language::Java))
+    }
+
+    fn shared_pool_java_build(
+        project: Arc<dyn Project>,
+        store: AnalyzerStoreContext,
+        progress: Option<BuildProgress>,
+    ) -> usize {
+        TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project,
+            JavaAdapter,
+            AnalyzerConfig {
+                parallelism: Some(1),
+                ..AnalyzerConfig::default()
+            },
+            store,
+            progress,
+        )
+        .expect("Java analyzer epochs should initialize")
+        .state
+        .persistence_stats
+        .committed_blobs
+    }
+
+    #[brokk_bifrost_test_macros::hardwon("#21034: blocked persistence held every parse worker")]
+    #[test]
+    fn blocked_persist_consumer_does_not_starve_other_parse_batches() {
+        let _pool =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::override_parse_pool_for_test(1);
+        let first = tempfile::tempdir().expect("temp dir");
+        let root = first.path().canonicalize().expect("canonical temp dir");
+        let project = shared_pool_java_project(&root, 270);
+        let store = ephemeral_store_context(project.as_ref()).unwrap();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let blocked = std::sync::atomic::AtomicBool::new(false);
+        let progress: BuildProgress = Arc::new(move |event| {
+            if event.phase == BuildProgressPhase::Persist && !blocked.swap(true, Ordering::SeqCst) {
+                blocked_tx.send(()).expect("test waits for the consumer");
+                release_rx
+                    .lock()
+                    .expect("release lock")
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("test releases the consumer");
+            }
+        });
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shared_pool_java_build(project, store, Some(progress))
+            }));
+            if first_tx.send(outcome).is_err() {
+                // The test already exited after a timeout.
+            }
+        });
+        blocked_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("first consumer must block");
+        let second = tempfile::tempdir().expect("temp dir");
+        let root = second.path().canonicalize().expect("canonical temp dir");
+        let project = shared_pool_java_project(&root, 5);
+        let store = ephemeral_store_context(project.as_ref()).unwrap();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shared_pool_java_build(project, store, None)
+            }));
+            if second_tx.send(outcome).is_err() {
+                // The test already exited after a timeout.
+            }
+        });
+        let second_outcome = second_rx.recv_timeout(std::time::Duration::from_secs(30));
+        release_tx.send(()).expect("first consumer is waiting");
+        assert_eq!(
+            second_outcome
+                .expect("second batch must finish")
+                .expect("second batch must not panic"),
+            5
+        );
+        assert_eq!(
+            first_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("first batch must finish")
+                .expect("first batch must not panic"),
+            270
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon("#21034: abort left a bounded parse batch waiting")]
+    #[test]
+    fn abort_mid_batch_ends_parse_batch_cleanly() {
+        let _pool =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::override_parse_pool_for_test(1);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let project = shared_pool_java_project(&root, 30);
+        let store = ephemeral_store_context(project.as_ref()).unwrap();
+        let abort = Arc::clone(&store.build_abort);
+        let parses = AtomicUsize::new(0);
+        let progress: BuildProgress = Arc::new(move |event| {
+            if event.phase == BuildProgressPhase::Parse
+                && parses.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::abort_build_for_test(
+                    &abort,
+                );
+            }
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shared_pool_java_build(project, store, Some(progress))
+            }));
+            if done.send(outcome).is_err() {
+                // The test already exited after a timeout.
+            }
+        });
+        assert!(
+            result
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("aborted batch must finish")
+                .expect("aborted batch must not panic")
+                < 30
+        );
+        let next = tempfile::tempdir().expect("temp dir");
+        let root = next.path().canonicalize().expect("canonical temp dir");
+        let project = shared_pool_java_project(&root, 3);
+        let store = ephemeral_store_context(project.as_ref()).unwrap();
+        assert_eq!(shared_pool_java_build(project, store, None), 3);
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21034: parse panic lost its payload or stalled dispatch"
+    )]
+    #[test]
+    fn panic_in_one_parse_item_propagates_original_message_without_hanging() {
+        let _pool =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::override_parse_pool_for_test(1);
+        struct ResetPanicPath;
+        impl Drop for ResetPanicPath {
+            fn drop(&mut self) {
+                *PANICKING_ANALYSIS_PATH
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *BLOCKING_ANALYSIS_READY
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            }
+        }
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let project = shared_pool_java_project(&root, 25);
+        let store = ephemeral_store_context(project.as_ref()).unwrap();
+        *BLOCKING_ANALYSIS_READY
+            .0
+            .lock()
+            .expect("blocking analysis ready lock") = true;
+        BLOCKING_ANALYSIS_READY.1.notify_all();
+        *PANICKING_ANALYSIS_PATH.lock().expect("panic path lock") =
+            Some(temp_file(&root, "src/Type3.java").abs_path());
+        let _reset = ResetPanicPath;
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shared_pool_java_build(project, store, None)
+            }));
+            if done.send(outcome).is_err() {
+                // The test already exited after a timeout.
+            }
+        });
+        let payload = result
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("panicking batch must finish")
+            .expect_err("batch must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(message.contains("injected analysis panic"), "{message}");
+        let next = tempfile::tempdir().expect("temp dir");
+        let root = next.path().canonicalize().expect("canonical temp dir");
+        let project = shared_pool_java_project(&root, 3);
+        let store = ephemeral_store_context(project.as_ref()).unwrap();
+        assert_eq!(shared_pool_java_build(project, store, None), 3);
     }
 
     /// Every language used to leak a parse pool as wide as the machine, so a

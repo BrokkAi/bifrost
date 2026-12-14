@@ -38,6 +38,19 @@ pub use brokk_bifrost_resolution::inventory::RustBlobActivity;
 /// summaries do not record which file declares an inactive module, so the
 /// downgrade covers the whole unit. A manifest overlay that differs from the
 /// selected revision makes the whole selection unavailable and has no row here.
+///
+/// That downgrade lives in exactly one place: `rust_selection_activity.sql`,
+/// the selection-aware activity fragment this statement includes. It defines
+/// which selected summaries the selection overlays (`overlaid_summary`) and
+/// turns their proved inactivity into unknown (`gate_activity`, over the
+/// file-grain CTE of `rust_file_activity.sql`). Every other reader of
+/// `rust_file_activity.sql` stays on persisted rows, and a reader that needs
+/// the selection-aware verdict at another grain adds its CTE to that fragment
+/// rather than repeating the overlay rule. The fragment carries no comment of
+/// its own: its bytes are part of this statement's text. The other half of the
+/// selection-aware definition, a placement with both an active and an inactive
+/// row being unknown, is the placement grain's own rule in
+/// `rust_file_activity.sql` and is already -1 there.
 pub(crate) const BLOB_PLACEMENT_ACTIVITY: &str = concat!(
     "WITH unresolved_path(summary_id, rel_path) AS MATERIALIZED (
  SELECT unit.summary_id, json_extract(gap.detail, '$.path')
@@ -82,31 +95,8 @@ pub(crate) const BLOB_PLACEMENT_ACTIVITY: &str = concat!(
  AND unit.workspace_id=mount.workspace_id AND unit.generation=mount.generation
 ), ",
     include_str!("rust_file_activity.sql"),
-    ", overlaid_summary(summary_id) AS (
- SELECT member.summary_id FROM (
-   SELECT persisted_relative_path FROM temp.selected_resolution_overlay_masks WHERE storage_language='rust'
-   UNION
-   SELECT persisted_relative_path FROM temp.selected_resolution_content_mounts WHERE storage_language='rust'
-  ) AS overlay
- CROSS JOIN main.resolution_unit_summary_members AS member
-  INDEXED BY resolution_unit_summary_members_path
-  ON member.rel_path=overlay.persisted_relative_path
- UNION
- SELECT input.summary_id FROM (
-   SELECT persisted_relative_path FROM temp.selected_resolution_overlay_masks WHERE storage_language='rust'
-   UNION
-   SELECT persisted_relative_path FROM temp.selected_resolution_content_mounts WHERE storage_language='rust'
-  ) AS overlay
- CROSS JOIN main.resolution_unit_summary_input_files AS input
-  INDEXED BY resolution_unit_summary_input_files_path
-  ON input.rel_path=overlay.persisted_relative_path
-), gate_activity(summary_id, rel_path, activation) AS (
- SELECT summary_id, rel_path,
-        CASE WHEN activation=0 AND summary_id IN (SELECT summary_id FROM overlaid_summary)
-             THEN -1 ELSE activation END
- FROM file_activity
-)
-SELECT requested.value,
+    include_str!("rust_selection_activity.sql"),
+    "SELECT requested.value,
  CASE WHEN EXISTS (
   SELECT 1 FROM temp.selected_resolution_mounts AS mount
   CROSS JOIN gate_activity AS activity ON activity.rel_path=mount.persisted_relative_path

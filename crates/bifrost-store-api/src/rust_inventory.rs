@@ -36,6 +36,10 @@ pub enum RustInventoryRows {
     Macros(Vec<StoredMacroExpansionBlob>),
     Unresolved(Vec<(Oid, String, Option<u32>)>),
     Imports(Vec<Oid>),
+    ImportCandidates {
+        blobs: Vec<Oid>,
+        aliases: Vec<String>,
+    },
     Occurrences(Vec<(Oid, u32)>),
 }
 
@@ -119,9 +123,11 @@ impl RustInventoryReadiness {
             LookupKind::RustUnresolvedTraitImplInventory => {
                 RustInventoryRows::Unresolved(Vec::new())
             }
-            LookupKind::RustModuleImportCandidateInventory | LookupKind::RustAliasBlobInventory => {
-                RustInventoryRows::Imports(Vec::new())
-            }
+            LookupKind::RustModuleImportCandidateInventory => RustInventoryRows::ImportCandidates {
+                blobs: Vec::new(),
+                aliases: Vec::new(),
+            },
+            LookupKind::RustAliasBlobInventory => RustInventoryRows::Imports(Vec::new()),
             LookupKind::RustIdentifierOccurrenceInventory => {
                 RustInventoryRows::Occurrences(Vec::new())
             }

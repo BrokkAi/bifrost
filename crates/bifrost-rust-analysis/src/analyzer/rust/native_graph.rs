@@ -2,8 +2,11 @@
 use brokk_bifrost_analysis::analyzer::operation::stage::GraphStageOperation;
 use brokk_bifrost_analysis::analyzer::operation::{RustSelectedOperation, SelectedOperationExt};
 use brokk_bifrost_analysis::analyzer::store_bridge::rust_graph::RustGraphStageExt;
+use brokk_bifrost_analysis::analyzer::store_bridge::{SelectedStop, open_selected_from_overlays};
 
 use crate::analyzer::rust::RustAnalyzer;
+use crate::analyzer::rust::header_evidence::{HeaderSite, edge_reason, query_evidence};
+use brokk_bifrost_rust::header_evidence::HeaderGap;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -21,11 +24,7 @@ use brokk_bifrost_analysis::analyzer::store::Result;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
-
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
@@ -240,46 +239,27 @@ pub(super) fn with_rust_graph_operation<T>(
 ) -> Result<std::result::Result<T, RustNativeWorkspaceGraphOutcome>> {
     let snapshots = rust.inner.selected_workspace_snapshots();
     let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
-    let (masks, content_mounts) = match rust
+    let overlays = rust
         .inner
-        .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?
-    {
-        SelectedResolutionOverlayInputsOutcome::Ready {
-            masks,
-            content_mounts,
-        } => (masks, content_mounts),
-        SelectedResolutionOverlayInputsOutcome::Cancelled => {
+        .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?;
+    let operation = match open_selected_from_overlays(
+        &rust.inner,
+        overlays,
+        snapshots.as_ref(),
+        &languages,
+        cancellation,
+        |input| rust.with_selected_rust_services(input),
+    )? {
+        Ok(operation) => operation,
+        Err(SelectedStop::Cancelled) => {
             return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
         }
-        SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
+        Err(SelectedStop::Stale(reason)) => {
             return Ok(Err(RustNativeWorkspaceGraphOutcome::Stale(format!(
                 "{reason:?}"
             ))));
         }
-        SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-            return Ok(Err(RustNativeWorkspaceGraphOutcome::Unavailable(format!(
-                "{reason:?}"
-            ))));
-        }
-    };
-    let input = rust
-        .selected_resolution_operation_input(snapshots.as_ref(), &languages, &masks)
-        .with_content_mounts(content_mounts);
-    let operation = match rust
-        .inner
-        .analyzer_store()
-        .open_selected_operation(input, cancellation)?
-    {
-        SelectedOperationOpenOutcome::Ready(operation) => operation,
-        SelectedOperationOpenOutcome::Cancelled => {
-            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
-        }
-        SelectedOperationOpenOutcome::Stale(reason) => {
-            return Ok(Err(RustNativeWorkspaceGraphOutcome::Stale(format!(
-                "{reason:?}"
-            ))));
-        }
-        SelectedOperationOpenOutcome::Unavailable(reason) => {
+        Err(SelectedStop::Unavailable(reason)) => {
             return Ok(Err(RustNativeWorkspaceGraphOutcome::Unavailable(format!(
                 "{reason:?}"
             ))));
@@ -432,6 +412,18 @@ fn project_rust_graph_in_operation(
             )));
         }
     };
+    // Every impl header of the graph's files is read through this request's
+    // own operation, before its final authority check: the graph opens no
+    // second operation and a header read can never outlive the selection.
+    let Some(implicit_callers) = read_implicit_callers(
+        rust,
+        &mut *operation,
+        declarations.iter().map(|(unit, _)| unit.source().clone()),
+        cancellation,
+    )?
+    else {
+        return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
+    };
     let completion = summary
         .completion()
         .combine(summary.reference_enumeration_completion());
@@ -488,7 +480,7 @@ fn project_rust_graph_in_operation(
         return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
     }
     let mut projection = accumulator.finish(&completeness, &summary, edge_count, cancellation);
-    attach_implicit_callers(rust, &mut projection, cancellation)?;
+    attach_implicit_callers(rust, &mut projection, implicit_callers, cancellation)?;
     if cancellation.is_cancelled() {
         return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
     }
@@ -516,28 +508,103 @@ fn project_rust_graph_in_operation(
     })
 }
 
+type ImplicitCallersByFile = brokk_bifrost_core::hash::HashMap<
+    ProjectFile,
+    Vec<brokk_bifrost_rust::hierarchy::RustImplicitImplCallers>,
+>;
+
+/// Read the implicit-caller facts of `files` through the graph request's own
+/// `operation`, under the request's `cancellation`. `None` when cancelled.
+fn read_implicit_callers(
+    rust: &RustAnalyzer,
+    operation: &mut dyn RustSelectedOperation<'_>,
+    files: impl IntoIterator<Item = ProjectFile>,
+    cancellation: &CancellationToken,
+) -> Result<Option<ImplicitCallersByFile>> {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    use brokk_bifrost_rust::graph_support::{HierarchyReadContext, UnavailableHierarchyContext};
+    let scope = AnalyzerQueryScope::new(rust);
+    let keep_going = || !cancellation.is_cancelled();
+    let mut files = files.into_iter().collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+        rust,
+        cancellation,
+    );
+    let resolver = factory.as_ref().and_then(|factory| {
+        crate::analyzer::rust::std_types::model_proof_resolver(
+            rust,
+            factory,
+            operation,
+            Some(cancellation),
+        )
+    });
+    let mut headers: Box<dyn HierarchyReadContext<'_> + '_> = match &resolver {
+        Some(resolver) => Box::new(
+            crate::analyzer::rust::impl_trait_header::HierarchyContext::borrowing(
+                rust,
+                &**resolver,
+                &keep_going,
+            ),
+        ),
+        None => Box::new(UnavailableHierarchyContext(&keep_going)),
+    };
+    let mut by_file = ImplicitCallersByFile::default();
+    for file in files {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let callers = match brokk_bifrost_rust::hierarchy::rust_implicit_impl_callers_for_file(
+            rust,
+            &mut *headers,
+            scope.token(),
+            &file,
+        ) {
+            Ok(callers) => callers,
+            // A cancelled read is the graph's cancelled outcome, never a store
+            // failure.
+            Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                    format!("reading implicit Rust callers for {file:?}: {error:?}"),
+                ));
+            }
+        };
+        by_file.insert(file, callers);
+    }
+    Ok(Some(by_file))
+}
+
 /// Attach query-local trait-impl metadata without changing forward resolution.
 fn attach_implicit_callers(
     rust: &RustAnalyzer,
     outcome: &mut SelectedWorkspaceUsageGraphProjectionOutcome,
+    mut implicit_callers: ImplicitCallersByFile,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
     use brokk_bifrost_analysis::analyzer::usages::workspace_graph::ImplicitUsageGraphCallers;
-    use brokk_bifrost_core::analyzer::query_token::QueryScope;
     let (SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph)
     | SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph)) = outcome
     else {
         return Ok(());
     };
-    let scope = AnalyzerQueryScope::new(rust);
-    let files = graph
+    // Files are visited in path order, so the nodes added and the reasons
+    // published are deterministic.
+    let mut files = graph
         .nodes
         .iter()
         .map(|node| node.primary.source().clone())
-        .collect::<HashSet<_>>();
+        .collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
     let mut implicit = brokk_bifrost_core::hash::HashMap::default();
     let mut implemented_members = brokk_bifrost_core::hash::HashMap::default();
+    // The typed reason of each unproved header (published sorted by label).
+    let mut header_reasons: Vec<EdgeIncompleteReason> = Vec::new();
     let mut node_ids = graph
         .nodes
         .iter()
@@ -547,16 +614,13 @@ fn attach_implicit_callers(
         if cancellation.is_cancelled() {
             return Ok(());
         }
-        for callers in brokk_bifrost_rust::hierarchy::rust_implicit_impl_callers_for_file(
-            rust,
-            scope.token(),
-            &file,
-        )
-        .map_err(|error| {
-            brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
-                "reading implicit Rust callers for {file:?}: {error:?}"
-            ))
-        })? {
+        let callers_of_file = implicit_callers.remove(&file).unwrap_or_else(|| {
+            panic!("every graph node's file was read through the graph's operation: {file:?}")
+        });
+        for callers in callers_of_file {
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
             for endpoint in callers.self_type.iter().chain(callers.implements.iter()) {
                 if !node_ids.insert(endpoint.declaration_id()) {
                     continue;
@@ -581,6 +645,25 @@ fn attach_implicit_callers(
                 graph.nodes.extend(catalog.nodes);
                 graph.raw_proven_inbound.push(0);
             }
+            // An external trait is an ordinary implicit caller. An unproved
+            // header keeps the same fallback endpoint but the graph cannot
+            // claim it is the whole answer.
+            if let Some(cause) = callers.trait_header_open {
+                let gap = HeaderGap { cause };
+                let reason = edge_reason(gap);
+                if !header_reasons.contains(&reason) {
+                    header_reasons.push(reason);
+                }
+                use brokk_bifrost_analysis::analyzer::IAnalyzer;
+                rust.record_query_incomplete(query_evidence(
+                    gap,
+                    &HeaderSite {
+                        file: callers.method.source(),
+                        start: callers.impl_span.0,
+                        end: callers.impl_span.1,
+                    },
+                ));
+            }
             if let Some(member) = callers.implements {
                 implemented_members
                     .insert(callers.method.declaration_id(), member.declaration_id());
@@ -598,6 +681,38 @@ fn attach_implicit_callers(
     for node in &mut graph.nodes {
         node.implements = implemented_members.remove(&node.key.id);
         node.implicit_callers = implicit.remove(&node.key.id);
+    }
+    // The fallback endpoint of an unproved header is not the whole answer: the
+    // gap is recorded in the projection's completeness evidence, which is the
+    // one source the outcome, the renderers and any aggregation derive
+    // completeness from.
+    header_reasons.sort_by_key(|reason| reason.label());
+    for reason in header_reasons {
+        match &mut graph.forward_completeness {
+            EdgeCompleteness::Complete => {
+                graph.forward_completeness = EdgeCompleteness::Incomplete {
+                    reasons: vec![reason],
+                };
+            }
+            EdgeCompleteness::Incomplete { reasons } => {
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
+        }
+    }
+    let evidence_incomplete = matches!(
+        graph.forward_completeness,
+        EdgeCompleteness::Incomplete { .. }
+    );
+    if evidence_incomplete {
+        *outcome =
+            match std::mem::replace(outcome, SelectedWorkspaceUsageGraphProjectionOutcome::Stale) {
+                SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph) => {
+                    SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph)
+                }
+                other => other,
+            };
     }
     Ok(())
 }

@@ -6,8 +6,9 @@
 use crate::mcp_common::tool_descriptor;
 use crate::searchtools::lsp::{
     LspBody, LspCall, LspCallItem, LspDocumentSymbol, LspHover, LspLocation, LspRefusal,
-    LspRequest, LspResponse, LspWorkspaceSymbol, lsp,
+    LspRequest, LspResponse, LspWorkspaceSymbol, lsp_with_build_cancellation,
 };
+use crate::searchtools_service::SearchToolsServiceError;
 use crate::{CancellationToken, ToolOutput};
 use brokk_bifrost_analysis::analyzer::IAnalyzer;
 use serde_json::{Value, json};
@@ -92,15 +93,31 @@ pub(crate) fn validate_arguments(arguments: &Value) -> Result<(), String> {
 
 /// Answer one `lsp` call. The result is text only: the built-in tool gives the
 /// model its formatted string and nothing else.
+#[allow(dead_code)]
 pub(crate) fn call_lsp(
     analyzer: &dyn IAnalyzer,
     arguments: &Value,
     cancellation: Option<&CancellationToken>,
-) -> Result<ToolOutput, String> {
-    let request =
-        LspRequest::parse(arguments).map_err(|detail| format!("Invalid input: {detail}"))?;
+) -> Result<ToolOutput, SearchToolsServiceError> {
+    call_lsp_with_build_cancellation(analyzer, arguments, None, cancellation)
+}
+
+pub(crate) fn call_lsp_with_build_cancellation(
+    analyzer: &dyn IAnalyzer,
+    arguments: &Value,
+    build_cancellation: Option<&CancellationToken>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<ToolOutput, SearchToolsServiceError> {
+    let request = LspRequest::parse(arguments).map_err(|detail| {
+        SearchToolsServiceError::invalid_params(format!("Invalid input: {detail}"))
+    })?;
     let uncancelled = CancellationToken::default();
-    let text = match lsp(analyzer, &request, cancellation.unwrap_or(&uncancelled)) {
+    let text = match lsp_with_build_cancellation(
+        analyzer,
+        &request,
+        build_cancellation.unwrap_or(&uncancelled),
+        cancellation.unwrap_or(&uncancelled),
+    ) {
         Ok(response) => render(&response),
         Err(LspRefusal::UnsupportedFileType { extension }) => {
             format!("No LSP server available for file type: {extension}")
@@ -108,7 +125,28 @@ pub(crate) fn call_lsp(
         Err(LspRefusal::NotInWorkspace { path }) => {
             format!("File is not part of the analyzed workspace: {path}")
         }
-        Err(LspRefusal::ResolutionUnavailable { message }) => return Err(message),
+        Err(LspRefusal::ResolutionStillPreparing { completed, total }) => {
+            return Err(SearchToolsServiceError::resolution_still_preparing(
+                completed, total,
+            ));
+        }
+        Err(LspRefusal::ResolutionNotPrepared { missing_count }) => {
+            return Err(SearchToolsServiceError::resolution_not_prepared(
+                missing_count,
+            ));
+        }
+        Err(LspRefusal::ResolutionCancelled) => {
+            return Err(
+                if cancellation.is_some_and(CancellationToken::is_timed_out) {
+                    SearchToolsServiceError::deadline_exceeded("resolution preparation timed out")
+                } else {
+                    SearchToolsServiceError::internal("resolution preparation cancelled")
+                },
+            );
+        }
+        Err(LspRefusal::ResolutionUnavailable { message }) => {
+            return Err(SearchToolsServiceError::internal(message));
+        }
     };
     Ok(ToolOutput::Text(text))
 }

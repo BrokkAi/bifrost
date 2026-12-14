@@ -43,6 +43,10 @@ pub enum WorkspaceImportGapCause {
     KotlinPackageStar,
     TypeMemberStar,
     ScalaToKotlinUnsupported,
+    RustImportSummaryUncertified,
+    RustImportResolutionNotPrepared,
+    RustImportResolutionIncomplete,
+    RustImportOperationUnavailable,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -156,12 +160,28 @@ pub struct ImportedFileEdgeFacts {
     pub edges: ImportedFileEdgeTargets,
 }
 
+/// Completeness of the facts for one visited file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportFileCompleteness {
+    Complete,
+    Partial,
+}
+
 /// Outcome of a streamed import-facts request. Only Unsupported permits a
 /// caller to use its fallback, and it must not follow a visit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `Incomplete` and `Failed` are reserved for real execution stops (a file
+/// whose facts could not be computed at all). A permanent per-file evidence
+/// gap is not a stop: the provider visits every file at the tier its own
+/// evidence proves and reports `Partial` instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportEdgeFactsVisit {
     Unsupported,
     Complete,
+    /// Rust import resolution has not been prepared; no files were visited.
+    NotPrepared,
+    /// All requested files were visited; at least one was partial.
+    Partial,
     /// Files before this index were visited in input order. The provider
     /// computes a file's facts completely before visiting it, so the file at
     /// this index and the remaining suffix have not been visited.
@@ -404,14 +424,20 @@ pub trait ImportAnalysisProvider: Send + Sync {
     /// other import rows will be carried forward; files absent from that map
     /// are resolved in full. Unsupported permits a conservative fallback and
     /// guarantees no visits; Incomplete reports unfinished evidence without
-    /// falling back, even when earlier visits succeeded.
+    /// falling back, even when earlier visits succeeded. Providers that can
+    /// prove a lower tier for some files visit every file and report Partial
+    /// with per-file completeness instead of stopping.
     fn for_each_import_edge_facts_from_infos(
         &self,
         files: &[ProjectFile],
         import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
         selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&CancellationToken>,
-        visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
+        visit: &mut dyn FnMut(
+            &ProjectFile,
+            Vec<ImportedFileEdgeFacts>,
+            ImportFileCompleteness,
+        ) -> bool,
     ) -> ImportEdgeFactsVisit {
         if !selected_ordinals.is_empty() {
             return ImportEdgeFactsVisit::Unsupported;
@@ -427,6 +453,7 @@ pub trait ImportAnalysisProvider: Send + Sync {
                         import_ordinal: u32::MAX,
                         edges,
                     }],
+                    ImportFileCompleteness::Complete,
                 )
             },
         ) {

@@ -152,10 +152,29 @@ struct GoSourceRoleEntry {
     preparation_proof: Option<(super::go_named::GoPreparedContextKey, bool)>,
 }
 
+/// A derived preparation key with the scope and staged epochs it was
+/// derived under; see the lookup in `with_go_forward_operation_inner`.
+type GoImportLookupKeyMemo = HashMap<
+    SemanticId,
+    (
+        [u8; 32],
+        (u64, u64),
+        Option<super::go_named::GoPreparedContextKey>,
+    ),
+>;
+
 struct GoDemandState<'a, 'store, 'input> {
     operation: &'a SelectedResolutionOperation<'store, 'input>,
     base: &'a dyn BatchResolutionFragmentSource,
     arena: &'a RefCell<ClosedRelations>,
+    go_import_publications: &'a RefCell<
+        HashMap<
+            super::go_named::GoPreparedContextKey,
+            Option<crate::analyzer::resolution::selected_context::GoRemoteImportPublication>,
+        >,
+    >,
+    base_go_imports:
+        std::sync::Arc<crate::analyzer::resolution::selected_context::GoImportPublication>,
     session: &'a ResolutionSession,
     cancellation: &'a CancellationToken,
     demand: GoDemandContext,
@@ -962,11 +981,40 @@ impl GoRules<'_, '_, '_, '_> {
 struct GoPublicationCertificate<'a, 'store, 'input> {
     operation: &'a SelectedResolutionOperation<'store, 'input>,
     inventory: super::go_context::GoPackageInventoryState,
+    go_import_publications: &'a RefCell<
+        HashMap<
+            super::go_named::GoPreparedContextKey,
+            Option<crate::analyzer::resolution::selected_context::GoRemoteImportPublication>,
+        >,
+    >,
+    key: super::go_named::GoPreparedContextKey,
+    is_base_mount: bool,
+    imports: crate::analyzer::resolution::selected_context::GoRemoteImportPublication,
 }
 impl super::demand_closure::PublicationCertificate for GoPublicationCertificate<'_, '_, '_> {
     fn publish(self) {
+        // go_demand.rs:1015-1026 admits base file scopes as BaseOwned; :1423-1459 gives qualified roots Rows, not certificates.
+        assert!(
+            !self.is_base_mount,
+            "a base Go mount cannot commit a remote file-context certificate"
+        );
         self.operation
             .record_go_package_inventory_state(&self.inventory);
+        let mut publications = self.go_import_publications.borrow_mut();
+        match publications.entry(self.key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Some(self.imports));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if entry
+                    .get()
+                    .as_ref()
+                    .is_some_and(|previous| previous != &self.imports)
+                {
+                    entry.insert(None);
+                }
+            }
+        }
     }
 }
 
@@ -1214,11 +1262,22 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
             .go_prepared_contexts
             .get(key)
             .expect("a promised ready Go preparation remains in its request memo");
+        let imports = crate::analyzer::resolution::selected_context::GoRemoteImportPublication {
+            imports: std::sync::Arc::clone(registration.go_import_publication()),
+            completion: prepared.context.inventory_completion().clone(),
+        };
         super::demand_closure::PublicationMaterial {
             registration,
             certificate: Some(GoPublicationCertificate {
                 operation: self.language.operation,
                 inventory: prepared.package_inventory,
+                go_import_publications: self.language.go_import_publications,
+                key: key.clone(),
+                is_base_mount: self
+                    .language
+                    .base_context_mounts
+                    .contains(&key.caller_mount),
+                imports,
             }),
         }
     }
@@ -1321,13 +1380,11 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
                 || selected_demand
                     .modeled_imports
                     .contains_key(&(source_mount, *binder))
-                || self
-                    .language
-                    .operation
-                    .ready
-                    .context_identities
-                    .unindexed_go_import(*binder)
-                    .is_some()
+                || prepared
+                    .map_or(&self.language.base_go_imports, |context| {
+                        context.blueprint.go_import_publication()
+                    })
+                    .contains_key(binder)
         });
         // A missing binder is a proved non-import only when all local import
         // names are known. An unresolved unaliased provider may use another
@@ -2012,11 +2069,14 @@ impl SelectedResolutionOperation<'_, '_> {
         let cancellation = CancellationToken::soft_deadline_after_checks_for_test(1);
         let session = ResolutionSession::unbounded();
         let arena = RefCell::new(ClosedRelations::default());
+        let go_import_publications = RefCell::new(HashMap::default());
         let paths = self.ready.lexical_source();
         let mut language = GoDemandState {
             operation: self,
             base: &paths,
             arena: &arena,
+            go_import_publications: &go_import_publications,
+            base_go_imports: Default::default(),
             session: &session,
             cancellation: &cancellation,
             demand: GoDemandContext {
@@ -2077,6 +2137,7 @@ impl SelectedResolutionOperation<'_, '_> {
         let cancellation = CancellationToken::new();
         let session = ResolutionSession::unbounded();
         let arena = RefCell::new(ClosedRelations::default());
+        let go_import_publications = RefCell::new(HashMap::default());
         let paths = self.ready.lexical_source();
         let caller = self
             .mount_table()
@@ -2101,6 +2162,8 @@ impl SelectedResolutionOperation<'_, '_> {
             operation: self,
             base: &paths,
             arena: &arena,
+            go_import_publications: &go_import_publications,
+            base_go_imports: Default::default(),
             session: &session,
             cancellation: &cancellation,
             demand,
@@ -2204,6 +2267,74 @@ impl SelectedResolutionOperation<'_, '_> {
             Some(context.session),
         );
         let arena = RefCell::new(ClosedRelations::default());
+        let go_import_publications = RefCell::new(HashMap::default());
+        // Derived preparation keys, tagged with the scope and staged epochs
+        // they were derived under. Both can advance while this operation
+        // runs (stage commits, scope narrowing), and the key embeds them,
+        // so an entry is reused only while both are unchanged. The
+        // publication value itself is never memoized: it is read from
+        // go_import_publications on every lookup, so certificates published
+        // later in the request are still seen.
+        let go_import_lookup_keys: RefCell<GoImportLookupKeyMemo> =
+            RefCell::new(HashMap::default());
+        let context_id = context.demand.context_id;
+        let base_mounts = context
+            .demand
+            .context_completions
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>();
+        let lookup = |definition: SemanticId| {
+            let Some(ordinal) = definition.ordinal() else {
+                return Ok(None);
+            };
+            let mount = SelectedResolutionMountOrdinal::new(ordinal);
+            if base_mounts.contains(&mount) {
+                return Ok(None);
+            }
+            let derivation = (
+                self.ready.inventory.scope_identity(),
+                self.ready.inventory.staged_read_epoch(),
+            );
+            let key = {
+                let cached = go_import_lookup_keys
+                    .borrow()
+                    .get(&definition)
+                    .filter(|(scope, epoch, _)| (*scope, *epoch) == derivation)
+                    .map(|(_, _, key)| key.clone());
+                match cached {
+                    Some(key) => key,
+                    None => {
+                        let derived: Option<super::go_named::GoPreparedContextKey> =
+                            (|| -> Result<Option<super::go_named::GoPreparedContextKey>> {
+                                let Some(role) = self.go_source_role_for_mount(
+                                    context_id,
+                                    mount,
+                                    context.cancellation,
+                                )?
+                                else {
+                                    return Ok(None);
+                                };
+                                let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
+                                Ok(Some(self.go_file_preparation_key(
+                                    context_id,
+                                    mount,
+                                    record.persisted_relative_path(),
+                                    &role,
+                                )))
+                            })()?;
+                        go_import_lookup_keys
+                            .borrow_mut()
+                            .insert(definition, (derivation.0, derivation.1, derived.clone()));
+                        derived
+                    }
+                }
+            };
+            let Some(key) = key else {
+                return Ok(None);
+            };
+            Ok(go_import_publications.borrow().get(&key).cloned().flatten())
+        };
         let source = ClosedForwardSource::new(
             &base,
             &paths,
@@ -2211,6 +2342,7 @@ impl SelectedResolutionOperation<'_, '_> {
             context.session,
             crate::analyzer::resolution::CALLER_ENVIRONMENT,
         )
+        .with_go_import_lookup(&lookup)
         .with_package_inventory_rows(
             &self.ready.go_package_inventory_complete,
             &self.ready.go_package_inventory_fragments,
@@ -2269,6 +2401,10 @@ impl SelectedResolutionOperation<'_, '_> {
             operation: self,
             base: context.lexical,
             arena: &arena,
+            go_import_publications: &go_import_publications,
+            base_go_imports: std::sync::Arc::clone(
+                super::concrete_fact_blueprint(context.blueprint)?.go_import_publication(),
+            ),
             session: context.session,
             cancellation: context.cancellation,
             demand: context.demand,

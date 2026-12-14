@@ -40,10 +40,9 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionRouteGap, ResolutionScopeFact, ResolutionScopeId, ResolutionScopeInheritance,
     ResolutionScopeKind, ResolutionSiteId, ResolutionSiteKind, ResolutionSupertypeFact,
     ResolutionSupertypeKind, ResolutionTypeArgumentFact, ResolutionTypeConstructorKind,
-    ResolutionTypeProductionFact, ResolutionTypeRelationId, ResolutionTypeSlotFact,
-    ResolutionTypeSlotId, ResolutionTypeSlotRole, ResolutionTypeTransferFact,
-    ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
-    ResolutionVisibilityEligibilityFact, SameNameGlobDemands,
+    ResolutionTypeProductionFact, ResolutionTypeRelationId, ResolutionTypeSlotId,
+    ResolutionTypeSlotRole, ResolutionTypeTransferFact, ResolutionTypeTransferKind,
+    ResolutionTypeTransferValueTransform, ResolutionVisibilityEligibilityFact, SameNameGlobDemands,
 };
 use brokk_bifrost_core::analyzer::rust_facts::{
     RustDeclarationPropertyFact, RustItemMacroSourcePosition,
@@ -1591,13 +1590,9 @@ impl<'source> RustResolutionBuilder<'source> {
                     ResolutionSiteKind::TypeReference,
                     self.current_scope(),
                 );
-                let frontier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                    .expect("Rust resolution type-slot count exceeds u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: frontier,
-                    site,
-                    role: ResolutionTypeSlotRole::TargetTypeIdentity,
-                });
+                let frontier = self
+                    .facts
+                    .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
                 // `Self` in a signature denotes the implementing type, which
                 // this fragment does not know, so the shared frontier keeps the
                 // fail-closed hierarchy gap for those references. A default
@@ -2124,13 +2119,9 @@ impl<'source> RustResolutionBuilder<'source> {
         entry: usize,
         role: ResolutionTypeSlotRole,
     ) -> ResolutionTypeSlotId {
-        let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: slot,
-            site: self.deferred_site_placeholder(),
-            role,
-        });
+        let slot = self
+            .facts
+            .allocate_type_slot(self.deferred_site_placeholder(), role);
         self.deferred_iteration_sites[entry].slots.push(slot);
         slot
     }
@@ -2417,13 +2408,9 @@ impl<'source> RustResolutionBuilder<'source> {
     ) -> ResolutionSiteId {
         self.handled_identifiers.insert(node.id());
         let site = self.add_site(node, site_kind, scope);
-        let qualifier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: qualifier,
-            site,
-            role: ResolutionTypeSlotRole::Receiver,
-        });
+        let qualifier = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::Receiver);
         let Some(name) = self.intern_name(node) else {
             self.add_local_gap_at_site(site, ResolutionGapKind::MalformedSyntax);
             return site;
@@ -2459,13 +2446,9 @@ impl<'source> RustResolutionBuilder<'source> {
         // A qualified value needs an output projection for the typed member
         // route to discharge its QualifiedReference obligation. Without it,
         // even an exact enum owner leaves `Enum::Variant` incomplete.
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: reference,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::ExpressionValue);
         self.facts
             .binding_projections
             .push(BindingProjectionFact::target_declared_value_type(
@@ -2838,14 +2821,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 .expect("terminal identifier exists")
                 .qualifier
                 .unwrap_or_else(|| {
-                    let qualifier =
-                        ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                            .expect("Rust resolution type-slot count exceeds u32");
-                    self.facts.type_slots.push(ResolutionTypeSlotFact {
-                        id: qualifier,
-                        site: reference,
-                        role: ResolutionTypeSlotRole::Receiver,
-                    });
+                    let qualifier = self
+                        .facts
+                        .allocate_type_slot(reference, ResolutionTypeSlotRole::Receiver);
                     self.facts
                         .identifiers
                         .iter_mut()
@@ -2873,14 +2851,10 @@ impl<'source> RustResolutionBuilder<'source> {
                 // reference must; it simply takes the bound rather than the
                 // frontier, so the frontier's gap stays out of this answer.
                 Some(bound) => {
-                    let identity =
-                        ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                            .expect("Rust resolution type-slot count exceeds u32");
-                    self.facts.type_slots.push(ResolutionTypeSlotFact {
-                        id: identity,
-                        site: prefix_reference,
-                        role: ResolutionTypeSlotRole::TargetTypeIdentity,
-                    });
+                    let identity = self.facts.allocate_type_slot(
+                        prefix_reference,
+                        ResolutionTypeSlotRole::TargetTypeIdentity,
+                    );
                     self.facts.type_transfers.push(ResolutionTypeTransferFact {
                         input: bound,
                         output: identity,
@@ -3091,13 +3065,9 @@ impl<'source> RustResolutionBuilder<'source> {
             return Some(lowered.identity);
         }
         let reference = self.facts.type_slots[lowered.identity.index()].site;
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: reference,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::TargetTypeIdentity);
         if rust_primitive_type_spelling(node, self.source).is_some() {
             self.pending_primitive_nominal_slots
                 .push((lowered.identity, output));
@@ -3145,13 +3115,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::TypeReference,
             self.current_scope(),
         );
-        let subject = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: subject,
-            site,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let subject = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
         self.add_semantic_gap_at_site(site, ResolutionGapKind::UnsupportedTypeSyntax);
         subject
     }
@@ -3183,13 +3149,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 ResolutionSiteKind::TypeReference,
                 self.current_scope(),
             );
-            let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust type slot count fits u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: slot,
-                site,
-                role: ResolutionTypeSlotRole::TargetTypeIdentity,
-            });
+            let slot = self
+                .facts
+                .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
             self.add_frontier_gaps(site, &[ResolutionGapKind::UnsupportedTypeSyntax]);
             (slot, slot, 0)
         } else {
@@ -4511,13 +4473,9 @@ impl<'source> RustResolutionBuilder<'source> {
         let type_node = parameter.child_by_field_name("type");
         if pattern.kind() == "_" {
             let site = self.add_site(pattern, ResolutionSiteKind::ValueDeclaration, scope);
-            let declared = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: declared,
-                site,
-                role: ResolutionTypeSlotRole::DeclaredValue,
-            });
+            let declared = self
+                .facts
+                .allocate_type_slot(site, ResolutionTypeSlotRole::DeclaredValue);
             let declared_type = type_node.and_then(|node| self.lower_declared_type_identity(node));
             self.transfer_declared_type(declared_type, site, declared);
             return Some(LoweredParameter {
@@ -4699,13 +4657,9 @@ impl<'source> RustResolutionBuilder<'source> {
             activation_end,
         });
 
-        let declared = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: declared,
-            site: declaration,
-            role: ResolutionTypeSlotRole::DeclaredValue,
-        });
+        let declared = self
+            .facts
+            .allocate_type_slot(declaration, ResolutionTypeSlotRole::DeclaredValue);
         self.facts
             .declaration_type_slots
             .push(DeclarationTypeSlotFact {
@@ -4792,13 +4746,10 @@ impl<'source> RustResolutionBuilder<'source> {
         let owner_type = if method_bound_heads.is_empty() && !method_has_unsupported_bound {
             trait_frontier
         } else {
-            let frontier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: frontier,
-                site: lowered.declaration,
-                role: ResolutionTypeSlotRole::TargetTypeIdentity,
-            });
+            let frontier = self.facts.allocate_type_slot(
+                lowered.declaration,
+                ResolutionTypeSlotRole::TargetTypeIdentity,
+            );
             self.push_type_union_transfer(trait_frontier, frontier);
             self.deferred_self_bound_unions
                 .push(DeferredSelfBoundUnion {
@@ -4842,13 +4793,9 @@ impl<'source> RustResolutionBuilder<'source> {
         if let Some(&frontier) = self.trait_self_receiver_frontiers.get(&trait_item) {
             return Some(frontier);
         }
-        let frontier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: frontier,
-            site: receiver_site,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let frontier = self
+            .facts
+            .allocate_type_slot(receiver_site, ResolutionTypeSlotRole::TargetTypeIdentity);
         assert!(
             self.trait_self_receiver_frontiers
                 .insert(trait_item, frontier)
@@ -4920,13 +4867,9 @@ impl<'source> RustResolutionBuilder<'source> {
             .iter()
             .copied()
             .map(|declaration| {
-                let declared = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                    .expect("Rust resolution type-slot count exceeds u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: declared,
-                    site: declaration,
-                    role: ResolutionTypeSlotRole::DeclaredValue,
-                });
+                let declared = self
+                    .facts
+                    .allocate_type_slot(declaration, ResolutionTypeSlotRole::DeclaredValue);
                 self.facts
                     .declaration_type_slots
                     .push(DeclarationTypeSlotFact {
@@ -4973,13 +4916,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 head_name: None,
             }),
         };
-        let declared = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: declared,
-            site: declaration,
-            role: ResolutionTypeSlotRole::DeclaredValue,
-        });
+        let declared = self
+            .facts
+            .allocate_type_slot(declaration, ResolutionTypeSlotRole::DeclaredValue);
         self.facts
             .declaration_type_slots
             .push(DeclarationTypeSlotFact {
@@ -5224,14 +5163,9 @@ impl<'source> RustResolutionBuilder<'source> {
             }
             replaced.insert(output);
             let (site, output) = if let Some((element_site, constructor, length)) = sequence {
-                let element_slot =
-                    ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                        .expect("Rust resolution type-slot count exceeds u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: element_slot,
-                    site: element_site,
-                    role: ResolutionTypeSlotRole::TargetTypeIdentity,
-                });
+                let element_slot = self
+                    .facts
+                    .allocate_type_slot(element_site, ResolutionTypeSlotRole::TargetTypeIdentity);
                 self.facts
                     .type_productions
                     .push(ResolutionTypeProductionFact {
@@ -5293,13 +5227,9 @@ impl<'source> RustResolutionBuilder<'source> {
         spelling: &str,
         kind: IntrinsicTypeKind,
     ) -> ResolutionTypeSlotId {
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
         let name = self.intern_guarded(spelling);
         self.facts
             .intrinsic_type_seeds
@@ -5432,14 +5362,9 @@ impl<'source> RustResolutionBuilder<'source> {
                         ResolutionSiteKind::TypeReference,
                         self.current_scope(),
                     );
-                    let identity =
-                        ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                            .expect("Rust type slot count fits u32");
-                    self.facts.type_slots.push(ResolutionTypeSlotFact {
-                        id: identity,
-                        site,
-                        role: ResolutionTypeSlotRole::TargetTypeIdentity,
-                    });
+                    let identity = self
+                        .facts
+                        .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
                     self.lower_trait_bounds(node, identity);
                     return Some(LoweredDeclaredType {
                         identity,
@@ -5774,13 +5699,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 reference: site,
                 owner,
             });
-        let bound = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: bound,
-            site,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let bound = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
         self.facts.binding_projections.push(BindingProjectionFact {
             reference: site,
             output: bound,
@@ -6046,13 +5967,9 @@ impl<'source> RustResolutionBuilder<'source> {
         node: Node<'_>,
         reference: ResolutionSiteId,
     ) -> ResolutionTypeSlotId {
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: reference,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::TargetTypeIdentity);
         // A frontier has exactly one output producer, in the typed-fact
         // validator and in the sealed schema trigger alike. `Self` therefore
         // takes the transfer and no binding projection: its value comes from
@@ -6680,13 +6597,10 @@ impl<'source> RustResolutionBuilder<'source> {
             self.current_scope(),
             gaps,
         );
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust type-slot count fits u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: DEFERRED_SITE_PLACEHOLDER,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self.facts.allocate_type_slot(
+            DEFERRED_SITE_PLACEHOLDER,
+            ResolutionTypeSlotRole::TargetTypeIdentity,
+        );
         self.deferred_iteration_sites[entry].slots.push(output);
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input,
@@ -6811,13 +6725,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 // unwritten type is lowered: every value typed by the
                 // parameter is then unknown for that named reason, rather than
                 // the declaration passing for an exact nominal type.
-                let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                    .expect("Rust type slot count fits u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: output,
-                    site: declaration,
-                    role: ResolutionTypeSlotRole::TargetTypeIdentity,
-                });
+                let output = self
+                    .facts
+                    .allocate_type_slot(declaration, ResolutionTypeSlotRole::TargetTypeIdentity);
                 self.facts
                     .declaration_type_slots
                     .push(DeclarationTypeSlotFact {
@@ -6840,13 +6750,9 @@ impl<'source> RustResolutionBuilder<'source> {
                     let inferred =
                         self.add_site(parameter, ResolutionSiteKind::UnsupportedExpression, scope);
                     self.add_semantic_gap_at_site(inferred, ResolutionGapKind::InferredType);
-                    let input = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                        .expect("Rust type slot count fits u32");
-                    self.facts.type_slots.push(ResolutionTypeSlotFact {
-                        id: input,
-                        site: inferred,
-                        role: ResolutionTypeSlotRole::TargetTypeIdentity,
-                    });
+                    let input = self
+                        .facts
+                        .allocate_type_slot(inferred, ResolutionTypeSlotRole::TargetTypeIdentity);
                     self.facts.type_transfers.push(ResolutionTypeTransferFact {
                         input,
                         output,
@@ -7004,13 +6910,9 @@ impl<'source> RustResolutionBuilder<'source> {
             .child_by_field_name("type")
             .and_then(|target| self.lower_nominal_type_identity(target));
         if let Some(input) = nominal_target {
-            let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: slot,
-                site: declaration,
-                role: ResolutionTypeSlotRole::TargetTypeIdentity,
-            });
+            let slot = self
+                .facts
+                .allocate_type_slot(declaration, ResolutionTypeSlotRole::TargetTypeIdentity);
             self.facts
                 .declaration_type_slots
                 .push(DeclarationTypeSlotFact {
@@ -7027,13 +6929,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
         }
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: declaration,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(declaration, ResolutionTypeSlotRole::TargetTypeIdentity);
         self.facts
             .declaration_type_slots
             .push(DeclarationTypeSlotFact {
@@ -7231,13 +7129,9 @@ impl<'source> RustResolutionBuilder<'source> {
             return lowered;
         }
 
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: reference,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::TargetTypeIdentity);
         self.facts.binding_projections.push(BindingProjectionFact {
             reference,
             output,
@@ -7393,13 +7287,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 ResolutionSiteKind::TypeReference,
                 self.current_scope(),
             );
-            let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust type slot count fits u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: output,
-                site,
-                role: ResolutionTypeSlotRole::TargetTypeIdentity,
-            });
+            let output = self
+                .facts
+                .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
             self.facts.type_transfers.push(ResolutionTypeTransferFact {
                 input: lowered.identity,
                 output,
@@ -7440,13 +7330,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::TypeReference,
             self.current_scope(),
         );
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust type-slot count fits u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input,
             output,
@@ -7975,13 +7861,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::UnsupportedExpression,
             self.current_scope(),
         );
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust type-slot count fits u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
         let fragments = crate::macro_matcher::parse_macro_operands(node, self.source)?;
         let mut slots = Vec::new();
         for element in elements {
@@ -7998,16 +7880,12 @@ impl<'source> RustResolutionBuilder<'source> {
                             && operand.end_byte() == element.value_range.end_byte
                     })
             })?;
-            let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust type-slot count fits u32");
             self.macro_fragment_nodes.insert(operand.id());
             let element_site =
                 self.add_site(operand, ResolutionSiteKind::Literal, self.current_scope());
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: slot,
-                site: element_site,
-                role: ResolutionTypeSlotRole::TargetTypeIdentity,
-            });
+            let slot = self
+                .facts
+                .allocate_type_slot(element_site, ResolutionTypeSlotRole::TargetTypeIdentity);
             if let Some(RustLiteralType::Exact {
                 primitive,
                 reference_layers,
@@ -8087,14 +7965,10 @@ impl<'source> RustResolutionBuilder<'source> {
                 },
             },
         );
-        let runtime = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust type-slot count fits u32");
         let runtime_site = self.add_site(node, ResolutionSiteKind::Literal, self.current_scope());
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: runtime,
-            site: runtime_site,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+        let runtime = self
+            .facts
+            .allocate_type_slot(runtime_site, ResolutionTypeSlotRole::ExpressionValue);
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input: output,
             output: runtime,
@@ -10103,14 +9977,8 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::ConditionalExpression,
             self.current_scope(),
         );
-        let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: slot,
-            site,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
-        slot
+        self.facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue)
     }
 
     /// Queue the value of a `match` whose arms bind names. The arms are
@@ -10336,13 +10204,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::UnaryExpression,
             self.current_scope(),
         );
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input: place,
             output,
@@ -10369,13 +10233,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::UnaryExpression,
             self.current_scope(),
         );
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input: component,
             output,
@@ -10593,14 +10453,8 @@ impl<'source> RustResolutionBuilder<'source> {
                         ResolutionSiteKind::ConditionalExpression,
                         self.current_scope(),
                     );
-                    let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                        .expect("Rust resolution type-slot count exceeds u32");
-                    self.facts.type_slots.push(ResolutionTypeSlotFact {
-                        id: slot,
-                        site,
-                        role: ResolutionTypeSlotRole::ExpressionValue,
-                    });
-                    slot
+                    self.facts
+                        .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue)
                 };
                 // A join computes a value; its operand observation consumes it.
                 // Keeping separate slots also preserves wrapper adjustments.
@@ -10661,15 +10515,10 @@ impl<'source> RustResolutionBuilder<'source> {
                             ResolutionSiteKind::BinaryExpression,
                             self.current_scope(),
                         );
-                        let output =
-                            ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                                .expect("Rust type-slot count exceeds u32");
-                        self.facts.type_slots.push(ResolutionTypeSlotFact {
-                            id: output,
-                            site: binary_site,
-                            role: ResolutionTypeSlotRole::ExpressionValue,
-                        });
-                        output
+                        self.facts.allocate_type_slot(
+                            binary_site,
+                            ResolutionTypeSlotRole::ExpressionValue,
+                        )
                     };
                     self.facts
                         .binary_operations
@@ -10732,14 +10581,8 @@ impl<'source> RustResolutionBuilder<'source> {
                 ResolutionSiteKind::BinaryExpression,
                 self.current_scope(),
             );
-            let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: output,
-                site: binary_site,
-                role: ResolutionTypeSlotRole::ExpressionValue,
-            });
-            output
+            self.facts
+                .allocate_type_slot(binary_site, ResolutionTypeSlotRole::ExpressionValue)
         };
         let name = self.intern_guarded("bool");
         self.facts.intrinsic_type_seeds.push(IntrinsicTypeSeedFact {
@@ -10809,13 +10652,9 @@ impl<'source> RustResolutionBuilder<'source> {
                     site
                 }
             };
-            let value = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: value,
-                site,
-                role: ResolutionTypeSlotRole::ExpressionValue,
-            });
+            let value = self
+                .facts
+                .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
             if let Some(entry) = deferred_entry {
                 self.deferred_iteration_sites[entry].slots.push(value);
             }
@@ -10831,13 +10670,9 @@ impl<'source> RustResolutionBuilder<'source> {
                         kind: IntrinsicTypeKind::Primitive,
                         indirection: 0,
                     });
-                    let runtime = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                        .expect("Rust type-slot count exceeds u32");
-                    self.facts.type_slots.push(ResolutionTypeSlotFact {
-                        id: runtime,
-                        site,
-                        role: ResolutionTypeSlotRole::ExpressionValue,
-                    });
+                    let runtime = self
+                        .facts
+                        .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
                     if let Some(entry) = deferred_entry {
                         self.deferred_iteration_sites[entry].slots.push(runtime);
                     }
@@ -10893,13 +10728,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         ResolutionTypeTransferValueTransform::Preserve,
                     ),
                 };
-            let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: output,
-                site: adjustment.site,
-                role,
-            });
+            let output = self.facts.allocate_type_slot(adjustment.site, role);
             if let Some(entry) = adjustment.deferred_site {
                 self.deferred_iteration_sites[entry].slots.push(output);
             }
@@ -10927,13 +10756,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 }
                 // An initializer has one root entry, so its observation slot
                 // is created here exactly once.
-                let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                    .expect("Rust resolution type-slot count exceeds u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: output,
-                    site: pending.site,
-                    role: ResolutionTypeSlotRole::AssignmentValue,
-                });
+                let output = self
+                    .facts
+                    .allocate_type_slot(pending.site, ResolutionTypeSlotRole::AssignmentValue);
                 self.facts.type_transfers.push(ResolutionTypeTransferFact {
                     input,
                     output,
@@ -11154,13 +10979,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 ResolutionSiteKind::UnsupportedExpression,
                 self.current_scope(),
             );
-            let declared = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: declared,
-                site,
-                role: ResolutionTypeSlotRole::DeclaredValue,
-            });
+            let declared = self
+                .facts
+                .allocate_type_slot(site, ResolutionTypeSlotRole::DeclaredValue);
             let lowered = self.lower_declared_type_identity(type_node);
             self.transfer_declared_type(lowered, site, declared);
             declared
@@ -11377,13 +11198,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::UnsupportedExpression,
             self.current_scope(),
         );
-        let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: slot,
-            site,
-            role: ResolutionTypeSlotRole::ReturnValue,
-        });
+        let slot = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::ReturnValue);
         self.facts.closure_literals[index].returns.push(slot);
         self.queue_runtime_value(
             value,
@@ -11567,14 +11384,8 @@ impl<'source> RustResolutionBuilder<'source> {
     }
 
     fn allocate_iteration_slot(&mut self, site: ResolutionSiteId) -> ResolutionTypeSlotId {
-        let slot = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: slot,
-            site,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
-        slot
+        self.facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue)
     }
 
     /// The elements of a non-repeat `[a, b, ...]` array literal.
@@ -12369,13 +12180,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionGapKind::UnsupportedCallApplicability,
         ));
         let call = self.add_site(node, ResolutionSiteKind::Call, self.current_scope());
-        let result = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: result,
-            site: call,
-            role: ResolutionTypeSlotRole::CallResult,
-        });
+        let result = self
+            .facts
+            .allocate_type_slot(call, ResolutionTypeSlotRole::CallResult);
         self.facts.binding_projections.push(BindingProjectionFact {
             reference: callee,
             output: result,
@@ -12392,13 +12199,9 @@ impl<'source> RustResolutionBuilder<'source> {
             .find(|identifier| identifier.site == callee)
             .and_then(|identifier| identifier.qualifier);
         let receiver = qualifier.map(|input| {
-            let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: output,
-                site: call,
-                role: ResolutionTypeSlotRole::Receiver,
-            });
+            let output = self
+                .facts
+                .allocate_type_slot(call, ResolutionTypeSlotRole::Receiver);
             self.facts.type_transfers.push(ResolutionTypeTransferFact {
                 input,
                 output,
@@ -12523,13 +12326,9 @@ impl<'source> RustResolutionBuilder<'source> {
         call: ResolutionSiteId,
         declared: Option<LoweredDeclaredType>,
     ) -> ResolutionTypeSlotId {
-        let value = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: value,
-            site: call,
-            role: ResolutionTypeSlotRole::DeclaredValue,
-        });
+        let value = self
+            .facts
+            .allocate_type_slot(call, ResolutionTypeSlotRole::DeclaredValue);
         if let Some(declared) = declared {
             self.add_declared_type_transfer(declared, value);
         }
@@ -12554,13 +12353,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 rule: ResolutionEngineRuleKind::ArgumentCoercionFilter,
             });
         for (ordinal, argument) in actuals.into_iter().enumerate() {
-            let value = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: value,
-                site: call,
-                role: ResolutionTypeSlotRole::Argument,
-            });
+            let value = self
+                .facts
+                .allocate_type_slot(call, ResolutionTypeSlotRole::Argument);
             self.facts.call_arguments.push(ResolutionCallArgumentFact {
                 call,
                 list_ordinal: 0,
@@ -12675,13 +12470,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 },
                 self.current_scope(),
             );
-            let input = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: input,
-                site,
-                role: ResolutionTypeSlotRole::ExpressionValue,
-            });
+            let input = self
+                .facts
+                .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
             match literal {
                 Some(RustLiteralType::Exact { primitive, .. }) => {
                     let name = self.intern_guarded(primitive);
@@ -12793,13 +12584,9 @@ impl<'source> RustResolutionBuilder<'source> {
         let Some(reference) = constructor_reference else {
             return Vec::new();
         };
-        let owner = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: owner,
-            site: reference,
-            role: ResolutionTypeSlotRole::TargetTypeIdentity,
-        });
+        let owner = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::TargetTypeIdentity);
         self.facts.binding_projections.push(BindingProjectionFact {
             reference,
             output: owner,
@@ -12865,13 +12652,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionSiteKind::SyntheticReference,
             self.current_scope(),
         );
-        let qualifier = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: qualifier,
-            site: reference,
-            role: ResolutionTypeSlotRole::Receiver,
-        });
+        let qualifier = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::Receiver);
         let name = self.intern_guarded(&position.to_string());
         self.facts.identifiers.push(PositionedIdentifierFact {
             site: reference,
@@ -12894,13 +12677,9 @@ impl<'source> RustResolutionBuilder<'source> {
             reference_indirection_delta: 0,
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: reference,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::ExpressionValue);
         self.facts
             .binding_projections
             .push(BindingProjectionFact::target_declared_value_type(
@@ -12951,13 +12730,9 @@ impl<'source> RustResolutionBuilder<'source> {
         if self.pending_runtime_values.contains_key(&node.id()) {
             let produced = owner.map(|owner| {
                 let site = self.add_site(node, ResolutionSiteKind::Literal, self.current_scope());
-                let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                    .expect("Rust resolution type-slot count exceeds u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: output,
-                    site,
-                    role: ResolutionTypeSlotRole::ExpressionValue,
-                });
+                let output = self
+                    .facts
+                    .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
                 self.facts.type_transfers.push(ResolutionTypeTransferFact {
                     input: owner.identity,
                     output,
@@ -13033,13 +12808,10 @@ impl<'source> RustResolutionBuilder<'source> {
             })
             .copied();
         if let Some(projection) = projection {
-            let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: output,
-                site: projection.reference,
-                role: ResolutionTypeSlotRole::TargetTypeIdentity,
-            });
+            let output = self.facts.allocate_type_slot(
+                projection.reference,
+                ResolutionTypeSlotRole::TargetTypeIdentity,
+            );
             self.facts.binding_projections.push(BindingProjectionFact {
                 reference: projection.reference,
                 output,
@@ -13080,13 +12852,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 },
             });
         }
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: reference,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::ExpressionValue);
         self.facts
             .binding_projections
             .push(BindingProjectionFact::target_declared_value_type(
@@ -13227,13 +12995,9 @@ impl<'source> RustResolutionBuilder<'source> {
                     );
                 }
             }
-            let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                .expect("Rust resolution type-slot count exceeds u32");
-            self.facts.type_slots.push(ResolutionTypeSlotFact {
-                id: output,
-                site: reference,
-                role: ResolutionTypeSlotRole::ExpressionValue,
-            });
+            let output = self
+                .facts
+                .allocate_type_slot(reference, ResolutionTypeSlotRole::ExpressionValue);
             self.facts.binding_projections.push(BindingProjectionFact {
                 reference,
                 output,
@@ -13332,13 +13096,9 @@ impl<'source> RustResolutionBuilder<'source> {
             let mut kind = ResolutionTypeTransferKind::Receiver;
             let mut indirection_delta = 0;
             for _ in 0..layers {
-                let unwrapped = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                    .expect("Rust resolution type-slot count exceeds u32");
-                self.facts.type_slots.push(ResolutionTypeSlotFact {
-                    id: unwrapped,
-                    site: reference,
-                    role: ResolutionTypeSlotRole::CallResult,
-                });
+                let unwrapped = self
+                    .facts
+                    .allocate_type_slot(reference, ResolutionTypeSlotRole::CallResult);
                 self.facts.type_transfers.push(ResolutionTypeTransferFact {
                     input: unwrapped,
                     output,
@@ -13425,13 +13185,9 @@ impl<'source> RustResolutionBuilder<'source> {
             ResolutionNamespace::Value,
             self.current_scope(),
         );
-        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Rust resolution type-slot count exceeds u32");
-        self.facts.type_slots.push(ResolutionTypeSlotFact {
-            id: output,
-            site: reference,
-            role: ResolutionTypeSlotRole::ExpressionValue,
-        });
+        let output = self
+            .facts
+            .allocate_type_slot(reference, ResolutionTypeSlotRole::ExpressionValue);
         self.facts
             .binding_projections
             .push(BindingProjectionFact::target_declared_value_type(
@@ -15826,7 +15582,7 @@ fn rust_item_has_serde_derive(node: Node<'_>, source: &str) -> bool {
 /// run(&self) { const RETRIES: u32 = 3; fn helper() {} } }` declares `RETRIES`
 /// and `helper` in the method's block, where they are block-local items with
 /// lexical binders, not associated items of `Service`.
-fn rust_trait_or_impl_member_owner(node: Node<'_>) -> Option<Node<'_>> {
+pub fn rust_trait_or_impl_member_owner(node: Node<'_>) -> Option<Node<'_>> {
     let list = crate::syntax::parent_outside_attributes(node)?;
     if list.kind() != "declaration_list" {
         return None;
@@ -15862,32 +15618,9 @@ fn rust_type_identifier_is_inferred(node: Node<'_>, source: &str) -> bool {
 
 fn validate_rust_resolution_facts(facts: &FileResolutionFacts) {
     assert!(!facts.scopes.is_empty());
-    for (index, name) in facts.names.iter().enumerate() {
-        assert_eq!(name.id.index(), index);
-        assert!(!name.spelling.is_empty());
-    }
-    for (index, scope) in facts.scopes.iter().enumerate() {
-        assert_eq!(scope.id.index(), index);
-        assert!(scope.start_byte <= scope.end_byte);
-        if let Some(parent) = scope.parent {
-            assert!(parent.index() < index);
-            let parent = facts.scopes[parent.index()];
-            assert!(parent.start_byte <= scope.start_byte);
-            assert!(scope.end_byte <= parent.end_byte);
-        } else {
-            assert_eq!(index, 0);
-            assert_eq!(scope.kind, ResolutionScopeKind::CompilationUnit);
-        }
-    }
-    for (index, site) in facts.sites.iter().enumerate() {
-        assert_eq!(site.id.index(), index);
-        let scope = facts.scopes[site.scope.index()];
-        assert!(scope.start_byte <= site.start_byte);
-        assert!(site.end_byte <= scope.end_byte);
-    }
+    facts.validate_structure();
+    assert_eq!(facts.scopes[0].kind, ResolutionScopeKind::CompilationUnit);
     for identifier in &facts.identifiers {
-        assert!(identifier.site.index() < facts.sites.len());
-        assert!(identifier.name.index() < facts.names.len());
         if let Some(qualifier) = identifier.qualifier {
             assert_eq!(identifier.role, ResolutionIdentifierRole::Reference);
             let slot = facts
@@ -15898,10 +15631,6 @@ fn validate_rust_resolution_facts(facts: &FileResolutionFacts) {
             assert_eq!(slot.site, identifier.site);
             assert_eq!(slot.role, ResolutionTypeSlotRole::Receiver);
         }
-    }
-    for (index, slot) in facts.type_slots.iter().enumerate() {
-        assert_eq!(slot.id.index(), index);
-        assert!(slot.site.index() < facts.sites.len());
     }
     let mut identifier_roles_by_site = vec![None; facts.sites.len()];
     for identifier in &facts.identifiers {

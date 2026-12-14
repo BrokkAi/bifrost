@@ -1178,7 +1178,7 @@ fn validate_wrapper(
         RqlForm::EdgesOf | RqlForm::EdgesFrom => {
             validate_edge_wrapper(form, args, query, analysis);
         }
-        RqlForm::GuardedPaths | RqlForm::ContractCases => {
+        RqlForm::GuardedPaths | RqlForm::ContractCases | RqlForm::ValueTransfers => {
             let Some(options) = wrapper_option_pairs(form, args, query, analysis) else {
                 return;
             };
@@ -1195,7 +1195,11 @@ fn validate_wrapper(
                         field.signature()
                     };
                     let description = if field == QueryStepField::Depth {
-                        "Bound traversal to this depth (default 1)."
+                        if form == RqlForm::ValueTransfers {
+                            "Bound traversal to this depth (default 2)."
+                        } else {
+                            "Bound traversal to this depth (default 1)."
+                        }
                     } else {
                         field.description()
                     };

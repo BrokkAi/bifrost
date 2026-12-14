@@ -19,9 +19,9 @@ name = "brokk_bifrost_cpp_analysis"
 workspace = true
 
 [dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0" }
-brokk-bifrost-cpp = { path = "../bifrost-cpp", version = "=0.16.0" }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.17.0" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.0" }
+brokk-bifrost-cpp = { path = "../bifrost-cpp", version = "=0.17.0" }
 git2 = { version = "0.20.2", default-features = false }
 rayon = "1.10.0"
 semver = "1.0.28"
@@ -37,8 +37,8 @@ test-support = ["brokk-bifrost-analysis/test-support"]
 randomized-hash = ["brokk-bifrost-analysis/randomized-hash"]
 
 [dev-dependencies]
-brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-analysis = { path = "../bifrost-analysis", version = "=0.17.0", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.16.0", features = ["test-support"] }
-brokk-bifrost-cpp = { path = "../bifrost-cpp", version = "=0.16.0", features = ["test-support"] }
-brokk-bifrost-store = { path = "../bifrost-store", version = "=0.16.0", features = ["test-support"] }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.0", features = ["test-support"] }
+brokk-bifrost-cpp = { path = "../bifrost-cpp", version = "=0.17.0", features = ["test-support"] }
+brokk-bifrost-store = { path = "../bifrost-store", version = "=0.17.0", features = ["test-support"] }

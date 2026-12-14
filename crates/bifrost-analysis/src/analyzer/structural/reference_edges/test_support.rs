@@ -17,6 +17,16 @@ impl Fixture {
     #[doc(hidden)]
     pub fn new(language: Language, sources: &[(&str, &str)]) -> Self {
         let (project, workspace, _files, _) = workspace_fixture(language, sources);
+        if language == Language::Rust {
+            let cancellation = crate::CancellationToken::new();
+            let result = workspace
+                .ensure_resolution_for_languages(&[language], &cancellation, &cancellation)
+                .unwrap();
+            assert!(
+                matches!(result, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+                "{result:?}"
+            );
+        }
         Self {
             _project: project,
             workspace,

@@ -242,6 +242,29 @@ pub(super) type ReceiverDiagnostics = Vec<(
 pub(super) const RECEIVER_PIPELINE_OUTPUT_CAP_REASON: &str =
     "pipeline output cap omitted receiver inputs";
 
+/// A semantic provider failure ends receiver analysis for the range. An
+/// operational stop keeps its typed execution cause so the diagnostic reports
+/// operational, not content, incompleteness (#19057).
+fn receiver_provider_failure(
+    language: Language,
+    operation: &'static str,
+    error: &crate::analyzer::semantic::SemanticProviderError,
+) -> (
+    CodeQueryDiagnosticCode,
+    Language,
+    &'static str,
+    String,
+    Option<DerivationExecutionCause>,
+) {
+    (
+        CodeQueryDiagnosticCode::ReceiverAnalysisFailed,
+        language,
+        operation,
+        error.to_string(),
+        error.execution_cause(),
+    )
+}
+
 pub(super) fn structural_receiver_ranges(
     seed: &SeedMatch,
     operation: ReceiverQueryOperation,
@@ -793,12 +816,10 @@ pub(super) fn receiver_analysis_expansions(
                 analyzer.mark_execution_dependent();
                 member_step.reuse.join_in(EXECUTION_DEPENDENT);
                 analyzer.join_reuse_verdict(EXECUTION_DEPENDENT);
-                receiver_diagnostics.push((
-                    CodeQueryDiagnosticCode::ReceiverAnalysisFailed,
+                receiver_diagnostics.push(receiver_provider_failure(
                     crate::analyzer::common::language_for_file(file),
                     operation.as_str(),
-                    error.to_string(),
-                    None,
+                    &error,
                 ));
                 break;
             }
@@ -1678,5 +1699,39 @@ pub(super) fn receiver_candidate_count(report: &ReceiverQueryReport) -> usize {
             .values()
             .or_else(|| outcome.possible_candidates())
             .map_or(0, <[_]>::len),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::semantic::SemanticProviderError;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#19057: a receiver semantic provider stop was reported as content incompleteness without its execution cause"
+    )]
+    fn receiver_provider_failure_keeps_the_operational_cause() {
+        for (error, cause) in [
+            (
+                SemanticProviderError::operational(DerivationExecutionCause::Budget, "deadline"),
+                Some(DerivationExecutionCause::Budget),
+            ),
+            (
+                SemanticProviderError::operational(
+                    DerivationExecutionCause::Provider,
+                    "store read",
+                ),
+                Some(DerivationExecutionCause::Provider),
+            ),
+            (SemanticProviderError::internal("broken"), None),
+        ] {
+            let (code, _, _, message, actual) =
+                receiver_provider_failure(Language::Rust, "member_targets", &error);
+            assert_eq!(code, CodeQueryDiagnosticCode::ReceiverAnalysisFailed);
+            assert_eq!(message, error.to_string());
+            assert_eq!(actual, cause, "{error:?}");
+        }
     }
 }

@@ -65,7 +65,7 @@ fn lower_bindings(
                     ..
                 }),
             ) => {
-                let (kind, fields) = query.validate_row_fields().map_err(|error| {
+                let (kind, fields) = query.validate_relational_row_fields().map_err(|error| {
                     RelationalAssertionPlanError::InvalidQuery {
                         binding: name.clone(),
                         message: error.to_string(),
@@ -419,7 +419,7 @@ fn source_file_key_proofs(query: &CodeQuery, schema: &IrSchema) -> FileKeyProofs
         .fields()
         .iter()
         .filter_map(|field| {
-            let identity = match (field.identity_scope, kinds.as_slice()) {
+            let mut identity = match (field.identity_scope, kinds.as_slice()) {
                 (CodeQueryIdentityScope::RowFile, _) if field.row_file_scoped => {
                     OwnFileIdentity::RowFile
                 }
@@ -431,6 +431,7 @@ fn source_file_key_proofs(query: &CodeQuery, schema: &IrSchema) -> FileKeyProofs
             // Set schemas can retain the identity scope of their first branch.
             // Inspect the actual origin of the column on every emitting branch.
             let mut non_null = true;
+            let mut program_point_wire_id = !branches.is_empty();
             for branch in &branches {
                 let (_, origin) = branch
                     .fields
@@ -439,10 +440,14 @@ fn source_file_key_proofs(query: &CodeQuery, schema: &IrSchema) -> FileKeyProofs
                 if origin.identity_scope != field.identity_scope {
                     return None;
                 }
+                program_point_wire_id &= origin.program_point_wire_id;
                 let full_structural_id = kinds == [QueryValueKind::StructuralMatch]
                     && query.result_detail == CodeQueryResultDetail::Full
                     && origin.name == "id";
                 non_null &= !origin.nullable || full_structural_id;
+            }
+            if program_point_wire_id {
+                identity = OwnFileIdentity::ProgramPointWireId;
             }
             Some((field.column.clone(), FileKeyProof { identity, non_null }))
         })

@@ -867,6 +867,9 @@ fn keyword_completion(
 pub(crate) fn required_policy_schema_for_selector(
     query: &brokk_bifrost_rql_api::query::CodeQuery,
 ) -> u32 {
+    if query.uses_row_envelope_path_fields() {
+        return super::schema::CODE_ROW_PATH_SCHEMA_VERSION;
+    }
     let mut pending = vec![&query.plan];
     while let Some(plan) = pending.pop() {
         if plan.steps.iter().any(|step| {
@@ -877,6 +880,64 @@ pub(crate) fn required_policy_schema_for_selector(
         pending.extend(plan.source.child_plans());
     }
     1
+}
+
+pub(crate) fn selector_schema_feature(version: u32) -> (&'static str, &'static str) {
+    if version >= super::schema::CODE_ROW_PATH_SCHEMA_VERSION {
+        ("code-row-path-schema-version", "code-row path")
+    } else {
+        (
+            "resolved-value-access-schema-version",
+            "resolved-value access",
+        )
+    }
+}
+
+fn relational_uses_code_row_path(plan: &RelationalAssertionPlan) -> bool {
+    let is_path = |binding: &RowBindingName, name: &str| {
+        plan.bindings
+            .iter()
+            .find(|item| item.name == *binding)
+            .and_then(|item| {
+                let RowBindingSource::Query(selector) = &item.source;
+                let query = match selector {
+                    PolicySelector::Inline { query, .. } => query,
+                    PolicySelector::DeclarationSelection(reference) => &reference.shape,
+                    PolicySelector::File { .. } => return None,
+                };
+                query.validate_relational_row_fields().ok()
+            })
+            .is_some_and(|(_, fields)| {
+                fields
+                    .iter()
+                    .any(|(field_name, field)| field_name == name && field.row_envelope_path)
+            })
+    };
+    let field = |reference: &RowFieldRef| is_path(&reference.binding, &reference.field);
+    let predicate = |p: &RowPredicate| {
+        field(&p.field) || matches!(&p.operand, RowPredicateOperand::Field(right) if field(right))
+    };
+    plan.joins.iter().any(|join| {
+        join.on
+            .iter()
+            .any(|on| is_path(&join.left, &on.left_field) || is_path(&join.right, &on.right_field))
+    }) || plan.groups.iter().any(|group| {
+        group.by.iter().any(&field)
+            || group.aggregates.iter().any(|agg| {
+                agg.value.as_ref().is_some_and(field)
+                    || agg
+                        .sets
+                        .as_ref()
+                        .is_some_and(|(left, right)| field(left) || field(right))
+                    || agg.sequences.as_ref().is_some_and(|s| {
+                        field(&s.left.position)
+                            || field(&s.left.value)
+                            || field(&s.right.position)
+                            || field(&s.right.value)
+                    })
+                    || agg.predicate.iter().any(&predicate)
+            })
+    })
 }
 
 fn policy_document_required_schema_version(document: &RqlpDocument) -> u32 {
@@ -1105,6 +1166,23 @@ impl Decoder {
             }
             record => unreachable!("document selector returned {record:?}"),
         };
+        let relational_path = matches!(&document, RqlpDocument::Policy { definition } if matches!(&definition.analysis, PolicyAnalysis::Assertion { spec } if spec.relational.as_ref().is_some_and(relational_uses_code_row_path)));
+        if relational_path {
+            let required = super::schema::CODE_ROW_PATH_SCHEMA_VERSION;
+            if schema_resolution.origin == SchemaVersionOrigin::Explicit
+                && schema_resolution.version < required
+            {
+                return Err(source_error(
+                    "code-row-path-schema-version",
+                    expr.range.clone(),
+                    format!(
+                        "code-row path requires policy schema {required} or newer; document is pinned to {}",
+                        schema_resolution.version
+                    ),
+                ));
+            }
+            self.selector_required_schema = self.selector_required_schema.max(required);
+        }
         if schema_resolution.origin == SchemaVersionOrigin::ImplicitCompatible {
             // Infer only from decoded constructs, so an additive syntax
             // version cannot rotate identities for untouched policies.
@@ -5382,11 +5460,12 @@ impl Decoder {
                 })?;
                 let required_schema = required_policy_schema_for_selector(&query);
                 if self.schema_version < required_schema {
+                    let (code, feature) = selector_schema_feature(required_schema);
                     return Err(source_error(
-                        "resolved-value-access-schema-version",
+                        code,
                         query_expr.range.clone(),
                         format!(
-                            "resolved-value access requires policy schema {required_schema} or newer; document is pinned to {}",
+                            "{feature} requires policy schema {required_schema} or newer; document is pinned to {}",
                             self.schema_version
                         ),
                     ));
@@ -8878,6 +8957,57 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#21011: code row path requires policy schema six")]
+    fn code_row_path_requires_schema_six() {
+        let query = r#"(rql (filter :where ((path eq "app.py")) (language python (call))))"#;
+        let source = format!(
+            r#"(policy :id "test.path" :name "Path" :message "m" :severity warning :analysis (analysis :type match :selector {query}))"#
+        );
+        assert_eq!(parse(&source).unwrap().schema_resolution().version, 6);
+        for version in [1, 5] {
+            let old = source.replacen("(policy", &format!("(policy :schema-version {version}"), 1);
+            assert_eq!(
+                parse(&old).unwrap_err().diagnostic.code,
+                "code-row-path-schema-version"
+            );
+        }
+        let new = source.replacen("(policy", "(policy :schema-version 6", 1);
+        assert_eq!(parse(&new).unwrap().schema_resolution().version, 6);
+        let file = source.replace(
+            "(language python (call))",
+            "(file-of (language python (call)))",
+        );
+        assert_eq!(parse(&file).unwrap().schema_resolution().version, 1);
+        let file_old = file.replacen("(policy", "(policy :schema-version 1", 1);
+        assert_eq!(parse(&file_old).unwrap().schema_resolution().version, 1);
+    }
+
+    #[test]
+    #[hardwon("#21011: relational path joins require policy schema six")]
+    fn relational_code_row_path_requires_schema_six() {
+        let fixture = r#"(policy :id "test.code-row-path" :name "Code row path"
+  :message "Call and declaration share a file" :severity warning
+  :analysis (analysis :type assertion
+    (bind :name calls :query (rql :schema-version 1
+      (call-shape (language python (call :callee (name "target"))))))
+    (bind :name declarations :query (rql :schema-version 1
+      (enclosing-decl (language python (function :name "target")))))
+    (join :left calls :right declarations :on ((path path)))
+    (group :name by-call :by (calls.id) (aggregate :name matched :op count))
+    (assert :group by-call :value matched :cardinality (exactly 0))))"#;
+        assert_eq!(parse(fixture).unwrap().schema_resolution().version, 6);
+        for version in [1, 5] {
+            let old = fixture.replacen("(policy", &format!("(policy :schema-version {version}"), 1);
+            assert_eq!(
+                parse(&old).unwrap_err().diagnostic.code,
+                "code-row-path-schema-version"
+            );
+        }
+        let new = fixture.replacen("(policy", "(policy :schema-version 6", 1);
+        assert_eq!(parse(&new).unwrap().schema_resolution().version, 6);
+    }
+
+    #[test]
     fn resolved_value_access_requires_policy_schema_five() {
         let query = "(rql (resolved-value :resolves-to target :proof exact :access read (language python (decorator))))";
         let documents = [
@@ -10491,7 +10621,7 @@ mod tests {
                 .version,
             1
         );
-        for version in [1, 2, 3, 4, 5] {
+        for version in [1, 2, 3, 4, 5, 6] {
             let pinned = accepted.replacen(
                 "(policy ",
                 &format!("(policy :schema-version {version} "),

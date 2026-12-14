@@ -1238,6 +1238,9 @@ pub mod native {
         ProviderIncomplete,
         ProviderStale,
         ApplicabilityIncomplete,
+        /// A single model function whose declaration lacks complete
+        /// callable-shape evidence, so it is not admitted as a callable identity.
+        CallableShapeIncomplete,
     }
     impl PythonExternalRefusalKind {
         pub fn code(self) -> &'static str {
@@ -1246,6 +1249,7 @@ pub mod native {
                 Self::ProviderIncomplete => "python_runtime_provider_incomplete",
                 Self::ProviderStale => "python_runtime_provider_stale",
                 Self::ApplicabilityIncomplete => "python_runtime_applicability_incomplete",
+                Self::CallableShapeIncomplete => "python_model_callable_shape_incomplete",
             }
         }
     }
@@ -1300,11 +1304,10 @@ pub mod native {
 
     impl std::fmt::Display for PythonExternalRefusal {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                f,
-                "{}; environment context: {:?}",
-                self.message, self.context
-            )
+            let context = brokk_bifrost_core::bounded_output::bounded_diagnostic_context(
+                format_args!("{:?}", self.context),
+            );
+            write!(f, "{}; environment context: {context}", self.message)
         }
     }
 
@@ -1359,15 +1362,22 @@ pub mod native {
             }
         }
 
-        /// A generic callable family remains individually attributable even
-        /// when its checked imported route is still an unresolved boundary.
+        /// A generic callable family, of any size, remains individually
+        /// attributable even when its checked imported route is still an
+        /// unresolved boundary.
         pub fn generic_callable_family(&self) -> Option<&[Arc<SemanticModelSymbol>]> {
             match self {
                 Self::GenericModel {
                     family,
                     kind: PythonExternalIdentityKind::Callable,
                     ..
-                } if family.len() > 1 => Some(family),
+                } => {
+                    assert!(
+                        !family.is_empty(),
+                        "an admitted generic callable names at least its selected declaration"
+                    );
+                    Some(family)
+                }
                 _ => None,
             }
         }
@@ -1760,6 +1770,7 @@ pub mod native {
                 return refused();
             };
             let symbol = &family[0];
+            let mut function_owner = None;
             if symbol.kind == SemanticModelSymbolKind::Class {
                 // A declared class admits its own namespace only for this
                 // selected member, including explicitly authored aliases.
@@ -1777,11 +1788,38 @@ pub mod native {
                 {
                     return refused();
                 }
+                function_owner = Some(owner);
             }
             let kind = match symbol.kind {
                 SemanticModelSymbolKind::Function
                     if symbol.callable_family_complete || family.len() > 1 =>
                 {
+                    PythonExternalIdentityKind::Callable
+                }
+                // One record is a callable identity by the rule call binding
+                // uses for a singleton: complete shape evidence and the only
+                // callable of that name under its module. This admits identity
+                // only; the family stays uncertified for binding.
+                SemanticModelSymbolKind::Function => {
+                    let has_shape = function_owner.as_ref().is_some_and(|owner| {
+                        self.snapshot
+                            .semantic_model_overlay()
+                            .is_some_and(|overlay| {
+                                overlay.python_single_declaration_has_shape(
+                                    &symbol.language,
+                                    &symbol.name,
+                                    symbol.has_receiver(),
+                                    &family,
+                                    std::slice::from_ref(owner),
+                                )
+                            })
+                    });
+                    if !has_shape {
+                        return PythonExternalAuthorityResult::Open(self.refusal(
+                            PythonExternalRefusalKind::CallableShapeIncomplete,
+                            "the model function has no complete callable-shape evidence for its single declaration",
+                        ));
+                    }
                     PythonExternalIdentityKind::Callable
                 }
                 SemanticModelSymbolKind::Class => PythonExternalIdentityKind::Class,
@@ -1990,6 +2028,43 @@ mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::Range;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#20887: an overlong Python environment context pushed the packed call-binding policy diagnostic past its whole-item budget and dropped the typed provider-open reason"
+    )]
+    fn environment_context_is_bounded() {
+        use super::native::{
+            PythonExternalRefusal, PythonExternalRefusalContext, PythonExternalRefusalKind,
+            PythonRuntimePublicationContext,
+        };
+        use brokk_bifrost_analysis::analyzer::store::python_unit_summaries::PythonSummaryAuthority;
+        use brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES;
+
+        let refusal = |tail: &str| PythonExternalRefusal {
+            kind: PythonExternalRefusalKind::ProviderIncomplete,
+            message: "no runtime environment acquired".to_owned(),
+            context: Box::new(PythonExternalRefusalContext {
+                native_snapshot: None,
+                summary_authority: PythonSummaryAuthority::Workspace,
+                active_model_set: None,
+                publication: PythonRuntimePublicationContext::NoRuntimeEnvironmentAcquired,
+                caller_source: std::path::PathBuf::from(format!("{}{tail}", "x".repeat(2_000))),
+                environments: Vec::new(),
+                candidates: Vec::new(),
+            }),
+        };
+        let left = refusal("left").to_string();
+        let right = refusal("right").to_string();
+        for text in [&left, &right] {
+            assert!(text.contains("no runtime environment acquired"));
+            assert!(text.contains("publication: NoRuntimeEnvironmentAcquired"));
+            assert!(text.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+            assert!(text.contains("context_bytes="));
+            assert!(text.contains("context_digest="));
+        }
+        assert_ne!(left, right);
+    }
 
     #[test]
     #[hardwon(

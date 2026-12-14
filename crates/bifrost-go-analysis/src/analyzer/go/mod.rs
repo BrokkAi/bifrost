@@ -4674,6 +4674,8 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
 }
 
 impl LanguageSupport for GoSupport {
+    // Keep directory-link coverage fail-closed: Go embed matching must consult listing omissions (#20912).
+
     fn identity_optional_child(
         &self,
         parent: tree_sitter::Node<'_>,
@@ -8234,7 +8236,9 @@ mod hierarchy_tests {
             }
             fs::write(path, source).unwrap();
         }
-        GoAnalyzer::from_project(TestProject::new(root, Language::Go))
+        let analyzer = GoAnalyzer::from_project(TestProject::new(root, Language::Go));
+        persist_live_go_sources_for_test(&analyzer);
+        analyzer
     }
 
     #[test]
@@ -8555,6 +8559,7 @@ mod hierarchy_tests {
             )
             .build();
         let analyzer = GoAnalyzer::new(project.project_dyn());
+        persist_live_go_sources_for_test(&analyzer);
 
         assert_eq!(
             implementors(&analyzer, &member(&analyzer, "A", "Run")),
@@ -8563,6 +8568,55 @@ mod hierarchy_tests {
         assert_eq!(
             implementors(&analyzer, &member(&analyzer, "B", "Run")),
             vec!["Worker.Run".to_string()]
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#9370: forward Go method family of Worker.Run reported Complete while omitting inline interface field projections"
+    )]
+    fn forward_family_with_inline_interface_fields_is_incomplete() {
+        use brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyOutcome;
+
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.com/app\n\ngo 1.24\n")
+            .file(
+                "service.go",
+                "package app\ntype Outer struct { A, B interface { Run() error } }\n\
+                 type Checker interface { Check() error }\n\
+                 type Worker struct{}\nfunc (Worker) Run() error { return nil }\n\
+                 func (Worker) Check() error { return nil }\n",
+            )
+            .build();
+        let analyzer = GoAnalyzer::new(project.project_dyn());
+        super::prepare_go_for_test(&analyzer);
+        // Call the native provider directly: the public provider selects it only
+        // when the trial environment switch is set, which CI does not set.
+        let control = super::native_hierarchy::member_family(
+            &analyzer,
+            &member(&analyzer, "Worker", "Check"),
+            None,
+        );
+        assert!(control.is_proven(), "{control:?}");
+        assert!(
+            control
+                .edges
+                .iter()
+                .any(|edge| edge.target == member(&analyzer, "Checker", "Check")),
+            "{control:?}"
+        );
+        // Worker.Run implements the inline interface fields Outer.A and Outer.B,
+        // which have no declaring interface identity yet; the answer must not
+        // claim to be complete without them.
+        let answer = super::native_hierarchy::member_family(
+            &analyzer,
+            &member(&analyzer, "Worker", "Run"),
+            None,
+        );
+        assert_eq!(
+            answer.ancestors.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
         );
     }
 
@@ -8581,6 +8635,7 @@ mod hierarchy_tests {
             )
             .build();
         let analyzer = GoAnalyzer::new(project.project_dyn());
+        persist_live_go_sources_for_test(&analyzer);
         let index = analyzer.hierarchy_index("").unwrap();
         let slice_alias = analyzer
             .get_all_declarations()
@@ -8615,6 +8670,7 @@ mod hierarchy_tests {
             )
             .build();
         let analyzer = GoAnalyzer::new(project.project_dyn());
+        persist_live_go_sources_for_test(&analyzer);
         let answer = analyzer.member_family(&member(&analyzer, "Runner", "Run"), None);
         assert_eq!(
             answer.outcome,

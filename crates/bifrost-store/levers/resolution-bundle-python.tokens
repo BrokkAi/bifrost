@@ -26,3 +26,5 @@
 # #19022: a plain module-registry replacement target is not a module-object escape; retire hazard-derived answers for unchanged Python bytes.
 19022-python-module-replacement-target
 18891-python-reflective-all-writes
+20327-future-import-not-reference-enumeration
+21178-pep526-instance-fields

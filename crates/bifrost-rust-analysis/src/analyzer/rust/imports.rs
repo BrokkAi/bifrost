@@ -5,7 +5,9 @@
 //! method below fetches or fills a cache slot and hands the actual resolution to
 //! the Rust crate through the [`RustSource`] the analyzer implements.
 
-use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::RustSummaryBindingSurfaceRow;
+use brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::{
+    RustBindingRead, RustSummaryBindingSurfaceRow,
+};
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
 
@@ -29,6 +31,9 @@ use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::rust_facts::{RustCfgInstruction, RustVisibility};
 use brokk_bifrost_core::hash::HashSet;
+use brokk_bifrost_rust::declaration_rows::{
+    RustDeclarationFacts, RustImportBinding, RustUsageQueries,
+};
 use brokk_bifrost_rust::graph_support::RustPackageFileIndex;
 use brokk_bifrost_rust::imports::RustImportBindingName;
 use brokk_bifrost_rust::imports::{
@@ -37,12 +42,9 @@ use brokk_bifrost_rust::imports::{
     rust_imported_code_units_with,
 };
 use brokk_bifrost_rust::lexical_scope::RustCfgCondition;
-use brokk_bifrost_rust::usage::{
+use brokk_bifrost_rust::rust_paths::{
     Domain, ModuleKey, RustOriginRoute, RustRouteProvenance, RustSymbolIdentity,
     RustSymbolNamespace,
-};
-use brokk_bifrost_rust::usage_queries::{
-    RustDeclarationFacts, RustImportBinding, RustUsageQueries,
 };
 #[cfg(test)]
 use brokk_bifrost_rust::usage_walks::RustUsageWalks;
@@ -123,7 +125,11 @@ impl ImportAnalysisProvider for RustAnalyzer {
         if !keep_going() {
             return None;
         }
-        let rows = persisted_binding_surface_rows_for_files(self, files, &keep_going)?;
+        let RustBindingRead::Ready(Some(rows)) =
+            persisted_binding_surface_rows_for_files(self, files, &keep_going)?
+        else {
+            return None;
+        };
         let mut surfaces = brokk_bifrost_core::hash::HashMap::default();
         let mut grouped: brokk_bifrost_core::hash::HashMap<
             (String, i64, i64),
@@ -287,15 +293,24 @@ impl ImportAnalysisProvider for RustAnalyzer {
         _import_infos: Option<&brokk_bifrost_core::hash::HashMap<ProjectFile, Vec<ImportInfo>>>,
         selected_ordinals: &brokk_bifrost_core::hash::HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-        visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
+        visit: &mut dyn FnMut(
+            &ProjectFile,
+            Vec<ImportedFileEdgeFacts>,
+            brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness,
+        ) -> bool,
     ) -> ImportEdgeFactsVisit {
         // One usage read frame holds the selection open for the package and
         // route questions below; a frame is per thread, so each rayon task of
         // a whole-workspace batch opens its own.
         brokk_bifrost_rust::graph_support::with_usage_read_frame(self, || {
             let scope = cancellation.map_or_else(
-                || AnalyzerQueryScope::new(self),
-                |cancellation| AnalyzerQueryScope::with_cancellation(self, cancellation),
+                || AnalyzerQueryScope::capturing_read_incompleteness(self),
+                |cancellation| {
+                    AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(
+                        self,
+                        cancellation,
+                    )
+                },
             );
             let token = scope.token();
             let keep_going = || cancellation.is_none_or(|token| !token.is_cancelled());
@@ -303,9 +318,14 @@ impl ImportAnalysisProvider for RustAnalyzer {
                 return ImportEdgeFactsVisit::Complete;
             }
             let package_files = RustPackageFileIndex::new(self, token, Some(&keep_going));
-            let Some((prefix, surface_rows)) =
-                persisted_binding_surface_prefix_for_files(self, files, &keep_going)
-            else {
+            // Tier selection is per file and order-independent: each file's
+            // tier depends only on its own certificate, never on an
+            // earlier-sorted uncertified file.
+            let certificates = persisted_binding_certificates_for_files(self, files, &keep_going);
+            if matches!(certificates, Some(RustBindingRead::NotPrepared)) {
+                return ImportEdgeFactsVisit::NotPrepared;
+            }
+            let Some(RustBindingRead::Ready((certified_paths, surface_rows))) = certificates else {
                 return if keep_going() {
                     ImportEdgeFactsVisit::Failed {
                         first_unfinished: 0,
@@ -314,15 +334,12 @@ impl ImportAnalysisProvider for RustAnalyzer {
                     ImportEdgeFactsVisit::Complete
                 };
             };
+            let surface_rows_by_path = index_import_surface_rows(surface_rows);
             let queries = RustUsageQueries::new(self);
+            let mut any_partial = false;
             for (index, file) in files.iter().enumerate() {
                 if !keep_going() {
                     return ImportEdgeFactsVisit::Complete;
-                }
-                if index == prefix {
-                    return ImportEdgeFactsVisit::Incomplete {
-                        first_unfinished: index,
-                    };
                 }
                 let bindings = match queries.import_bindings_of(file) {
                     Ok(bindings) => bindings,
@@ -335,27 +352,66 @@ impl ImportAnalysisProvider for RustAnalyzer {
                         };
                     }
                 };
-                let Some(facts) = rust_import_edge_facts_from_summary(
+                let rel_path = brokk_bifrost_core::path_utils::rel_path_string(file);
+                let certified = certified_paths.contains(&rel_path);
+                let tier = if certified {
+                    RustImportEdgeTier::DirectPlusSummaryRoutes
+                } else {
+                    RustImportEdgeTier::Direct
+                };
+                let facts = match rust_import_tier_facts(
                     &self.inner.adapter().naming,
                     &package_files,
                     file,
-                    &bindings,
-                    &surface_rows,
-                    selected_ordinals.get(file).map(Vec::as_slice),
+                    &binding_tier_facts(&bindings, selected_ordinals.get(file).map(Vec::as_slice)),
+                    tier,
+                    certified.then_some(bindings.as_slice()),
+                    surface_rows_by_path
+                        .get(&rel_path)
+                        .map_or(&[][..], Vec::as_slice),
                     &keep_going,
-                ) else {
-                    if !keep_going() {
+                ) {
+                    Ok(facts) => facts,
+                    Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
                         return ImportEdgeFactsVisit::Complete;
                     }
-                    return ImportEdgeFactsVisit::Incomplete {
-                        first_unfinished: index,
-                    };
+                    Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable) => {
+                        return ImportEdgeFactsVisit::Failed {
+                            first_unfinished: index,
+                        };
+                    }
                 };
-                if !visit(file, facts) {
-                    break;
+                if !certified || !facts.complete {
+                    any_partial = true;
+                }
+                let facts_complete = facts.complete;
+                let facts = facts
+                    .by_ordinal
+                    .into_iter()
+                    .map(|(import_ordinal, edges)| ImportedFileEdgeFacts {
+                        import_ordinal,
+                        edges,
+                    })
+                    .collect::<Vec<_>>();
+                if !visit(
+                    file,
+                    facts,
+                    if !certified || !facts_complete {
+                        brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Partial
+                    } else {
+                        brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Complete
+                    },
+                ) {
+                    // The consumer stopped the stream early; a Partial
+                    // verdict would claim every file was visited.
+                    return ImportEdgeFactsVisit::Complete;
                 }
             }
-            ImportEdgeFactsVisit::Complete
+            if !any_partial {
+                ImportEdgeFactsVisit::Complete
+            } else {
+                ImportEdgeFactsVisit::Partial
+            }
         })
     }
 
@@ -371,11 +427,15 @@ impl ImportAnalysisProvider for RustAnalyzer {
             let scope = AnalyzerQueryScope::new(self);
             let keep_going = || true;
             let package_files = RustPackageFileIndex::new(self, scope.token(), Some(&keep_going));
-            let Some(surface_rows) = persisted_binding_surface_rows_for_files(
+            let certificates = persisted_binding_certificates_for_files(
                 self,
                 std::slice::from_ref(file),
                 &keep_going,
-            ) else {
+            );
+            if matches!(certificates, Some(RustBindingRead::NotPrepared)) {
+                return None;
+            }
+            let Some(RustBindingRead::Ready((certified_paths, surface_rows))) = certificates else {
                 return direct_import_file_edges(
                     &self.inner.adapter().naming,
                     &package_files,
@@ -383,6 +443,15 @@ impl ImportAnalysisProvider for RustAnalyzer {
                     imports,
                 );
             };
+            let rel_path = brokk_bifrost_core::path_utils::rel_path_string(file);
+            if !certified_paths.contains(&rel_path) {
+                return direct_import_file_edges(
+                    &self.inner.adapter().naming,
+                    &package_files,
+                    file,
+                    imports,
+                );
+            }
             let queries = RustUsageQueries::new(self);
             let bindings = match queries.import_bindings_of(file) {
                 Ok(bindings) => bindings,
@@ -398,7 +467,7 @@ impl ImportAnalysisProvider for RustAnalyzer {
                     unreachable!("uncancelled Rust provenance query cannot be cancelled")
                 }
             };
-            let Some(facts) = rust_import_edge_facts_from_summary(
+            let facts = rust_import_edge_facts_from_summary(
                 &self.inner.adapter().naming,
                 &package_files,
                 file,
@@ -406,14 +475,7 @@ impl ImportAnalysisProvider for RustAnalyzer {
                 &surface_rows,
                 None,
                 &keep_going,
-            ) else {
-                return direct_import_file_edges(
-                    &self.inner.adapter().naming,
-                    &package_files,
-                    file,
-                    imports,
-                );
-            };
+            )?;
             let mut edges = HashMap::default();
             for fact in facts {
                 for (target, provenance) in fact.edges {
@@ -541,31 +603,111 @@ impl ImportAnalysisProvider for RustAnalyzer {
         file: &ProjectFile,
         imports: &[ImportInfo],
     ) -> Option<HashSet<ProjectFile>> {
-        // One usage read frame holds the selection open for the package and
-        // route questions below; a frame is per thread, so each rayon task of
-        // a whole-workspace batch opens its own.
+        use brokk_bifrost_core::analyzer::capabilities::WorkspaceImportGapCause;
+        let answer = self.workspace_imported_files_from_infos(file, imports);
+        if answer.gaps.is_empty() {
+            return Some(answer.files);
+        }
+        if answer
+            .gaps
+            .iter()
+            .any(|gap| gap.cause != WorkspaceImportGapCause::RustImportOperationUnavailable)
+        {
+            self.inner.record_query_incomplete(
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceGap(
+                    format!("Rust imports incomplete for {file:?}: {:?}", answer.gaps).into(),
+                ),
+            );
+        }
+        None
+    }
+
+    fn workspace_imported_files_from_infos(
+        &self,
+        file: &ProjectFile,
+        imports: &[ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedFiles {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            WorkspaceImportGap, WorkspaceImportGapCause, WorkspaceImportedFiles,
+        };
+        if imports.is_empty() {
+            return WorkspaceImportedFiles::default();
+        }
         brokk_bifrost_rust::graph_support::with_usage_read_frame(self, || {
-            let scope = AnalyzerQueryScope::new(self);
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(self);
             let package_files = RustPackageFileIndex::new(self, scope.token(), None);
-            let mut imported_files =
-                direct_imported_files(&self.inner.adapter().naming, &package_files, file, imports)?;
-            if imports.is_empty() {
-                return Some(imported_files);
-            }
-            let Some(surface_rows) =
-                persisted_binding_surface_rows_for_files(self, std::slice::from_ref(file), &|| {
+            let certificates =
+                persisted_binding_certificates_for_files(self, std::slice::from_ref(file), &|| {
                     true
-                })
-            else {
-                return Some(imported_files);
+                });
+            let mut gaps = Vec::new();
+            let (tier, rows) = match certificates {
+                Some(RustBindingRead::NotPrepared) => {
+                    return WorkspaceImportedFiles {
+                        files: HashSet::default(),
+                        gaps: vec![WorkspaceImportGap {
+                            cause: WorkspaceImportGapCause::RustImportResolutionNotPrepared,
+                        }],
+                    };
+                }
+                Some(RustBindingRead::Ready((paths, rows))) => {
+                    let certified =
+                        paths.contains(&brokk_bifrost_core::path_utils::rel_path_string(file));
+                    if certified {
+                        (RustImportEdgeTier::DirectPlusOrigins, rows)
+                    } else {
+                        gaps.push(WorkspaceImportGap {
+                            cause: WorkspaceImportGapCause::RustImportSummaryUncertified,
+                        });
+                        (RustImportEdgeTier::Direct, rows)
+                    }
+                }
+                None => {
+                    gaps.push(WorkspaceImportGap {
+                        cause: WorkspaceImportGapCause::RustImportOperationUnavailable,
+                    });
+                    (RustImportEdgeTier::Direct, Vec::new())
+                }
             };
-            for row in surface_rows {
-                if row.source_import_ordinal.is_some() {
-                    imported_files
-                        .insert(ProjectFile::new(file.root().to_path_buf(), row.origin_file));
+            let mut files = HashSet::default();
+            let paths = imports
+                .iter()
+                .filter_map(|import| import.path.as_ref().map(|path| path.segments.as_slice()));
+            let direct = visit_direct_import_targets(
+                &self.inner.adapter().naming,
+                &package_files,
+                file,
+                paths,
+                &|| true,
+                |_, targets| files.extend(targets),
+            );
+            match direct {
+                Ok(complete) => {
+                    if !complete {
+                        gaps.push(WorkspaceImportGap {
+                            cause: WorkspaceImportGapCause::RustImportResolutionIncomplete,
+                        });
+                    }
+                    if matches!(tier, RustImportEdgeTier::DirectPlusOrigins) {
+                        files.extend(certified_origin_files(file, &rows).map(|(_, target)| target));
+                    }
+                    WorkspaceImportedFiles { files, gaps }
+                }
+                Err(_) => {
+                    self.inner.record_query_incomplete(
+                        brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                            "Rust direct import resolution unavailable".into(),
+                        ),
+                    );
+                    gaps.push(WorkspaceImportGap {
+                        cause: WorkspaceImportGapCause::RustImportOperationUnavailable,
+                    });
+                    WorkspaceImportedFiles {
+                        files: HashSet::default(),
+                        gaps,
+                    }
                 }
             }
-            Some(imported_files)
         })
     }
 
@@ -606,12 +748,17 @@ impl ImportAnalysisProvider for RustAnalyzer {
             let token = scope.token();
             let keep_going = || cancellation.is_none_or(|token| !token.is_cancelled());
             let package_files = RustPackageFileIndex::new(self, token, Some(&keep_going));
-            let surface_rows =
-                match persisted_binding_surface_rows_for_files(self, files, &keep_going) {
-                    Some(rows) => rows,
+            // Enrichment is per file: certified files merge their summary
+            // routes, uncertified files keep proven direct edges. One
+            // uncertified file never strips another file's enrichment.
+            let (certified_paths, surface_rows) =
+                match persisted_binding_certificates_for_files(self, files, &keep_going) {
+                    Some(RustBindingRead::Ready(certified)) => certified,
+                    Some(RustBindingRead::NotPrepared) => return None,
                     None if !keep_going() => return Some(()),
-                    None => Vec::new(),
+                    None => (HashSet::default(), Vec::new()),
                 };
+            let surface_rows_by_path = index_import_surface_rows(surface_rows);
             let queries = RustUsageQueries::new(self);
             for file in files {
                 if cancellation
@@ -638,7 +785,8 @@ impl ImportAnalysisProvider for RustAnalyzer {
                     }
                     return None;
                 };
-                if !imports.is_empty() && !surface_rows.is_empty() {
+                let rel_path = brokk_bifrost_core::path_utils::rel_path_string(file);
+                if !imports.is_empty() && certified_paths.contains(&rel_path) {
                     let bindings = match queries.import_bindings_of(file) {
                         Ok(bindings) => bindings,
                         Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
@@ -656,7 +804,9 @@ impl ImportAnalysisProvider for RustAnalyzer {
                     let Some(route_facts) = rust_import_origin_route_facts_from_summary(
                         file,
                         &bindings,
-                        &surface_rows,
+                        surface_rows_by_path
+                            .get(&rel_path)
+                            .map_or(&[][..], Vec::as_slice),
                         None,
                         &keep_going,
                     ) else {
@@ -1289,7 +1439,7 @@ fn append_rust_summary_import_module_candidates(
     let package = package_components.join(".");
     let crate_root = root_components.join(".");
     let owner_package =
-        brokk_bifrost_rust::usage_queries::compose_module(&package, &target.owner_module);
+        brokk_bifrost_rust::rust_paths::compose_module(&package, &target.owner_module);
     let importer_module = ModuleKey::with_crate_root(&crate_root, &owner_package);
     let mut path = target.module_path.clone();
     if let Some(imported_name) = &target.imported_name {
@@ -1519,8 +1669,10 @@ fn rust_import_graph_input_digests(
         row.field(
             "extent_kind",
             match import.extent {
-                brokk_bifrost_rust::usage::RustImportExtent::Module { .. } => b"module" as &[u8],
-                brokk_bifrost_rust::usage::RustImportExtent::LocalOnly { .. } => b"local",
+                brokk_bifrost_rust::rust_paths::RustImportExtent::Module { .. } => {
+                    b"module" as &[u8]
+                }
+                brokk_bifrost_rust::rust_paths::RustImportExtent::LocalOnly { .. } => b"local",
             },
         );
         import_rows.push(row.finish());
@@ -1572,7 +1724,7 @@ fn digest_rows(domain: &[u8], mut rows: Vec<[u8; 32]>) -> [u8; 32] {
 
 fn hash_symbol_identity(
     hasher: &mut CanonicalHasher,
-    identity: &brokk_bifrost_rust::usage::RustSymbolIdentity,
+    identity: &brokk_bifrost_rust::rust_paths::RustSymbolIdentity,
 ) {
     hasher.field(
         "file",
@@ -1691,42 +1843,301 @@ fn hash_usize(hasher: &mut CanonicalHasher, name: &str, value: usize) {
     hasher.field(name, &value.to_be_bytes());
 }
 
-/// The files an import path names, or `None` when the package questions behind
-/// the answer failed or were incomplete. Every caller reports `None` as an
-/// unavailable edge answer, which its consumer treats as unknown, so an omitted
-/// member is never read as an import that resolves to nothing.
-fn complete_direct_import_files(
+/// Which slice of a Rust file's import edges a caller wants.
+///
+/// Every tier starts from the same proven direct tier: for each import, the
+/// files its path segments name through the package index
+/// (`direct_import_files_proven`). Tiers only add summary enrichment:
+///
+/// - `Direct`: direct edges only. Answers from parse facts and Cargo
+///   manifests alone, with no unit summary. This is the tier an
+///   uncertified file gets in `for_each_import_edge_facts_from_infos`.
+/// - `DirectPlusOrigins`: direct plus the definition (origin) file of each
+///   summarized route row. This is the `file_usage_graph` tier
+///   (`workspace_imported_files_from_infos`): the usage graph needs graph
+///   neighbors — which files define the imported names — and nothing else,
+///   so it takes origins without route provenance.
+/// - `DirectPlusSummaryRoutes`: direct plus origin edges carrying the full
+///   persisted route provenance (intermediate route files ride in the
+///   provenance `route_files` and fold into route dependencies for
+///   invalidation). This is the `imports_of` tier
+///   (`for_each_import_edge_facts_from_infos`): structural answers publish
+///   that provenance, so route files must ride along even though the edge
+///   target is the origin file.
+///
+/// `direct ⊆ DirectPlusOrigins ⊆ DirectPlusSummaryRoutes` on edge targets
+/// by construction: each richer tier merges its enrichment on top of the
+/// same direct edges for the same import.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RustImportEdgeTier {
+    Direct,
+    DirectPlusOrigins,
+    DirectPlusSummaryRoutes,
+}
+
+/// One import to resolve at a tier, borrowing its source until an edge exists.
+struct RustImportPathFact<'a> {
+    ordinal: u32,
+    segments: &'a [String],
+    direct_provenance: RustDirectProvenance<'a>,
+}
+
+enum RustDirectProvenance<'a> {
+    Import(&'a ImportInfo),
+    Binding(&'a RustImportBinding),
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_PROVENANCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl RustImportPathFact<'_> {
+    fn direct_provenance(&self) -> serde_json::Value {
+        #[cfg(test)]
+        DIRECT_PROVENANCE_BUILDS.with(|count| count.set(count.get() + 1));
+        match self.direct_provenance {
+            RustDirectProvenance::Import(import) => {
+                serde_json::json!({ "kind": "rust_import_fact", "fact": import })
+            }
+            RustDirectProvenance::Binding(binding) => serde_json::json!({
+                "kind": "rust_import_fact", "import_ordinal": self.ordinal,
+                "path": binding.path, "owner_module": binding.owner_module
+            }),
+        }
+    }
+}
+
+/// Tier edges for one file, keyed by source import ordinal, plus whether
+/// every import's direct answer was complete.
+struct RustImportTierFacts {
+    by_ordinal: std::collections::BTreeMap<u32, HashMap<ProjectFile, Vec<serde_json::Value>>>,
+    complete: bool,
+}
+
+impl RustImportTierFacts {
+    fn complete_edges(self) -> Option<HashMap<ProjectFile, Vec<serde_json::Value>>> {
+        self.complete.then(|| self.flattened())
+    }
+
+    fn complete_ordinal_facts(self) -> Option<Vec<ImportedFileEdgeFacts>> {
+        self.complete.then(|| {
+            self.by_ordinal
+                .into_iter()
+                .map(|(import_ordinal, edges)| ImportedFileEdgeFacts {
+                    import_ordinal,
+                    edges,
+                })
+                .collect()
+        })
+    }
+
+    fn flattened(self) -> HashMap<ProjectFile, Vec<serde_json::Value>> {
+        let mut edges: HashMap<ProjectFile, Vec<serde_json::Value>> = HashMap::default();
+        for (_, ordinal_edges) in self.by_ordinal {
+            for (target, provenance) in ordinal_edges {
+                edges.entry(target).or_default().extend(provenance);
+            }
+        }
+        edges
+    }
+}
+
+/// The proven files an import path names, and whether the answer was
+/// complete.
+///
+/// An incomplete answer's positives survive: `RustRoutedAnswer` documents
+/// that an incomplete answer may omit members but a positive claim stands,
+/// and the resolver returns the longest prefix's files whenever it found
+/// any. Completeness governs only whether absence is proven. Callers keep
+/// the positives for this import, keep sibling imports' rows, and mark the
+/// file incomplete — one incomplete import never discards the file's other
+/// imports. `Err` is a real stop (route unavailable or cancelled), never a
+/// per-file gap.
+fn direct_import_files_proven(
     caches: &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches,
     package_files: &brokk_bifrost_rust::graph_support::RustPackageFileIndex<'_>,
     file: &ProjectFile,
     segments: &[String],
-) -> Option<Vec<ProjectFile>> {
+) -> Result<(Vec<ProjectFile>, bool), brokk_bifrost_rust::graph_support::RustCargoRouteError> {
     let answer = brokk_bifrost_rust::graph_support::resolve_direct_import_files_with(
         caches,
         package_files,
         file,
         segments,
-    )
-    .ok()?;
-    answer.complete.then_some(answer.value)
+    )?;
+    Ok((answer.value, answer.complete))
 }
 
+fn visit_direct_import_targets<'a>(
+    caches: &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches,
+    package_files: &brokk_bifrost_rust::graph_support::RustPackageFileIndex<'_>,
+    file: &ProjectFile,
+    paths: impl IntoIterator<Item = &'a [String]>,
+    keep_going: &impl Fn() -> bool,
+    mut visit: impl FnMut(usize, Vec<ProjectFile>),
+) -> Result<bool, brokk_bifrost_rust::graph_support::RustCargoRouteError> {
+    let mut complete = true;
+    for (index, segments) in paths.into_iter().enumerate() {
+        if !keep_going() {
+            return Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled);
+        }
+        let (targets, answer_complete) =
+            direct_import_files_proven(caches, package_files, file, segments)?;
+        complete &= answer_complete;
+        visit(index, targets);
+    }
+    Ok(complete)
+}
+
+fn certified_origin_files<'a>(
+    file: &'a ProjectFile,
+    rows: &'a [RustSummaryBindingSurfaceRow],
+) -> impl Iterator<Item = (u32, ProjectFile)> + 'a {
+    let rel_path = brokk_bifrost_core::path_utils::rel_path_string(file);
+    rows.iter()
+        .filter(move |row| row.rel_path == rel_path && row.source_import_ordinal.is_some())
+        .map(move |row| {
+            let ordinal = u32::try_from(row.source_import_ordinal.expect("filtered"))
+                .expect("Rust source import ordinal is nonnegative and fits u32");
+            (
+                ordinal,
+                ProjectFile::new(file.root().to_path_buf(), row.origin_file.clone()),
+            )
+        })
+}
+
+/// Resolve `imports` for `file` at `tier` in one shared pass (see
+/// [`RustImportEdgeTier`]). `bindings` is required only for
+/// `DirectPlusSummaryRoutes`, whose route provenance is built from the
+/// persisted rows through the bindings; `surface_rows` carries rows only
+/// for files the caller certified.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one shared tier pass over caches, package index, imports, bindings and rows"
+)]
+fn rust_import_tier_facts(
+    caches: &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches,
+    package_files: &brokk_bifrost_rust::graph_support::RustPackageFileIndex<'_>,
+    file: &ProjectFile,
+    imports: &[RustImportPathFact<'_>],
+    tier: RustImportEdgeTier,
+    bindings: Option<&[RustImportBinding]>,
+    surface_rows: &[RustSummaryBindingSurfaceRow],
+    keep_going: &impl Fn() -> bool,
+) -> Result<RustImportTierFacts, brokk_bifrost_rust::graph_support::RustCargoRouteError> {
+    use brokk_bifrost_rust::graph_support::RustCargoRouteError;
+
+    let mut by_ordinal: std::collections::BTreeMap<
+        u32,
+        HashMap<ProjectFile, Vec<serde_json::Value>>,
+    > = std::collections::BTreeMap::new();
+    for import in imports {
+        by_ordinal.entry(import.ordinal).or_default();
+    }
+    let complete = visit_direct_import_targets(
+        caches,
+        package_files,
+        file,
+        imports.iter().map(|import| import.segments),
+        keep_going,
+        |index, targets| {
+            if targets.is_empty() {
+                return;
+            }
+            let import = &imports[index];
+            let provenance = import.direct_provenance();
+            let edges = by_ordinal
+                .get_mut(&import.ordinal)
+                .expect("every requested import ordinal was initialized");
+            for target in targets {
+                edges.entry(target).or_default().push(provenance.clone());
+            }
+        },
+    )?;
+    match tier {
+        RustImportEdgeTier::Direct => {}
+        RustImportEdgeTier::DirectPlusOrigins => {
+            for (import_ordinal, origin_file) in certified_origin_files(file, surface_rows) {
+                by_ordinal
+                    .entry(import_ordinal)
+                    .or_default()
+                    .entry(origin_file)
+                    .or_default()
+                    .push(serde_json::json!({ "kind": "rust_origin_file" }));
+            }
+        }
+        RustImportEdgeTier::DirectPlusSummaryRoutes => {
+            let bindings = bindings.expect("summary tier is built from import bindings");
+            let ordinals = imports
+                .iter()
+                .map(|import| import.ordinal)
+                .collect::<Vec<_>>();
+            let route_facts = rust_import_origin_route_facts_from_summary(
+                file,
+                bindings,
+                surface_rows,
+                Some(&ordinals),
+                keep_going,
+            )
+            .ok_or(if keep_going() {
+                RustCargoRouteError::Unavailable
+            } else {
+                RustCargoRouteError::Cancelled
+            })?;
+            for (ordinal, route_edges) in route_facts {
+                let edges = by_ordinal
+                    .get_mut(&ordinal)
+                    .expect("persisted route belongs to a selected source import");
+                for (target, provenance) in route_edges {
+                    edges.entry(target).or_default().extend(provenance);
+                }
+            }
+        }
+    }
+    Ok(RustImportTierFacts {
+        by_ordinal,
+        complete,
+    })
+}
+
+fn import_info_tier_facts<'a>(imports: &'a [ImportInfo]) -> Vec<RustImportPathFact<'a>> {
+    imports
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, import)| {
+            let path = import.path.as_ref()?;
+            Some(RustImportPathFact {
+                ordinal: u32::try_from(ordinal)
+                    .expect("one Rust source cannot contain more than u32 imports"),
+                segments: &path.segments,
+                direct_provenance: RustDirectProvenance::Import(import),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn direct_imported_files(
     caches: &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches,
     package_files: &brokk_bifrost_rust::graph_support::RustPackageFileIndex<'_>,
     file: &ProjectFile,
     imports: &[ImportInfo],
 ) -> Option<HashSet<ProjectFile>> {
-    let mut files = HashSet::default();
-    for path in imports.iter().filter_map(|import| import.path.as_ref()) {
-        files.extend(complete_direct_import_files(
-            caches,
-            package_files,
-            file,
-            &path.segments,
-        )?);
-    }
-    Some(files)
+    let facts = rust_import_tier_facts(
+        caches,
+        package_files,
+        file,
+        &import_info_tier_facts(imports),
+        RustImportEdgeTier::Direct,
+        None,
+        &[],
+        &|| true,
+    )
+    .ok()?;
+    facts
+        .complete_edges()
+        .map(|edges| edges.into_keys().collect())
 }
 
 fn direct_import_file_edges(
@@ -1735,26 +2146,32 @@ fn direct_import_file_edges(
     file: &ProjectFile,
     imports: &[ImportInfo],
 ) -> Option<HashMap<ProjectFile, Vec<serde_json::Value>>> {
-    let mut edges = HashMap::default();
-    for import in imports {
-        let Some(path) = import.path.as_ref() else {
-            continue;
-        };
-        for target in complete_direct_import_files(caches, package_files, file, &path.segments)? {
-            edges
-                .entry(target)
-                .or_insert_with(Vec::new)
-                .push(serde_json::json!({ "kind": "rust_import_fact", "fact": import }));
-        }
-    }
-    Some(edges)
+    let facts = rust_import_tier_facts(
+        caches,
+        package_files,
+        file,
+        &import_info_tier_facts(imports),
+        RustImportEdgeTier::Direct,
+        None,
+        &[],
+        &|| true,
+    )
+    .ok()?;
+    facts.complete_edges()
 }
 
-fn persisted_binding_surface_prefix_for_files(
+/// Per-file binding-surface certificates for `files`, in bulk and
+/// order-independent: a file's certification depends only on its own
+/// completeness row, never on an earlier-sorted file's. Returns the
+/// certified relative paths plus surface rows for certified files only, or
+/// `None` on store failure or cancellation. Conflicting duplicate
+/// certificate rows for one path certify nothing, mirroring the store's
+/// prefix rule without its prefix cut-off.
+fn persisted_binding_certificates_for_files(
     analyzer: &RustAnalyzer,
     files: &[ProjectFile],
     keep_going: &impl Fn() -> bool,
-) -> Option<(usize, Vec<RustSummaryBindingSurfaceRow>)> {
+) -> Option<RustBindingRead<(HashSet<String>, Vec<RustSummaryBindingSurfaceRow>)>> {
     if !keep_going() {
         return None;
     }
@@ -1762,27 +2179,31 @@ fn persisted_binding_surface_prefix_for_files(
         .iter()
         .map(brokk_bifrost_core::path_utils::rel_path_string)
         .collect::<Vec<_>>();
-    let rows = match analyzer
-        .inner
-        .analyzer_store()
-        .rust_summary_binding_prefix_rows(&analyzer.inner.selected_workspace_snapshots(), &paths)
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            analyzer
-                .inner
-                .record_store_error(error.context("reading Rust import graph binding prefix"));
-            return None;
-        }
-    };
-    keep_going().then_some(rows)
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let store = analyzer.inner.analyzer_store();
+    let (certified_paths, surface_rows) =
+        match store.rust_summary_certified_binding_surfaces(&snapshots, &paths) {
+            Ok(RustBindingRead::Ready(result)) => result,
+            Ok(RustBindingRead::NotPrepared) => {
+                record_import_not_prepared(analyzer);
+                return Some(RustBindingRead::NotPrepared);
+            }
+            Err(error) => {
+                analyzer.inner.record_store_error(
+                    error.context("reading certified Rust import graph binding surfaces"),
+                );
+                return None;
+            }
+        };
+    keep_going()
+        .then(|| RustBindingRead::Ready((certified_paths.into_iter().collect(), surface_rows)))
 }
 
 fn persisted_binding_surface_rows_for_files(
     analyzer: &RustAnalyzer,
     files: &[ProjectFile],
     keep_going: &impl Fn() -> bool,
-) -> Option<Vec<RustSummaryBindingSurfaceRow>> {
+) -> Option<RustBindingRead<Option<Vec<RustSummaryBindingSurfaceRow>>>> {
     if !keep_going() {
         return None;
     }
@@ -1797,6 +2218,10 @@ fn persisted_binding_surface_rows_for_files(
             &analyzer.inner.selected_workspace_snapshots(),
             &paths,
         ) {
+        Ok(RustBindingRead::NotPrepared) => {
+            record_import_not_prepared(analyzer);
+            return Some(RustBindingRead::NotPrepared);
+        }
         Ok(rows) => rows,
         Err(error) => {
             analyzer.inner.record_store_error(
@@ -1805,18 +2230,25 @@ fn persisted_binding_surface_rows_for_files(
             return None;
         }
     };
-    if keep_going() { rows } else { None }
+    keep_going().then_some(rows)
 }
 
-fn rust_import_edge_facts_from_summary(
-    caches: &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches,
-    package_files: &brokk_bifrost_rust::graph_support::RustPackageFileIndex<'_>,
-    file: &ProjectFile,
-    bindings: &[RustImportBinding],
-    surface_rows: &[RustSummaryBindingSurfaceRow],
+fn record_import_not_prepared(analyzer: &RustAnalyzer) {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{
+        ProofStop, ProviderProofStop, QueryReadIncomplete,
+    };
+    analyzer
+        .inner
+        .record_query_incomplete(QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        });
+}
+
+fn binding_tier_facts<'a>(
+    bindings: &'a [RustImportBinding],
     selected_ordinals: Option<&[u32]>,
-    keep_going: &impl Fn() -> bool,
-) -> Option<Vec<ImportedFileEdgeFacts>> {
+) -> Vec<RustImportPathFact<'a>> {
     let mut ordinals = selected_ordinals.map_or_else(
         || {
             (0..bindings.len())
@@ -1830,63 +2262,64 @@ fn rust_import_edge_facts_from_summary(
     );
     ordinals.sort_unstable();
     ordinals.dedup();
-    let mut by_ordinal = std::collections::BTreeMap::new();
-    for ordinal in &ordinals {
-        assert!(
-            usize::try_from(*ordinal).is_ok_and(|index| index < bindings.len()),
-            "selected Rust import ordinal exists in the canonical source facts"
-        );
-        by_ordinal.insert(*ordinal, HashMap::default());
-    }
-    for ordinal in &ordinals {
-        if !keep_going() {
-            return None;
-        }
-        let binding = &bindings
-            [usize::try_from(*ordinal).expect("Rust import ordinal fits the source binding index")];
-        let edges = by_ordinal
-            .get_mut(ordinal)
-            .expect("selected Rust import ordinal was initialized");
-        for target in complete_direct_import_files(caches, package_files, file, &binding.path)? {
-            edges
-                .entry(target)
-                .or_insert_with(Vec::new)
-                .push(serde_json::json!({
-                    "kind": "rust_import_fact",
-                    "import_ordinal": ordinal,
-                    "path": binding.path,
-                    "owner_module": binding.owner_module
-                }));
-        }
-    }
+    ordinals
+        .into_iter()
+        .map(|ordinal| {
+            assert!(
+                usize::try_from(ordinal).is_ok_and(|index| index < bindings.len()),
+                "selected Rust import ordinal exists in the canonical source facts"
+            );
+            let binding = &bindings[usize::try_from(ordinal)
+                .expect("Rust import ordinal fits the source binding index")];
+            RustImportPathFact {
+                ordinal,
+                segments: &binding.path,
+                direct_provenance: RustDirectProvenance::Binding(binding),
+            }
+        })
+        .collect()
+}
 
-    let route_facts = rust_import_origin_route_facts_from_summary(
+fn rust_import_edge_facts_from_summary(
+    caches: &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches,
+    package_files: &brokk_bifrost_rust::graph_support::RustPackageFileIndex<'_>,
+    file: &ProjectFile,
+    bindings: &[RustImportBinding],
+    surface_rows: &[RustSummaryBindingSurfaceRow],
+    selected_ordinals: Option<&[u32]>,
+    keep_going: &impl Fn() -> bool,
+) -> Option<Vec<ImportedFileEdgeFacts>> {
+    let facts = rust_import_tier_facts(
+        caches,
+        package_files,
         file,
-        bindings,
+        &binding_tier_facts(bindings, selected_ordinals),
+        RustImportEdgeTier::DirectPlusSummaryRoutes,
+        Some(bindings),
         surface_rows,
-        Some(&ordinals),
         keep_going,
-    )?;
-    for (ordinal, route_edges) in route_facts {
-        let edges = by_ordinal
-            .get_mut(&ordinal)
-            .expect("persisted route belongs to a selected source import");
-        for (target, provenance) in route_edges {
-            edges
-                .entry(target)
-                .or_insert_with(Vec::new)
-                .extend(provenance);
+    )
+    .ok()?;
+    facts.complete_ordinal_facts()
+}
+
+fn index_import_surface_rows(
+    rows: Vec<RustSummaryBindingSurfaceRow>,
+) -> HashMap<String, Vec<RustSummaryBindingSurfaceRow>> {
+    let mut by_path: HashMap<String, Vec<RustSummaryBindingSurfaceRow>> = HashMap::default();
+    for row in rows {
+        if let Some(existing) = by_path.get_mut(&row.rel_path) {
+            existing.push(row);
+        } else {
+            by_path.insert(row.rel_path.clone(), vec![row]);
         }
     }
-    Some(
-        by_ordinal
-            .into_iter()
-            .map(|(import_ordinal, edges)| ImportedFileEdgeFacts {
-                import_ordinal,
-                edges,
-            })
-            .collect(),
-    )
+    by_path
+}
+
+#[cfg(test)]
+thread_local! {
+    static IMPORT_SURFACE_ROWS_SCANNED: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn rust_import_origin_route_facts_from_summary(
@@ -1896,6 +2329,13 @@ fn rust_import_origin_route_facts_from_summary(
     selected_ordinals: Option<&[u32]>,
     keep_going: &impl Fn() -> bool,
 ) -> Option<std::collections::BTreeMap<u32, HashMap<ProjectFile, Vec<serde_json::Value>>>> {
+    #[cfg(test)]
+    IMPORT_SURFACE_ROWS_SCANNED.with(|counts| {
+        counts.borrow_mut().push((
+            brokk_bifrost_core::path_utils::rel_path_string(file),
+            surface_rows.len(),
+        ))
+    });
     let selected =
         selected_ordinals.map(|ordinals| ordinals.iter().copied().collect::<HashSet<_>>());
     let rel_path = brokk_bifrost_core::path_utils::rel_path_string(file);
@@ -2040,13 +2480,13 @@ fn rust_import_edge_facts_for_file(
 }
 
 fn rust_origin_route_provenance(
-    route: &brokk_bifrost_rust::usage::RustOriginRoute,
+    route: &brokk_bifrost_rust::rust_paths::RustOriginRoute,
 ) -> serde_json::Value {
     let extent = match &route.extent {
-        brokk_bifrost_rust::usage::RustImportExtent::Module { start, end } => {
+        brokk_bifrost_rust::rust_paths::RustImportExtent::Module { start, end } => {
             serde_json::json!({ "kind": "module", "start": start, "end": end })
         }
-        brokk_bifrost_rust::usage::RustImportExtent::LocalOnly {
+        brokk_bifrost_rust::rust_paths::RustImportExtent::LocalOnly {
             module_start,
             module_end,
             start,
@@ -2205,6 +2645,7 @@ mod tests {
             .build();
         let workspace = fixture
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer())
             .expect("workspace contains the Rust analyzer");
         let target = fixture.file("src/api.rs");
@@ -2234,6 +2675,442 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20700: bulk import streams repeatedly scanned other files' certified surface rows"
+    )]
+    fn imports_bulk_surface_rows_are_scanned_once_per_source() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers=['a','b','c','d']\nresolver='2'\n",
+            )
+            .file(
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("a/src/lib.rs", "#[cfg(custom_cfg)] pub fn uncertain() {}\n")
+            .file(
+                "b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "b/src/lib.rs",
+                "mod dep; use crate::dep::Thing; pub fn b(_: Thing) {}\n",
+            )
+            .file("b/src/dep.rs", "pub struct Thing;\n")
+            .file(
+                "c/Cargo.toml",
+                "[package]\nname='c'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "c/src/lib.rs",
+                "mod dep; use crate::dep::Thing; pub fn c(_: Thing) {}\n",
+            )
+            .file("c/src/dep.rs", "pub struct Thing;\n")
+            .file(
+                "d/Cargo.toml",
+                "[package]\nname='d'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "d/src/lib.rs",
+                "mod dep; use crate::dep::Thing; pub fn d(_: Thing) {}\n",
+            )
+            .file("d/src/dep.rs", "pub struct Thing;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let files = [
+            "a/src/lib.rs",
+            "b/src/lib.rs",
+            "c/src/lib.rs",
+            "d/src/lib.rs",
+        ]
+        .map(|path| project.file(path));
+        let RustBindingRead::Ready((certified, rows)) =
+            persisted_binding_certificates_for_files(analyzer, &files, &|| true).unwrap()
+        else {
+            panic!("Rust roster must be prepared");
+        };
+        assert!(!certified.contains("a/src/lib.rs"));
+        let expected = files[1..]
+            .iter()
+            .map(|file| {
+                let path = brokk_bifrost_core::path_utils::rel_path_string(file);
+                assert!(certified.contains(&path), "missing certificate for {path}");
+                let count = rows.iter().filter(|row| row.rel_path == path).count();
+                assert!(count > 0, "fixture must have surface rows for {path}");
+                (path, count)
+            })
+            .collect::<Vec<_>>();
+        IMPORT_SURFACE_ROWS_SCANNED.with(|counts| counts.borrow_mut().clear());
+        let mut visited = Vec::new();
+        let result = analyzer.for_each_import_edge_facts_from_infos(
+            &files,
+            None,
+            &HashMap::default(),
+            None,
+            &mut |file, _, completeness| {
+                visited.push((file.clone(), completeness));
+                true
+            },
+        );
+        assert_eq!(result, ImportEdgeFactsVisit::Partial);
+        assert_eq!(visited.len(), files.len());
+        assert_eq!(
+            visited[0].1,
+            brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness::Partial
+        );
+        IMPORT_SURFACE_ROWS_SCANNED.with(|counts| assert_eq!(*counts.borrow(), expected));
+        // The older bulk provenance API consumes the same indexed slices.
+        IMPORT_SURFACE_ROWS_SCANNED.with(|counts| counts.borrow_mut().clear());
+        let mut visited_count = 0;
+        analyzer
+            .for_each_imported_file_edges_from_infos(&files, None, None, &mut |_, _| {
+                visited_count += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(visited_count, files.len());
+        IMPORT_SURFACE_ROWS_SCANNED.with(|counts| assert_eq!(*counts.borrow(), expected));
+    }
+
+    #[test]
+    fn rust_import_tiers_are_nested_and_route_provenance_rides_only_on_summary() {
+        // `use crate::a::b::C` where `a/b.rs` re-exports `C` from `a/c.rs`:
+        // direct names only `b.rs`, the origins tier adds the definition
+        // file `c.rs`, and the summary tier adds the same targets while
+        // carrying the intermediate route file in provenance. This pins
+        // `direct \u{2286} origins \u{2286} summary` and why the tiers differ:
+        // `file_usage_graph` needs origin neighbors only, `imports_of` also
+        // publishes route provenance.
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"tier_parity\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub mod a; pub mod user;\n")
+            .file("src/a/mod.rs", "pub mod b; pub mod c;\n")
+            .file("src/a/b.rs", "pub use crate::a::c::C;\n")
+            .file("src/a/c.rs", "pub struct C;\n")
+            .file(
+                "src/user.rs",
+                "use crate::a::b::C; pub fn use_it(_: C) {}\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(
+            brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
+        );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer())
+            .expect("workspace contains the Rust analyzer");
+        let user = project.file("src/user.rs");
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let package_files = RustPackageFileIndex::new(analyzer, scope.token(), None);
+        let imports = analyzer.inner.import_info_of(scope.token(), &user);
+
+        let rel_set = |files: &HashSet<ProjectFile>| {
+            files
+                .iter()
+                .map(brokk_bifrost_core::path_utils::rel_path_string)
+                .collect::<BTreeSet<_>>()
+        };
+        let direct_edges = direct_import_file_edges(
+            &analyzer.inner.adapter().naming,
+            &package_files,
+            &user,
+            &imports,
+        )
+        .expect("direct tier answers from parse facts and manifests");
+        let direct = rel_set(&direct_edges.keys().cloned().collect());
+        assert_eq!(direct, BTreeSet::from(["src/a/b.rs".to_owned()]));
+
+        let origins = rel_set(
+            &analyzer
+                .imported_files_from_infos(&user, &imports)
+                .expect("origins tier answers"),
+        );
+        assert!(
+            direct.is_subset(&origins),
+            "direct tier must be a subset of the origins tier: {direct:?} vs {origins:?}"
+        );
+        assert_eq!(
+            origins,
+            BTreeSet::from(["src/a/b.rs".to_owned(), "src/a/c.rs".to_owned()]),
+            "the origins tier adds the definition file behind the re-export"
+        );
+
+        let mut summary_targets = HashSet::default();
+        let mut summary_provenance = Vec::new();
+        assert_eq!(
+            analyzer.for_each_import_edge_facts_from_infos(
+                std::slice::from_ref(&user),
+                None,
+                &HashMap::default(),
+                None,
+                &mut |_file, facts, _completeness| {
+                    for fact in facts {
+                        for (target, provenance) in fact.edges {
+                            summary_targets.insert(target);
+                            summary_provenance.extend(provenance);
+                        }
+                    }
+                    true
+                },
+            ),
+            ImportEdgeFactsVisit::Complete
+        );
+        let summary = rel_set(&summary_targets);
+        assert!(
+            origins.is_subset(&summary),
+            "origins tier must be a subset of the summary tier: {origins:?} vs {summary:?}"
+        );
+        assert_eq!(summary, origins);
+        assert!(
+            summary_provenance.iter().any(|value| {
+                value
+                    .get("route_files")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|route_files| {
+                        route_files
+                            .iter()
+                            .any(|route_file| route_file == "src/a/b.rs")
+                    })
+            }),
+            "summary provenance carries the intermediate route file: {summary_provenance:?}"
+        );
+        assert!(
+            direct_edges.values().flatten().all(|value| {
+                value.get("kind") == Some(&serde_json::json!("rust_import_fact"))
+                    && value.get("route_files").is_none()
+            }),
+            "direct provenance carries no route files: {direct_edges:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20700: legacy import edges must reject incomplete direct facts"
+    )]
+    fn imports_legacy_direct_edges_reject_incomplete_facts() {
+        let facts = |complete| RustImportTierFacts {
+            by_ordinal: Default::default(),
+            complete,
+        };
+        assert!(facts(false).complete_edges().is_none());
+        assert!(facts(false).complete_ordinal_facts().is_none());
+        assert!(facts(true).complete_edges().is_some());
+        assert!(facts(true).complete_ordinal_facts().is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20700: external-only imports must not build unused direct provenance"
+    )]
+    fn imports_external_only_builds_no_direct_provenance_json() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname='lazy_imports'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde='1'\n")
+            .file("src/lib.rs", "mod dep; mod external; mod local;\n")
+            .file("src/dep.rs", "pub struct Thing;\n")
+            .file("src/external.rs", "use std::collections::HashMap; use serde::Serialize;\n")
+            .file("src/local.rs", "use crate::dep::Thing;\n")
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let package_files = RustPackageFileIndex::new(analyzer, scope.token(), None);
+        let external = project.file("src/external.rs");
+        let imports = analyzer.inner.import_info_of(scope.token(), &external);
+        let bindings = RustUsageQueries::new(analyzer)
+            .import_bindings_of(&external)
+            .unwrap();
+        assert_eq!(imports.len(), 2);
+        assert_eq!(bindings.len(), 2);
+        for facts in [
+            import_info_tier_facts(&imports),
+            binding_tier_facts(&bindings, None),
+        ] {
+            DIRECT_PROVENANCE_BUILDS.with(|count| count.set(0));
+            let answer = rust_import_tier_facts(
+                &analyzer.inner.adapter().naming,
+                &package_files,
+                &external,
+                &facts,
+                RustImportEdgeTier::Direct,
+                None,
+                &[],
+                &|| true,
+            )
+            .unwrap();
+            assert_eq!(answer.by_ordinal.len(), 2);
+            assert!(answer.by_ordinal.values().all(HashMap::is_empty));
+            DIRECT_PROVENANCE_BUILDS.with(|count| assert_eq!(count.get(), 0));
+        }
+        let local = project.file("src/local.rs");
+        let imports = analyzer.inner.import_info_of(scope.token(), &local);
+        DIRECT_PROVENANCE_BUILDS.with(|count| count.set(0));
+        let answer = rust_import_tier_facts(
+            &analyzer.inner.adapter().naming,
+            &package_files,
+            &local,
+            &import_info_tier_facts(&imports),
+            RustImportEdgeTier::Direct,
+            None,
+            &[],
+            &|| true,
+        )
+        .unwrap();
+        assert!(answer.flattened().contains_key(&project.file("src/dep.rs")));
+        DIRECT_PROVENANCE_BUILDS.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21318: the Rust import reader folded a placement stop into its typed gap from an ordinary scope, tripping the consumption detector"
+    )]
+    fn cold_unprepared_workspace_file_graph_reports_import_gap() {
+        use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::{
+            WorkspaceFileUsageGraphBuildOutcome, build_workspace_file_usage_graph_with_cancellation,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
+        use brokk_bifrost_core::analyzer::capabilities::WorkspaceImportGapCause;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='cold'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "mod dep; use crate::dep::Thing; pub fn f(_: Thing) {}\n",
+            )
+            .file("src/dep.rs", "pub struct Thing;\n")
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        assert!(!analyzer.rust_declaration_placement_ready());
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let result = build_workspace_file_usage_graph_with_cancellation(
+            analyzer,
+            scope.token(),
+            &BTreeSet::from([UsageEcosystem::Rust]),
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+        );
+        match result {
+            WorkspaceFileUsageGraphBuildOutcome::Incomplete(_, gaps) => assert_eq!(
+                gaps.get(&WorkspaceImportGapCause::RustImportResolutionNotPrepared),
+                Some(&1)
+            ),
+            _ => panic!("cold unprepared Rust import graph must be incomplete"),
+        }
+    }
+
+    #[test]
+    fn one_incomplete_import_keeps_sibling_rows_and_marks_the_file_uncertified() {
+        // The client imports a sibling module (proven) and an unmodeled
+        // external crate (no proven rows). The external-dependency gap
+        // leaves the file uncertified, so the batch answers at the direct
+        // tier with a Partial verdict — and the sibling import's proven
+        // rows survive beside it.
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"granularity\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n",
+            )
+            .file("src/lib.rs", "pub mod dep; mod client;\n")
+            .file("src/dep.rs", "pub struct Thing;\n")
+            .file(
+                "src/client.rs",
+                "use crate::dep::Thing;\nuse serde::Serialize;\npub fn client(_: Thing, _: impl Serialize) {}\n",
+            )
+            .build();
+        let workspace = project
+            .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer())
+            .expect("workspace contains the Rust analyzer");
+        let client = project.file("src/client.rs");
+        let mut visited = Vec::new();
+        let outcome = analyzer.for_each_import_edge_facts_from_infos(
+            std::slice::from_ref(&client),
+            None,
+            &HashMap::default(),
+            None,
+            &mut |file, facts, _completeness| {
+                visited.push((file.clone(), facts));
+                true
+            },
+        );
+        assert_eq!(
+            outcome,
+            ImportEdgeFactsVisit::Partial,
+            "an uncertified file is visited at the direct tier, not cut off"
+        );
+        assert_eq!(visited.len(), 1);
+        {
+            use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::{
+                WorkspaceFileUsageGraphBuildOutcome,
+                build_workspace_file_usage_graph_with_cancellation,
+            };
+            use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
+            use brokk_bifrost_core::analyzer::capabilities::WorkspaceImportGapCause;
+            let scope = AnalyzerQueryScope::new(workspace.analyzer());
+            let result = build_workspace_file_usage_graph_with_cancellation(
+                workspace.analyzer(),
+                scope.token(),
+                &BTreeSet::from([UsageEcosystem::Rust]),
+                &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            );
+            match result {
+                WorkspaceFileUsageGraphBuildOutcome::Incomplete(_, gaps) => assert!(
+                    gaps.contains_key(&WorkspaceImportGapCause::RustImportSummaryUncertified)
+                ),
+                _ => panic!("uncertified Rust import graph must be incomplete"),
+            }
+        }
+        let targets = visited[0]
+            .1
+            .iter()
+            .flat_map(|fact| fact.edges.keys())
+            .map(brokk_bifrost_core::path_utils::rel_path_string)
+            .collect::<BTreeSet<_>>();
+        assert!(
+            targets.contains("src/dep.rs"),
+            "the proven sibling import keeps its rows: {targets:?}"
+        );
+        // Every positive of every import — complete or not — is present.
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let queries = RustUsageQueries::new(analyzer);
+        let bindings = queries
+            .import_bindings_of(&client)
+            .expect("fixture bindings are available");
+        let package_files = RustPackageFileIndex::new(analyzer, scope.token(), None);
+        for (ordinal, binding) in bindings.iter().enumerate() {
+            let answer = brokk_bifrost_rust::graph_support::resolve_direct_import_files_with(
+                &analyzer.inner.adapter().naming,
+                &package_files,
+                &client,
+                &binding.path,
+            )
+            .expect("fixture package questions answer");
+            let fact = visited[0]
+                .1
+                .iter()
+                .find(|fact| fact.import_ordinal as usize == ordinal)
+                .expect("every selected import is visited");
+            for proven in &answer.value {
+                assert!(
+                    fact.edges.contains_key(proven),
+                    "proven positive {:?} of an incomplete import must survive (complete={})",
+                    proven,
+                    answer.complete
+                );
+            }
+        }
+    }
+
+    #[test]
     fn persisted_import_graph_binding_surfaces_match_rust_usage_walks() {
         let project = InlineTestProject::with_language(Language::Rust)
             .file(
@@ -2258,6 +3135,7 @@ mod tests {
         let workspace = project.certified_workspace_analyzer(
             brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
         );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer())
             .expect("workspace contains the Rust analyzer");
         let files = analyzer.inner.all_files();
@@ -2333,6 +3211,7 @@ mod tests {
         let workspace = project.certified_workspace_analyzer(
             brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
         );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = resolve_analyzer::<RustAnalyzer>(workspace.analyzer())
             .expect("workspace contains the Rust analyzer");
         let files = analyzer.inner.all_files();
@@ -2355,7 +3234,7 @@ mod tests {
                 None,
                 &HashMap::default(),
                 None,
-                &mut |file, facts| {
+                &mut |file, facts, _completeness| {
                     actual_edge_facts.insert(file.clone(), facts);
                     true
                 },
@@ -2592,6 +3471,7 @@ mod tests {
             .build();
         let file: ProjectFile = project.file("src/lib.rs");
         let analyzer = RustAnalyzer::new(project.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_eq!(
             analyzer.get_analyzed_files(),
             BTreeSet::from([file.clone()])
@@ -2609,6 +3489,7 @@ mod tests {
         file.write("pub struct Existing;\npub fn run() { let local = 2; let _ = local; }\n")
             .expect("edit only the function body");
         let body_edit = analyzer.update(&BTreeSet::from([file.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&body_edit);
         let body_digest = digest_for(&body_edit);
         assert_eq!(body_digest, before, "body-only edits preserve both digests");
 
@@ -2617,6 +3498,7 @@ mod tests {
         )
         .expect("add a module-level item");
         let binding_edit = body_edit.update(&BTreeSet::from([file.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&binding_edit);
         let binding_digest = digest_for(&binding_edit);
         assert_ne!(
             binding_digest.binding_surface, body_digest.binding_surface,
@@ -2632,6 +3514,7 @@ mod tests {
         )
         .expect("add an import binder");
         let import_edit = binding_edit.update(&BTreeSet::from([file.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&import_edit);
         let import_digest = digest_for(&import_edit);
         assert_eq!(
             import_digest.binding_surface, binding_digest.binding_surface,

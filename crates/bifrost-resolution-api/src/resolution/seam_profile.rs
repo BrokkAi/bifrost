@@ -1533,6 +1533,13 @@ impl<T: ?Sized> BatchResolutionFragmentSource for SeamProfiled<'_, T>
 where
     T: BatchResolutionFragmentSource,
 {
+    fn go_import_publication(
+        &self,
+        definition: SemanticId,
+    ) -> StoreResult<Option<super::selected_context::GoRemoteImportPublication>> {
+        self.inner.go_import_publication(definition)
+    }
+
     fn root_reference_token(
         &self,
         reference: SemanticId,
@@ -3541,7 +3548,7 @@ mod tests {
         // #7708: supports_exact_type_argument_links is forwarded and counted too.
         // The merged reverse-inventory completion read is counted alongside
         // H's selected JVM root-presence read.
-        assert_eq!(batch.len(), 42, "BatchResolutionFragmentSource: {batch:?}");
+        assert_eq!(batch.len(), 43, "BatchResolutionFragmentSource: {batch:?}");
         // #7654, #5658, #9002, #11325 and #5658 2b.1 add readers; #12241 adds
         // the operator provider, selected type heads and binary-operation page
         // reader; #12159 adds the conditional nominal-constructor reader;
@@ -3573,6 +3580,7 @@ mod tests {
                 !matches!(
                     *name,
                     "selected_universe_entry"
+                        | "go_import_publication"
                         | "intrinsic_member_inventory"
                         | "admitted_owner_language"
                         | "implicit_root_rules_for_language"

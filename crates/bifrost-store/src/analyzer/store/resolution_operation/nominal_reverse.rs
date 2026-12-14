@@ -51,7 +51,30 @@ pub struct HierarchyRoute {
 pub struct TargetFamilies {
     pub equivalent_targets: Vec<SemanticId>,
     pub nominations: Vec<NominalReverseFamilyRoute>,
+    /// The exact names a name-keyed reverse gap must carry to reach this
+    /// target, per referencing storage language. Unlike `nominations` this is
+    /// never an over-approximation of spellings: a gap that matches too much
+    /// makes unrelated targets Incomplete. Empty for families with no
+    /// name-keyed gap reader.
+    pub gap_keys: Vec<MountGapKey>,
     pub completion: ResolutionCompletion,
+}
+
+/// One typed name a name-keyed reverse gap can be matched against: one of a
+/// target family member's own names or aliases, in one namespace that
+/// references to that member use. Never an owner segment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GapKey {
+    pub namespace: brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace,
+    pub spelling: String,
+}
+
+/// A key and the storage language of the files whose gaps it matches. What a
+/// gap keyed in one namespace can reach depends on the language that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MountGapKey {
+    pub storage_language: &'static str,
+    pub key: GapKey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,12 +90,21 @@ impl TargetFamilies {
         Self {
             equivalent_targets: Vec::new(),
             nominations: Vec::new(),
+            gap_keys: Vec::new(),
             completion: ResolutionCompletion::Complete,
         }
     }
 }
 
 pub(crate) trait NominalReverseTargetRules: Sync {
+    fn add_member_spelling_families(
+        &self,
+        _unit: &CodeUnit,
+        _member_kind: Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind>,
+        _bound: &[brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace],
+        _families: &mut TargetFamilies,
+    ) {
+    }
     fn complete_target_families(
         &self,
         operation: &SelectedResolutionOperation<'_, '_>,
@@ -180,6 +212,8 @@ pub struct NominalReverseConfirmed {
     pub target: SemanticId,
     #[doc(hidden)]
     pub references: Vec<NominalReverseConfirmedReference>,
+    /// Query-local source declarations for Kotlin convention binding targets.
+    pub convention_bound_units: HashMap<SemanticId, CodeUnit>,
     #[doc(hidden)]
     pub completion: ResolutionCompletion,
     #[doc(hidden)]

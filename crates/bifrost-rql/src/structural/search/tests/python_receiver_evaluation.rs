@@ -114,6 +114,7 @@ fn python_documentation_script_module_hidden_importers() {
             root,
             supplied,
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: path.into(),
                 reason,

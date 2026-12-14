@@ -7,7 +7,15 @@ use super::super::resolution_prepare::resolution_rows::{
 use super::reverse_candidates::{
     ReverseCandidateKey, ReverseContextWitness, read_reverse_candidates,
 };
+use super::reverse_nomination::{PersistedTargetOutcome, ReverseNominationOutcome};
 use super::*;
+
+enum RustReverseCandidateOutcome {
+    Ready((RustReverseCandidateSet, bool)),
+    Unavailable(super::super::resolution_selection::MissingDefinitionReason),
+    Cancelled,
+}
+
 use crate::analyzer::resolution::ResolutionCompletionAccumulator;
 use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionGapKind, ResolutionMemberKind, ResolutionScopeId,
@@ -17,6 +25,15 @@ pub use brokk_bifrost_resolution::operation::rust::{
 };
 use rusqlite::{OptionalExtension, params};
 use std::sync::OnceLock;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static BEFORE_MASKED_INVENTORY_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None); }
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn before_masked_inventory_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_MASKED_INVENTORY_FOR_TEST
+        .with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
+}
 
 pub(crate) mod inactive;
 mod retained;
@@ -876,8 +893,59 @@ const NON_SYNTHESIZING_BUILTIN_MACROS: &[&str] = &[
 /// because their expansion can introduce items of its own. Identifier-
 /// synthesizing macros and a target name present in the input or transcriber
 /// remain open.
+// This memo is owned by one pinned read only. `rust_item_macros` is global,
+// so it must never be retained in a selected-read receipt or across snapshots.
+struct MacroDefinitionReadCache {
+    rows: HashMap<String, Vec<(i64, i64, bool)>>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl MacroDefinitionReadCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            rows: HashMap::default(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn read(
+        &mut self,
+        connection: &rusqlite::Connection,
+        terminal: &str,
+    ) -> Result<Vec<(i64, i64, bool)>> {
+        if let Some(rows) = self.rows.get(terminal) {
+            return Ok(rows.clone());
+        }
+        let mut statement = connection.prepare_cached(
+            "SELECT definition.blob_id,definition.declaration_id,definition.exported
+             FROM rust_item_macros AS definition
+             WHERE definition.macro_name=?1",
+        )?;
+        let rows = statement
+            .query_map([terminal], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, i64, bool)>>>()?;
+        let bytes = std::mem::size_of::<(String, Vec<(i64, i64, bool)>)>()
+            .saturating_add(terminal.len())
+            .saturating_add(
+                rows.capacity()
+                    .saturating_mul(std::mem::size_of::<(i64, i64, bool)>()),
+            )
+            .saturating_add(64);
+        if bytes <= self.limit.saturating_sub(self.bytes) {
+            self.rows.insert(terminal.to_owned(), rows.clone());
+            self.bytes += bytes;
+        }
+        Ok(rows)
+    }
+}
+
 fn macro_frontier_cannot_name_target(
     connection: &rusqlite::Connection,
+    definitions_cache: &mut MacroDefinitionReadCache,
     host: u32,
     source_site: u32,
     origin: i64,
@@ -1244,22 +1312,11 @@ fn macro_frontier_cannot_name_target(
     {
         return Ok(false);
     }
-    let mut definitions = Vec::new();
-    if !macro_name.contains("::") {
-        let mut statement = connection.prepare_cached(
-            "SELECT definition.blob_id,definition.declaration_id,definition.exported
-             FROM rust_item_macros AS definition
-             WHERE definition.macro_name=?1",
-        )?;
-        let mut rows = statement.query([terminal])?;
-        while let Some(row) = rows.next()? {
-            definitions.push((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, bool>(2)?,
-            ));
-        }
-    }
+    let definitions = if macro_name.contains("::") {
+        Vec::new()
+    } else {
+        definitions_cache.read(connection, terminal)?
+    };
     if definitions.is_empty() {
         // An expression macro can only reach a name it was given. A format
         // capture is text rather than an identifier token, so the literal's
@@ -2566,7 +2623,9 @@ fn filter_macro_frontier_completion(
     let ResolutionCompletion::Incomplete(reasons) = completion else {
         return Ok(completion);
     };
+    let _lease = selected.ready.inventory.source_fact_read_lease()?;
     let connection = selected.ready.inventory.connection();
+    let mut definitions_cache = MacroDefinitionReadCache::new(64 * 1024);
     let mut retained = Vec::new();
     for reason in reasons.iter() {
         let ResolutionIncompleteReason::UnsupportedSemantic(semantic) = reason else {
@@ -2603,7 +2662,14 @@ fn filter_macro_frontier_completion(
             retained.push(*reason);
             continue;
         };
-        if macro_frontier_cannot_name_target(connection, host, site, origin, target_names_json)? {
+        if macro_frontier_cannot_name_target(
+            connection,
+            &mut definitions_cache,
+            host,
+            site,
+            origin,
+            target_names_json,
+        )? {
             continue;
         }
         retained.push(*reason);
@@ -2757,6 +2823,7 @@ fn target_scoped_reference_inventory_gaps(
                 Option::<i64>::None,
                 nonmacro_placements,
             ])?;
+            let mut definitions_cache = MacroDefinitionReadCache::new(64 * 1024);
             while let Some(row) = rows.next()? {
                 // Column 2, the qualified placeholder's reference site, is
                 // read only by the initial locator query.
@@ -2770,6 +2837,7 @@ fn target_scoped_reference_inventory_gaps(
                     crate::analyzer::store::resolution_stage::codec::decode_semantic(row.get(0)?);
                 if macro_frontier_cannot_name_target(
                     connection,
+                    &mut definitions_cache,
                     host,
                     raw_site,
                     origin,
@@ -2897,8 +2965,27 @@ fn open_gap_site_position(
     Ok(site_start.map(|start| (start, None)))
 }
 
-pub(crate) const MASKED_BLOB_SQL: &str = "SELECT blob.id FROM temp.selected_resolution_overlay_masks AS mask CROSS JOIN workspace_file_versions AS version ON version.file_version_id=mask.masked_file_version_id CROSS JOIN blobs AS blob ON blob.blob_oid=version.blob_oid AND blob.lang=version.lang AND blob.parse_variant=x'' AND blob.generation=version.generation WHERE mask.storage_language='rust' AND mask.persisted_relative_path=?1";
-pub(crate) const BLOB_DEFINITION_SITE_SQL: &str = "SELECT source_site FROM resolution_semantic_sites WHERE blob_id=?1 AND semantic_key=?2 AND semantic_role='definition'";
+pub(crate) const MASKED_BLOB_SQL: &str = "SELECT mask.masked_file_version_id,blob.id FROM temp.selected_resolution_overlay_masks AS mask LEFT JOIN workspace_file_versions AS version ON version.file_version_id=mask.masked_file_version_id LEFT JOIN blobs AS blob ON blob.blob_oid=version.blob_oid AND blob.lang=version.lang AND blob.parse_variant=x'' AND blob.generation=version.generation WHERE mask.storage_language='rust' AND mask.persisted_relative_path=?1";
+
+fn masked_base_blob(
+    conn: &rusqlite::Connection,
+    path: &str,
+) -> Result<
+    std::result::Result<Option<i64>, super::super::resolution_selection::MissingDefinitionReason>,
+> {
+    let row: Option<(Option<i64>, Option<i64>)> = conn
+        .prepare_cached(MASKED_BLOB_SQL)?
+        .query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(match row {
+        None | Some((None, _)) => Ok(None),
+        Some((Some(_), Some(blob))) => Ok(Some(blob)),
+        Some((Some(_), None)) => {
+            Err(super::super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition)
+        }
+    })
+}
+pub(crate) const BLOB_DEFINITION_SITE_SQL: &str = "SELECT resolution_semantic_sites.source_site FROM resolution_semantic_sites JOIN resolution_fragment_interiors interior ON interior.blob_id=resolution_semantic_sites.blob_id AND interior.publication_state='complete' AND interior.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang=interior.lang) WHERE resolution_semantic_sites.blob_id=?1 AND resolution_semantic_sites.semantic_key=?2 AND resolution_semantic_sites.semantic_role='definition'";
 
 /// Read an authored member site's source provenance without expanding its
 /// occurrence arena. A field (`value.name`, namespace ?3) cannot name a
@@ -2944,6 +3031,7 @@ pub(crate) const CALL_ARITY_SQL: &str = include_str!("rust_reverse_call_arity.sq
 pub(crate) const CALL_SHAPE_SQL: &str = include_str!("rust_reverse_call_shape.sql");
 
 enum RustReverseTargetActivation {
+    Cancelled,
     Active,
     Unknown,
     Inactive {
@@ -3020,13 +3108,21 @@ impl SelectedResolutionOperation<'_, '_> {
         cancellation: &CancellationToken,
     ) -> Result<RustReverseTargetActivation> {
         use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+        if cancellation.is_cancelled() {
+            return Ok(RustReverseTargetActivation::Cancelled);
+        }
+        let _snapshot = self.ready.inventory.source_fact_read_lease()?;
         let lexical = self.ready.lexical_source();
         let Some(SelectedSemanticProvenance::FragmentLocal(local)) =
             lexical.semantic_provenance(definition, cancellation)?
         else {
             // Absent provenance and an interior this reader could not produce
             // both leave the activation undecided.
-            return Ok(RustReverseTargetActivation::Unknown);
+            return Ok(if cancellation.is_cancelled() {
+                RustReverseTargetActivation::Cancelled
+            } else {
+                RustReverseTargetActivation::Unknown
+            });
         };
         let conn = self.ready.inventory.connection();
         let mount = self
@@ -3037,9 +3133,22 @@ impl SelectedResolutionOperation<'_, '_> {
                 SelectedRustDefinitionProjection::Complete(mut units) => {
                     units.pop().expect("one overlay target")
                 }
-                _ => return Ok(RustReverseTargetActivation::Unknown),
+                SelectedRustDefinitionProjection::Cancelled => {
+                    return Ok(RustReverseTargetActivation::Cancelled);
+                }
+                SelectedRustDefinitionProjection::Unavailable => {
+                    return Ok(RustReverseTargetActivation::Unknown);
+                }
             };
-            self.persisted_reverse_target(&mount, &target, cancellation)?
+            match self.persisted_reverse_target(&mount, &target, cancellation)? {
+                PersistedTargetOutcome::Ready(coordinate) => coordinate,
+                PersistedTargetOutcome::Unavailable(_) => {
+                    return Ok(RustReverseTargetActivation::Unknown);
+                }
+                PersistedTargetOutcome::Cancelled => {
+                    return Ok(RustReverseTargetActivation::Cancelled);
+                }
+            }
         } else {
             Some(conn.prepare_cached(DEFINITION_SITE_SQL)?.query_row(
                 params![local.mount().ordinal().get(), local.local_key().get()],
@@ -3119,12 +3228,17 @@ impl SelectedResolutionOperation<'_, '_> {
                         return Ok(RustReverseTargetActivation::Active);
                     }
                     SelectedRustDefinitionProjection::Complete(_) => {}
-                    SelectedRustDefinitionProjection::Unavailable
-                    | SelectedRustDefinitionProjection::Cancelled => {
+                    SelectedRustDefinitionProjection::Unavailable => {
                         return Ok(RustReverseTargetActivation::Unknown);
+                    }
+                    SelectedRustDefinitionProjection::Cancelled => {
+                        return Ok(RustReverseTargetActivation::Cancelled);
                     }
                 }
             }
+        }
+        if cancellation.is_cancelled() {
+            return Ok(RustReverseTargetActivation::Cancelled);
         }
         match activation {
             RustSelectedActivation::Active => Ok(RustReverseTargetActivation::Active),
@@ -3149,39 +3263,72 @@ impl SelectedResolutionOperation<'_, '_> {
         mount: &SelectedResolutionOperationMount,
         target: &CodeUnit,
         cancellation: &CancellationToken,
-    ) -> Result<Option<(i64, i64)>> {
+    ) -> Result<PersistedTargetOutcome> {
+        if cancellation.is_cancelled() {
+            return Ok(PersistedTargetOutcome::Cancelled);
+        }
+        let _snapshot = self.ready.inventory.source_fact_read_lease()?;
         let conn = self.ready.inventory.connection();
-        let base = conn
-            .prepare_cached(MASKED_BLOB_SQL)?
-            .query_row([mount.persisted_relative_path()], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()?;
+        let base = match masked_base_blob(conn, mount.persisted_relative_path())? {
+            Ok(base) => base,
+            Err(reason) => {
+                self.ready.refuse_selected_read_reuse();
+                return Ok(PersistedTargetOutcome::Unavailable(reason));
+            }
+        };
         let target_key = target.physical_declaration_key();
         let mut coordinate = None;
         if let Some(blob) = base {
-            let SelectedDefinitionSemanticReadOutcome::Ready(rows) = self
+            if !super::super::surface_relations::surface_set_current(conn, blob, "rust")? {
+                self.ready.refuse_selected_read_reuse();
+                return Ok(PersistedTargetOutcome::Unavailable(super::super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            BEFORE_MASKED_INVENTORY_FOR_TEST.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook();
+                }
+            });
+            let rows = match self
                 .ready
                 .inventory
                 .definition_semantics_for_blob(blob, cancellation)?
-            else {
-                return Ok(None);
+            {
+                SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows,
+                SelectedDefinitionSemanticReadOutcome::Cancelled => {
+                    return Ok(PersistedTargetOutcome::Cancelled);
+                }
+                SelectedDefinitionSemanticReadOutcome::Unavailable => {
+                    self.ready.refuse_selected_read_reuse();
+                    return Ok(PersistedTargetOutcome::Unavailable(super::super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+                }
             };
             let units = RustMountUnits::new(&self.ready, mount)?;
             for (definition, row) in rows {
+                if cancellation.is_cancelled() {
+                    return Ok(PersistedTargetOutcome::Cancelled);
+                }
                 if units.unit(&row)?.physical_declaration_key() == target_key {
                     assert!(
                         coordinate.is_none(),
                         "one target has one persisted base declaration"
                     );
-                    let site = conn
+                    let Some(site) = conn
                         .prepare_cached(BLOB_DEFINITION_SITE_SQL)?
-                        .query_row(params![blob, definition.get()], |row| row.get::<_, i64>(0))?;
+                        .query_row(params![blob, definition.get()], |row| row.get::<_, i64>(0))
+                        .optional()?
+                    else {
+                        self.ready.refuse_selected_read_reuse();
+                        return Ok(PersistedTargetOutcome::Unavailable(super::super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+                    };
                     coordinate = Some((blob, site));
                 }
             }
         }
-        Ok(coordinate)
+        if cancellation.is_cancelled() {
+            return Ok(PersistedTargetOutcome::Cancelled);
+        }
+        Ok(PersistedTargetOutcome::Ready(coordinate))
     }
 
     #[doc(hidden)]
@@ -3192,23 +3339,56 @@ impl SelectedResolutionOperation<'_, '_> {
         extra_names: &[String],
         seeds: &[SelectedSemanticLocator],
         cancellation: &CancellationToken,
-    ) -> Result<Option<RustRowBindingCandidates>> {
+    ) -> Result<SelectedRustRowBindingCandidatesOutcome> {
+        use SelectedRustRowBindingCandidatesOutcome as Outcome;
+        if cancellation.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
         let unit = match target {
             SelectedRustBindingDefinition::Stable(semantic) => {
-                match self.project_rust_definitions(&[*semantic], cancellation)? {
-                    SelectedRustDefinitionProjection::Complete(mut units) => units.pop(),
-                    _ => None,
+                match project_rust_source_definitions_in_context(
+                    &self.ready,
+                    self.mount_table(),
+                    &[*semantic],
+                    cancellation,
+                    &ResolutionSession::unbounded(),
+                    RustDeclarationProjectionContext::PhysicalProof,
+                )? {
+                    SelectedRustSourceDefinitionProjection::Complete(mut rows) => {
+                        match rows.pop().map(|(_, definition)| definition) {
+                            Some(SelectedRustSourceDefinition::Unit(unit, _)) => Some(unit),
+                            Some(
+                                SelectedRustSourceDefinition::Lexical(_)
+                                | SelectedRustSourceDefinition::UniverseEntry
+                                | SelectedRustSourceDefinition::WithoutUnit { .. },
+                            )
+                            | None => None,
+                        }
+                    }
+                    SelectedRustSourceDefinitionProjection::Unavailable(reason) => {
+                        return Ok(Outcome::Unavailable(reason));
+                    }
+                    SelectedRustSourceDefinitionProjection::Cancelled => {
+                        return Ok(Outcome::Cancelled);
+                    }
                 }
             }
         };
         let Some(unit) = unit else {
-            return Ok(None);
+            return Ok(if cancellation.is_cancelled() {
+                Outcome::Cancelled
+            } else {
+                Outcome::Missing
+            });
         };
-        let Some(candidate_set) =
-            self.rust_reverse_candidate_set(&unit, extra_names, cancellation)?
-        else {
-            return Ok(None);
-        };
+        let candidate_set =
+            match self.rust_reverse_candidate_set_with_reason(&unit, extra_names, cancellation)? {
+                RustReverseCandidateOutcome::Ready((set, _)) => set,
+                RustReverseCandidateOutcome::Unavailable(reason) => {
+                    return Ok(Outcome::Unavailable(reason));
+                }
+                RustReverseCandidateOutcome::Cancelled => return Ok(Outcome::Cancelled),
+            };
         // The candidate set's frontier completion (for example an overlay-added
         // module edge, #12203) must reach the binding world: the enumerated
         // sites alone cannot show references in an ownership frontier the
@@ -3225,7 +3405,11 @@ impl SelectedResolutionOperation<'_, '_> {
                 .query_map([locator.relative_path()], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if roots.is_empty() {
-                return Ok(None);
+                return Ok(if cancellation.is_cancelled() {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Missing
+                });
             }
             candidates.extend(
                 roots
@@ -3233,7 +3417,10 @@ impl SelectedResolutionOperation<'_, '_> {
                     .map(|root| (PathBuf::from(root), locator.clone())),
             );
         }
-        Ok(Some((candidates, frontier)))
+        if cancellation.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        Ok(Outcome::Ready((candidates, frontier)))
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -3364,29 +3551,36 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 
     /// Discovery is shared; existing forward confirmation remains authoritative.
-    fn rust_reverse_candidate_set(
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rust_reverse_candidate_reason_for_test(
         &self,
         target: &CodeUnit,
-        extra_names: &[String],
         cancellation: &CancellationToken,
-    ) -> Result<Option<RustReverseCandidateSet>> {
-        Ok(self
-            .rust_reverse_candidate_set_with_reason(target, extra_names, cancellation)?
-            .ok()
-            .map(|(set, _)| set))
+    ) -> Result<
+        Option<
+            std::result::Result<(), super::super::resolution_selection::MissingDefinitionReason>,
+        >,
+    > {
+        Ok(
+            match self.rust_reverse_candidate_set_with_reason(target, &[], cancellation)? {
+                RustReverseCandidateOutcome::Ready(_) => Some(Ok(())),
+                RustReverseCandidateOutcome::Unavailable(reason) => Some(Err(reason)),
+                RustReverseCandidateOutcome::Cancelled => None,
+            },
+        )
     }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn rust_reverse_candidate_set_with_reason(
         &self,
         target: &CodeUnit,
         extra_names: &[String],
         cancellation: &CancellationToken,
-    ) -> Result<
-        std::result::Result<
-            (RustReverseCandidateSet, bool),
-            crate::analyzer::store::resolution_selection::MissingDefinitionReason,
-        >,
-    > {
+    ) -> Result<RustReverseCandidateOutcome> {
+        if cancellation.is_cancelled() {
+            return Ok(RustReverseCandidateOutcome::Cancelled);
+        }
         #[cfg(any(test, feature = "test-support"))]
         CANDIDATE_SET_ENUMERATIONS.with(|count| count.set(count.get() + 1));
         let _read = self.ready.inventory.derivation_read()?;
@@ -3437,7 +3631,7 @@ impl SelectedResolutionOperation<'_, '_> {
             extra_names,
             cancellation,
         )?;
-        if let (Some(routes), Ok(candidates), Some(definition)) =
+        if let (Some(routes), ReverseNominationOutcome::Ready(candidates), Some(definition)) =
             (mounted_roots, &mut result, hooks.definition.get())
             && std::iter::once(target.identifier())
                 .chain(extra_names.iter().map(String::as_str))
@@ -3451,7 +3645,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         ResolutionIncompleteReason::Unclassified(definition),
                     ]));
         }
-        if let (Some(spellings), Ok(candidates), Some(definition)) =
+        if let (Some(spellings), ReverseNominationOutcome::Ready(candidates), Some(definition)) =
             (rename_spellings, &mut result, hooks.definition.get())
             && candidates.completion == ResolutionCompletion::Complete
             && !edited_imports_stay_in_rename_frontier(
@@ -3468,7 +3662,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         ResolutionIncompleteReason::Unclassified(definition),
                     ]));
         }
-        if let Ok(candidates) = &mut result {
+        if let ReverseNominationOutcome::Ready(candidates) = &mut result {
             for (path, blob, site) in hooks.mounted_sites.into_inner() {
                 let Some(observations) = hooks
                     .operation
@@ -3480,7 +3674,11 @@ impl SelectedResolutionOperation<'_, '_> {
                         cancellation,
                     )?
                 else {
-                    return Ok(Err(crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+                    return Ok(if cancellation.is_cancelled() {
+                        RustReverseCandidateOutcome::Cancelled
+                    } else {
+                        RustReverseCandidateOutcome::Unavailable(crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition)
+                    });
                 };
                 for site in std::iter::once(ResolutionSiteId::new(site)).chain(observations) {
                     candidates.locators.push(SelectedSemanticLocator::new(
@@ -3497,7 +3695,7 @@ impl SelectedResolutionOperation<'_, '_> {
             }
         }
         if self.has_inactive_rust_placements()?
-            && let Ok(candidates) = &mut result
+            && let ReverseNominationOutcome::Ready(candidates) = &mut result
         {
             let inactive = self.inactive_rust_paths(
                 candidates
@@ -3509,7 +3707,18 @@ impl SelectedResolutionOperation<'_, '_> {
                 .locators
                 .retain(|locator| !inactive.contains(locator.relative_path()));
         }
-        Ok(result.map(|set| (set, hooks.inherent_target.get())))
+        if cancellation.is_cancelled() {
+            return Ok(RustReverseCandidateOutcome::Cancelled);
+        }
+        Ok(match result {
+            ReverseNominationOutcome::Ready(set) => {
+                RustReverseCandidateOutcome::Ready((set, hooks.inherent_target.get()))
+            }
+            ReverseNominationOutcome::Unavailable(reason) => {
+                RustReverseCandidateOutcome::Unavailable(reason)
+            }
+            ReverseNominationOutcome::Cancelled => RustReverseCandidateOutcome::Cancelled,
+        })
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -3606,10 +3815,18 @@ impl SelectedResolutionOperation<'_, '_> {
         target: &CodeUnit,
         target_names: &[(i64, String, String)],
         cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<
+        std::result::Result<
+            Option<Vec<String>>,
+            super::super::resolution_selection::MissingDefinitionReason,
+        >,
+    > {
         let definition = match self.locate_rust_definition(target, cancellation)? {
             SelectedRustDefinitionSemanticOutcome::Found(definition) => definition,
-            SelectedRustDefinitionSemanticOutcome::Cancelled => return Ok(None),
+            SelectedRustDefinitionSemanticOutcome::Cancelled => return Ok(Ok(None)),
+            SelectedRustDefinitionSemanticOutcome::Unavailable => {
+                return Ok(Err(super::super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+            }
             SelectedRustDefinitionSemanticOutcome::Missing => {
                 panic!("a nominated target keeps its definition within one operation: {target:?}")
             }
@@ -3628,9 +3845,9 @@ impl SelectedResolutionOperation<'_, '_> {
         release_gap_candidate_sites(self, sites)?;
         let gaps = gaps?;
         if cancellation.is_cancelled() {
-            return Ok(None);
+            return Ok(Ok(None));
         }
-        Ok(Some(gaps.open_paths))
+        Ok(Ok(Some(gaps.open_paths)))
     }
 }
 
@@ -4143,6 +4360,7 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         {
             SelectedRustDefinitionSemanticOutcome::Found(definition) => Some(definition),
             SelectedRustDefinitionSemanticOutcome::Missing
+            | SelectedRustDefinitionSemanticOutcome::Unavailable
             | SelectedRustDefinitionSemanticOutcome::Cancelled => None,
         };
         self.definition.set(definition);
@@ -4154,19 +4372,46 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         mount: &SelectedResolutionOperationMount,
         target: &CodeUnit,
         cancellation: &CancellationToken,
-    ) -> Result<Option<(i64, i64)>> {
-        if self.mounted_roots.is_some()
+    ) -> Result<PersistedTargetOutcome> {
+        if cancellation.is_cancelled() {
+            return Ok(PersistedTargetOutcome::Cancelled);
+        }
+        let _snapshot = self.operation.ready.inventory.source_fact_read_lease()?;
+        #[cfg(any(test, feature = "test-support"))]
+        let force_inventory = BEFORE_MASKED_INVENTORY_FOR_TEST.with(|slot| slot.borrow().is_some());
+        #[cfg(not(any(test, feature = "test-support")))]
+        let force_inventory = false;
+        if !force_inventory
+            && self.mounted_roots.is_some()
             && let Some(definition) = self.definition.get()
             && let (Some(ordinal), Some(local)) = (definition.ordinal(), definition.local_key())
         {
             let conn = self.operation.ready.inventory.connection();
-            let base = conn
-                .prepare_cached(MASKED_BLOB_SQL)?
-                .query_row([mount.persisted_relative_path()], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .optional()?;
+            let base = match masked_base_blob(conn, mount.persisted_relative_path())? {
+                Ok(base) => base,
+                Err(reason) => {
+                    self.operation.ready.refuse_selected_read_reuse();
+                    return Ok(PersistedTargetOutcome::Unavailable(reason));
+                }
+            };
             if let Some(base) = base {
+                let mounted_blob: i64 = conn
+                    .prepare_cached(
+                        "SELECT blob_id FROM temp.selected_resolution_mounts WHERE mount_ordinal=?1",
+                    )?
+                    .query_row([ordinal], |row| row.get(0))?;
+                if !super::super::selected_definition::masked_blob_has_complete_interior(
+                    conn, base,
+                )? || !super::super::surface_relations::surface_set_current(conn, base, "rust")?
+                    || !super::super::surface_relations::surface_set_current(
+                        conn,
+                        mounted_blob,
+                        "rust",
+                    )?
+                {
+                    self.operation.ready.refuse_selected_read_reuse();
+                    return Ok(PersistedTargetOutcome::Unavailable(super::super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+                }
                 let coordinate = conn.prepare_cached(
                     "SELECT prior.blob_id, previous.dense_id
                      FROM temp.selected_resolution_mounts mount
@@ -4199,13 +4444,15 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
                         .exists(params![blob, site, old_name])?,
                     );
                 }
-                return Ok(coordinate);
+                return Ok(PersistedTargetOutcome::Ready(coordinate));
             }
         }
         let coordinate = self
             .operation
             .persisted_reverse_target(mount, target, cancellation)?;
-        self.unmapped_target.set(coordinate.is_none());
+        if let PersistedTargetOutcome::Ready(coordinate) = &coordinate {
+            self.unmapped_target.set(coordinate.is_none());
+        }
         Ok(coordinate)
     }
     fn overlay_routes(
@@ -5169,6 +5416,20 @@ pub(super) fn detach_reverse_sql_work_trace(connection: &rusqlite::Connection) {
     REVERSE_SQL_GUARD.with(|slot| slot.borrow_mut().retain(|(known, _)| *known != tag));
 }
 
+/// Whether `semantics` names every reason this completion is incomplete.
+fn incomplete_only_for(completion: &ResolutionCompletion, semantics: &HashSet<SemanticId>) -> bool {
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return false;
+    };
+    reasons.iter().all(|reason| {
+        matches!(
+            reason,
+            ResolutionIncompleteReason::UnsupportedSemantic(semantic)
+                if semantics.contains(semantic)
+        )
+    })
+}
+
 fn retain_owned_reverse_rejection(
     selected: &SelectedResolutionOperation<'_, '_>,
     completion: ResolutionCompletion,
@@ -5404,23 +5665,25 @@ fn member_owner_unnameable_at(
     Ok(true)
 }
 
-/// A complete empty point answer closes a target's qualified route only when
-/// the canonical access policy independently excludes that exact endpoint.
-fn target_access_denied_at(
+/// The canonical access policy's decision for this exact endpoint, or `None`
+/// when the policy could not be read to completion. A caller that closes a
+/// site needs the decision its conclusion rests on: `Denied` excludes the
+/// target, `Allowed` proves it usable, and everything else proves neither.
+fn target_access_decision_at(
     selected: &SelectedResolutionOperation<'_, '_>,
     locator: &SelectedSemanticLocator,
     definition: SemanticId,
     reference: SemanticId,
     cancellation: &CancellationToken,
-) -> Result<bool> {
+) -> Result<Option<crate::analyzer::resolution::DeclarationAccessDecision>> {
     use crate::analyzer::resolution::{
-        DeclarationAccessDecision, DeclarationAccessRequest, DeclarationAccessRow, FactPageVisitor,
+        DeclarationAccessRequest, DeclarationAccessRow, FactPageVisitor,
         SelectedDeclarationAccessSource, TypedFactRequest,
     };
     let keys =
         selected.rust_crate_keys_for_file(Path::new(locator.relative_path()), cancellation)?;
     if keys.is_empty() || cancellation.is_cancelled() {
-        return Ok(false);
+        return Ok(None);
     }
     let policy = selected.crate_set_access_policy(keys)?;
     let request = DeclarationAccessRequest {
@@ -5448,9 +5711,9 @@ fn target_access_denied_at(
     )?
     .is_some()
     {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(decision == Some(DeclarationAccessDecision::Denied))
+    Ok(decision)
 }
 
 struct RustReverseQueries<'a, 'store, 'input> {
@@ -5461,6 +5724,7 @@ struct RustReverseQueries<'a, 'store, 'input> {
     confirm: &'a ConfirmReferences<'a>,
     unavailable: Option<SelectedResolutionUnavailable>,
     stale: Option<SelectedResolutionStale>,
+    cancelled: bool,
     inherent_targets: HashMap<CodeUnit, bool>,
     #[cfg(any(test, feature = "test-support"))]
     definition_mounts: HashSet<SelectedResolutionMountOrdinal>,
@@ -5788,7 +6052,8 @@ fn prepare_reference_partition(
 ) -> Result<SelectedResolutionOperationOutcome<retained::RetainedPartition>> {
     let definition = match selected.locate_rust_definition(retention.target, cancellation)? {
         SelectedRustDefinitionSemanticOutcome::Found(definition) => definition,
-        SelectedRustDefinitionSemanticOutcome::Missing => {
+        SelectedRustDefinitionSemanticOutcome::Missing
+        | SelectedRustDefinitionSemanticOutcome::Unavailable => {
             return Ok(SelectedResolutionOperationOutcome::Unavailable(
                 SelectedResolutionUnavailable::MissingDefinitionUnit {
             reason: crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
@@ -6392,7 +6657,7 @@ impl RustReverseQueries<'_, '_, '_> {
         retained: &mut RustReverseRetained,
         contract_time_budget_exceeded: &mut bool,
     ) -> Result<Option<reverse::ReverseViewVerdict<RustClassifiedAnswer, RustReverseClosure>>> {
-        use crate::analyzer::resolution::FactReverseReferenceBinding;
+        use crate::analyzer::resolution::{DeclarationAccessDecision, FactReverseReferenceBinding};
         let target = input.target;
         let definition = input.definition;
         let type_prefix_references = input.type_prefix_references;
@@ -6408,6 +6673,19 @@ impl RustReverseQueries<'_, '_, '_> {
                 answer.inventory_details
             )
         });
+        // Reasons that name a candidate the access policy refused here. Whether
+        // they leave this site open depends on the queried target's own access.
+        let access_denied_semantics = answer
+            .frozen_reasons
+            .iter()
+            .filter(|reason| {
+                reason.label
+                    == brokk_bifrost_store_api::resolution::SemanticLabel::Frozen(
+                        brokk_bifrost_store_api::resolution::FrozenLabel::CandidateAccessDenied,
+                    )
+            })
+            .map(|reason| reason.semantic)
+            .collect::<HashSet<_>>();
         // Source-fragment enumeration must be complete. The exact
         // target-linked binder gaps are the only binding reasons
         // this Cargo view may discharge; activation stays intact.
@@ -6611,7 +6889,7 @@ impl RustReverseQueries<'_, '_, '_> {
         // even when its receiver remains unproven. Other views
         // must independently bind or prove exclusion; publishing
         // one view never discards another root's unresolved route.
-        let answer_completion = answer_completion.finish();
+        let mut answer_completion = answer_completion.finish();
         // Point evaluation can emit an operation-local reason
         // while rejecting a concrete unrelated member. It is not
         // a source retained.inventory gap in this selected reader. Apply
@@ -6631,6 +6909,18 @@ impl RustReverseQueries<'_, '_, '_> {
         } else {
             answer_completion.clone()
         };
+        // #20646: the refused candidate may be a same-name decoy in another
+        // physical root. It is no alternative to a queried target this site
+        // binds and may access, so it must not demote the hit to unproven.
+        if answer_bound
+            && answer_targets.contains(&definition)
+            && incomplete_only_for(&completion, &access_denied_semantics)
+            && target_access_decision_at(selected, locator, definition, reference, cancellation)?
+                == Some(DeclarationAccessDecision::Allowed)
+        {
+            answer_completion = ResolutionCompletion::Complete;
+            completion = ResolutionCompletion::Complete;
+        }
         let wrong_target_dependency =
             wrong_target_workspace_dependency(selected, locator, reference, &answer, cancellation)?;
         let standard_qualified_call = input.inherent_target
@@ -6660,10 +6950,18 @@ impl RustReverseQueries<'_, '_, '_> {
         if sysroot_excluded {
             completion = ResolutionCompletion::Complete;
         }
+        // An empty point answer closes the target's qualified route only when
+        // the access policy independently excludes that exact endpoint. A
+        // refused candidate is the same evidence, not an open inventory.
         let target_inaccessible = !answer_bound
             && answer_targets.is_empty()
-            && completion == ResolutionCompletion::Complete
-            && target_access_denied_at(selected, locator, definition, reference, cancellation)?;
+            && (completion == ResolutionCompletion::Complete
+                || incomplete_only_for(&completion, &access_denied_semantics))
+            && target_access_decision_at(selected, locator, definition, reference, cancellation)?
+                == Some(DeclarationAccessDecision::Denied);
+        if target_inaccessible {
+            completion = ResolutionCompletion::Complete;
+        }
         let mut owner_excluded = false;
         if !answer_bound
             && let ResolutionCompletion::Incomplete(reasons) = &completion
@@ -6920,22 +7218,30 @@ impl RustReverseQueries<'_, '_, '_> {
                     &[],
                     self.cancellation,
                 )? {
-                    Ok((mut set, inherent)) => {
+                    RustReverseCandidateOutcome::Ready((mut set, inherent)) => {
                         self.inherent_targets.insert(target.clone(), inherent);
                         match self.selected.rust_reverse_open_frontier_paths(
                             target,
                             &set.names,
                             self.cancellation,
                         )? {
-                            Some(paths) => {
+                            Ok(Some(paths)) => {
                                 set.open_frontier_paths = paths;
                                 Some(set)
                             }
-                            None => None,
+                            Ok(None) => None,
+                            Err(reason) => {
+                                missing_reason = reason;
+                                None
+                            }
                         }
                     }
-                    Err(reason) => {
+                    RustReverseCandidateOutcome::Unavailable(reason) => {
                         missing_reason = reason;
+                        None
+                    }
+                    RustReverseCandidateOutcome::Cancelled => {
+                        self.cancelled = true;
                         None
                     }
                 },
@@ -6943,7 +7249,7 @@ impl RustReverseQueries<'_, '_, '_> {
         })? {
             std::ops::ControlFlow::Continue(sets) => Ok(Some(sets)),
             std::ops::ControlFlow::Break(ordinal) => {
-                if !self.cancellation.is_cancelled() {
+                if !self.cancelled && !self.cancellation.is_cancelled() {
                     self.missing_definition_unit(&targets[ordinal], missing_reason);
                 }
                 Ok(None)
@@ -6991,7 +7297,8 @@ impl RustReverseQueries<'_, '_, '_> {
                 SelectedRustDefinitionSemanticOutcome::Cancelled => {
                     return Ok(SelectedRustReverseBatchOutcome::Cancelled);
                 }
-                SelectedRustDefinitionSemanticOutcome::Missing => {
+                SelectedRustDefinitionSemanticOutcome::Missing
+                | SelectedRustDefinitionSemanticOutcome::Unavailable => {
                     return Ok(SelectedRustReverseBatchOutcome::Unavailable(
                         self.missing_definition_unit(target, crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition),
                     ));
@@ -7043,6 +7350,9 @@ impl RustReverseQueries<'_, '_, '_> {
             let target_activation =
                 self.selected
                     .reverse_target_activation(definition, target, self.cancellation)?;
+            if matches!(target_activation, RustReverseTargetActivation::Cancelled) {
+                return Ok(SelectedRustReverseBatchOutcome::Cancelled);
+            }
             let mut inactive_cfg_sites =
                 if matches!(target_activation, RustReverseTargetActivation::Active) {
                     match self.inactive_module_sites(
@@ -7087,6 +7397,9 @@ impl RustReverseQueries<'_, '_, '_> {
                     }
                     &[]
                 }
+                RustReverseTargetActivation::Cancelled => {
+                    unreachable!("cancelled activation returned above")
+                }
                 RustReverseTargetActivation::Unknown => {
                     inventory.include(&ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(definition),
@@ -7114,6 +7427,9 @@ impl RustReverseQueries<'_, '_, '_> {
             // are enumerated once and both executions read them.
             let (gap_sites, gap_locators) = match target_activation {
                 RustReverseTargetActivation::Inactive { .. } => (None, Vec::new()),
+                RustReverseTargetActivation::Cancelled => {
+                    unreachable!("cancelled activation returned above")
+                }
                 RustReverseTargetActivation::Unknown => (
                     Some(materialize_gap_candidate_sites(
                         self.selected,
@@ -7589,6 +7905,7 @@ impl RustReverseQueries<'_, '_, '_> {
                     RustReverseTargetActivation::Active => "active",
                     RustReverseTargetActivation::Inactive { .. } => "inactive",
                     RustReverseTargetActivation::Unknown => "unknown",
+                    RustReverseTargetActivation::Cancelled => "cancelled",
                 };
                 let mut files = domains.files.iter().collect::<Vec<_>>();
                 files.sort_by_key(|(path, _)| *path);
@@ -8155,6 +8472,11 @@ impl SelectedRustReverseQueries for RustReverseQueries<'_, '_, '_> {
         {
             SelectedRustDefinitionSemanticOutcome::Found(definition) => definition,
             SelectedRustDefinitionSemanticOutcome::Cancelled => return Ok(None),
+            SelectedRustDefinitionSemanticOutcome::Unavailable => {
+                return Err(StoreError::stale_resolution(
+                    "selected Rust definition interior unavailable",
+                ));
+            }
             // Without the definition nothing proves the target is outside
             // every trait impl, so the inventory stays open.
             SelectedRustDefinitionSemanticOutcome::Missing => return Ok(Some(true)),
@@ -8340,11 +8662,13 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
             confirm: &confirm,
             unavailable: None,
             stale: None,
+            cancelled: false,
             inherent_targets: HashMap::default(),
             #[cfg(any(test, feature = "test-support"))]
             definition_mounts: HashSet::default(),
         };
         let result = run(&mut queries)?;
+        let cancelled = queries.cancelled;
         let unavailable = queries.unavailable.take();
         let stale = queries.stale.take();
         drop(queries);
@@ -8364,6 +8688,11 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
                 && self.ready.rust_caller_demand.borrow().is_none(),
             "row discovery must not construct or retain a profile context"
         );
+        if cancelled {
+            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                cancelled_completion(),
+            ));
+        }
         if let Some(reason) = unavailable {
             return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
         }
@@ -8416,6 +8745,42 @@ mod tests {
 
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn macro_definition_read_cache_reuses_rows_and_refuses_over_budget() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE rust_item_macros(blob_id INTEGER, declaration_id INTEGER, exported BOOLEAN, macro_name TEXT); INSERT INTO rust_item_macros VALUES(1, 2, 1, 'foo');").unwrap();
+        let mut cached = MacroDefinitionReadCache::new(4096);
+        let mut refused = MacroDefinitionReadCache::new(0);
+        assert_eq!(cached.read(&connection, "foo").unwrap(), vec![(1, 2, true)]);
+        assert_eq!(
+            refused.read(&connection, "foo").unwrap(),
+            vec![(1, 2, true)]
+        );
+        connection
+            .execute("INSERT INTO rust_item_macros VALUES(3, 4, 0, 'foo')", [])
+            .unwrap();
+        assert_eq!(cached.read(&connection, "foo").unwrap(), vec![(1, 2, true)]);
+        assert_eq!(
+            refused.read(&connection, "foo").unwrap(),
+            vec![(1, 2, true), (3, 4, false)]
+        );
+        assert!(refused.rows.is_empty());
+        assert!(cached.read(&connection, "missing").unwrap().is_empty());
+        assert!(cached.rows.contains_key("missing"));
+    }
+
+    #[test]
+    fn masked_base_distinguishes_new_file_from_missing_persisted_blob() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TEMP TABLE selected_resolution_overlay_masks(storage_language TEXT, persisted_relative_path TEXT, masked_file_version_id INTEGER); CREATE TABLE workspace_file_versions(file_version_id INTEGER, blob_oid TEXT, lang TEXT, generation INTEGER); CREATE TABLE blobs(id INTEGER, blob_oid TEXT, lang TEXT, parse_variant BLOB, generation INTEGER); INSERT INTO selected_resolution_overlay_masks VALUES('rust','new.rs',NULL),('rust','old.rs',1); INSERT INTO workspace_file_versions VALUES(1,'oid','rust',1);").unwrap();
+        assert_eq!(masked_base_blob(&conn, "absent.rs").unwrap(), Ok(None));
+        assert_eq!(masked_base_blob(&conn, "new.rs").unwrap(), Ok(None));
+        assert!(matches!(masked_base_blob(&conn, "old.rs").unwrap(), Err(super::super::super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition)));
+        conn.execute("INSERT INTO blobs VALUES(9,'oid','rust',x'',1)", [])
+            .unwrap();
+        assert_eq!(masked_base_blob(&conn, "old.rs").unwrap(), Ok(Some(9)));
+    }
 
     #[test]
     fn inherent_target_requires_direct_primary_non_trait_impl() {
@@ -8603,6 +8968,35 @@ mod tests {
                         )
                     }),
                     "{state:?}: unresolved import aliases must seek by name and host blob: {plan:?}"
+                );
+                // The macro wildcard arm scans inputs once per host and then
+                // seeks the candidate and its reason by the complete site key.
+                let candidate = plan.iter().position(|line| line.contains(
+                    "SEARCH candidate USING COVERING INDEX resolution_rust_reverse_gap_candidates_name (candidate_name=? AND namespace=? AND blob_id=? AND site=?)"
+                )).unwrap_or_else(|| panic!("{state:?}: wildcard candidate seek missing: {plan:?}"));
+                let arm_start = plan[..candidate]
+                    .iter()
+                    .rposition(|line| line.contains("macro_wildcard_hosts"))
+                    .unwrap_or_else(|| {
+                        panic!("{state:?}: wildcard arm boundary missing: {plan:?}")
+                    });
+                let input = plan[arm_start..candidate]
+                    .iter()
+                    .position(|line| line.contains("SEARCH input USING PRIMARY KEY (blob_id=?)"))
+                    .unwrap_or_else(|| panic!("{state:?}: wildcard input scan missing: {plan:?}"))
+                    + arm_start;
+                let arm_end = candidate
+                    + 1
+                    + plan[candidate + 1..]
+                        .iter()
+                        .position(|line| line.contains("USE TEMP B-TREE FOR ORDER BY"))
+                        .unwrap_or(plan.len() - candidate - 1);
+                let reason = plan[candidate + 1..arm_end].iter().position(|line| line.contains(
+                    "SEARCH reason USING COVERING INDEX resolution_gap_reasons_site (blob_id=? AND site=? AND origin=?)"
+                )).unwrap_or_else(|| panic!("{state:?}: wildcard reason seek missing: {plan:?}")) + candidate + 1;
+                assert!(
+                    input < candidate && candidate < reason,
+                    "{state:?}: {plan:?}"
                 );
                 // The unresolved-source alias arm is the third recursive arm. Its
                 // current name row must drive the host and import lookups, so each

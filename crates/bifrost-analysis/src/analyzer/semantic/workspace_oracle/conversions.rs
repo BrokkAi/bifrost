@@ -302,8 +302,17 @@ impl WorkspaceSemanticOracle<'_> {
                 request.budget,
                 resolver,
             );
-            let answer = candidates.is_empty()
-                || candidates.iter().any(|(candidate, rows)| {
+            let answer = if candidates.is_empty() {
+                self.external_model_actuals_may_run_user_code(
+                    analyzer,
+                    dispatch.available_value(),
+                    &file,
+                    &range,
+                    &selected,
+                    &proof,
+                )
+            } else {
+                candidates.iter().any(|(candidate, rows)| {
                     crate::analyzer::usages::call_conversion::conversion_proof_memo_value(
                         &self.conversion_effects,
                         analyzer,
@@ -332,7 +341,8 @@ impl WorkspaceSemanticOracle<'_> {
                         },
                     )
                     .value
-                });
+                })
+            };
             (answer, proof.exceeded())
         };
         if request.cancellation.is_cancelled() {
@@ -354,6 +364,53 @@ impl WorkspaceSemanticOracle<'_> {
         Ok(SemanticOutcome::Complete {
             value: answer,
             work: request.budget.used().saturating_sub(before),
+        })
+    }
+
+    /// Whether converting the actuals of a call with no body candidate may run
+    /// user code. When the call's one proven, exhaustive dispatch arm names an
+    /// external target with one selected model signature, each actual is asked
+    /// against its formal in that signature. Otherwise every actual keeps the
+    /// actual-only answer, which leaves an actual of unknown type open.
+    fn external_model_actuals_may_run_user_code(
+        &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        dispatch: Option<&crate::analyzer::semantic::DispatchResult>,
+        file: &crate::analyzer::ProjectFile,
+        range: &crate::analyzer::Range,
+        selected: &crate::analyzer::semantic::ProcedureHandle,
+        proof: &crate::analyzer::usages::call_conversion::CallConversionProofContext<'_>,
+    ) -> bool {
+        let Some(signature) =
+            dispatch.and_then(|dispatch| external_model_signature(analyzer, dispatch))
+        else {
+            return true;
+        };
+        let Some(shape) = self
+            .conversion_sources
+            .shape(analyzer, file, range, Some(selected))
+        else {
+            return true;
+        };
+        // Positional actuals bind formals in order only when every actual is
+        // written and no formal collects several of them.
+        if !shape.outcome.coverage.is_exact()
+            || shape.arguments.len() != signature.parameters.len()
+            || signature.parameters.iter().any(|formal| formal.variadic)
+        {
+            return true;
+        }
+        shape.arguments.iter().enumerate().any(|(index, actual)| {
+            self.conversion_sources
+                .model_formal_actual_may_run_user_code_with_proof(
+                    analyzer,
+                    file,
+                    &actual.range,
+                    selected,
+                    &signature,
+                    index,
+                    Some(proof),
+                )
         })
     }
 
@@ -864,6 +921,46 @@ impl WorkspaceSemanticOracle<'_> {
             Ok(SemanticOutcome::Complete { value, work })
         }
     }
+}
+
+/// The one model signature selected for the external target of a call whose
+/// dispatch is a single proven, exhaustive external arm with no candidate.
+fn external_model_signature(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    dispatch: &crate::analyzer::semantic::DispatchResult,
+) -> Option<crate::analyzer::semantic_model::Signature> {
+    use crate::analyzer::semantic_model::{
+        SemanticModelCallApplication, SemanticModelCallableKey, selected_model_callable,
+    };
+    let [boundary] = dispatch.boundaries() else {
+        return None;
+    };
+    if !dispatch.candidates().is_empty()
+        || dispatch.coverage() != crate::analyzer::semantic::CandidateCoverage::Exhaustive
+        || boundary.proof != crate::analyzer::semantic::ProofStatus::Proven
+    {
+        return None;
+    }
+    let target = boundary.unmaterialized_external_target()?;
+    if !target.admits_authored_summary() {
+        return None;
+    }
+    let overlay = analyzer.semantic_model_overlay_read().published()?;
+    let selected = selected_model_callable(
+        analyzer,
+        &overlay,
+        SemanticModelCallableKey::new(
+            target.language().language().config_label(),
+            target.owner_fqn(),
+            target.member(),
+            target.has_receiver(),
+            target.arity(),
+        )
+        .with_ruby_member_domain(target.ruby_is_static),
+        target.selected_external_descriptor.as_ref(),
+        &SemanticModelCallApplication::positional(target.arity()),
+    )?;
+    selected.matched.unique()?.structured_signature().cloned()
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ fn pending_rust_import_source_is_not_unsupported() {
     let access = DirectImportAccess::RequestLocal(&graph);
     assert!(matches!(
         access.imports_of(&file),
-        ImportSourceRead::Incomplete
+        ImportSourceRead::Incomplete(rows) if rows.is_empty()
     ));
     assert!(access.unsupported_languages().is_empty());
 }
@@ -2854,6 +2854,21 @@ fn enclosing_decl_reads_only_the_owning_delegate_in_a_mixed_workspace() {
         (Language::Java, AnalyzerDelegate::new(java)),
         (Language::Rust, AnalyzerDelegate::new(rust)),
     ]));
+    let token = crate::cancellation::CancellationToken::new();
+    let prepared = crate::analyzer::IAnalyzer::ensure_resolution_for_languages_for_tool(
+        &analyzer,
+        &[Language::Rust],
+        &token,
+        &token,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            prepared,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{prepared:?}"
+    );
     let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
     let (declarations, reads) = crate::analyzer::capture_query_reads(&analyzer, || {
         analyzer.selected_file_real_declarations(&file)

@@ -1431,6 +1431,10 @@ impl RustSource {
         self.prepared.source()
     }
 
+    fn source_oid(&self) -> git2::Oid {
+        self.prepared.source_oid()
+    }
+
     pub(crate) fn tree(&self) -> &Tree {
         self.prepared.tree()
     }
@@ -1468,6 +1472,15 @@ pub(crate) struct RustTypeProof<'a, R: RustTypeProofResolver = FactoryRustTypePr
     drop_inventory: Option<&'a DropInventoryProof<'a>>,
 }
 
+impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
+    /// The resolver that owns this proof's selected operation.
+    pub(crate) fn resolver(&self) -> &R {
+        &self.resolver
+    }
+}
+
+pub(crate) use crate::analyzer::rust::native_points::SourceSelection;
+
 pub(crate) trait RustTypeProofResolver {
     fn macro_proof_request(
         &self,
@@ -1478,6 +1491,13 @@ pub(crate) trait RustTypeProofResolver {
     }
 
     fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()>;
+
+    /// Whether `source` is the content of the blob this resolver's operation
+    /// selected for `file`, so a site read from it names the bytes the
+    /// operation resolves.
+    fn source_selection(&self, _file: &ProjectFile, _source: &str) -> SourceSelection {
+        SourceSelection::Selected
+    }
 
     fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool;
 
@@ -1563,6 +1583,10 @@ impl<T: RustTypeProofResolver + ?Sized> RustTypeProofResolver for &T {
 
     fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()> {
         (**self).route_read_frame()
+    }
+
+    fn source_selection(&self, file: &ProjectFile, source: &str) -> SourceSelection {
+        (**self).source_selection(file, source)
     }
 
     fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool {
@@ -1865,6 +1889,13 @@ impl<'a> FactoryRustTypeProofResolver<'a> {
                                     brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("analyzer_unavailable"));
                             }
                             NativePointOpen::Unavailable {
+                                kind: "native_stale",
+                                ..
+                            } => {
+                                operational_proof_stop(
+                                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot("snapshot_stale"));
+                            }
+                            NativePointOpen::Unavailable {
                                 kind: "native_store_error",
                                 ..
                             } => {
@@ -1932,6 +1963,29 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
             return Err(());
         }
         proof_route_read_frame(self.analyzer, &*self.operation().map_err(|_| ())?)
+    }
+
+    fn source_selection(&self, file: &ProjectFile, source: &str) -> SourceSelection {
+        use brokk_bifrost_analysis::analyzer::native_points::NativePointOpen;
+        let operation = match self.operation() {
+            Ok(operation) => operation,
+            Err(NativePointOpen::Cancelled) => return SourceSelection::Cancelled,
+            // A selection that went stale is a snapshot fact, as a byte
+            // mismatch is: the reader records `snapshot_stale`.
+            Err(NativePointOpen::Unavailable {
+                kind: "native_stale",
+                ..
+            }) => return SourceSelection::Mismatch,
+            Err(_) => return SourceSelection::Unavailable,
+        };
+        let rust =
+            resolve_analyzer::<RustAnalyzer>(self.analyzer).expect("Rust proof requires Rust");
+        crate::analyzer::rust::native_points::primitive_source_selection(
+            rust,
+            &*operation,
+            file,
+            source,
+        )
     }
 
     fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool {
@@ -2122,6 +2176,17 @@ struct SelectedRustTypeProofResolver<'analyzer, 'factory, 'selection, 'operation
 }
 
 impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_> {
+    fn source_selection(&self, file: &ProjectFile, source: &str) -> SourceSelection {
+        let rust =
+            resolve_analyzer::<RustAnalyzer>(self.analyzer).expect("Rust proof requires Rust");
+        crate::analyzer::rust::native_points::primitive_source_selection(
+            rust,
+            &**self.operation.borrow(),
+            file,
+            source,
+        )
+    }
+
     fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()> {
         if self
             .cancellation
@@ -2447,6 +2512,82 @@ fn standard_variant_with_selected<R: RustTypeProofResolver>(
     }
 }
 
+/// Reuse the native type proof's source and ancestor-module prelude evidence
+/// for a selected macro root. Unknown and disabled preludes both refuse.
+pub(crate) fn selected_macro_root_prelude_enabled(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source_oid: git2::Oid,
+    byte: usize,
+    operation: &mut dyn RustSelectedOperation<'_>,
+    cancellation: &CancellationToken,
+) -> crate::analyzer::rust::qualified_macro_root::RootResult<bool> {
+    use super::qualified_macro_root::{QualifiedRootFailure, RootStop};
+
+    let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+        analyzer,
+        cancellation,
+    )
+    .ok_or_else(|| {
+        if cancellation.is_cancelled() {
+            RootStop::Cancelled
+        } else {
+            RootStop::Operational(QualifiedRootFailure::Provider(
+                "selected prelude operation unavailable".to_owned(),
+            ))
+        }
+    })?;
+    let proof = RustTypeProof {
+        analyzer,
+        rust: factory.rust_analyzer(),
+        resolver: SelectedRustTypeProofResolver {
+            analyzer,
+            factory: &factory,
+            operation: RefCell::new(operation),
+            cancellation: Some(cancellation),
+        },
+        drop_inventory: None,
+    };
+    let selected = proof.source(file).ok_or_else(|| {
+        if cancellation.is_cancelled() {
+            RootStop::Cancelled
+        } else {
+            RootStop::Operational(QualifiedRootFailure::Provider(
+                "selected prelude source unavailable".to_owned(),
+            ))
+        }
+    })?;
+    if selected.source_oid() != source_oid {
+        return Err(RootStop::Operational(QualifiedRootFailure::SourceMismatch));
+    }
+    let node = selected
+        .tree()
+        .root_node()
+        .descendant_for_byte_range(
+            byte,
+            byte.checked_add(1).ok_or_else(|| {
+                RootStop::Operational(QualifiedRootFailure::Provider(
+                    "prelude site byte range overflow".to_owned(),
+                ))
+            })?,
+        )
+        .ok_or_else(|| {
+            RootStop::Operational(QualifiedRootFailure::Provider(
+                "prelude site syntax unavailable".to_owned(),
+            ))
+        })?;
+    if cancellation.is_cancelled() {
+        return Err(RootStop::Cancelled);
+    }
+    if proof.implicit_prelude_disabled_at(&selected, node) {
+        return Ok(false);
+    }
+    if cancellation.is_cancelled() {
+        return Err(RootStop::Cancelled);
+    }
+    proof.prelude_module_chain_enabled(&selected)
+}
+
 /// A batch-local source and factory; all resolution uses the caller's active operation.
 pub(crate) struct SelectedRustStdVariantProver<'a> {
     analyzer: &'a dyn IAnalyzer,
@@ -2659,7 +2800,7 @@ fn standard_result_prelude_name_for_selected<R: RustTypeProofResolver>(
     // claims the prelude item.
     (names_prelude_item
         && !proof.implicit_prelude_disabled_at(source, node)
-        && proof.prelude_module_chain_enabled(source)
+        && matches!(proof.prelude_module_chain_enabled(source), Ok(true))
         && proof.prelude_name_is_unbound(source, node.start_byte(), expected, namespace))
     .then(|| expected.to_owned())
 }
@@ -2935,6 +3076,29 @@ fn declared_return(facts: &RustHierarchySourceFacts, target: &CodeUnit) -> Decla
     } else {
         DeclaredReturn::Other
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRELUDE_CHAIN_ENTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PRELUDE_CHAIN_ENTRY_REMAINING: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_prelude_chain_entry_for_test() {
+    PRELUDE_CHAIN_ENTERED.with(|entered| entered.set(false));
+    PRELUDE_CHAIN_ENTRY_REMAINING.with(|remaining| remaining.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn prelude_chain_entered_for_test() -> bool {
+    PRELUDE_CHAIN_ENTERED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn prelude_chain_entry_remaining_for_test() -> Option<usize> {
+    PRELUDE_CHAIN_ENTRY_REMAINING.with(std::cell::Cell::get)
 }
 
 impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
@@ -3301,25 +3465,45 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     /// attributes are not inherited by the implementation AST, so native
     /// obligation proof must read the trait declaration itself.
     fn trait_signature_target(&self, target: &CodeUnit) -> Result<Option<CodeUnit>, &'static str> {
+        use brokk_bifrost_rust::hierarchy::{RustImplMemberTrait, rust_impl_member_trait_while};
         if !target.is_function() {
             return Ok(None);
         }
-        let scope = AnalyzerQueryScope::new(self.analyzer);
-        let trait_owner = brokk_bifrost_rust::hierarchy::rust_trait_for_impl_member(
+        // The headers are read through this proof's own operation, so the
+        // request never opens a second one, and under the proof's own
+        // cancellation.
+        let keep_going = || {
+            !self
+                .resolver
+                .cancellation()
+                .is_some_and(CancellationToken::is_cancelled)
+                && !self
+                    .analyzer
+                    .active_query_cancellation()
+                    .is_some_and(|token| token.is_cancelled())
+        };
+        let mut headers = super::impl_trait_header::HierarchyContext::borrowing(
             self.rust,
-            scope.token(),
-            target,
-        )
-        .map_err(|error| {
-            use brokk_bifrost_rust::graph_support::RustCargoRouteError;
-            match error {
-                RustCargoRouteError::Cancelled => operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("Cancelled")),
-                RustCargoRouteError::Unavailable => unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::UnavailableCapital),
-            };
-            "native_trait_signature_unknown"
-        })?;
-        let Some(trait_owner) = trait_owner else {
-            return Ok(None);
+            &self.resolver,
+            &keep_going,
+        );
+        let trait_owner = rust_impl_member_trait_while(self.rust, &mut headers, target)
+            .map_err(|error| {
+                use brokk_bifrost_rust::graph_support::RustCargoRouteError;
+                match error {
+                    RustCargoRouteError::Cancelled => operational_proof_stop(brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("Cancelled")),
+                    RustCargoRouteError::Unavailable => unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::UnavailableCapital),
+                };
+                "native_trait_signature_unknown"
+            })?;
+        let trait_owner = match trait_owner {
+            RustImplMemberTrait::Workspace(trait_owner) => trait_owner,
+            // Not an impl member of any trait, or of an external one: the
+            // obligation is read from the impl method's own declaration.
+            RustImplMemberTrait::Unowned | RustImplMemberTrait::External => return Ok(None),
+            // An unproved header must not fall back to the impl method's own
+            // signature: the trait's declaration may carry the obligation.
+            RustImplMemberTrait::Open(_) => return Err("native_trait_signature_unknown"),
         };
         let candidates = self
             .rust
@@ -4477,26 +4661,66 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     /// Prove that every selected out-of-line placement reaches a crate root
     /// through declarations that keep the implicit prelude. Memoize its read
     /// receipt along with the answer because all constructors in a file share it.
-    fn prelude_module_chain_enabled(&self, source: &RustSource) -> bool {
+    fn prelude_module_chain_enabled(
+        &self,
+        source: &RustSource,
+    ) -> crate::analyzer::rust::qualified_macro_root::RootResult<bool> {
+        use super::qualified_macro_root::RootStop;
+
         if let Some((answer, receipt)) = source.prelude_module_chain.borrow().as_ref() {
             receipt.replay(self.analyzer);
-            return *answer;
+            return Ok(*answer);
         }
-        let (answer, receipt) = QueryReadReceipt::capture(self.analyzer, || {
-            self.prelude_module_chain_proof(source).unwrap_or(false)
-        });
+        if self.proof_cancelled() {
+            return Err(RootStop::Cancelled);
+        }
+        let (answer, receipt) =
+            QueryReadReceipt::capture(self.analyzer, || self.prelude_module_chain_proof(source));
+        if self.proof_cancelled() {
+            return Err(RootStop::Cancelled);
+        }
+        let answer = answer?;
         if receipt.reusable_closed_component() {
             *source.prelude_module_chain.borrow_mut() = Some((answer, receipt));
         }
-        answer
+        Ok(answer)
     }
 
-    fn prelude_module_chain_proof(&self, source: &RustSource) -> Option<bool> {
-        let read_routes = |file: &ProjectFile| {
-            let _frame = self.resolver.route_read_frame().ok()?;
+    fn prelude_module_chain_proof(
+        &self,
+        source: &RustSource,
+    ) -> crate::analyzer::rust::qualified_macro_root::RootResult<bool> {
+        use super::qualified_macro_root::{QualifiedRootFailure, RootResult, RootStop};
+
+        #[cfg(test)]
+        {
+            PRELUDE_CHAIN_ENTERED.with(|entered| entered.set(true));
+            PRELUDE_CHAIN_ENTRY_REMAINING.with(|remaining| {
+                remaining.set(self.resolver.cancellation().and_then(|cancellation| {
+                    cancellation.cancel_after_checks_remaining_for_test()
+                }));
+            });
+        }
+        let unavailable = |reason: &'static str| {
+            RootStop::Operational(QualifiedRootFailure::Provider(reason.to_owned()))
+        };
+        let read_routes = |file: &ProjectFile| -> RootResult<_> {
+            let _frame = self
+                .resolver
+                .route_read_frame()
+                .map_err(|_| unavailable("selected module route read frame unavailable"))?;
             let progress = || !self.proof_cancelled();
-            let routes = self.rust.file_routes(file, Some(&progress)).ok()?;
-            routes.is_complete().then_some(routes)
+            let routes = self
+                .rust
+                .file_routes(file, Some(&progress))
+                .map_err(|_| unavailable("selected module routes unavailable"))?;
+            if self.proof_cancelled() {
+                return Err(RootStop::Cancelled);
+            }
+            if !routes.is_complete() {
+                return Err(unavailable("selected module routes are incomplete"));
+            }
+            Ok(routes)
         };
         // Ownership coverage comes from the shared owner walk, which refuses
         // an unavailable possible parent or an incomplete route. The certified
@@ -4509,24 +4733,39 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         // proof, and a refusal is discarded before the general walk runs, so
         // the answer never depends on which walk was tried.
         let roots = {
-            let _frame = self.resolver.route_read_frame().ok()?;
+            let _frame = self
+                .resolver
+                .route_read_frame()
+                .map_err(|_| unavailable("owner route read frame unavailable"))?;
             let scope = AnalyzerQueryScope::new(self.analyzer);
             let progress = || !self.proof_cancelled();
-            let owners_of = |certified: bool| {
+            let owners_of = |certified: bool| -> RootResult<_> {
                 let proof = brokk_bifrost_rust::owner_proof::RustOwnerProof::new_while(
                     self.rust,
                     scope.token(),
                     &progress,
                     certified,
                 )
-                .ok()?;
-                let owners = proof.owner_roots_of(&source.file).ok()?;
-                (owners.is_closed() && !owners.is_empty()).then(|| owners.to_vec())
+                .map_err(|_| unavailable("owner proof unavailable"))?;
+                let owners = proof
+                    .owner_roots_of(&source.file)
+                    .map_err(|_| unavailable("owner roots unavailable"))?;
+                if self.proof_cancelled() {
+                    return Err(RootStop::Cancelled);
+                }
+                if owners.is_closed() && !owners.is_empty() {
+                    Ok(owners.to_vec())
+                } else {
+                    Err(unavailable("owner roots are open or empty"))
+                }
             };
             let (certified, receipt) = QueryReadReceipt::capture_deferred(self.analyzer, || {
                 let _attempt = AnalyzerQueryScope::capturing_proof_completion(self.analyzer);
-                owners_of(true)
+                owners_of(true).ok()
             });
+            if self.proof_cancelled() {
+                return Err(RootStop::Cancelled);
+            }
             match certified {
                 Some(roots) => {
                     receipt.replay(self.analyzer);
@@ -4540,7 +4779,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let mut stack = vec![(source.file.clone(), false)];
         while let Some((file, exit)) = stack.pop() {
             if self.proof_cancelled() {
-                return None;
+                return Err(RootStop::Cancelled);
             }
             if exit {
                 states.insert(file, true);
@@ -4548,15 +4787,18 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             }
             match states.get(&file) {
                 Some(true) => continue,
-                Some(false) => return None,
+                Some(false) => return Err(unavailable("module chain has a cycle")),
                 None => {
                     states.insert(file.clone(), false);
                 }
             }
             let routes = read_routes(&file)?;
+            if self.proof_cancelled() {
+                return Err(RootStop::Cancelled);
+            }
             let declarations = routes.module_declarations_targeting(&file);
             if !declarations.complete {
-                return None;
+                return Err(unavailable("module declarations are incomplete"));
             }
             let is_root = roots.contains(&file);
             if is_root {
@@ -4564,7 +4806,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             }
             if declarations.declarations.is_empty() {
                 if !is_root {
-                    return None;
+                    return Err(unavailable("an out-of-line module reaches no crate root"));
                 }
                 states.insert(file, true);
                 continue;
@@ -4572,28 +4814,43 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             stack.push((file, true));
             for declaration in declarations.declarations {
                 if declaration.declared_modules.is_empty() {
-                    return None;
+                    return Err(unavailable("a module declaration names no module"));
                 }
-                let parent_source = self.source(&declaration.declaring_file)?;
+                let parent_source = self
+                    .source(&declaration.declaring_file)
+                    .ok_or_else(|| unavailable("declaring module source unavailable"))?;
                 for declared in &declaration.declared_modules {
                     let start = declared.declaration_start_byte;
+                    let next = start
+                        .checked_add(1)
+                        .ok_or_else(|| unavailable("module declaration byte range overflow"))?;
                     let descendant = parent_source
                         .tree()
                         .root_node()
-                        .named_descendant_for_byte_range(start, start.checked_add(1)?)?;
+                        .named_descendant_for_byte_range(start, next)
+                        .ok_or_else(|| unavailable("module declaration syntax unavailable"))?;
                     let module = std::iter::successors(Some(descendant), |node| node.parent())
-                        .find(|node| node.kind() == "mod_item" && node.start_byte() == start)?;
-                    let name = module.child_by_field_name("name")?;
+                        .find(|node| node.kind() == "mod_item" && node.start_byte() == start)
+                        .ok_or_else(|| unavailable("module declaration item unavailable"))?;
+                    let name = module
+                        .child_by_field_name("name")
+                        .ok_or_else(|| unavailable("module declaration name unavailable"))?;
                     if module.child_by_field_name("body").is_some()
                         || self.implicit_prelude_disabled_at(&parent_source, name)
                     {
-                        return Some(false);
+                        if self.proof_cancelled() {
+                            return Err(RootStop::Cancelled);
+                        }
+                        return Ok(false);
                     }
                 }
                 stack.push((declaration.declaring_file, false));
             }
         }
-        Some(roots.iter().all(|root| reached_roots.contains(root)))
+        if self.proof_cancelled() {
+            return Err(RootStop::Cancelled);
+        }
+        Ok(roots.iter().all(|root| reached_roots.contains(root)))
     }
 
     /// The class of a closure value, which is the class of its environment.
@@ -7672,6 +7929,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 token,
                 file: &source.file,
                 source: source.text(),
+                source_witness: None,
                 tree: source.tree(),
                 macro_inventory: Some(&source.macro_inventory),
                 macro_source: Some(&source._source_owner),
@@ -10501,6 +10759,27 @@ pub(super) fn receiver_type_parameter_dependency(
 
 #[cfg(test)]
 mod tests {
+    fn ready_type_fixture(
+        language: brokk_bifrost_core::analyzer::model::Language,
+        files: &[(&str, &str)],
+    ) -> brokk_bifrost_analysis::test_support::AnalyzerFixture {
+        let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+            language, files,
+        );
+        let token = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let outcome = fixture
+            .analyzer
+            .ensure_resolution_for_languages(&[language], &token, &token)
+            .expect("prepare type fixture resolution");
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+        fixture
+    }
     #[test]
     fn alloc_binder_cfg_disagreement_is_unknown() {
         use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustCfgInstruction};
@@ -10526,7 +10805,7 @@ mod tests {
     #[test]
     fn field_receiver_declaration_rejects_mismatched_source_identity() {
         let source = "struct S { m: i32 } fn f(s: &S) { let _ = s.m; }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let start = source.find("s.m").unwrap();
         let span = start..start + "s.m".len();
@@ -10617,7 +10896,7 @@ mod statics_b {
     pub static ITEM: S<u64> = S { m: Mutex::new(0) };
 }
 "#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let pack = serde_json::json!({
             "schema_version": 45,
             "pack_id": "fixture.rust-adjustment-probe",
@@ -10897,7 +11176,7 @@ mod statics_b {
             let text = format!(
                 "{module} {import} fn run(v: {spelling}) {{ let y = v; let s = {spelling}::new(); let t = {spelling}::from(\"x\"); }}"
             );
-            let fixture = AnalyzerFixture::new_for_language(
+            let fixture = ready_type_fixture(
                 Language::Rust,
                 &[
                     (
@@ -10995,7 +11274,7 @@ mod statics_b {
                 ("src/gated.rs", "pub struct Gated;"),
             ];
             files.extend_from_slice(extras);
-            AnalyzerFixture::new(&files)
+            crate::analyzer::rust::test_support::ready_analyzer_fixture(&files)
         }
         fn answer(fixture: &AnalyzerFixture) -> bool {
             let analyzer = fixture.analyzer.analyzer();
@@ -11037,6 +11316,7 @@ mod statics_b {
             let host = ProjectFile::new(warm.project_root(), "src/lib.rs");
             host.write(&edited).unwrap();
             warm.analyzer = warm.analyzer.update(&BTreeSet::from([host]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm.analyzer);
             let fresh = fixture(&edited, LINUX, &[]);
             assert_eq!(answer(&warm), answer(&fresh), "gate={gate}");
             assert_eq!(answer(&warm), expected, "gate={gate}");
@@ -11050,6 +11330,7 @@ mod statics_b {
         let configuration = ProjectFile::new(warm.project_root(), ".cargo/config.toml");
         configuration.write(WINDOWS).unwrap();
         warm.analyzer = warm.analyzer.update(&BTreeSet::from([configuration]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm.analyzer);
         let fresh = fixture(&host, WINDOWS, &[]);
         assert_eq!(answer(&warm), answer(&fresh), "configuration-only edit");
         assert!(
@@ -11082,6 +11363,7 @@ mod statics_b {
             changed.insert(file);
         }
         warm.analyzer = warm.analyzer.update(&changed);
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm.analyzer);
         let fresh = fixture(&host, LINUX, &extras);
         assert_eq!(answer(&warm), answer(&fresh), "membership-only edit");
         assert!(
@@ -11098,7 +11380,7 @@ mod statics_b {
     #[test]
     #[hardwon("#11786: an inactive cfg(any()) module made an unrelated alias lookup incomplete")]
     fn satisfiable_cfg_module_keeps_alias_lookup_incomplete() {
-        let fixture = AnalyzerFixture::new(&[
+        let fixture = crate::analyzer::rust::test_support::ready_analyzer_fixture(&[
             (
                 "Cargo.toml",
                 "[package]\nname='staged_receipt'\nversion='0.1.0'\nedition='2021'\n",
@@ -11135,7 +11417,7 @@ mod statics_b {
         use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
         use brokk_bifrost_store::analyzer::store::advance_selected_rust_unit_summaries_generation_for_test;
         use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
-        let fixture = AnalyzerFixture::new(&[
+        let fixture = crate::analyzer::rust::test_support::ready_analyzer_fixture(&[
             (
                 "Cargo.toml",
                 "[package]\nname='staged_receipt'\nversion='0.1.0'\nedition='2021'\n[workspace]\nmembers=['other']\n",
@@ -11214,6 +11496,7 @@ mod statics_b {
             answer("selected-after-edge", analyzer)
         });
         let fresh = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(brokk_bifrost_analysis::analyzer::FilesystemProject::new(fixture.project_root()).unwrap()), Default::default()).unwrap();
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fresh);
         let fresh_answer = answer("fresh", fresh.analyzer());
         assert_eq!(
             selected_before_edge, fresh_answer,
@@ -11235,7 +11518,7 @@ mod statics_b {
         let child = MODELED_OPTION_BOUNDARY_SOURCE;
         let prefix = "use std::option::Option; ";
         let imported = format!("{prefix}{child}");
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 (
@@ -11330,7 +11613,7 @@ mod statics_b {
     #[test]
     fn prelude_module_chain_memo_replays_exact_receipt() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 (
@@ -11349,6 +11632,7 @@ mod statics_b {
         let ((cold, cold_receipt), cold_reads) = capture_query_reads(analyzer, || {
             QueryReadReceipt::capture(analyzer, || proof.prelude_module_chain_enabled(&source))
         });
+        let cold = cold.expect("module chain proof");
         assert!(
             cold,
             "an out-of-line module under an enabled root keeps the prelude"
@@ -11360,6 +11644,7 @@ mod statics_b {
         let ((warm, warm_receipt), warm_reads) = capture_query_reads(analyzer, || {
             QueryReadReceipt::capture(analyzer, || proof.prelude_module_chain_enabled(&source))
         });
+        let warm = warm.expect("module chain proof");
         assert_eq!(cold, warm);
         assert_eq!(
             cold_reads.keys(),
@@ -11376,42 +11661,87 @@ mod statics_b {
 
     #[test]
     fn prelude_ownership_parent_edit_matches_fresh() {
+        use brokk_bifrost_rust::graph_support::with_usage_read_frame;
+        use brokk_bifrost_rust::owner_proof::RustOwnerProof;
         use std::collections::BTreeSet;
+
         const MANIFEST: &str = "[package]\nname='proof'\nversion='0.1.0'\nedition='2021'\n";
         const CHILD: &str = "pub fn probe() {}";
-        fn fixture(parent: &str) -> AnalyzerFixture {
+        fn fixture(library: &str, binary: &str) -> AnalyzerFixture {
             AnalyzerFixture::new_for_language(
                 Language::Rust,
                 &[
                     ("Cargo.toml", MANIFEST),
-                    ("src/lib.rs", parent),
+                    ("src/lib.rs", library),
+                    ("src/main.rs", binary),
                     ("src/child.rs", CHILD),
                 ],
             )
         }
-        fn answer(fixture: &AnalyzerFixture) -> bool {
+        fn answer(
+            fixture: &AnalyzerFixture,
+        ) -> (
+            Vec<std::path::PathBuf>,
+            bool,
+            crate::analyzer::rust::qualified_macro_root::RootResult<bool>,
+        ) {
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fixture.analyzer);
             let analyzer = fixture.analyzer.analyzer();
-            let _scope = AnalyzerQueryScope::new(analyzer);
+            let scope = AnalyzerQueryScope::new(analyzer);
             let file = ProjectFile::new(fixture.project_root(), "src/child.rs");
             let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+            let (roots, closed) = with_usage_read_frame(proof.rust, || {
+                let progress = || true;
+                let owner = RustOwnerProof::new_while(proof.rust, scope.token(), &progress, false)
+                    .expect("owner proof");
+                let roots = owner.owner_roots_of(&file).expect("owner roots");
+                let paths = roots
+                    .iter()
+                    .map(|root| root.rel_path().to_path_buf())
+                    .collect();
+                (paths, roots.is_closed())
+            });
             let source = proof.source(&file).expect("prepared child source");
-            proof.prelude_module_chain_enabled(&source)
+            (roots, closed, proof.prelude_module_chain_enabled(&source))
         }
-        let mut current = fixture("mod child;");
-        assert!(
-            answer(&current),
-            "initial ownership proof must run and close"
-        );
-        let parent = ProjectFile::new(current.project_root(), "src/lib.rs");
-        parent.write("mod renamed;").unwrap();
-        current.analyzer = current.analyzer.update(&BTreeSet::from([parent]));
+        let mut current = fixture("mod child;", "#![no_implicit_prelude]\nfn main() {}");
+        let initial = answer(&current);
+        assert_eq!(initial.0, vec![std::path::PathBuf::from("src/lib.rs")]);
+        assert!(initial.1);
+        assert_eq!(initial.2, Ok(true));
+        let library = ProjectFile::new(current.project_root(), "src/lib.rs");
+        let binary = ProjectFile::new(current.project_root(), "src/main.rs");
+        library.write("").unwrap();
+        binary
+            .write("#![no_implicit_prelude]\nmod child; fn main() {}")
+            .unwrap();
+        current.analyzer = current.analyzer.update(&BTreeSet::from([library, binary]));
         let incremental = answer(&current);
-        assert!(
-            !incremental,
-            "removing the owner must refresh the prelude proof"
-        );
-        let fresh = fixture("mod renamed;");
+        assert_eq!(incremental.0, vec![std::path::PathBuf::from("src/main.rs")]);
+        assert!(incremental.1);
+        assert!(!matches!(incremental.2, Ok(true)));
+        assert_ne!(initial.0, incremental.0, "the owning target must change");
+        let fresh = fixture("", "#![no_implicit_prelude]\nmod child; fn main() {}");
         assert_eq!(incremental, answer(&fresh));
+
+        let binary = ProjectFile::new(current.project_root(), "src/main.rs");
+        binary
+            .write("#![no_implicit_prelude]\nfn main() {}")
+            .unwrap();
+        current.analyzer = current.analyzer.update(&BTreeSet::from([binary]));
+        let removed = answer(&current);
+        assert!(
+            removed.0.is_empty(),
+            "removing the declaration removes its owner: {removed:?}"
+        );
+        assert!(
+            !matches!(removed.2, Ok(true)),
+            "a file without an owner cannot prove the prelude"
+        );
+        assert_eq!(
+            removed,
+            answer(&fixture("", "#![no_implicit_prelude]\nfn main() {}"))
+        );
     }
 
     #[test]
@@ -11434,7 +11764,7 @@ mod statics_b {
     )]
     fn modeled_unwrap_keeps_payload_reference_but_not_wrapper_reference() {
         let source = "fn receivers(by_ref: std::option::Option<&std::fs::File>, owned: std::option::Option<std::fs::File>, wrapper_ref: &std::option::Option<std::fs::File>) { let _ = by_ref.unwrap(); let _ = owned.unwrap(); let _ = wrapper_ref.unwrap(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut option = rust_type("std.option.Option", "enum");
         option["type_parameters"] = serde_json::json!(["T"]);
         let model = serde_json::json!({
@@ -11511,7 +11841,7 @@ mod statics_b {
         };
         let source =
             "use std::io::Result as IoResult;\nfn fallible() -> IoResult<()> { todo!() }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let proof = RustTypeProof::new(fixture.analyzer.analyzer()).expect("Rust proof");
         let source = proof.source(&file).expect("prepared source");
@@ -11568,8 +11898,7 @@ mod statics_b {
     fn analyzer_unavailable_initialization_recovers() {
         use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
         use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub struct Known;")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "pub struct Known;")]);
         let analyzer = fixture.analyzer.analyzer();
         let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
         let store = rust.inner.analyzer_store();
@@ -11655,7 +11984,7 @@ mod statics_b {
     )]
     fn independent_proof_consumes_native_unsupported_await_receiver() {
         let text = "struct Response; impl Response { fn inspect(self) {} } async fn output() -> Response { Response } async fn run() { output().await.inspect(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", text)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", text)]);
         let analyzer = fixture.analyzer.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let (attempt, receipt) = QueryReadReceipt::capture(analyzer, || {
@@ -12282,7 +12611,7 @@ mod statics_b {
     )]
     fn standalone_memos_capture_and_replay_proof_stops() {
         let text = "fn f() { let s = \"x\"; s.clone(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", text)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", text)]);
         let analyzer = fixture.analyzer.analyzer();
         let proof = RustTypeProof::new(analyzer).expect("Rust proof");
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
@@ -12329,7 +12658,7 @@ mod statics_b {
     #[hardwon("#11145: Bat cold SQL rose 8,138,866 -> 12,489,418 on b83601a4b6")]
     fn depth_keyed_expression_memo_replays_stop_without_refill() {
         let text = "fn f() { let s0 = 1; let s1 = s0; let s2 = s1; let s3 = s2; let s4 = s3; let s5 = s4; let s6 = s5; let s7 = s6; let s8 = s7; let s9 = s8; let s10 = s9; let s11 = s10; let s12 = s11; s12; }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", text)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", text)]);
         let analyzer = fixture.analyzer.analyzer();
         let proof = RustTypeProof::new(analyzer).expect("Rust proof");
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
@@ -12374,7 +12703,7 @@ mod statics_b {
     fn selected_import_cfg_read_reuses_cold_narrowed_routes_and_refuses_removal() {
         use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
         use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
-        let fixture = AnalyzerFixture::new(&[
+        let fixture = crate::analyzer::rust::test_support::ready_analyzer_fixture(&[
             (
                 "Cargo.toml",
                 "[package]\nname='cfg_receipt'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=['fast']\nfast=[]\n",
@@ -12438,10 +12767,7 @@ mod statics_b {
         use brokk_bifrost_analysis::analyzer::read_ledger::{ReadKey, ReadLedger};
         use brokk_bifrost_core::gitblob::ParseVariant;
 
-        let fixture = AnalyzerFixture::new_for_language(
-            Language::Rust,
-            &[("lib.rs", "use std::fs::File;\n")],
-        );
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "use std::fs::File;\n")]);
         let analyzer = fixture.analyzer.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let selected_oid =
@@ -12467,8 +12793,7 @@ mod statics_b {
         "#14334: unavailable selected operations were reopened for every primitive glob name"
     )]
     fn type_proof_replays_one_failed_selected_operation() {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn subject() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "pub fn subject() {}")]);
         let analyzer = fixture.analyzer.analyzer();
         let _scope = AnalyzerQueryScope::new(analyzer);
         let cancellation = CancellationToken::default();
@@ -12520,7 +12845,7 @@ impl Container {
 pub struct Item;
 pub fn run() { let first = Item; let second = Item; }
 "#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let analyzer = fixture.analyzer.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         crate::analyzer::rust::native_points::reset_rust_definition_operation_open_count_for_test();
@@ -12657,7 +12982,8 @@ fn probe(mut input: std::string::String, Query(extracted): Query<std::string::St
     let _ = (p, extracted);
 }
 "#;
-        let fixture = AnalyzerFixture::new(&[("lib.rs", source)]);
+        let fixture =
+            crate::analyzer::rust::test_support::ready_analyzer_fixture(&[("lib.rs", source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
 
         // Control 1: older schema 45 omitting `storage_exclusivity` -> `Unknown`
@@ -12933,7 +13259,7 @@ fn probe() {
     let _ = value;
 }
 "#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let mut wrapper = rust_type("holder.Wrapper", "struct");
         wrapper["type_parameters"] = serde_json::json!(["T"]);
@@ -13024,7 +13350,8 @@ fn probe(
     }
 }
 "#;
-        let fixture = AnalyzerFixture::new(&[("lib.rs", source)]);
+        let fixture =
+            crate::analyzer::rust::test_support::ready_analyzer_fixture(&[("lib.rs", source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         deref_models::activate_with_owned_carrier_claims(
             fixture.analyzer.analyzer(),
@@ -13121,7 +13448,8 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
     );
 }
 "#;
-        let fixture = AnalyzerFixture::new(&[("lib.rs", source)]);
+        let fixture =
+            crate::analyzer::rust::test_support::ready_analyzer_fixture(&[("lib.rs", source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
 
         let mut type_params = vec!["T0".to_owned()];
@@ -13375,7 +13703,7 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
         };
         use brokk_bifrost_semantic_model::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
 
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn f() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn f() {}")]);
         let mut wrapper = rust_type("holder.Wrapper", "struct");
         wrapper["type_parameters"] = serde_json::json!(["T"]);
         wrapper["type_parameter_kinds"] = serde_json::json!(["type"]);
@@ -13607,7 +13935,7 @@ fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
                 "names no exact Rust toolchain version",
             ),
         ] {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let catalog = SemanticPackCatalog::open(
                 &fixture.project_root().join("test-catalog"),
                 CatalogOpenMode::ReadWrite,
@@ -13962,8 +14290,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
                 unreachable!("catalog branch")
             }
         }
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
         let mut models = deref_models::models(Some(true), true);
         for ty in models[0]["shards"][0]["payload"]["types"]
             .as_array_mut()
@@ -14308,8 +14635,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
                 unreachable!()
             }
         }
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
         activate_deref_fixture(&fixture, Some(true), true);
         let analyzer = fixture.analyzer.analyzer();
         let overlay = analyzer.semantic_model_overlay().unwrap();
@@ -14364,8 +14690,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     fn selected_deref_model_absence_records_only_on_use() {
         use brokk_bifrost_analysis::analyzer::read_ledger::{ReadKey, ReadLedger};
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "pub fn f() {}")]);
         let analyzer = fixture.analyzer.analyzer();
         let cancellation = CancellationToken::default();
         let ledger = Arc::new(ReadLedger::new());
@@ -14413,7 +14738,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             (Some(false), true, false),
             (Some(true), false, false),
         ] {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             activate_deref_fixture(&fixture, summary, certified);
             let result = deref_fixture_call(&fixture, source, "contains");
             assert_eq!(
@@ -14447,7 +14772,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     #[test]
     fn std_deref_pack_swap_on_unchanged_source_declines_missing_and_partial_summaries() {
         let source = r#"fn f(s: std::string::String) { let _ = s.contains(".."); }"#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         use brokk_bifrost_analysis::analyzer::read_ledger::{ReadKey, ReadLedger};
         use brokk_bifrost_analysis::analyzer::{
             ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadVerdict,
@@ -14523,7 +14848,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     #[test]
     fn shared_std_deref_summary_does_not_authorize_a_mutable_target() {
         let source = "fn f(mut s: std::string::String) { s.mutate(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_deref_fixture(&fixture, Some(true), true);
         assert!(
             deref_fixture_call(&fixture, source, "mutate")
@@ -14536,7 +14861,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     #[test]
     fn user_deref_target_is_not_a_trusted_std_receiver_adjustment() {
         let source = r#"struct W(std::string::String); impl std::ops::Deref for W { type Target = str; fn deref(&self) -> &str { &self.0 } } fn f(w: W) { let _ = w.contains(".."); }"#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_deref_fixture(&fixture, Some(true), true);
         assert!(
             deref_fixture_call(&fixture, source, "contains").is_none(),
@@ -14547,7 +14872,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     #[test]
     fn imported_external_constructor_proves_modeled_receiver_owner() {
         let source = "use std::process::Command;\n\nfn chained() {\n    Command::new(\"sh\").arg(\"-c\");\n}\n\nfn bound() {\n    let mut command = Command::new(\"sh\");\n    command.arg(\"-c\");\n}\n\nfn typed() {\n    let mut command: Command = Command::new(\"sh\");\n    command.arg(\"-c\");\n}\n\nfn direct() {\n    Command::new(\"sh\");\n}\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_imported_constructor_model(&fixture);
 
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
@@ -14657,6 +14982,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             .file("src/external.rs", external)
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         for (path, source, expected) in [
             ("src/absent.rs", absent, RustValueClass::String),
             ("src/present.rs", present, RustValueClass::Unknown),
@@ -14703,6 +15029,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             .file("src/glob.rs", &glob)
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let actual = [
             ("src/local.rs", local),
             ("src/imported.rs", imported),
@@ -14899,7 +15226,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             ),
         ];
         for (case, source, call, expected) in cases {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let proof = RustTypeProof::new(fixture.analyzer.analyzer()).expect("Rust type proof");
             let prepared = proof
                 .source(&ProjectFile::new(fixture.project_root(), "lib.rs"))
@@ -14923,7 +15250,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     #[hardwon("#12074: reparsed vec! operand node ids collided in a node-keyed proof cache")]
     fn vec_operand_reparses_do_not_enter_source_memos() {
         let source = "struct Guard; impl Drop for Guard { fn drop(&mut self) {} } fn guard() -> Guard { Guard } fn run() { vec![Vec::<u8>::new()]; vec![guard()]; }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let analyzer = fixture.analyzer.analyzer();
         let proof = RustTypeProof::new(analyzer).expect("Rust type proof");
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
@@ -14960,7 +15287,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     #[test]
     fn prelude_and_std_root_constructors_use_pack_identity_when_unreviewed() {
         let source = "fn run(size: usize) {\n    Vec::<u8>::with_capacity(size);\n    let typed: Vec<u8> = Vec::with_capacity(size);\n    std::vec::Vec::with_capacity(size);\n}\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_imported_constructor_model(&fixture);
         let analyzer = fixture.analyzer.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
@@ -15014,7 +15341,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
         // Synthetic declarations exercise the schema/structured-resolver boundary;
         // these are test-only shapes, not a product standard-library catalog.
         let source = "fn probe(a: Vec<u8>, b: Vec<u8, u16>, c: Vec, d: Vec<u8, u16, u32>, e: &str, f: &[u8], g: u32, h: &[u8; 4], i: std::slice::Iter<'_, u8>) { let inferred = Vec::new(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut vector = rust_type("std.vec.Vec", "struct");
         vector["type_parameters"] = serde_json::json!(["T", "A"]);
         vector["type_parameter_defaults"] = serde_json::json!([
@@ -15157,8 +15484,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
                 std::string::String::from(b"bytes");
             }"##;
                 let source = source.replace("::from", &format!("::{method}"));
-                let fixture =
-                    AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+                let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
                 let named = |name: &str| serde_json::json!({"kind":"named", "name":name});
                 let str_ref =
                     serde_json::json!({"kind":"by_ref", "element":named("core.primitive.str")});
@@ -15303,8 +15629,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
         "#11952: a transparent alias identity was treated as an incompatible From input and a resolved result"
     )]
     fn modeled_result_agreement_keeps_alias_candidates_and_refuses_alias_results() {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn probe() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn probe() {}")]);
         let mut alias = rust_type("core.primitive.CharAlias", "type_alias");
         alias["alias_target"] = serde_json::json!({"kind":"named", "name":"core.primitive.char"});
         let mut wrapper = rust_type("core.primitive.Wrapper", "struct");
@@ -15368,7 +15693,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     )]
     fn alias_receiver_normalization_preserves_lexical_generic_traits() {
         let source = "use std::clone::Clone;\nfn direct<T: Clone>(x: T) { x.clone(); }\nfn borrowed<T: Clone>(x: &T) { x.clone(); }\nfn unbound<T>(x: T) { x.clone(); }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut pack = clone_certificate_pack();
         let method = &mut pack["shards"][0]["payload"]["members"][0];
         method["receiver"] = serde_json::json!({"pointer":false});
@@ -15407,7 +15732,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     #[hardwon("#12038: workspace nominals need no overlay owner before external trait selection")]
     fn alias_receiver_normalization_preserves_workspace_trait_receivers() {
         let source = "use std::clone::Clone; struct Local; fn probe<T: Clone>(x: T, y: &T) { x.clone(); y.clone(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut pack = clone_certificate_pack();
         let method = &mut pack["shards"][0]["payload"]["members"][0];
         method["receiver"] = serde_json::json!({"pointer":false});
@@ -15521,8 +15846,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
         "#12038: cancellation in the shared alias worklist became a complete missing receiver"
     )]
     fn alias_receiver_materialization_records_cancellation() {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn run() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn run() {}")]);
         let mut pack = clone_certificate_pack();
         pack["schema_version"] = serde_json::json!(32);
         let mut alias = rust_type("std.clone.CancelAlias", "type_alias");
@@ -15574,8 +15898,7 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     )]
     fn alias_receiver_primitive_targets_need_no_model_declaration() {
         use serde_json::json;
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn run() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn run() {}")]);
         let mut pack = opaque_receiver_pack();
         for (index, primitive) in [
             "u8",
@@ -15655,7 +15978,7 @@ fn probe(x: &dyn Returns) {
 "#;
 
     fn merged_receiver_fixture(source: &str) -> AnalyzerFixture {
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 ("lib.rs", source),
@@ -16519,7 +16842,7 @@ fn generic<T>() -> core::result::Result<bool, u64> { unimplemented!() }
 async fn asynchronous() -> core::result::Result<bool, u64> { unimplemented!() }
 fn probe() { concrete(); unit_error(); generic::<u8>(); asynchronous(); }
 "#;
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 ("lib.rs", source),
@@ -16583,7 +16906,7 @@ fn zero() -> core::result::Result<bool, u64> { unimplemented!() }
 fn attributed(#[cfg(feature="optional")] _: i32) -> core::result::Result<bool, u64> { unimplemented!() }
 fn probe() { one(1); one(/* comment */1); one(1,); one(); one(1,2); zero(); zero(1); one::<u8>(1); attributed(1); one(#[cfg(feature="optional")] 1); }
 "#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_model_pack(
             &fixture,
             opaque_receiver_pack(),
@@ -16646,7 +16969,7 @@ fn generic<T>() -> core::result::Result<T, Converted> { unimplemented!() }
 fn nested() -> core::result::Result<std::vec::Vec<Converted>, Converted> { unimplemented!() }
 fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested(); }
 "#;
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 ("lib.rs", source),
@@ -16688,8 +17011,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     fn alias_chain_primitives_keep_intrinsic_authority_before_targetless_encoding() {
         use serde_json::json;
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn probe() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn probe() {}")]);
         let mut pack = opaque_receiver_pack();
         let types = pack["shards"][0]["payload"]["types"]
             .as_array_mut()
@@ -16817,7 +17139,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let source =
             "fn probe(x: std::fs::Alias) { <std::fs::Alias as std::fs::Picked>::only(x); }";
         for own_member in [false, true] {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let mut pack = opaque_receiver_pack();
             let declarations = &mut pack["shards"][0]["payload"];
             let types = declarations["types"].as_array_mut().unwrap();
@@ -16987,7 +17309,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use serde_json::json;
         let source = "use std::fs::Pick; fn probe(a: std::fs::Partial<i32>, b: std::fs::Partial<bool>) { a.only(); b.only(); }";
         for (duplicate, inherent) in [(false, false), (true, false), (false, true)] {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let mut pack = opaque_receiver_pack();
             pack["schema_version"] = json!(45);
             let declarations = &mut pack["shards"][0]["payload"];
@@ -17083,7 +17405,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use serde_json::json;
         let source = "use std::fs::Pick; fn probe(x: std::fs::Partial<bool>) { x.only(); }";
         for has_impl_member in [false, true] {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let mut pack = opaque_receiver_pack();
             let declarations = &mut pack["shards"][0]["payload"];
             let trait_type = rust_type("std.fs.Pick", "trait");
@@ -17157,7 +17479,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 "fn probe(x: std::fs::Partial<bool>, y: std::fs::Partial<i32>) { std::fs::Pick::only(x); std::fs::Pick::only(y); }",
             ),
         ] {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let mut pack = opaque_receiver_pack();
             let declarations = &mut pack["shards"][0]["payload"];
             let trait_type = rust_type("std.fs.Pick", "trait");
@@ -17281,7 +17603,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use crate::analyzer::rust::modeled_members::{UfcsTrait, select};
         use serde_json::json;
         let source = "fn probe() { <std::fs::Partial<u8> as std::fs::Pick>::make(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut pack = opaque_receiver_pack();
         let declarations = &mut pack["shards"][0]["payload"];
         let trait_type = rust_type("std.fs.Pick", "trait");
@@ -17374,7 +17696,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use crate::analyzer::rust::modeled_members::{UfcsTrait, select};
         use serde_json::json;
         let source = "fn probe(x: std::fs::Partial<bool>) { <std::fs::Partial<bool> as std::fs::Pick>::only(x); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut pack = opaque_receiver_pack();
         let declarations = &mut pack["shards"][0]["payload"];
         let trait_type = rust_type("std.fs.Pick", "trait");
@@ -17461,7 +17783,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     fn issue_16311_positive_associated_function_selects_trait_item() {
         use serde_json::json;
         let source = "use std::fs::Pick; fn probe() { std::fs::Partial::<bool>::only(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut pack = opaque_receiver_pack();
         let declarations = &mut pack["shards"][0]["payload"];
         let trait_type = rust_type("std.fs.Pick", "trait");
@@ -17557,7 +17879,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use brokk_bifrost_resolution::active_models::RustExternalMemberApplicability::{
             Applies, Unknown,
         };
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[("lib.rs", "fn probe() { std::fs::Pick::only(); }")],
         );
@@ -17590,7 +17912,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     #[hardwon("#16311: a name-only alias or type owner applied from its declaration alone")]
     fn issue_16311_name_only_type_and_alias_owners_stay_unknown() {
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[("lib.rs", "fn probe() { std::fs::UnknownHead::only(); }")],
         );
@@ -17618,7 +17940,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     fn issue_16311_module_function_name_only_target_applies() {
         use serde_json::json;
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[("lib.rs", "fn probe() { std::fs::read_all(); }")],
         );
@@ -17670,7 +17992,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     fn issue_16311_nongeneric_nominal_trait_member_is_unchanged() {
         use serde_json::json;
         let source = "use std::fs::Pick; fn probe(x: std::io::Error) { x.only(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut pack = opaque_receiver_pack();
         let declarations = &mut pack["shards"][0]["payload"];
         let trait_type = rust_type("std.fs.Pick", "trait");
@@ -17726,7 +18048,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     fn issue_16311_primitive_trait_member_requires_its_self_header() {
         use serde_json::json;
         let source = "use std::fs::Pick; fn probe(x: i32) { x.only(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut pack = opaque_receiver_pack();
         let declarations = &mut pack["shards"][0]["payload"];
         let trait_type = rust_type("std.fs.Pick", "trait");
@@ -17787,7 +18109,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             } else {
                 "fn probe(x: std::fs::Partial<bool>) { x.only(); }"
             };
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let mut pack = opaque_receiver_pack();
             let declarations = &mut pack["shards"][0]["payload"];
             let types = declarations["types"].as_array_mut().unwrap();
@@ -17866,7 +18188,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     fn alias_receiver_opaque_arguments_preserve_shape_without_impl_authority() {
         use serde_json::json;
         let source = "struct MyStruct; fn probe<T>(x: std::io::Result<MyStruct>, b: std::io::Result<bool>, v: std::vec::Vec<std::io::Result<T>>, p: std::fs::Partial<MyStruct>) { x.unwrap(); b.unwrap(); v.len(); p.only(); }";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_model_pack(
             &fixture,
             opaque_receiver_pack(),
@@ -18060,7 +18382,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             if let Some(bounds) = impl_bounds {
                 only["inherent_impl_bounds"] = bounds.clone();
             }
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
             let analyzer = fixture.analyzer.analyzer();
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
@@ -18235,7 +18557,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     fn alias_receiver_reference_rival_refuses_inherent_selection() {
         use serde_json::json;
         let source = r#"trait Rival { fn unwrap(self) -> u8; fn expect(self, message: &str) -> u8; } impl<T> Rival for &std::io::Result<T> { fn unwrap(self) -> u8 { 0 } fn expect(self, message: &str) -> u8 { 0 } } fn probe(x: &std::io::Result<bool>) { x.unwrap(); x.expect("message"); }"#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_model_pack(
             &fixture,
             opaque_receiver_pack(),
@@ -18347,7 +18669,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             ),
         ] {
             let source = "fn run() { std::fs::exists(\"file\").unwrap(); }";
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let mut result = rust_type("core.result.Result", "enum");
             result["type_parameters"] = json!(["T", "E"]);
             let mut alias = rust_type("core.io.error.Result", "type_alias");
@@ -18521,7 +18843,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     fn modeled_path_constructor_proves_join_receiver_owner() {
         let source = "use std::path::Path;\n\nfn run(value: &str) {\n    Path::new(\"/srv\").join(value);\n}\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let pack = serde_json::json!({
             "schema_version": 2,
             "pack_id": "fixture.rust-path-owner",
@@ -18569,8 +18891,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     fn guard_interior_claims_are_test_only_affirmative_and_payload_sensitive() {
         use crate::analyzer::semantic::partial_flow::guard_bindings::GuardInteriorMutability as Interior;
         for claim in [None, Some("absent"), Some("present")] {
-            let fixture =
-                AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn run() {}")]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn run() {}")]);
             let mut data = rust_type("widget.Data", "struct");
             if let Some(kind) = claim {
                 data["value_semantics"] = serde_json::json!({"interior_mutability":{"kind":kind}});
@@ -18629,7 +18950,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     fn reviewed_inert_fact_is_refused_until_scope_admission_is_integrated() {
         let source = Arc::<str>::from("fn run() {}\n");
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
         let mut widget = rust_type("widget.Widget", "struct");
         widget["value_semantics"] = serde_json::json!({
             "drop_glue":"inert",
@@ -18735,10 +19056,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             (true, false, true),
             (false, true, false),
         ] {
-            let fixture = AnalyzerFixture::new_for_language(
-                Language::Rust,
-                &[("lib.rs", "fn run(value: String) {}")],
-            );
+            let fixture =
+                ready_type_fixture(Language::Rust, &[("lib.rs", "fn run(value: String) {}")]);
             let pack_id = "fixture.std-absence-authority";
             let mut types = vec![
                 rust_type("alloc", "module"),
@@ -18964,7 +19283,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         //    TypeRef::Declared, and String::new() must ALL fail closed and record
         //    `drop_review_scope_admission_pending`.
         {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let reviewed = serde_json::json!({
                 "drop_glue": "inert",
@@ -19119,7 +19438,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // 2. Active stdlib pack with explicit `drop_effects` (`memory_or_refcount_release` +
         //    scoped `drop_review`): all forms must fail closed to Unknown / None.
         {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let effects = serde_json::json!({
                 "drop_effects": {
@@ -19206,7 +19525,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // 3. Verified clean absence (active stdlib pack without drop_review/drop_effects)
         //    and NotSelected (packless analyzer) both classify String and PathBuf cleanly.
         {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let analyzer = fixture.analyzer.analyzer();
             let proof = RustTypeProof::new(analyzer).unwrap();
@@ -19282,7 +19601,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         //    declarations: `TypeRef::Declared(std.string.String)` and written `std::string::String`
         //    must BOTH inspect the sibling identity and fail closed.
         {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let mut alloc_string = rust_type("alloc.string.String", "struct");
             alloc_string["value_semantics"] = serde_json::json!({
@@ -19467,7 +19786,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                  let _ = (prelude_str, qualified_str, path_buf);\n\
              }\n",
         );
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let analyzer = fixture.analyzer.analyzer();
 
@@ -19855,7 +20174,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         //     `TypeRef::Declared(clean_id)` AND a modeled `Path::join` returning it
         //     must BOTH fail closed.
         {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let mut clean_pb = rust_type("std.path.PathBuf", "struct");
             clean_pb["id"] = serde_json::json!("type.fixture.std-path-path-buf-clean");
@@ -19927,7 +20246,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         //     the singleton early return makes `intrinsic_std_owned_value_class`
         //     fail closed for `std.path.PathBuf` when the canonical-name lookup is Open.
         {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let analyzer = fixture.analyzer.analyzer();
             let pb_ty = rust_type("std.path.PathBuf", "struct");
             let pb_id = pb_ty["id"].as_str().unwrap().to_owned();
@@ -20073,7 +20392,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // (c) Modeled Path::new().join() constructor/method return with scoped `drop_review`
         //     on `std.path.PathBuf` must fail closed and record `drop_review_scope_admission_pending`.
         {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let mut reviewed_pb = rust_type("std.path.PathBuf", "struct");
             reviewed_pb["value_semantics"] = serde_json::json!({
@@ -20230,7 +20549,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             }]
         });
 
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let analyzer = fixture.analyzer.analyzer();
 
@@ -20492,8 +20811,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         //    declaration ID from a different `pack_digest` fails closed with
         //    `ContentUnknown`.
         let single_source = "fn matched(holder_a::Query(y): holder_a::Query<u8>) {}\n";
-        let single_fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", single_source)]);
+        let single_fixture = ready_type_fixture(Language::Rust, &[("lib.rs", single_source)]);
         let single_file = ProjectFile::new(single_fixture.project_root(), "lib.rs");
         let single_analyzer = single_fixture.analyzer.analyzer();
         let single_catalog =
@@ -20608,8 +20926,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // 2. End-to-end: two active packs reusing the same declaration ID under
         //    different qualified names fail closed instead of cross-substituting.
         let dual_source = "fn mismatched(holder_a::Query(x): holder_b::Query<u8>) {}\n";
-        let dual_fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", dual_source)]);
+        let dual_fixture = ready_type_fixture(Language::Rust, &[("lib.rs", dual_source)]);
         let dual_file = ProjectFile::new(dual_fixture.project_root(), "lib.rs");
         let dual_analyzer = dual_fixture.analyzer.analyzer();
         let dual_catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
@@ -20664,8 +20981,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
         use brokk_bifrost_core::domain_memo::DomainMemo as _;
         use brokk_bifrost_store::analyzer::store::rust_drop_inventory::RustDropInventorySubject;
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "struct Local;")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "struct Local;")]);
         let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
         let memo = crate::analyzer::rust::semantic::drop_inventory::RustDropInventoryMemo::new(
             store.retention_budget(),
@@ -20734,8 +21050,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use crate::analyzer::semantic::{SemanticBudget, SemanticProviderError, SemanticRequest};
         use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadReceipt};
         use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, store::StoreError};
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "struct Local;")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "struct Local;")]);
         for store_error in [None, Some(StoreError::corrupt("broken Drop publication"))] {
             let scope =
                 AnalyzerQueryScope::capturing_read_incompleteness(fixture.analyzer.analyzer());
@@ -20823,7 +21138,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             let text = format!(
                 "{prefix} {attributes} struct Local {{ val: i64 }} {drop_impl} fn run(v: Local) {{}}"
             );
-            let fixture = AnalyzerFixture::new_for_language(
+            let fixture = ready_type_fixture(
                 Language::Rust,
                 &[
                     (
@@ -20871,7 +21186,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         RustValueClass,
         Vec<brokk_bifrost_analysis::analyzer::QueryReadIncomplete>,
     ) {
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 (
@@ -20995,7 +21310,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let source = Arc::<str>::from(
             "struct Guard; impl Drop for Guard { fn drop(&mut self) {} } struct S; impl S { fn run(&self, guard: Guard) { may_panic(); } fn run2(&self, n: u32) { may_panic(); } }",
         );
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 (
@@ -21049,7 +21364,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                  let r2: u8 = { for loop_string in w {} consume(loop_string); 1 };\n\
              }\n",
         );
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 (
@@ -21093,7 +21408,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let source = Arc::<str>::from(
             "fn run<T>(unit: fn(), text: fn() -> String, unknown: fn() -> T) { unit(); text(); unknown(); }",
         );
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         crate::analyzer::rust::native_points::reset_rust_definition_operation_open_count_for_test();
         let proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
@@ -21120,7 +21435,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let source = Arc::<str>::from(
             "use std::path::Path;\n\nfn run(value: &str) {\n    let joined = Path::new(\"/srv\").join(value);\n    std::fs::read(joined);\n}\n",
         );
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
         let pack = serde_json::json!({
             "schema_version": 2,
             "pack_id": "fixture.rust-path-owner",
@@ -21186,7 +21501,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             "use std::path::Path;\nfn resolved() {{ let _ = Path::new(\"root\").join(\"part\"); }}\nfn chain_{length}() {{ let _ = Path::new(\"root\"){}; }}\nfn untouched() {{ let _ = \"cancelled\"; }}\n",
             ".join(\"part\")".repeat(length)
         );
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
         activate_path_chain_model(&fixture);
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let analyzer = fixture.analyzer.analyzer();
@@ -21375,8 +21690,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     const MEMO_OPTION_SOURCE: &str = "fn f(x: Option<&str>) -> Option<usize> { Some((x?).len()) }\nfn g(y: Option<Option<&str>>) { let _ = y?.unwrap(); }\nfn h() { let _ = ((\"a\")); }\n";
 
     fn memo_option_fixture() -> AnalyzerFixture {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", MEMO_OPTION_SOURCE)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", MEMO_OPTION_SOURCE)]);
         let mut option = rust_type("std.option.Option", "enum");
         option["type_parameters"] = serde_json::json!(["T"]);
         let model = serde_json::json!({
@@ -21588,8 +21902,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     const MEMO_CALL_SOURCE: &str = "use std::path::Path;\nuse std::fs::read_to_string;\nfn probe() { let _ = read_to_string(\"x\"); let _ = Path::new(\"root\"); let _ = std::holder::Wrapper::new(\"a\"); let _ = std::holder::Wrapper::new(Path::new(\"root\")); }\n";
 
     fn memo_call_fixture() -> AnalyzerFixture {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", MEMO_CALL_SOURCE)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", MEMO_CALL_SOURCE)]);
         let mut wrapper = rust_type("std.holder.Wrapper", "struct");
         wrapper["type_parameters"] = serde_json::json!(["T"]);
         let model = serde_json::json!({
@@ -22176,7 +22489,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         pack: serde_json::Value,
         run: impl FnOnce(&RustTypeProof<'_>, &dyn Fn(&str) -> (ProjectFile, ByteRange<usize>)) -> R,
     ) -> R {
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 ("lib.rs", CLONE_CERTIFICATE_SOURCE),
@@ -22456,8 +22769,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
     #[test]
     fn unavailable_clone_source_stops_the_receipt() {
-        let fixture =
-            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn run() {}")]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn run() {}")]);
         let answer = rust_clone_source_unavailable(fixture.analyzer.analyzer());
         let stop = RustCloneIncomplete::ProofStopped {
             stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceUnavailable),
@@ -22531,7 +22843,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             DefinitionLookupRequest, resolve_call_target_batch_with_source,
         };
         let source = "use std::string::String;\nfn plain(s: String) { s.as_str(); s.as_bytes(); }\nmod local { use std::string::String; trait X { fn as_str(self); } impl X for String { fn as_str(self) {} } fn check(s: String) { s.as_str(); } }\nmod external { use std::string::String; use std::shadow::X; fn check(s: String) { s.as_str(); } }\nfn prelude(s: String) { s.clone(); }\nfn cookie<'c>(c: std::fixture::Cookie<'c>) { c.method(); }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let mut generic = rust_type("std.fixture.Generic", "struct");
         generic["type_parameters"] = serde_json::json!(["T"]);
         let types = vec![
@@ -22724,8 +23036,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // Neither omitted nor explicitly empty parameters in a manual partial
         // pack certify a nongeneric owner. Only extraction reviews that fact.
         for explicit_empty in [false, true] {
-            let manual_fixture =
-                AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn f() {}")]);
+            let manual_fixture = ready_type_fixture(Language::Rust, &[("lib.rs", "fn f() {}")]);
             let mut manual = pack.clone();
             manual.as_object_mut().unwrap().remove("extraction");
             for ty in manual["shards"][0]["payload"]["types"]
@@ -22942,7 +23253,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             };
             let source =
                 format!("use std::fixture::{{Tr, X}}; fn caller(mut x: {receiver}) {{ {call}; }}");
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             let mut x = rust_type("std.fixture.X", "struct");
             x["implemented_traits_complete"] = json!(true);
             let mut tr = rust_type("std.fixture.Tr", "trait");
@@ -23371,7 +23682,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             let manifest = format!(
                 "[package]\nname='legacy_root_control'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{dependency}\n"
             );
-            let fixture = AnalyzerFixture::new_for_language(
+            let fixture = ready_type_fixture(
                 Language::Rust,
                 &[("Cargo.toml", &manifest), ("src/lib.rs", &text)],
             );
@@ -23405,84 +23716,86 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         );
     }
 
+    fn f4_pack() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.issue-14450-f4",
+            "version": "1.0.0",
+            "producer": {
+                "name": "bifrost-rustdoc-json",
+                "version": concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-16")
+            },
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": { "toolchains": [] },
+            "provenance": { "source": "unit test #14450 finding 4" },
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": { "generated_code_only": false, "review_required": false },
+            "shards": [{
+                "id": "declarations.f4",
+                "activation": [{ "targets": [], "configurations": [] }],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        {
+                            "id": "type.f4.std",
+                            "name": "std",
+                            "type_kind": "module",
+                            "visibility": "public",
+                            "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std" }
+                        },
+                        {
+                            "id": "type.f4.ext",
+                            "name": "std.ext_f4",
+                            "type_kind": "module",
+                            "visibility": "public",
+                            "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4" }
+                        },
+                        {
+                            "id": "type.f4.marker",
+                            "name": "std.ext_f4.Marker",
+                            "type_kind": "trait",
+                            "visibility": "public",
+                            "generic_trait_impls_complete": true,
+                            "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Marker" }
+                        },
+                        {
+                            "id": "type.f4.target",
+                            "name": "std.ext_f4.Target",
+                            "type_kind": "struct",
+                            "visibility": "public",
+                            "implemented_traits_complete": true,
+                            "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Target" }
+                        },
+                        {
+                            "id": "type.f4.other",
+                            "name": "std.ext_f4.Other",
+                            "type_kind": "struct",
+                            "visibility": "public",
+                            "implemented_traits_complete": true,
+                            "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Other" }
+                        }
+                    ],
+                    "members": [],
+                    "relations": []
+                }
+            }]
+        })
+    }
+
     #[test]
     #[hardwon(
         "#14450: workspace impl scan used HashSet order to choose between a positive match and a malformed candidate"
     )]
     fn external_workspace_impl_scan_dominates_malformed_candidate_deterministically() {
-        let make_pack = || {
-            serde_json::json!({
-                "schema_version": 45,
-                "pack_id": "fixture.issue-14450-f4",
-                "version": "1.0.0",
-                "producer": {
-                    "name": "bifrost-rustdoc-json",
-                    "version": concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-16")
-                },
-                "language": "rust",
-                "ecosystem": "cargo",
-                "compatibility": { "toolchains": [] },
-                "provenance": { "source": "unit test #14450 finding 4" },
-                "license": "NOASSERTION",
-                "completeness": "complete",
-                "safety": { "generated_code_only": false, "review_required": false },
-                "shards": [{
-                    "id": "declarations.f4",
-                    "activation": [{ "targets": [], "configurations": [] }],
-                    "payload": {
-                        "kind": "declaration_facts",
-                        "types": [
-                            {
-                                "id": "type.f4.std",
-                                "name": "std",
-                                "type_kind": "module",
-                                "visibility": "public",
-                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std" }
-                            },
-                            {
-                                "id": "type.f4.ext",
-                                "name": "std.ext_f4",
-                                "type_kind": "module",
-                                "visibility": "public",
-                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4" }
-                            },
-                            {
-                                "id": "type.f4.marker",
-                                "name": "std.ext_f4.Marker",
-                                "type_kind": "trait",
-                                "visibility": "public",
-                                "generic_trait_impls_complete": true,
-                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Marker" }
-                            },
-                            {
-                                "id": "type.f4.target",
-                                "name": "std.ext_f4.Target",
-                                "type_kind": "struct",
-                                "visibility": "public",
-                                "implemented_traits_complete": true,
-                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Target" }
-                            },
-                            {
-                                "id": "type.f4.other",
-                                "name": "std.ext_f4.Other",
-                                "type_kind": "struct",
-                                "visibility": "public",
-                                "implemented_traits_complete": true,
-                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Other" }
-                            }
-                        ],
-                        "members": [],
-                        "relations": []
-                    }
-                }]
-            })
-        };
+        let make_pack = f4_pack;
 
         let matching_src = "impl std::ext_f4::Marker for std::ext_f4::Target {}\n";
         let unrelated_src = "pub struct Other;\nimpl Other { pub fn noop(&self) {} }\n";
         let manifest = "[package]\nname = \"f4\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[
                 ("Cargo.toml", manifest),
@@ -23587,6 +23900,343 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         );
     }
 
+    /// An impl whose header is unproved (here cfg-gated) next to `impl Rival
+    /// for X` fails the scan closed, whatever trait name it writes: the
+    /// answer is "may apply", never an exclusion from a spelling guess.
+    #[test]
+    fn an_unproved_impl_keeps_the_trait_scan_open_whatever_name_it_writes() {
+        use crate::analyzer::rust::trait_applicability::{
+            ModelApplicability, TraitIdentity, workspace_impls_may_apply,
+        };
+        let manifest = "[package]\nname = \"rv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n";
+        for (label, gated) in [
+            ("an unrelated spelling", "impl Other for Another {}"),
+            (
+                "a raw-identifier spelling of the asked trait",
+                "impl r#Rival for Another {}",
+            ),
+        ] {
+            let scan = format!(
+                "use crate::{{Other, Rival}};\npub struct X;\npub struct Another;\nimpl Rival for X {{}}\n#[cfg(feature = \"one\")]\n{gated}\n"
+            );
+            let files = vec![
+                ("Cargo.toml", manifest),
+                (
+                    "src/lib.rs",
+                    "pub trait Rival {}\npub trait Other {}\npub mod scan;\n",
+                ),
+                ("src/scan.rs", scan.as_str()),
+            ];
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &files);
+            activate_model_pack(&fixture, f4_pack(), "fixture.issue-14450-f4", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+            crate::analyzer::rust::test_support::prepare_rust_for_test(rust);
+            let overlay = analyzer.semantic_model_overlay().expect("overlay");
+            let active = analyzer.active_semantic_models().expect("active models");
+            let target = overlay
+                .symbols_named_for("std.ext_f4.Target", "rust")
+                .unique()
+                .expect("Target");
+            let rival =
+                brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex::get_definitions(
+                    rust, "rv.Rival",
+                )
+                .into_iter()
+                .next()
+                .expect("Rival");
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+            let model = ModelApplicability::new(analyzer, rust, &overlay, &active, &proof.resolver);
+            let scan_file = ProjectFile::new(fixture.project_root(), "src/scan.rs");
+            assert_eq!(
+                workspace_impls_may_apply(
+                    analyzer,
+                    rust,
+                    &[scan_file],
+                    &TraitIdentity::Workspace(rival),
+                    &target,
+                    &model,
+                ),
+                Some(true),
+                "{label}"
+            );
+        }
+    }
+
+    /// The applicability scan records the typed stop of an operational header
+    /// gap through the one recorder: a source that is not the selected blob is
+    /// `snapshot_stale`, once for the request, and the answer stays `Some(true)`.
+    #[test]
+    fn the_trait_scan_records_the_stop_of_a_mismatched_header_once() {
+        use crate::analyzer::rust::trait_applicability::{
+            ModelApplicability, TraitIdentity, workspace_impls_may_apply,
+        };
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, QueryReadIncomplete};
+        let manifest = "[package]\nname = \"rv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", "pub trait Rival {}\npub mod scan;\n"),
+                (
+                    "src/scan.rs",
+                    "use crate::Rival;\npub struct X;\nimpl Rival for X {}\n",
+                ),
+            ],
+        );
+        activate_model_pack(&fixture, f4_pack(), "fixture.issue-14450-f4", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+        crate::analyzer::rust::test_support::prepare_rust_for_test(rust);
+        let overlay = analyzer.semantic_model_overlay().expect("overlay");
+        let active = analyzer.active_semantic_models().expect("active models");
+        let target = overlay
+            .symbols_named_for("std.ext_f4.Target", "rust")
+            .unique()
+            .expect("Target");
+        let rival = brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex::get_definitions(
+            rust, "rv.Rival",
+        )
+        .into_iter()
+        .next()
+        .expect("Rival");
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let capture = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+        let model = ModelApplicability::new(analyzer, rust, &overlay, &active, &proof.resolver);
+        let scan_file = ProjectFile::new(fixture.project_root(), "src/scan.rs");
+        crate::analyzer::rust::native_points::FORCED_SOURCE_SELECTION.with(|slot| {
+            slot.set(Some(
+                crate::analyzer::rust::native_points::SourceSelection::Mismatch,
+            ))
+        });
+        let answers = (0..2)
+            .map(|_| {
+                workspace_impls_may_apply(
+                    analyzer,
+                    rust,
+                    std::slice::from_ref(&scan_file),
+                    &TraitIdentity::Workspace(rival.clone()),
+                    &target,
+                    &model,
+                )
+            })
+            .collect::<Vec<_>>();
+        crate::analyzer::rust::native_points::FORCED_SOURCE_SELECTION.with(|slot| slot.set(None));
+        assert_eq!(answers, vec![Some(true), Some(true)]);
+        let stale = capture
+            .captured_read_incompleteness()
+            .into_iter()
+            .filter(|reason| {
+                matches!(
+                    reason,
+                    QueryReadIncomplete::ProofStopped { stop, .. }
+                        if *stop == ProofStop::Snapshot("snapshot_stale")
+                )
+            })
+            .count();
+        assert_eq!(stale, 1, "one snapshot_stale stop for the request");
+    }
+
+    /// A scan over a file with several impls computes the file's placement
+    /// once for the request, however many headers it reads (it was once per
+    /// header, quadratic in the file's impls).
+    #[test]
+    fn the_trait_scan_computes_a_files_placement_once() {
+        use crate::analyzer::rust::trait_applicability::{
+            ModelApplicability, TraitIdentity, workspace_impls_may_apply,
+        };
+        let manifest = "[package]\nname = \"rv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let impls = (0..4)
+            .map(|index| format!("pub struct S{index};\nimpl Other for S{index} {{}}\n"))
+            .collect::<String>();
+        let scan = format!("use crate::Other;\n{impls}");
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                ("Cargo.toml", manifest),
+                (
+                    "src/lib.rs",
+                    "pub trait Rival {}\npub trait Other {}\npub mod scan;\n",
+                ),
+                ("src/scan.rs", scan.as_str()),
+            ],
+        );
+        activate_model_pack(&fixture, f4_pack(), "fixture.issue-14450-f4", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+        crate::analyzer::rust::test_support::prepare_rust_for_test(rust);
+        let overlay = analyzer.semantic_model_overlay().expect("overlay");
+        let active = analyzer.active_semantic_models().expect("active models");
+        let target = overlay
+            .symbols_named_for("std.ext_f4.Target", "rust")
+            .unique()
+            .expect("Target");
+        let rival = brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex::get_definitions(
+            rust, "rv.Rival",
+        )
+        .into_iter()
+        .next()
+        .expect("Rival");
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+        let model = ModelApplicability::new(analyzer, rust, &overlay, &active, &proof.resolver);
+        let scan_file = ProjectFile::new(fixture.project_root(), "src/scan.rs");
+        brokk_bifrost_rust::graph_support::take_mount_computes_for_test();
+        let answers = (0..2)
+            .map(|_| {
+                workspace_impls_may_apply(
+                    analyzer,
+                    rust,
+                    std::slice::from_ref(&scan_file),
+                    &TraitIdentity::Workspace(rival.clone()),
+                    &target,
+                    &model,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answers, vec![Some(false), Some(false)]);
+        assert_eq!(
+            brokk_bifrost_rust::graph_support::take_mount_computes_for_test(),
+            1,
+            "one placement computation for the file across eight header reads"
+        );
+    }
+
+    /// A selection that went stale while opening is a snapshot fact, as a byte
+    /// mismatch is: the header reader records `snapshot_stale` and no provider
+    /// stop, while any other failed open stays unavailable.
+    #[test]
+    fn a_stale_open_is_a_snapshot_stop_not_a_provider_stop() {
+        use crate::analyzer::rust::native_points::SourceSelection;
+        use brokk_bifrost_analysis::analyzer::native_points::NativePointOpen;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{
+            ProofStop, ProviderProofStop, QueryReadIncomplete,
+        };
+        use brokk_bifrost_rust::graph_support::{RustImplHeaderOpen, RustImplTraitHeader};
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"st\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", "pub trait Run {}\n"),
+            ],
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        for (kind, expected, expected_header) in [
+            (
+                "native_stale",
+                SourceSelection::Mismatch,
+                RustImplHeaderOpen::StaleSource,
+            ),
+            (
+                "native_store_error",
+                SourceSelection::Unavailable,
+                RustImplHeaderOpen::Unavailable,
+            ),
+            (
+                "native_unavailable",
+                SourceSelection::Unavailable,
+                RustImplHeaderOpen::Unavailable,
+            ),
+        ] {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let capture = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let proof = RustTypeProof::new(analyzer).expect("Rust proof");
+            // A retained failed attempt, as an open that failed would leave.
+            let (result, reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+                Err(NativePointOpen::Unavailable {
+                    kind,
+                    message: "injected".into(),
+                })
+            });
+            *proof.resolver.operation.borrow_mut() =
+                Some(RustProofOperationAttempt { result, reads });
+            assert_eq!(
+                proof.resolver.source_selection(&file, "pub trait Run {}\n"),
+                expected,
+                "{kind}"
+            );
+            let mut recorder =
+                crate::analyzer::rust::impl_trait_header::HeaderStopRecorder::default();
+            let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+            recorder.record(rust, &[RustImplTraitHeader::Open(expected_header)]);
+            let stops = capture
+                .captured_read_incompleteness()
+                .into_iter()
+                .filter_map(|reason| match reason {
+                    QueryReadIncomplete::ProofStopped { stop, .. } => Some(stop),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let stale = stops
+                .iter()
+                .filter(|stop| **stop == ProofStop::Snapshot("snapshot_stale"))
+                .count();
+            let provider = stops
+                .iter()
+                .filter(|stop| matches!(stop, ProofStop::Provider(_)))
+                .count();
+            if kind == "native_stale" {
+                assert_eq!((stale, provider), (1, 0), "{kind}: {stops:?}");
+            } else {
+                assert_eq!((stale, provider), (0, 1), "{kind}: {stops:?}");
+                assert!(stops.contains(&ProofStop::Provider(
+                    ProviderProofStop::RustHierarchyEvidenceUnavailable
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn the_selected_proof_resolver_only_accepts_source_matching_the_selected_blob() {
+        let src = "pub trait Run { fn run(&self); }\npub struct S;\nimpl Run for S { fn run(&self) {} }\n";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"sel\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", src),
+            ],
+        );
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fixture.analyzer);
+        let analyzer = fixture.analyzer.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let cancellation = CancellationToken::new();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &cancellation,
+        )
+        .expect("factory");
+        let mut operation = match factory.open_concrete_for_test(&cancellation).expect("open") {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(op) => op,
+            _ => panic!("operation not ready"),
+        };
+        let resolver = SelectedRustTypeProofResolver {
+            analyzer,
+            factory: &factory,
+            operation: RefCell::new(&mut *operation),
+            cancellation: Some(&cancellation),
+        };
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        assert_eq!(
+            resolver.source_selection(&file, src),
+            SourceSelection::Selected
+        );
+        // A concurrent edit names another trait: the live tree is not the
+        // selected blob, so no header may be read from it.
+        assert_eq!(
+            resolver.source_selection(&file, &src.replace("impl Run", "impl Other")),
+            SourceSelection::Mismatch
+        );
+    }
+
     #[test]
     #[hardwon(
         "#14450: scoped receiver fallback dropped explicit cancellation token after merging #14842"
@@ -23649,7 +24299,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             "    std::path::PathBuf::push(&std::path::Path::new(\"a\").join(\"b\"), \"c\");\n",
             "}\n",
         );
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_model_pack(&fixture, pack, "fixture.issue-14450-f5", "std");
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let analyzer = fixture.analyzer.analyzer();
@@ -23815,7 +24465,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             } else {
                 "fn probe() { std::fs::Widget::only(); std::fs::Widget::missing(); }\n"
             };
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             activate_model_pack(
                 &fixture,
                 build_pack(),
@@ -23919,6 +24569,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
     #[test]
     fn modeled_member_visible_import_memo_replays_exact_receipt_and_deduplicates_imports() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         use crate::analyzer::rust::modeled_members::select;
         use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
         use serde_json::json;
@@ -23964,7 +24615,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 "use unknown_external_crate::Cipher;\nuse std::fs::{Picked, OtherTrait};\nfn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n",
             ),
         ] {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             activate_model_pack(
                 &fixture,
                 build_pack(),
@@ -24203,6 +24854,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test-only SQL subscription")]
     fn selected_glob_imports_replay_receipt_in_request() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         use crate::analyzer::rust::external_calls::selected_glob_imports;
         use crate::analyzer::rust::native_points::{
             ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,
@@ -24216,7 +24868,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let source = "use std::fs::*;\nfn probe() { read(); read(); }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_model_pack(
             &fixture,
             build_modeled_import_picked_pack(),
@@ -24383,7 +25035,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let cargo = "[package]\nname=\"memo_edit\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
         let before = "use std::fs::File;\nfn probe() {}\n";
         let after = "use std::path::Path;\nfn probe() {}\n";
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[("Cargo.toml", cargo), ("src/lib.rs", before)],
         );
@@ -24459,6 +25111,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         drop(_config_scope);
         std::fs::write(fixture.project_root().join("src/lib.rs"), after).unwrap();
         let updated = config_updated.update(&std::collections::BTreeSet::from([file.clone()]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let updated_analyzer: &dyn IAnalyzer = &updated;
         let _updated_scope =
             AnalyzerQueryScope::with_semantic_model_input(updated_analyzer, model_input);
@@ -24497,6 +25150,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[test]
     #[expect(clippy::disallowed_methods, reason = "test-only SQL subscription")]
     fn selected_imports_reused_in_call_target_batch() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         use crate::analyzer::rust::native_points::ModeledImportScopeRequestMemo;
         use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
         use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
@@ -24512,7 +25166,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 "enum WorkspaceMutation {{ Close }}\nfn probe() {{ {} }}",
                 "Some(WorkspaceMutation::Close); ".repeat(count)
             );
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
             activate_model_pack(
                 &fixture,
                 build_modeled_import_picked_pack(),
@@ -24577,6 +25231,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
     #[test]
     fn modeled_member_request_memo_replays_exact_receipt_across_factories() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -24602,8 +25257,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             ),
         ] {
             for via_workspace in [true, false] {
-                let fixture =
-                    AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+                let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
                 activate_model_pack(
                     &fixture,
                     build_modeled_import_picked_pack(),
@@ -24778,6 +25432,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
     #[test]
     fn modeled_member_request_memo_retires_with_request_and_never_leaks_across_requests() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -24792,7 +25447,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
         let source =
             "use std::fs::{Picked, OtherTrait};\nfn probe() { std::fs::Widget::only(); }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_model_pack(
             &fixture,
             build_modeled_import_picked_pack(),
@@ -24896,6 +25551,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
     #[test]
     fn modeled_member_request_memo_degrades_cleanly_under_tight_retention_budget() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -24912,7 +25568,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use std::sync::atomic::Ordering;
 
         let source = "use std::fs::{Picked, OtherTrait};\nfn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         activate_model_pack(
             &fixture,
             build_modeled_import_picked_pack(),
@@ -25015,6 +25671,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
 
     #[test]
     fn modeled_member_request_memo_staged_temp_isolation_and_same_file_derive_hit() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -25037,7 +25694,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             "fn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n",
         );
         let other_source = "#[derive(Debug)]\nstruct OtherHolder;\n";
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[("lib.rs", source), ("other.rs", other_source)],
         );
@@ -25418,6 +26075,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         "#15281: request-scoped Rust modeled-import memo must miss on mid-request publication change or analyzer_input_epoch advance"
     )]
     fn modeled_member_request_memo_misses_on_mid_request_publication_change() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -25467,7 +26125,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let initial_lib = "use std::fs::OtherTrait;\nfn probe() { std::fs::Widget::try_from(); }\n";
         let cargo_toml =
             "[package]\nname = \"mid_req_withdraw\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[("Cargo.toml", cargo_toml), ("src/lib.rs", initial_lib)],
         );
@@ -25559,7 +26217,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         // (6a) Mid-request analyzer_input_epoch advance (#15281) with NO SQLite
         // write (same source_oid, inventory_fingerprint, and main_data_version):
         // must force a miss rather than replaying pre-withdrawal entries.
-        brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
+        _epoch.advance();
         let selected_2 = {
             let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
             let mut operation = match factory.open_concrete_for_test(&cancellation).unwrap() {
@@ -25767,7 +26425,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     },
                 ));
             }
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &files);
+            let fixture = ready_type_fixture(Language::Rust, &files);
             if modeled {
                 activate_external_model(&fixture, manifest == WITH_DEP);
             }
@@ -25998,6 +26656,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 let lock = ProjectFile::new(&root, "Cargo.lock");
                 lock.write(LOCK_DEP).unwrap();
                 current.analyzer = current.analyzer.update(&BTreeSet::from([file, lock]));
+                crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(
+                    &current.analyzer,
+                );
                 activate_external_model(&current, true);
                 let (before, reads) = answer(&current, Some(path));
                 assert_eq!(
@@ -26023,6 +26684,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             let previous = current.analyzer.clone();
             let updated = previous.update(&changed);
             current.analyzer = updated;
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&current.analyzer);
             if modeled {
                 activate_external_model(&current, false);
             }
@@ -26067,6 +26729,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     let file = ProjectFile::new(&root, path);
                     file.write(value).unwrap();
                     current.analyzer = previous.update(&BTreeSet::from([file]));
+                    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(
+                        &current.analyzer,
+                    );
                     let fresh = fixture(manifest, path, value, b, modeled);
                     let actual = answer(&current, expected.map(|_| path)).0;
                     assert_eq!(
@@ -26089,6 +26754,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 let file = ProjectFile::new(&root, "src/b.rs");
                 file.write(b).unwrap();
                 current.analyzer = current.analyzer.update(&BTreeSet::from([file]));
+                crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(
+                    &current.analyzer,
+                );
                 let fresh = fixture(manifest, path, bridge, b, modeled);
                 assert_eq!(
                     answer(&current, None).0,
@@ -26212,7 +26880,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 "src/a.rs",
             ),
         ] {
-            let mut fixture = AnalyzerFixture::new_for_language(
+            let mut fixture = ready_type_fixture(
                 Language::Rust,
                 &[
                     ("Cargo.toml", manifest_before),
@@ -26254,9 +26922,10 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             };
             changed.write(after).unwrap();
             fixture.analyzer = previous.update(&BTreeSet::from([changed]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fixture.analyzer);
             let verdict = verify(&fixture.analyzer);
             let incremental = lookup(&fixture, source).0;
-            let fresh = AnalyzerFixture::new_for_language(
+            let fresh = ready_type_fixture(
                 Language::Rust,
                 &[
                     ("Cargo.toml", manifest_after),
@@ -26288,7 +26957,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         use serde_json::json;
 
         let source = "use std::path::Path;\nfn probe() { let _ = Path::new(\"root\"); }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let pack = json!({
             "schema_version": 32,
             "pack_id": "fixture.rust-path-owner",
@@ -26431,7 +27100,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         };
 
         fn identities(source: &str, calls: &[&str]) -> Vec<Option<String>> {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let requests = calls
                 .iter()
@@ -26534,7 +27203,7 @@ mod imported { use other::Ok; fn f() { Ok(701); } }
         use serde_json::json;
 
         let source = "use std::path::Path;\nfn probe() { let _ = Path::new(\"root\"); }\n";
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
         let pack = json!({
             "schema_version": 32,
             "pack_id": "fixture.rust-path-owner",
@@ -26654,6 +27323,7 @@ mod imported { use other::Ok; fn f() { Ok(701); } }
         "#15445: Cargo.toml cfg-feature edit must miss the request-scoped modeled-import memo"
     )]
     fn modeled_member_request_memo_misses_on_cargo_toml_cfg_change() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -26700,7 +27370,7 @@ mod imported { use other::Ok; fn f() { Ok(701); } }
         let updated_cargo = "[package]\nname = \"cfg_overlay\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n";
         let lib_src = "#[cfg(not(feature = \"extra\"))]\nuse std::fs::Picked;\nfn probe() { std::fs::Widget::only(); }\n";
 
-        let fixture = AnalyzerFixture::new_for_language(
+        let fixture = ready_type_fixture(
             Language::Rust,
             &[("Cargo.toml", initial_cargo), ("src/lib.rs", lib_src)],
         );
@@ -26828,6 +27498,7 @@ mod imported { use other::Ok; fn f() { Ok(701); } }
         let cargo_file = ProjectFile::new(fixture.project_root(), "Cargo.toml");
         std::fs::write(&cargo_abs, updated_cargo).unwrap();
         let updated_rust = base_rust.update(&std::collections::BTreeSet::from([cargo_file]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated_rust);
         let updated_analyzer: &dyn IAnalyzer = &updated_rust;
         assert!(matches!(
             brokk_bifrost_analysis::test_support::activate_semantic_model_fixture(

@@ -177,9 +177,7 @@ fn scan_node(
             );
         }
 
-        for i in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(i).expect("valid named child"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
 }
 
@@ -215,11 +213,7 @@ fn record_namespace_use_import_hit(
             }
             continue;
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
 }
 
@@ -234,11 +228,7 @@ fn namespace_use_binding_node(clause: Node<'_>) -> Option<Node<'_>> {
             last_name = Some(current);
             continue;
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     last_name
 }

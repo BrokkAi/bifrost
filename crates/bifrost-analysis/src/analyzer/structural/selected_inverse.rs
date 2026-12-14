@@ -2,7 +2,7 @@
 //! and projections; the handle retains only analyzer handles and cancellation.
 
 use super::reference_edges::{
-    EdgeDerivationResult, EdgeIncompleteReason, SelectedInverseIndexOutcome,
+    EdgeCompleteness, EdgeDerivationResult, EdgeIncompleteReason, SelectedInverseIndexOutcome,
     SelectedInverseReferenceIndex,
 };
 use crate::analyzer::{CodeUnit, IAnalyzer};
@@ -91,7 +91,32 @@ impl<A: SelectedInverseAdapter> SelectedInverseReferenceIndex for LazySelectedIn
         if self.adapter.current_generation() != self.generation {
             return self.incomplete(EdgeIncompleteReason::InverseIndexResolutionIncomplete);
         }
-        match self.adapter.query(target, &self.cancellation) {
+        let queried = self.adapter.query(target, &self.cancellation);
+        // The store pin covers selected store reads only. Source read live from
+        // the project and a selection an adapter re-takes per query move with
+        // `analysis_generation`, so an update that lands during the query
+        // would leave an answer stamped with a generation this index was not
+        // admitted at. A failure already carries no rows and keeps its own
+        // reason; an answer's rows are dropped, keeping a cancellation it or
+        // the request reported.
+        if self.adapter.current_generation() != self.generation
+            && let Ok(answer) = &queried
+        {
+            let cancelled = self.cancellation.is_cancelled()
+                || answer.as_ref().is_some_and(|answer| {
+                    matches!(
+                        &answer.completeness,
+                        EdgeCompleteness::Incomplete { reasons }
+                            if reasons.contains(&EdgeIncompleteReason::Cancelled)
+                    )
+                });
+            return self.incomplete(if cancelled {
+                EdgeIncompleteReason::Cancelled
+            } else {
+                EdgeIncompleteReason::InverseIndexResolutionIncomplete
+            });
+        }
+        match queried {
             Ok(Some(answer)) => answer,
             Ok(None) => self.incomplete(EdgeIncompleteReason::InverseIndexTargetUncovered),
             Err(failure) => {
@@ -124,8 +149,106 @@ impl<A: SelectedInverseAdapter> SelectedInverseReferenceIndex for LazySelectedIn
 
 #[cfg(test)]
 mod tests {
-    use super::super::reference_edges::EdgeCompleteness;
     use super::*;
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const ANSWERS: u8 = 0;
+    const FAILS_CANCELLED: u8 = 1;
+    const ANSWERS_CANCELLED: u8 = 2;
+
+    /// Admitted at generation 7; a query that begins at 7 advances it to 8,
+    /// then answers, fails as cancelled, or answers with a cancellation, by
+    /// `MODE`.
+    struct MovesDuringQuery<const MODE: u8>(AtomicU64);
+    impl<const MODE: u8> SelectedInverseAdapter for MovesDuringQuery<MODE> {
+        fn admit(
+            _: &dyn IAnalyzer,
+            _: &CancellationToken,
+        ) -> Result<(u64, Self), SelectedInverseFailure> {
+            Ok((7, Self(AtomicU64::new(7))))
+        }
+        fn current_generation(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn query(
+            &self,
+            _: &CodeUnit,
+            _: &CancellationToken,
+        ) -> Result<Option<EdgeDerivationResult>, SelectedInverseFailure> {
+            self.0.store(8, Ordering::SeqCst);
+            if MODE == FAILS_CANCELLED {
+                return Err(SelectedInverseFailure::Cancelled);
+            }
+            let reasons = if MODE == ANSWERS_CANCELLED {
+                vec![EdgeIncompleteReason::Cancelled]
+            } else {
+                Vec::new()
+            };
+            Ok(Some(EdgeDerivationResult::incomplete(
+                reasons,
+                EdgeProvenance::Inverse,
+                8,
+            )))
+        }
+    }
+
+    fn moved_query_answer<const MODE: u8>() -> EdgeDerivationResult {
+        let temp = tempfile::tempdir().unwrap();
+        let analyzer = super::super::identity_routes::tests::MetadataAnalyzer::new(temp.path());
+        let target = CodeUnit::new(
+            crate::analyzer::ProjectFile::new(temp.path(), "example.py"),
+            crate::analyzer::CodeUnitType::Function,
+            "",
+            "f",
+        );
+        let Ok(index) = LazySelectedInverse::<MovesDuringQuery<MODE>>::build(
+            &analyzer,
+            &CancellationToken::default(),
+        ) else {
+            panic!("admitted")
+        };
+        index.inverse_for(&target)
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20290: LazySelectedInverse::inverse_for fenced only before the query, so an answer from a generation that moved during the query was returned as the admitted index's answer"
+    )]
+    #[test]
+    fn generation_moving_during_the_query_is_not_returned_as_an_answer() {
+        let answer = moved_query_answer::<ANSWERS>();
+        assert!(answer.edges.is_empty());
+        assert_eq!(answer.generation, 7);
+        assert_eq!(
+            answer.completeness,
+            EdgeCompleteness::Incomplete {
+                reasons: vec![EdgeIncompleteReason::InverseIndexResolutionIncomplete]
+            }
+        );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20290: the post-query generation fence replaced a cancelled query's Cancelled report with a stale-generation reason"
+    )]
+    #[test]
+    fn cancellation_is_reported_even_when_the_generation_moved() {
+        // Whether the adapter fails as cancelled or answers with a
+        // cancellation (as the Python projection does), the stale answer is
+        // dropped and the cancellation is reported.
+        for answer in [
+            moved_query_answer::<FAILS_CANCELLED>(),
+            moved_query_answer::<ANSWERS_CANCELLED>(),
+        ] {
+            assert!(answer.edges.is_empty());
+            assert_eq!(answer.generation, 7);
+            assert_eq!(
+                answer.completeness,
+                EdgeCompleteness::Incomplete {
+                    reasons: vec![EdgeIncompleteReason::Cancelled]
+                }
+            );
+        }
+    }
 
     struct Uncovered;
     impl SelectedInverseAdapter for Uncovered {

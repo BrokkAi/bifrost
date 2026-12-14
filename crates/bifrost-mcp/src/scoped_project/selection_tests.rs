@@ -559,6 +559,366 @@ fn an_explicitly_selected_ignored_file_keeps_the_row() {
 
 #[cfg(unix)]
 #[test]
+#[hardwon("#20757: saved captures and live listings must not certify ignored hidden sources")]
+fn certified_directory_saved_capture_hidden_rust_gap() {
+    use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
+        RefusalCoverage, refused_source_coverage, refused_sources,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let _home = IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+    let root = temp.path().join("workspace");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("data/README.md"), "notes").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "/data/hidden.rs\n").unwrap();
+    std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+    let repo = git2::Repository::init(&root).unwrap();
+    crate::test_git_support::commit_all_without_parent(
+        &repo,
+        "initial",
+        &git2::Signature::now("Bifrost Test", "test@example.com").unwrap(),
+    );
+    std::fs::write(root.join("data/hidden.rs"), "pub fn hidden() {}\n").unwrap();
+    let objects =
+        Arc::new(RevisionObjectDatabase::new_ephemeral(&[repo.path().join("objects")]).unwrap());
+    let capture = SavedDiskCapture::capture(&root, &objects, u64::MAX).unwrap();
+    let image = Arc::new(
+        RevisionImageProject::from_tree(
+            objects,
+            capture.tree_oid,
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            capture.omissions,
+            Some(root.clone()),
+        )
+        .unwrap(),
+    );
+    let blobs = image.blob_identities();
+    let live: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+    let image: Arc<dyn Project> = image;
+    for (project, identities) in [(image, Some(blobs)), (live, None)] {
+        let listing = project.all_files_with_omissions().unwrap();
+        let link = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("link"))
+            .unwrap();
+        assert!(link.directory_entries.is_none(), "{link:?}");
+        let service = SearchToolsService::new_manual_scoped_persisted_for_project_with_host_activation_context(
+            project, ScopedProjectOptions::default().analyzer_config(),
+            ScopedProjectOptions::default().host_activation, identities,
+        ).unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let gaps = refused_sources(snapshot.analyzer());
+        assert!(
+            gaps.iter().any(|gap| gap.path == "link"
+                && gap.refusal() == "a listing omission that may hide source"
+                && matches!(
+                    refused_source_coverage(gap, Language::Rust, &BTreeSet::from([Language::Rust])),
+                    RefusalCoverage::AnyLanguage
+                )),
+            "{gaps:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20757: pinned committed scoped trees leave directory links uncertified")]
+fn pinned_commit_tree_keeps_directory_link_uncertified() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+    let root = temp.path().join("workspace");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("data/notes.txt"), "notes\n").unwrap();
+    std::fs::write(root.join("app.py"), "def target(): pass\n").unwrap();
+    std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+    let repo = git2::Repository::init(&root).unwrap();
+    crate::test_git_support::commit_all_without_parent(
+        &repo,
+        "initial",
+        &git2::Signature::now("Bifrost Test", "test@example.com").unwrap(),
+    );
+    let service = create_scoped_service_with_options(
+        root,
+        &sources(&["app.py"]),
+        Some("HEAD"),
+        ScopedProjectOptions::default(),
+    )
+    .unwrap();
+    let snapshot = service.analyzer_snapshot().unwrap();
+    let gaps = brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_sources(
+        snapshot.analyzer(),
+    );
+    assert!(
+        gaps.iter()
+            .any(|gap| gap.path == "link" || gap.path.starts_with("link/")),
+        "{gaps:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#20757: a fully enumerated text-only directory link must not poison scoped source discovery"
+)]
+fn certified_text_directory_link_keeps_scoped_python_and_cpp_complete() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+    let root = temp.path().join("workspace");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("data/notes.txt"), "notes\n").unwrap();
+    std::fs::write(root.join("app.py"), "def target(): pass\n").unwrap();
+    std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+    let repo = git2::Repository::init(&root).unwrap();
+    crate::test_git_support::commit_all_without_parent(
+        &repo,
+        "initial",
+        &git2::Signature::now("Bifrost Test", "test@example.com").unwrap(),
+    );
+    let selection = sources(&["app.py"]);
+    let (project, _guard) = live_subset(&root, &selection).unwrap();
+    let listing = project.all_files_with_omissions().unwrap();
+    let link = listing
+        .omissions()
+        .iter()
+        .find(|o| o.path == Path::new("link"))
+        .unwrap();
+    assert_eq!(link.reason, WorkspaceFileOmissionReason::SymlinkToDirectory);
+    assert_eq!(
+        link.directory_entries.as_deref(),
+        Some([PathBuf::from("notes.txt")].as_slice())
+    );
+    let service = current_scoped_service(&root, &selection);
+    let snapshot = service.analyzer_snapshot().unwrap();
+    let refused = brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_sources(
+        snapshot.analyzer(),
+    );
+    assert!(refused.is_empty(), "{refused:?}");
+    let policies = [
+        PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("test:20757-python"),
+            PYTHON_EXACTLY_ONE,
+        ),
+        PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("test:20757-cpp"),
+            r#"(policy :schema-version 1 :id "test.empty-cpp" :name "Empty Cpp" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language cpp (function)))))"#,
+        ),
+    ];
+    let outcome = service
+        .evaluate_policy_inputs(&root, &policies, &options(), &CancellationToken::default())
+        .unwrap();
+    let runs = serde_json::to_value(outcome.report().runs()).unwrap();
+    assert_eq!(runs.as_array().unwrap().len(), 2, "{runs}");
+    for run in runs.as_array().unwrap() {
+        assert_eq!(run["completion"]["type"], json!("complete"), "{run}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#20757: index-only Python and JS/TS import resolution can silently miss a directory-link alias"
+)]
+fn certified_source_directory_links_are_language_wide_gaps() {
+    use brokk_bifrost_core::analyzer::Language;
+    let fixture = fixture_with_ignore(
+        &[
+            ("real_pkg/helper.py", "def f(): pass\n"),
+            ("real_pkg/second.py", "def g(): pass\n"),
+            ("real_dir/helper.ts", "export function f() {}\n"),
+            (
+                "caller.py",
+                "from link_pkg import helper\nimport link_pkg.helper\ndef target(): return helper.f()\n",
+            ),
+            (
+                "caller.ts",
+                "import { f } from './link_dir/helper'; export function target() { f(); }\n",
+            ),
+            ("text/notes.txt", "notes\n"),
+        ],
+        false,
+    );
+    let root = &fixture.root;
+    for (target, name) in [
+        ("real_pkg", "link_pkg"),
+        ("real_dir", "link_dir"),
+        ("text", "text_link"),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+    }
+    for (selected, path, language, link) in [
+        (
+            "caller.py",
+            "link_pkg/helper.py",
+            Language::Python,
+            "link_pkg",
+        ),
+        (
+            "caller.ts",
+            "link_dir/helper.ts",
+            Language::TypeScript,
+            "link_dir",
+        ),
+    ] {
+        let (project, guard) = live_subset(root, &sources(&[selected])).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new(link))
+            .unwrap();
+        assert!(row.directory_entries.is_some(), "{row:?}");
+        drop(guard);
+        let service = current_scoped_service(root, &sources(&[selected]));
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let refused = brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_sources(
+            snapshot.analyzer(),
+        );
+        let gap = refused
+            .iter()
+            .find(|gap| gap.path == path)
+            .expect("virtual source gap");
+        assert_eq!(gap.owner, Some(language));
+        assert!(gap.language_wide() && gap.is_unattributable(), "{gap:?}");
+        assert_eq!(
+            gap.refusal(),
+            format!("an unsupplied path behind symlink directory `{link}`")
+        );
+        assert!(
+            refused.iter().all(|gap| gap.path != "text_link/notes.txt"),
+            "{refused:?}"
+        );
+        if language == Language::Python {
+            assert_eq!(
+                refused
+                    .iter()
+                    .filter(|gap| gap.refusal().contains("`link_pkg`"))
+                    .count(),
+                1,
+                "{refused:?}"
+            );
+        }
+        let language_name = if language == Language::Python {
+            "python"
+        } else {
+            "typescript"
+        };
+        let policy = format!(
+            r#"(policy :schema-version 1 :id "test.source-link" :name "Source link" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language {language_name} (function :name "target")))))"#
+        );
+        let input = PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("test:20757-source-link"),
+            policy,
+        );
+        let outcome = service
+            .evaluate_policy_inputs(root, &[input], &options(), &CancellationToken::default())
+            .unwrap();
+        let runs = serde_json::to_value(outcome.report().runs()).unwrap();
+        assert_ne!(runs[0]["completion"]["type"], json!("complete"), "{runs}");
+        assert!(
+            runs.to_string().contains("source_admission_refused"),
+            "{runs}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon(
+    "#20757: scoped Rust module probes can report absence through a certified directory link"
+)]
+fn certified_rust_directory_link_fails_closed_for_scoped_file() {
+    let fixture = fixture_with_ignore(
+        &[
+            ("real_core/mod.rs", "pub fn target() {}\n"),
+            ("src/other.rs", "pub fn unrelated() {}\n"),
+        ],
+        false,
+    );
+    let root = &fixture.root;
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#[path = \"core/mod.rs\"] mod core;\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../real_core", root.join("src/core")).unwrap();
+    let selected = sources(&["src/other.rs"]);
+    let (project, guard) = live_subset(root, &selected).unwrap();
+    let listing = project.all_files_with_omissions().unwrap();
+    let row = listing
+        .omissions()
+        .iter()
+        .find(|o| o.path == Path::new("src/core"))
+        .unwrap();
+    assert!(row.directory_entries.is_some(), "{row:?}");
+    assert_eq!(
+        project.lookup_literal(Path::new("src/core/mod.rs")).1,
+        brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Refused
+    );
+    drop(guard);
+    let service = current_scoped_service(root, &selected);
+    let input = PolicyEvaluationInput::embedded(
+        PolicySourceIdentity::new("test:20757-rust-other"),
+        r#"(policy :schema-version 1 :id "test.rust-other" :name "Other Rust" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "unrelated")))))"#,
+    );
+    let outcome = service
+        .evaluate_policy_inputs(root, &[input], &options(), &CancellationToken::default())
+        .unwrap();
+    let runs = serde_json::to_value(outcome.report().runs()).unwrap();
+    assert_ne!(runs[0]["completion"]["type"], json!("complete"), "{runs}");
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20757: uncertified escaping directory links retain the original global refusal")]
+fn escaping_and_dangling_directory_links_keep_original_gaps() {
+    let fixture = fixture_with_ignore(&[("caller.py", "def target(): pass\n")], false);
+    let outside = fixture._temp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink("../outside", fixture.root.join("escape")).unwrap();
+    std::os::unix::fs::symlink("missing", fixture.root.join("dangling")).unwrap();
+    let selection = sources(&["caller.py"]);
+    let (project, guard) = live_subset(&fixture.root, &selection).unwrap();
+    let listing = project.all_files_with_omissions().unwrap();
+    let escape = listing
+        .omissions()
+        .iter()
+        .find(|o| o.path == Path::new("escape"))
+        .unwrap();
+    assert_eq!(
+        escape.reason,
+        WorkspaceFileOmissionReason::SymlinkToDirectory
+    );
+    assert!(escape.directory_entries.is_none());
+    let dangling = listing
+        .omissions()
+        .iter()
+        .find(|o| o.path == Path::new("dangling"))
+        .unwrap();
+    assert_eq!(
+        dangling.reason,
+        WorkspaceFileOmissionReason::DanglingSymlink
+    );
+    drop(guard);
+    let service = current_scoped_service(&fixture.root, &selection);
+    let snapshot = service.analyzer_snapshot().unwrap();
+    let gaps = brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_sources(
+        snapshot.analyzer(),
+    );
+    let gap = gaps.iter().find(|g| g.path == "escape").unwrap();
+    assert_eq!(gap.refusal(), "a listing omission that may hide source");
+    assert!(gap.covers_any_language());
+    assert!(gaps.iter().all(|g| g.path != "dangling"));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_delegate_omission_keeps_the_row_and_passes_through() {
     let fixture = fixture(&[]);
     std::os::unix::fs::symlink(fixture.root.join("src"), fixture.root.join("link")).unwrap();
@@ -616,6 +976,7 @@ fn selection_omissions_preserves_delegate_rows() {
         1
     );
     let walk_error = WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("blocked"),
         reason: WorkspaceFileOmissionReason::WalkError,
@@ -630,6 +991,7 @@ fn selection_omissions_preserves_delegate_rows() {
         WorkspaceFileOmissionReason::NotSelected
     );
     let supplied_alias = WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("notes-link.py"),
         reason: WorkspaceFileOmissionReason::Symlink,
@@ -653,6 +1015,7 @@ fn selection_omissions_preserves_delegate_rows() {
         "a selected path keeps its row"
     );
     let unsupplied_alias = WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("ghost-link"),
         reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -672,6 +1035,7 @@ fn selection_omissions_preserves_delegate_rows() {
     // The delegate supplies build inputs independently of the selection.
     let manifest_inventory = BTreeSet::from([ProjectFile::new(root.to_path_buf(), "Cargo.toml")]);
     let supplied_manifest = WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("Cargo.toml"),
         reason: WorkspaceFileOmissionReason::Symlink,

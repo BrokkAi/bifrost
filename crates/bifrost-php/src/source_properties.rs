@@ -205,11 +205,9 @@ impl PhpSourcePropertyCollector {
                         }
                         continue;
                     }
-                    for index in (0..ty.named_child_count()).rev() {
-                        if let Some(child) = ty.named_child(index) {
-                            stack.push(child);
-                        }
-                    }
+                    brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                        ty, &mut stack,
+                    );
                 }
             }
         }

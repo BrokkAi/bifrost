@@ -1210,7 +1210,7 @@ pub fn resolve_facade(
                     } else {
                         format!("{}.{}", unit.root_package, parent_components.join("."))
                     };
-                    let parent_key = crate::usage::ModuleKey::with_crate_root(
+                    let parent_key = crate::rust_paths::ModuleKey::with_crate_root(
                         &unit.root_package,
                         &parent_package,
                     );
@@ -2044,12 +2044,12 @@ pub fn resolve_qualified_with_namespace_facts(
 
 // Extent offsets belong to the importing file, not the invocation file.
 fn import_visible_at(
-    extent: &crate::usage::RustImportExtent,
+    extent: &crate::rust_paths::RustImportExtent,
     owner: &ProjectFile,
     file: &ProjectFile,
     byte: usize,
 ) -> bool {
-    use crate::usage::RustImportExtent;
+    use crate::rust_paths::RustImportExtent;
     match extent {
         RustImportExtent::Module { .. } => owner != file || extent.contains(byte),
         RustImportExtent::LocalOnly { .. } => owner == file && extent.contains(byte),
@@ -2068,7 +2068,7 @@ fn root_namespace_requirements(
 ) -> Result<Vec<(String, Refusal)>, Outcome> {
     use crate::graph_support::{RustGlobNameAbsence, RustGlobNamespace};
     use crate::imports::RustImportOwner;
-    use crate::usage::RustImportExtent;
+    use crate::rust_paths::RustImportExtent;
     use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
 
     let stop = |error| {
@@ -2201,7 +2201,7 @@ fn identity_preserving_root_imports(
     scope: &RustMacroSourceScope<'_>,
     allow_fact_binder: bool,
 ) -> Result<bool, RustCargoRouteError> {
-    use crate::usage::RustReferenceNamespace;
+    use crate::rust_paths::RustReferenceNamespace;
     use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
 
     if scope.leading_absolute || !scope.fragments.is_empty() {
@@ -2288,12 +2288,12 @@ fn glob_macro_name_absent(
     rust: &dyn RustFactSource,
     walks: &RustUsageWalks<'_>,
     owner: &ProjectFile,
-    binding: &crate::usage_queries::RustImportBinding,
+    binding: &crate::declaration_rows::RustImportBinding,
     name: &str,
 ) -> bool {
     use crate::graph_support::{RustGlobNameAbsence, RustGlobNamespace};
     use crate::imports::RustImportOwner;
-    use crate::usage::RustImportExtent;
+    use crate::rust_paths::RustImportExtent;
 
     let Some(syntax) = rust.prepared_syntax(walks.token(), owner) else {
         return false;
@@ -2443,7 +2443,7 @@ fn bare_import(
                     "",
                 ) {
                     use crate::imports::RustImportOwner;
-                    use crate::usage::RustImportExtent;
+                    use crate::rust_paths::RustImportExtent;
                     let extent = match projected.owner {
                         RustImportOwner::Module { start, end, .. } => {
                             RustImportExtent::Module { start, end }
@@ -2536,7 +2536,7 @@ fn has_legacy_macro_use(
 #[cfg(test)]
 mod import_visibility_tests {
     use super::import_visible_at;
-    use crate::usage::RustImportExtent;
+    use crate::rust_paths::RustImportExtent;
     use brokk_bifrost_core::analyzer::ProjectFile;
 
     #[test]

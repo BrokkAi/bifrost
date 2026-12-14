@@ -9,6 +9,7 @@
 //! parked on `analyzer::semantic` ([`semantic`]) and `semantic_model`
 //! ([`external`]).
 
+pub mod analyzer;
 pub(crate) mod cache;
 mod call_conversion;
 pub(crate) mod clones;
@@ -506,7 +507,7 @@ fn js_ts_single_segment_external_owner(
 #[doc(hidden)]
 pub struct JavascriptSupport;
 
-fn is_js_ts_config_file(file: &ProjectFile) -> bool {
+pub(crate) fn is_js_ts_config_file(file: &ProjectFile) -> bool {
     matches!(
         file.rel_path().file_name().and_then(|name| name.to_str()),
         Some(
@@ -657,7 +658,155 @@ fn keeps_optional_chain_wrapper(node: tree_sitter::Node<'_>, kinds: &[&str]) -> 
     None
 }
 
+struct JsTsDirectoryLinkConfigTargetsResource {
+    state: std::sync::Mutex<Option<ChargedDirectoryLinkTargets>>,
+}
+struct ChargedDirectoryLinkTargets {
+    targets:
+        std::sync::Arc<brokk_bifrost_analysis::analyzer::languages::DirectoryLinkConfigTargets>,
+    _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+impl brokk_bifrost_core::analyzer::outer_request::RequestResource
+    for JsTsDirectoryLinkConfigTargetsResource
+{
+    fn close(&self) {
+        *self.state.lock().expect("directory link targets poisoned") = None;
+    }
+}
+enum TargetsOpenError {
+    Cancelled,
+    BudgetExceeded,
+}
+
+fn directory_link_config_targets(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<
+    std::sync::Arc<brokk_bifrost_analysis::analyzer::languages::DirectoryLinkConfigTargets>,
+    brokk_bifrost_analysis::analyzer::languages::DirectoryLinkConfigScanCancelled,
+> {
+    use brokk_bifrost_analysis::analyzer::languages::{
+        DirectoryLinkConfigScanCancelled, DirectoryLinkConfigTargets,
+        directory_link_retention_budget,
+    };
+    use brokk_bifrost_core::analyzer::outer_request::{RequestEntryKey, RequestResourceError};
+    use brokk_bifrost_core::retention_budget::{AllocationCharge, RetainedBytes};
+    use brokk_bifrost_js_ts::tsconfig::WorkspaceConfigExtendsTargets;
+    let active = analyzer.active_query_cancellation();
+    let is_cancelled = || {
+        cancellation.is_some_and(|c| c.is_cancelled())
+            || active.as_ref().is_some_and(|c| c.is_cancelled())
+    };
+    let run_scan = || -> Result<DirectoryLinkConfigTargets, TargetsOpenError> {
+        let targets = brokk_bifrost_js_ts::tsconfig::workspace_config_extends_targets(
+            analyzer.project(),
+            &is_cancelled,
+        )
+        .map_err(|_| TargetsOpenError::Cancelled)?;
+        Ok(match targets {
+            WorkspaceConfigExtendsTargets::Paths(paths) => {
+                DirectoryLinkConfigTargets::Paths(std::sync::Arc::new(paths))
+            }
+            WorkspaceConfigExtendsTargets::All => DirectoryLinkConfigTargets::All,
+        })
+    };
+    if is_cancelled() {
+        return Err(DirectoryLinkConfigScanCancelled);
+    }
+    if let (Some(request), owner, Some(caches)) = (
+        brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request(),
+        analyzer.request_memo_owner_id(),
+        analyzer.snapshot_caches(),
+    ) && owner != 0
+    {
+        let key = RequestEntryKey::JsTsDirectoryLinkConfigTargets {
+            owner,
+            project_generation: analyzer.project().analysis_generation(),
+            input_epoch: brokk_bifrost_core::analyzer::project::analyzer_input_epoch(),
+        };
+        let resource = request.resource(key, || {
+            let targets = run_scan()?;
+            if is_cancelled() {
+                return Err(TargetsOpenError::Cancelled);
+            }
+            let bytes = match &targets {
+                DirectoryLinkConfigTargets::Paths(paths) => paths
+                    .iter()
+                    .map(|p| {
+                        p.retained_bytes()
+                            .saturating_add(std::mem::size_of::<usize>())
+                    })
+                    .fold(
+                        std::mem::size_of::<std::collections::BTreeSet<String>>()
+                            + std::mem::size_of::<JsTsDirectoryLinkConfigTargetsResource>()
+                            + std::mem::size_of::<DirectoryLinkConfigTargets>(),
+                        usize::saturating_add,
+                    ),
+                DirectoryLinkConfigTargets::All => 0,
+            };
+            let charge = AllocationCharge::acquire(directory_link_retention_budget(caches), bytes);
+            if charge.resident_refused() {
+                return Err(TargetsOpenError::BudgetExceeded);
+            }
+            Ok(std::sync::Arc::new(
+                JsTsDirectoryLinkConfigTargetsResource {
+                    state: std::sync::Mutex::new(Some(ChargedDirectoryLinkTargets {
+                        targets: std::sync::Arc::new(targets),
+                        _charge: charge,
+                    })),
+                },
+            ))
+        });
+        return match resource {
+            Ok(resource) => {
+                let result = resource
+                    .state
+                    .lock()
+                    .expect("directory link targets poisoned")
+                    .as_ref()
+                    .map(|state| std::sync::Arc::clone(&state.targets));
+                if is_cancelled() {
+                    Err(DirectoryLinkConfigScanCancelled)
+                } else {
+                    Ok(result
+                        .unwrap_or_else(|| std::sync::Arc::new(DirectoryLinkConfigTargets::All)))
+                }
+            }
+            Err(RequestResourceError::Open(TargetsOpenError::Cancelled)) => {
+                Err(DirectoryLinkConfigScanCancelled)
+            }
+            Err(RequestResourceError::Open(TargetsOpenError::BudgetExceeded))
+            | Err(RequestResourceError::Closed) => {
+                if is_cancelled() {
+                    Err(DirectoryLinkConfigScanCancelled)
+                } else {
+                    Ok(std::sync::Arc::new(DirectoryLinkConfigTargets::All))
+                }
+            }
+        };
+    }
+    run_scan()
+        .map(std::sync::Arc::new)
+        .map_err(|_| DirectoryLinkConfigScanCancelled)
+}
+
 impl LanguageSupport for JavascriptSupport {
+    fn directory_link_config_targets(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Result<
+        std::sync::Arc<brokk_bifrost_analysis::analyzer::languages::DirectoryLinkConfigTargets>,
+        brokk_bifrost_analysis::analyzer::languages::DirectoryLinkConfigScanCancelled,
+    > {
+        directory_link_config_targets(analyzer, cancellation)
+    }
+
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+            || brokk_bifrost_js_ts::tsconfig::is_workspace_config(file.rel_path())
+    }
+
     fn identity_optional_child(
         &self,
         parent: tree_sitter::Node<'_>,
@@ -1035,6 +1184,22 @@ impl LanguageSupport for JavascriptSupport {
 pub struct TypescriptSupport;
 
 impl LanguageSupport for TypescriptSupport {
+    fn directory_link_config_targets(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Result<
+        std::sync::Arc<brokk_bifrost_analysis::analyzer::languages::DirectoryLinkConfigTargets>,
+        brokk_bifrost_analysis::analyzer::languages::DirectoryLinkConfigScanCancelled,
+    > {
+        directory_link_config_targets(analyzer, cancellation)
+    }
+
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+            || brokk_bifrost_js_ts::tsconfig::is_workspace_config(file.rel_path())
+    }
+
     fn identity_optional_child(
         &self,
         parent: tree_sitter::Node<'_>,
@@ -1511,6 +1676,12 @@ impl DeadCodeBulkProof for JsTsDeadCodeBulk {
     }
 }
 
+pub(super) fn is_js_ts_discovery_directory(rel_path: &std::path::Path) -> bool {
+    !rel_path
+        .components()
+        .any(|component| component.as_os_str() == "node_modules")
+}
+
 mod dependency_packs {
 
     use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryOutcome;
@@ -1539,9 +1710,7 @@ mod dependency_packs {
             // Acquisition and membership carry must select the same inputs,
             // including workspace manifests at every depth (#14051).
             super::dependency_evidence::is_js_ts_dependency_input(rel_path)
-                && !rel_path
-                    .components()
-                    .any(|component| component.as_os_str() == "node_modules")
+                && super::is_js_ts_discovery_directory(rel_path)
         }
 
         fn adapter(&self) -> &'static dyn DependencyPackAdapter {

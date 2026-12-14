@@ -9,6 +9,9 @@ use brokk_bifrost_analysis::analyzer::usages::native_result::{
 use std::ops::ControlFlow;
 
 use crate::analyzer::rust::RustAnalyzer;
+use crate::analyzer::rust::header_evidence::usage_diagnostic;
+use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+use brokk_bifrost_rust::header_evidence::{HeaderGap, SpellingGap};
 
 use crate::analyzer::rust::selected_reverse::{RustReverseStop, RustSelectedReverseOutcome};
 
@@ -16,7 +19,9 @@ use crate::analyzer::rust::selected_reverse::RustSelectedReverseQueries;
 
 use crate::analyzer::rust::selected_reverse::with_rust_selected_reverse_queries;
 
-use crate::analyzer::rust::selected_reverse::with_rust_selected_reverse_queries_in_files;
+use crate::analyzer::rust::selected_reverse::{
+    open_rust_reverse_operation, with_rust_selected_reverse_queries_in_operation,
+};
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -302,8 +307,42 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                 }
             };
         }
-        let outcome = with_rust_selected_reverse_queries_in_files(
+        // One selected operation serves the whole request: the supplemental
+        // trait-member implementation scan reads its impl trait headers through
+        // it, under the request's own cancellation, and the reverse queries run
+        // in the same operation afterwards.
+        let operation = match open_rust_reverse_operation(rust, cancellation) {
+            RustSelectedReverseOutcome::Ready(operation) => operation,
+            RustSelectedReverseOutcome::Cancelled => return DIAGNOSTICS.cancelled(primary),
+            RustSelectedReverseOutcome::Stale(reason) => {
+                return DIAGNOSTICS.failure(primary, "stale_selected_source", reason);
+            }
+            RustSelectedReverseOutcome::Unavailable(reason) => {
+                return DIAGNOSTICS.failure(primary, "native_resolution_unavailable", reason);
+            }
+            RustSelectedReverseOutcome::StoreError(reason) => {
+                return DIAGNOSTICS.failure(primary, "native_store_error", reason);
+            }
+        };
+        let (operation, mut trait_member_implementations) =
+            match read_trait_member_implementations(rust, operation, &targets, scope, cancellation)
+            {
+                Ok(read) => read,
+                Err(TraitMemberScanStop::Cancelled) => return DIAGNOSTICS.cancelled(primary),
+                Err(TraitMemberScanStop::Failed(target, error)) => {
+                    return DIAGNOSTICS.failure(
+                        primary,
+                        "native_store_error",
+                        format!(
+                            "Rust trait member implementation lookup failed for {}: {error:?}",
+                            target.fq_name()
+                        ),
+                    );
+                }
+            };
+        let outcome = with_rust_selected_reverse_queries_in_operation(
             rust,
+            operation,
             scope.candidate_files(),
             scope.explicit_candidate_files(),
             cancellation,
@@ -429,26 +468,114 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                             {
                                 return Ok(Err(RustReverseStop::Cancelled));
                             }
-                            if (target.is_class() || target.is_field())
-                                && let Some(implementations) = rust
-                                    .rust_trait_member_implementations(target)
-                                    .map_err(|error| {
-                                        brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
-                                    "Rust trait member implementation lookup failed for {}: {error:?}",
-                                            target.fq_name()
-                                        ))
-                                    })?
+                            if let Some(found) = trait_member_implementations.remove(&target_index)
                             {
-                                for implementation in implementations {
+                                // The scan's evidence gaps are query gaps the
+                                // result renderer does not consume, so each is
+                                // also a diagnostic: the answer is incomplete
+                                // and keeps its proven hits.
+                                // Only the gaps of files this scan's scope allows
+                                // are its own: an impl in an excluded file can
+                                // contribute neither a site nor an incompleteness.
+                                let gaps: Vec<_> = found
+                                    .gaps
+                                    .iter()
+                                    .filter(|gap| scope.allows(&gap.file))
+                                    .cloned()
+                                    .collect();
+                                let header_gaps: Vec<_> = found
+                                    .header_gaps
+                                    .iter()
+                                    .filter(|gap| scope.allows(&gap.file))
+                                    .cloned()
+                                    .collect();
+                                rust.record_trait_member_gaps(&gaps, &header_gaps, found.census);
+                                if !matches!(found.completion, brokk_bifrost_rust::graph_support::RustProofCompletion::Complete) {
+                                    use brokk_bifrost_analysis::analyzer::{IAnalyzer, QueryReadIncomplete};
+                                    let reason = format!("trait implementation inventory is incomplete: {:?}", found.completion);
+                                    rust.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(reason.clone().into()));
+                                    pending.diagnostics.push(DIAGNOSTICS.classified(target, "impl_trait_inventory_incomplete", reason, None));
+                                }
+                                // A partial spelling census read only the names
+                                // it had and excludes nothing it did not read:
+                                // one gap says the answer is incomplete.
+                                if let Some(census) = found.census {
+                                    pending.diagnostics.push(DIAGNOSTICS.classified(
+                                        target,
+                                        "impl_trait_spelling_census_incomplete",
+                                        format!(
+                                            "the trait's spelling census is partial ({:?}); \
+                                             impls spelled by an unread alias were not read",
+                                            census.gap
+                                        ),
+                                        match census.gap {
+                                            SpellingGap::AliasesUnavailable => {
+                                                Some(DerivationExecutionCause::Provider)
+                                            }
+                                            SpellingGap::SourceRefused => None,
+                                        },
+                                    ));
+                                }
+                                for gap in &gaps {
+                                    if cancellation.is_cancelled() {
+                                        return Ok(Err(RustReverseStop::Cancelled));
+                                    }
+                                    pending.diagnostics.push(DIAGNOSTICS.classified(
+                                        target,
+                                        "impl_member_identity_unavailable",
+                                        format!(
+                                            "{}: {}:{}..{}",
+                                            brokk_bifrost_rust::graph_support::IMPL_MEMBER_WITHOUT_DECLARATION_IDENTITY,
+                                            brokk_bifrost_core::path_utils::rel_path_string(&gap.file),
+                                            gap.start_byte,
+                                            gap.end_byte
+                                        ),
+                                        None,
+                                    ));
+                                }
+                                for gap in &header_gaps {
+                                    if cancellation.is_cancelled() {
+                                        return Ok(Err(RustReverseStop::Cancelled));
+                                    }
+                                    let (kind, cause) =
+                                        usage_diagnostic(HeaderGap { cause: gap.cause });
+                                    pending.diagnostics.push(DIAGNOSTICS.classified(
+                                        target,
+                                        kind,
+                                        format!(
+                                            "{}: {}:{}..{} ({})",
+                                            brokk_bifrost_rust::graph_support::IMPL_TRAIT_HEADER_NOT_PROVED,
+                                            brokk_bifrost_core::path_utils::rel_path_string(&gap.file),
+                                            gap.start_byte,
+                                            gap.end_byte,
+                                            gap.cause.label()
+                                        ),
+                                        cause,
+                                    ));
+                                }
+                                for implementation in found.implementations {
+                                    if cancellation.is_cancelled() {
+                                        return Ok(Err(RustReverseStop::Cancelled));
+                                    }
                                     let file = implementation.source().clone();
                                     if !scope.allows(&file) {
                                         continue;
                                     }
                                     for range in rust.ranges_of(&implementation) {
-                                        pending.push(file.clone(),
+                                        pending.push(
+                                            file.clone(),
                                             NativeUsageSite {
                                                 target_index,
-                                                hit: UsageHit::new(file.clone(), range.start_line, range.start_byte, range.end_byte, implementation.clone(), 1.0, "").into_override_declaration(),
+                                                hit: UsageHit::new(
+                                                    file.clone(),
+                                                    range.start_line,
+                                                    range.start_byte,
+                                                    range.end_byte,
+                                                    implementation.clone(),
+                                                    1.0,
+                                                    "",
+                                                )
+                                                .into_override_declaration(),
                                                 origin: NativeUsageOrigin::SupplementalDeclaration,
                                             },
                                         );
@@ -592,6 +719,102 @@ fn with_route_evidence_gaps(
             }
         }
         other @ (FuzzyResult::Failure { .. } | FuzzyResult::TooManyCallsites { .. }) => other,
+    }
+}
+
+enum TraitMemberScanStop {
+    Cancelled,
+    Failed(
+        CodeUnit,
+        brokk_bifrost_rust::graph_support::RustCargoRouteError,
+    ),
+}
+
+type TraitMemberImplementations = brokk_bifrost_core::hash::HashMap<
+    usize,
+    brokk_bifrost_rust::graph_support::RustTraitMemberImplementations,
+>;
+
+/// The supplemental trait-member implementations of each class or field
+/// target, read through the request's own `operation` (borrowed, then handed
+/// back for the reverse queries) and its `cancellation`.
+fn read_trait_member_implementations<'r>(
+    rust: &'r RustAnalyzer,
+    mut operation: Box<
+        dyn brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation<'r> + 'r,
+    >,
+    targets: &[CodeUnit],
+    scope: &UsageScanScope<'_>,
+    cancellation: &CancellationToken,
+) -> Result<
+    (
+        Box<dyn brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation<'r> + 'r>,
+        TraitMemberImplementations,
+    ),
+    TraitMemberScanStop,
+> {
+    use brokk_bifrost_rust::graph_support::{HierarchyReadContext, RustCargoRouteError};
+    let mut found = TraitMemberImplementations::default();
+    if !targets
+        .iter()
+        .any(|target| target.is_class() || target.is_field())
+    {
+        return Ok((operation, found));
+    }
+    let keep_going = || !cancellation.is_cancelled();
+    let scan = (|| {
+        // Route questions asked by the scan borrow this operation's selection.
+        let _frame = rust.operation_read_frame(&*operation).map_err(|error| {
+            rust.inner.record_store_error(error);
+            (targets[0].clone(), RustCargoRouteError::Unavailable)
+        })?;
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            rust,
+            cancellation,
+        );
+        let resolver = factory.as_ref().and_then(|factory| {
+            crate::analyzer::rust::std_types::model_proof_resolver(
+                rust,
+                factory,
+                &mut *operation,
+                Some(cancellation),
+            )
+        });
+        let mut headers: Box<dyn HierarchyReadContext<'_> + '_> = match &resolver {
+            Some(resolver) => Box::new(
+                crate::analyzer::rust::impl_trait_header::HierarchyContext::borrowing(
+                    rust,
+                    &**resolver,
+                    &keep_going,
+                ),
+            ),
+            None => Box::new(
+                brokk_bifrost_rust::graph_support::UnavailableHierarchyContext(&keep_going),
+            ),
+        };
+        for (target_index, target) in targets.iter().enumerate() {
+            if !(target.is_class() || target.is_field()) {
+                continue;
+            }
+            if !keep_going() {
+                return Err((target.clone(), RustCargoRouteError::Cancelled));
+            }
+            match rust.rust_trait_member_implementations_in(target, &mut *headers, &|file| {
+                scope.allows(file)
+            }) {
+                Ok(Some(implementations)) => {
+                    found.insert(target_index, implementations);
+                }
+                Ok(None) => {}
+                Err(error) => return Err((target.clone(), error)),
+            }
+        }
+        Ok(())
+    })();
+    match scan {
+        Ok(()) => Ok((operation, found)),
+        Err((_, RustCargoRouteError::Cancelled)) => Err(TraitMemberScanStop::Cancelled),
+        Err((target, error)) => Err(TraitMemberScanStop::Failed(target, error)),
     }
 }
 
@@ -801,6 +1024,7 @@ mod tests {
                 }
                 let fixture = builder.build();
                 let _workspace = fixture.certified_workspace_analyzer(Default::default());
+                crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
                 let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
                     RustAnalyzer,
                 >(_workspace.analyzer())
@@ -859,6 +1083,7 @@ mod tests {
             .file("src/api.rs", "pub fn first() {}\npub fn second() {}\n")
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 _workspace.analyzer(),
@@ -944,6 +1169,7 @@ mod tests {
                 .file("src/target.rs", target_source)
                 .build();
             let _workspace = fixture.certified_workspace_analyzer(Default::default());
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
             let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
                 RustAnalyzer,
             >(_workspace.analyzer())
@@ -1069,6 +1295,7 @@ mod tests {
             .file("src/hidden.rs", "unknown_macro!();\n")
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 _workspace.analyzer(),
@@ -1151,6 +1378,7 @@ mod tests {
             .file("src/lib.rs", "pub fn target() {}\npub fn caller() { target(); }\npub fn opaque() { unknown_macro! { mod generated; } }\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1193,6 +1421,7 @@ mod tests {
             )
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 _workspace.analyzer(),
@@ -1239,6 +1468,266 @@ mod tests {
         );
     }
 
+    /// The supplemental trait-member scan of one usages request: an
+    /// associated type whose cfg-conditional impls sit in three files, so
+    /// every header is a residual locator read.
+    fn trait_member_usage_fixture() -> (
+        crate::inline_project::BuiltInlineTestProject,
+        RustAnalyzer,
+        CodeUnit,
+    ) {
+        let mut builder = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"tm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub trait Contract { type Out; }\npub struct P;\nimpl Contract for P { type Out = u8; }\nmod a;\nmod b;\nmod c;\n",
+            );
+        for module in ["a", "b", "c"] {
+            builder = builder.file(
+                format!("src/{module}.rs"),
+                format!(
+                    "use crate::Contract;\npub struct T{module};\n#[cfg(feature = \"one\")]\nimpl Contract for T{module} {{ type Out = u8; }}\n"
+                ),
+            );
+        }
+        let fixture = builder.build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
+        let target = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Out")
+            .expect("the trait's associated type");
+        (fixture, rust, target)
+    }
+
+    #[test]
+    fn a_usages_request_runs_its_supplemental_scan_in_its_one_operation() {
+        let (fixture, rust, target) = trait_member_usage_fixture();
+        let admitted: HashSet<ProjectFile> = ["lib", "a", "b", "c"]
+            .iter()
+            .map(|name| fixture.file(format!("src/{name}.rs")))
+            .collect();
+        crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test();
+        let execution = execute_native_usages(
+            &rust,
+            std::slice::from_ref(&target),
+            &UsageScanScope::new(&admitted),
+            1000,
+        );
+        assert!(
+            crate::analyzer::rust::impl_trait_header::take_header_reads_for_test() >= 3,
+            "the three conditional impl headers were read by the scan: {:?}",
+            execution.outcome
+        );
+        assert_eq!(
+            brokk_bifrost_store::analyzer::store::resolution_operation::take_rust_selected_operation_opens_for_test(),
+            1,
+            "the scan and the reverse queries share one selected operation"
+        );
+    }
+
+    /// The supplemental scan's evidence gaps are query gaps the result renderer
+    /// does not consume: an unproved conditional impl of the associated type
+    /// must still make the answer incomplete, and keep what it proved.
+    #[test]
+    fn an_unproved_conditional_impl_makes_the_usages_result_incomplete_and_keeps_proven_hits() {
+        let (fixture, rust, target) = trait_member_usage_fixture();
+        let admitted: HashSet<ProjectFile> = ["lib", "a", "b", "c"]
+            .iter()
+            .map(|name| fixture.file(format!("src/{name}.rs")))
+            .collect();
+        let execution = execute_native_usages(
+            &rust,
+            std::slice::from_ref(&target),
+            &UsageScanScope::new(&admitted),
+            1000,
+        );
+        let GraphUsageOutcome::Resolved(FuzzyResult::Incomplete {
+            hits_by_overload,
+            diagnostics,
+            ..
+        }) = execution.outcome
+        else {
+            panic!(
+                "an unproved impl header is an incomplete answer: {:?}",
+                execution.outcome
+            );
+        };
+        let gaps: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.reason_kind == "impl_trait_header_not_proved")
+            .collect();
+        assert_eq!(
+            gaps.len(),
+            3,
+            "one gap per conditional impl: {diagnostics:?}"
+        );
+        assert!(
+            hits_by_overload
+                .values()
+                .flatten()
+                .any(|hit| hit.file == fixture.file("src/lib.rs")),
+            "the proven implementation in lib.rs stays: {hits_by_overload:?}"
+        );
+    }
+
+    /// A scoped search owns only the gaps of the files its scope allows: an
+    /// unproved conditional impl in an excluded file leaves the answer
+    /// complete, and the same impl inside the scope makes it incomplete.
+    #[test]
+    fn a_scoped_usages_request_ignores_unproved_impls_outside_its_scope() {
+        let (fixture, rust, target) = trait_member_usage_fixture();
+        let run = |names: &[&str]| {
+            let admitted: HashSet<ProjectFile> = names
+                .iter()
+                .map(|name| fixture.file(format!("src/{name}.rs")))
+                .collect();
+            execute_native_usages(
+                &rust,
+                std::slice::from_ref(&target),
+                &UsageScanScope::new(&admitted),
+                1000,
+            )
+        };
+        // a, b and c hold the conditional impls; only lib is in scope.
+        crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let excluded = run(&["lib"]);
+        assert_eq!(
+            crate::analyzer::rust::impl_trait_header::take_header_reads_for_test(),
+            0,
+            "an excluded file's headers are never read"
+        );
+        assert!(
+            matches!(
+                excluded.outcome,
+                GraphUsageOutcome::Resolved(FuzzyResult::Success { .. })
+            ),
+            "impls outside the scope neither add a site nor an incompleteness: {:?}",
+            excluded.outcome
+        );
+        let included = run(&["lib", "a"]);
+        let outcome = included.outcome;
+        let GraphUsageOutcome::Resolved(FuzzyResult::Incomplete { diagnostics, .. }) = outcome
+        else {
+            panic!("the unproved impl in scope makes the answer incomplete: {outcome:?}");
+        };
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.reason_kind == "impl_trait_header_not_proved")
+                .count(),
+            1,
+            "only a.rs is in scope: {diagnostics:?}"
+        );
+    }
+
+    /// A partial spelling census reads only the names it has, excludes nothing
+    /// it did not read, and attaches exactly one census gap.
+    #[test]
+    fn a_partial_spelling_census_reads_known_names_and_attaches_one_gap() {
+        let refused = format!("//{}\npub struct Refused;", "x".repeat(16_100));
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"pc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub trait Contract { type Out; }\nuse crate::Contract as Renamed;\nmod refused;\nmod a;\nmod b;\n",
+            )
+            .file("src/refused.rs", refused)
+            .file(
+                "src/a.rs",
+                "use crate::Contract;\npub struct A;\n#[cfg(all(feature = \"one\", mystery))]\nimpl Contract for A { type Out = u8; }\n",
+            )
+            .file(
+                "src/b.rs",
+                "use crate::Renamed;\npub struct B;\n#[cfg(all(feature = \"one\", mystery))]\nimpl Renamed for B { type Out = u8; }\n",
+            )
+            .build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
+        let target = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Out")
+            .expect("the trait's associated type");
+        let admitted: HashSet<ProjectFile> = ["lib", "a", "b", "refused"]
+            .iter()
+            .map(|name| fixture.file(format!("src/{name}.rs")))
+            .collect();
+        crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let execution = execute_native_usages(
+            &rust,
+            std::slice::from_ref(&target),
+            &UsageScanScope::new(&admitted),
+            1000,
+        );
+        let reads = crate::analyzer::rust::impl_trait_header::take_header_reads_for_test();
+        let outcome = execution.outcome;
+        let GraphUsageOutcome::Resolved(FuzzyResult::Incomplete { diagnostics, .. }) = outcome
+        else {
+            panic!("a partial census is an incomplete answer: {outcome:?}");
+        };
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(
+                    |diagnostic| diagnostic.reason_kind == "impl_trait_spelling_census_incomplete"
+                )
+                .count(),
+            1,
+            "exactly one census gap: {diagnostics:?}"
+        );
+        assert_eq!(
+            reads, 1,
+            "only the impl spelled by a known name is read, the aliased one is not widened to"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_usages_request_during_the_supplemental_scan_stops_it_before_the_reverse_queries()
+     {
+        let (fixture, rust, target) = trait_member_usage_fixture();
+        let admitted: HashSet<ProjectFile> = ["lib", "a", "b", "c"]
+            .iter()
+            .map(|name| fixture.file(format!("src/{name}.rs")))
+            .collect();
+        let cancellation = CancellationToken::new();
+        // The request's token is the enclosing query's, so the injected
+        // cancellation (raised while the scan reads the last impl file) is the
+        // request's own.
+        let _query = AnalyzerQueryScope::with_cancellation(&rust, &cancellation);
+        let (execution, hits) = crate::analyzer::rust::test_support::with_cancelled_hierarchy_facts(
+            fixture.file("src/c.rs"),
+            || {
+                execute_native_usages(
+                    &rust,
+                    std::slice::from_ref(&target),
+                    &UsageScanScope::with_cancellation(&admitted, &cancellation),
+                    1000,
+                )
+            },
+        );
+        assert!(hits > 0, "the scan reached the last impl file");
+        assert!(cancellation.is_cancelled());
+        assert!(
+            matches!(execution.outcome, GraphUsageOutcome::TerminalFailure(ref diagnostic) if diagnostic.reason_kind == "cancelled"),
+            "{:?}",
+            execution.outcome
+        );
+        assert_eq!(
+            execution.work.reverse.targets.len(),
+            0,
+            "the reverse queries never ran"
+        );
+    }
+
     #[test]
     fn native_usage_cancellation_and_hit_cap_never_publish_complete_empty_results() {
         let fixture = InlineTestProject::with_language(Language::Rust)
@@ -1252,6 +1741,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1365,6 +1855,7 @@ mod receiver_route_agreement_tests {
                 )
                 .build();
             let rust = RustAnalyzer::from_project(fixture.project().clone());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let target = rust
                 .declarations(&fixture.file("src/service.rs"))
                 .into_iter()

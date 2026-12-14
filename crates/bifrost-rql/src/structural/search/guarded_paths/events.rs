@@ -13,6 +13,7 @@ use crate::analyzer::semantic::{
     CallInvocationMode, CallSiteId, ControlEdgeKind, ProgramPointId, SemanticEffect,
     SemanticValueKind, SourceMappingId, ValueId,
 };
+use brokk_bifrost_rust::lexical_scope::rust_pattern_binding_identifiers;
 use brokk_bifrost_rust::macro_matcher::{StandardMacroIdentity, StandardMacroIdentityUnknown};
 use std::ops::Range as ByteRange;
 use tree_sitter::{Node, Tree};
@@ -602,4 +603,559 @@ fn analysis_is_binding_write(analysis: &ProcedureAnalysis<'_>, target: ValueId) 
             SemanticValueKind::Local | SemanticValueKind::Parameter { .. }
         )
     })
+}
+
+/// Marks the write event of a destructuring `let`.
+pub(super) const PATTERN_BINDING: &str = "pattern_binding";
+
+/// Whether a pattern is one binding, `x` or `mut x`: a bare identifier or a
+/// `mut` pattern around exactly one binder of the shared Rust pattern inventory
+/// (which skips a comment, a qualified constant and a type or variant owner).
+pub(super) fn single_identifier_pattern(pattern: Node<'_>) -> bool {
+    pattern.kind() == "identifier"
+        || (pattern.kind() == "mut_pattern" && rust_pattern_binding_identifiers(pattern).len() == 1)
+}
+
+/// The identifier the `let` around `span` (the declaration, or the binder
+/// itself) binds as the local `name`, from the shared Rust pattern inventory:
+/// a qualified constant such as `m::x` is not a binder. `None` when `span` is
+/// in no `let` or the name is not bound exactly once.
+pub(super) fn let_pattern_binder(
+    analysis: &ProcedureAnalysis<'_>,
+    span: &ByteRange<usize>,
+    name: &str,
+) -> Option<ByteRange<usize>> {
+    let syntax = analysis.syntax.as_ref()?;
+    let source = analysis.procedure.source_text();
+    let mut node = syntax
+        .tree()
+        .root_node()
+        .descendant_for_byte_range(span.start, span.end)?;
+    while node.kind() != "let_declaration" {
+        node = node.parent()?;
+    }
+    let mut named = rust_pattern_binding_identifiers(node.child_by_field_name("pattern")?)
+        .into_iter()
+        .filter(|binder| node_text(source, *binder) == name);
+    let binder = named.next()?;
+    named.next().is_none().then(|| binder.byte_range())
+}
+
+/// A `let` with an initializer in this procedure's own body, for classifying
+/// the live effects that write its locals.
+struct LetDeclaration {
+    /// The whole declaration, and its pattern.
+    span: ByteRange<usize>,
+    pattern_span: ByteRange<usize>,
+    /// The pattern binds exactly one identifier.
+    simple: bool,
+}
+
+fn let_declarations(analysis: &ProcedureAnalysis<'_>) -> Vec<LetDeclaration> {
+    let Some(syntax) = analysis.syntax.as_ref() else {
+        return Vec::new();
+    };
+    let span = analysis.procedure.byte_span();
+    let Some(root) = syntax
+        .tree()
+        .root_node()
+        .descendant_for_byte_range(span.start, span.end)
+    else {
+        return Vec::new();
+    };
+    let mut lets = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        // A closure or nested function is its own procedure.
+        if node.id() != root.id() && matches!(node.kind(), "closure_expression" | "function_item") {
+            continue;
+        }
+        if node.kind() == "let_declaration"
+            && node.child_by_field_name("value").is_some()
+            && let Some(pattern) = node.child_by_field_name("pattern")
+        {
+            lets.push(LetDeclaration {
+                span: node.byte_range(),
+                pattern_span: pattern.byte_range(),
+                simple: single_identifier_pattern(pattern),
+            });
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    lets
+}
+
+/// The text of the place a mutation writes, from the mutation's own syntax node
+/// at `mapping` (`s` in `s = t`). `None` when the mapping is no assignment.
+pub(super) fn mutation_target_text(
+    analysis: &ProcedureAnalysis<'_>,
+    mapping: SourceMappingId,
+) -> Option<String> {
+    let syntax = analysis.syntax.as_ref()?;
+    let source = analysis.procedure.source_text();
+    exact_chain(syntax.tree(), &analysis.span_of(mapping))
+        .into_iter()
+        .filter(|node| is_mutation_node(*node))
+        .find_map(|node| node.child_by_field_name("left"))
+        .map(|left| clipped(node_text(source, left)))
+}
+
+/// How an effect at a `let` can bind a local.
+enum LetBinding {
+    /// `Assignment`: the exact write of a single identifier, or one local of a
+    /// destructuring pattern.
+    Assigned { target: ValueId, value: ValueId },
+    /// A flow into the local, or another effect that defines it: the write
+    /// is open, because only an assignment is an exact one.
+    Defined {
+        target: ValueId,
+        source: Option<ValueId>,
+        reason: &'static str,
+    },
+}
+
+impl LetBinding {
+    fn target(&self) -> ValueId {
+        match self {
+            Self::Assigned { target, .. } | Self::Defined { target, .. } => *target,
+        }
+    }
+
+    fn operand(&self) -> Option<ValueId> {
+        match self {
+            Self::Assigned { value, .. } => Some(*value),
+            Self::Defined { source, .. } => *source,
+        }
+    }
+
+    fn is_flow(&self) -> bool {
+        matches!(self, Self::Defined { .. })
+    }
+
+    /// Why the write is open whatever the pattern, when it is.
+    fn open_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Assigned { .. } => None,
+            Self::Defined { reason, .. } => Some(reason),
+        }
+    }
+}
+
+/// The binding an effect makes, when it can make one. Every effect and every
+/// value-flow kind is decided here with no wildcard, so a new one must be
+/// classified: an assignment is the exact write; a flow or a defining effect
+/// that no assignment accompanies is an open write; the rest bind nothing.
+fn let_binding(effect: &SemanticEffect) -> Option<LetBinding> {
+    use crate::analyzer::semantic::ValueFlowKind as Flow;
+    let defined = |target, source, reason| {
+        Some(LetBinding::Defined {
+            target,
+            source,
+            reason,
+        })
+    };
+    match effect {
+        SemanticEffect::Assignment { target, value } => Some(LetBinding::Assigned {
+            target: *target,
+            value: *value,
+        }),
+        SemanticEffect::ValueFlow {
+            kind,
+            source,
+            target,
+        } => defined(
+            *target,
+            Some(*source),
+            match kind {
+                // `let ref x = e;` binds by reference with no assignment.
+                Flow::LanguageDefined => "by_reference_binding",
+                // The companions of an assignment: skipped when one exists.
+                Flow::Local | Flow::Transfer(_) | Flow::OwnershipUnknown => "value_flow_binding",
+                Flow::BackingStore { .. }
+                | Flow::IntegerOffset { .. }
+                | Flow::BackingStoreAlternative { .. }
+                | Flow::ReferenceBoxing
+                | Flow::ReferenceUnboxing
+                | Flow::ByValueCapture
+                | Flow::AddressOf
+                | Flow::MemoryLoad { .. } => "derived_value_binding",
+                Flow::Parameter | Flow::Receiver | Flow::Return | Flow::IndexedReturn { .. } => {
+                    "formal_or_return_flow_binding"
+                }
+            },
+        ),
+        // Effects that define their result value directly.
+        SemanticEffect::MemoryLoad { result, .. } => defined(*result, None, "memory_load_binding"),
+        SemanticEffect::CallableCreation { result, .. }
+        | SemanticEffect::CallableReference { result, .. } => {
+            defined(*result, None, "callable_binding")
+        }
+        SemanticEffect::AsyncResume {
+            result: Some(result),
+            ..
+        } => defined(*result, None, "async_result_binding"),
+        // Effects that bind no local.
+        SemanticEffect::AsyncResume { result: None, .. }
+        | SemanticEffect::Entry
+        | SemanticEffect::NormalExit
+        | SemanticEffect::ExceptionalExit
+        | SemanticEffect::AggregateInitializer { .. }
+        | SemanticEffect::ValueUse { .. }
+        | SemanticEffect::Allocation { .. }
+        | SemanticEffect::MemoryStore { .. }
+        | SemanticEffect::Synchronization { .. }
+        | SemanticEffect::CaptureBind { .. }
+        | SemanticEffect::Invoke { .. }
+        | SemanticEffect::CallContinuation { .. }
+        | SemanticEffect::ProcedureReturn { .. }
+        | SemanticEffect::Throw { .. }
+        | SemanticEffect::AsyncSuspend { .. }
+        | SemanticEffect::Gap { .. }
+        | SemanticEffect::MemoryInterference => None,
+    }
+}
+
+/// The most live-gap frontiers one procedure reports; the rest are counted in a
+/// last frontier, so a procedure with many gaps keeps its rows bounded.
+pub(super) const GAP_FRONTIER_CAP: usize = 16;
+
+/// Whether every impact of `gap` is one of `allowed`.
+fn impacts_within(
+    gap: &crate::analyzer::semantic::SemanticGap,
+    allowed: &[crate::analyzer::semantic::SemanticGapImpact],
+) -> bool {
+    crate::analyzer::semantic::SemanticGapImpact::ALL
+        .iter()
+        .all(|impact| !gap.impacts.contains(*impact) || allowed.contains(impact))
+}
+
+/// Whether `gap` is pure dispatch refinement of a call site or callable
+/// reference that exists: it also changes no call evaluation, heap access or
+/// return transfer.
+fn is_pure_refinement(gap: &crate::analyzer::semantic::SemanticGap) -> bool {
+    use crate::analyzer::semantic::{
+        SemanticCapability as C, SemanticGapImpact as I, SemanticGapSubject as Subject,
+    };
+    let refinement = impacts_within(gap, &[I::DispatchCoverage, I::ValueFlow, I::Aliasing]);
+    match gap.subject {
+        // A call site that exists keeps its Invoke, receiver and actuals in the
+        // IR: only the set of targets is open, and no port, row or transfer of
+        // the seed body depends on which body runs.
+        Subject::CallSite(_) => {
+            matches!(gap.capability, C::Calls | C::DynamicDispatch) && refinement
+        }
+        // The same for a callable reference: which body it selects is not
+        // entered at depth 0 and is `callee_not_entered` above it.
+        Subject::Value(_) => gap.capability == C::CallableReferences && refinement,
+        Subject::Point
+        | Subject::MemoryLocation(_)
+        | Subject::Procedure
+        | Subject::FutureConstruction
+        | Subject::FutureActivation
+        | Subject::CleanupOwners(_)
+        | Subject::Capture(_)
+        | Subject::CallContinuation { .. }
+        | Subject::AsyncContinuation { .. } => false,
+    }
+}
+
+/// The live gaps of the procedure that can hide something a selected port would
+/// report: every live gap counts except an omitted implicit destructor (no call
+/// port, and a drop creates no value, write or transfer a row reports) and a
+/// pure call-site refinement (a callable-reference gap only when every gap on
+/// its call site is pure). Each is listed with the span of its mapping, the
+/// first [`GAP_FRONTIER_CAP`], then a count; `omitted` is how many the cap left
+/// out.
+pub(super) struct LiveGaps {
+    pub(super) omitted: usize,
+    pub(super) always: Vec<(String, Option<ByteRange<usize>>)>,
+}
+
+/// The gaps among `gaps` that count: every one except an omitted implicit
+/// destructor and a pure call-site refinement (a callable-reference gap only
+/// when every gap on its call site is pure).
+pub(super) fn counted_gaps<'a>(
+    sem: &crate::analyzer::semantic::ProcedureSemantics,
+    gaps: &[&'a crate::analyzer::semantic::SemanticGap],
+) -> Vec<&'a crate::analyzer::semantic::SemanticGap> {
+    use crate::analyzer::semantic::{SemanticCapability, SemanticGapSubject as Subject};
+    // A callable-reference gap is harmless only if every gap on its call site
+    // is: the call sites with a gap that is not pure refinement.
+    let mut impure_sites = HashSet::default();
+    for gap in gaps {
+        if let Subject::CallSite(site)
+        | Subject::CallContinuation {
+            call_site: site, ..
+        } = gap.subject
+            && !gap.is_implicit_drop_omission()
+            && !is_pure_refinement(gap)
+        {
+            impure_sites.insert(site);
+        }
+    }
+    let mut sites_of: Option<HashMap<ValueId, Vec<crate::analyzer::semantic::CallSiteId>>> = None;
+    let mut counted = Vec::new();
+    for gap in gaps {
+        let harmless = gap.is_implicit_drop_omission()
+            || (is_pure_refinement(gap)
+                && match gap.subject {
+                    Subject::Value(callee)
+                        if gap.capability == SemanticCapability::CallableReferences =>
+                    {
+                        let sites = sites_of.get_or_insert_with(|| {
+                            let mut map: HashMap<ValueId, Vec<_>> = HashMap::default();
+                            for site in sem.call_sites() {
+                                map.entry(site.callee).or_default().push(site.id);
+                            }
+                            map
+                        });
+                        !sites
+                            .get(&callee)
+                            .is_some_and(|sites| sites.iter().any(|s| impure_sites.contains(s)))
+                    }
+                    _ => true,
+                });
+        if !harmless {
+            counted.push(*gap);
+        }
+    }
+    counted
+}
+
+pub(super) fn live_gaps(analysis: &ProcedureAnalysis<'_>) -> LiveGaps {
+    let sem = analysis.sem;
+    let live: Vec<_> = sem
+        .gaps()
+        .iter()
+        .filter(|gap| analysis.control.live(gap.point))
+        .collect();
+    let mut always = Vec::new();
+    for gap in counted_gaps(sem, &live) {
+        always.push((
+            format!("semantic_gap: {}: {}", gap.capability.label(), gap.detail),
+            (!mapping_is_synthetic(sem, gap.source)).then(|| analysis.span_of(gap.source)),
+        ));
+    }
+    always.sort_by_key(|(detail, span)| (span.as_ref().map(|s| (s.start, s.end)), detail.clone()));
+    always.dedup();
+    let mut omitted = 0;
+    if always.len() > GAP_FRONTIER_CAP {
+        let more = always.len() - GAP_FRONTIER_CAP;
+        omitted = more;
+        always.truncate(GAP_FRONTIER_CAP);
+        always.push((
+            format!("semantic_gap: {more} more live gaps are not listed"),
+            None,
+        ));
+    }
+    LiveGaps { omitted, always }
+}
+
+/// The write events of a value transfer's `write` port: the `let` writes added
+/// by [`add_declaration_writes`], without the stores that only expand a
+/// whole-binding assignment.
+pub(super) fn shape_write_port_events(
+    analysis: &mut ProcedureAnalysis<'_>,
+    cancellation: &CancellationToken,
+) -> Result<(), AnalysisStop> {
+    add_declaration_writes(analysis, cancellation)?;
+    drop_aggregate_copy_stores(analysis);
+    // The added events are in source order again, so a row limit keeps a
+    // stable prefix of the unlimited answer.
+    analysis
+        .events
+        .sort_by_key(|event| (event.point.index(), event.index));
+    for indices in &mut analysis.point_events {
+        indices.clear();
+    }
+    for (position, event) in analysis.events.iter().enumerate() {
+        analysis.point_events[event.point.index()].push(position);
+    }
+    Ok(())
+}
+
+/// Drop the stores the lowering emits, at the source mapping of a binding
+/// assignment, for the by-value copy of an aggregate: `s = t;` stores each
+/// field of `t` into `s`, and `a = [x, y];` each element. The assignment's own
+/// event is the write: a store per field or element repeats it with nothing
+/// named at that site, as rows that cannot be told apart. Whatever the
+/// location kind (field, index, dereference), a store written as itself
+/// (`s.n = 1;`, `a[0] = x;`) has its own mapping and is kept.
+fn drop_aggregate_copy_stores(analysis: &mut ProcedureAnalysis<'_>) {
+    let sem = analysis.sem;
+    // The mappings of the binding assignments of each point with a candidate.
+    let mut assigned: HashMap<ProgramPointId, HashSet<SourceMappingId>> = HashMap::default();
+    let mut drop = vec![false; analysis.events.len()];
+    for (position, event) in analysis.events.iter().enumerate() {
+        if event.kind != GuardedPathEventKind::Write {
+            continue;
+        }
+        let Some(effect) = sem
+            .point(event.point)
+            .and_then(|point| point.events.get(event.index))
+        else {
+            continue;
+        };
+        if !matches!(effect.effect, SemanticEffect::MemoryStore { .. }) {
+            continue;
+        }
+        let mappings = assigned.entry(event.point).or_insert_with(|| {
+            sem.point(event.point)
+                .into_iter()
+                .flat_map(|point| point.events.iter())
+                .filter_map(|effect| match effect.effect {
+                    SemanticEffect::Assignment { target, .. }
+                        if analysis_is_binding_write(analysis, target) =>
+                    {
+                        Some(effect.source)
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        drop[position] = mappings.contains(&effect.source);
+    }
+    if !drop.contains(&true) {
+        return;
+    }
+    let mut kept = drop.iter().map(|dropped| !dropped);
+    analysis.events.retain(|_| kept.next().unwrap_or(true));
+    for indices in &mut analysis.point_events {
+        indices.clear();
+    }
+    for (position, event) in analysis.events.iter().enumerate() {
+        analysis.point_events[event.point.index()].push(position);
+    }
+}
+
+/// Add a write event for each live `let` write: an Assignment into a named
+/// local that the syntax maps to a `let` declaration. Guarded paths leave
+/// declarations out of their `write` events; a value transfer's `write` port
+/// includes them, so only that operator calls this, after the shared
+/// classification, and only for the `write` port.
+///
+/// The declaration index only classifies effects that already exist, so no event
+/// or row is made from syntax alone. A `let` that binds one identifier writes it
+/// at the assignment mapped to the whole declaration. A destructuring `let`
+/// writes each local its pattern binds, at the assignment the lowering emits
+/// after the pattern succeeds (mapped to the identifier or to the whole
+/// declaration, so a let-else binds on its success route); each is marked
+/// [`PATTERN_BINDING`], an open port. A pattern that binds no local writes no
+/// lexical place and has no write port. Code another procedure owns (a closure
+/// or async body) and unreachable code have no live effect here.
+pub(super) fn add_declaration_writes(
+    analysis: &mut ProcedureAnalysis<'_>,
+    cancellation: &CancellationToken,
+) -> Result<(), AnalysisStop> {
+    let sem = analysis.sem;
+    let lets = let_declarations(analysis);
+    // One index for the whole procedure: exact declaration spans, and the
+    // disjoint pattern spans of destructuring lets sorted by start.
+    let simple: HashSet<(usize, usize)> = lets
+        .iter()
+        .filter(|declaration| declaration.simple)
+        .map(|declaration| (declaration.span.start, declaration.span.end))
+        .collect();
+    let destructuring: HashSet<(usize, usize)> = lets
+        .iter()
+        .filter(|declaration| !declaration.simple)
+        .map(|declaration| (declaration.span.start, declaration.span.end))
+        .collect();
+    let mut patterns: Vec<ByteRange<usize>> = lets
+        .iter()
+        .filter(|declaration| !declaration.simple)
+        .map(|declaration| declaration.pattern_span.clone())
+        .collect();
+    patterns.sort_by_key(|span| span.start);
+    let mut added = Vec::new();
+    for point in sem.points() {
+        if cancellation.is_cancelled() {
+            return Err(AnalysisStop::Cancelled);
+        }
+        if !analysis.control.live(point.id) {
+            continue;
+        }
+        // A flow into a local that an assignment at the same mapping also
+        // makes is that assignment's companion, not another write.
+        let assigned: HashSet<(ValueId, SourceMappingId)> = point
+            .events
+            .iter()
+            .filter_map(|effect| match effect.effect {
+                SemanticEffect::Assignment { target, .. } => Some((target, effect.source)),
+                _ => None,
+            })
+            .collect();
+        for (index, effect) in point.events.iter().enumerate() {
+            let Some(binding) = let_binding(&effect.effect) else {
+                continue;
+            };
+            let (target, operand) = (binding.target(), binding.operand());
+            if mapping_is_synthetic(sem, effect.source)
+                || !analysis_is_binding_write(analysis, target)
+                || (binding.is_flow() && assigned.contains(&(target, effect.source)))
+            {
+                continue;
+            }
+            let span = analysis.span_of(effect.source);
+            let key = (span.start, span.end);
+            let at = patterns.partition_point(|pattern| pattern.start <= span.start);
+            let in_pattern = at
+                .checked_sub(1)
+                .map(|at| &patterns[at])
+                .is_some_and(|pattern| span.end <= pattern.end);
+            let bound_by = binding.open_reason();
+            let opens = if simple.contains(&key)
+                && bound_by.is_none()
+                && matches!(
+                    classify_write(analysis, effect.source),
+                    WriteClass::NotWrite
+                ) {
+                Vec::new()
+            } else if destructuring.contains(&key)
+                || in_pattern
+                || (simple.contains(&key) && bound_by.is_some())
+            {
+                vec![(
+                    GuardedPathOpenKind::WriteOriginUnclassified,
+                    match bound_by {
+                        Some(reason) => format!(
+                            "{PATTERN_BINDING}: {reason}: the local is bound by a {} effect, not an assignment",
+                            effect.effect.label()
+                        ),
+                        None => format!(
+                            "{PATTERN_BINDING}: a destructuring `let` binds no single identifier"
+                        ),
+                    },
+                )]
+            } else {
+                continue;
+            };
+            added.push(Event {
+                kind: GuardedPathEventKind::Write,
+                point: point.id,
+                index,
+                call_site: None,
+                source: effect.source,
+                raise: None,
+                target_or_place: value_text(analysis, target),
+                operands: operand
+                    .and_then(|operand| value_text(analysis, operand))
+                    .into_iter()
+                    .collect(),
+                async_mode: None,
+                exit_or_panic_origin: None,
+                opens,
+                omitted_expansion: false,
+                error_propagation: false,
+                fallthrough: false,
+                continuation_opens: Vec::new(),
+            });
+        }
+    }
+    for event in added {
+        analysis.point_events[event.point.index()].push(analysis.events.len());
+        analysis.events.push(event);
+    }
+    Ok(())
 }

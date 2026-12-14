@@ -111,3 +111,4 @@
 
 # #13791: track dropped pointees and initialization writes.
 13791-rust-drop-in-place
+3726-rust-log-dispatch-native

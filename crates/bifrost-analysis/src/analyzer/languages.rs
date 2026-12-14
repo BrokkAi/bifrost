@@ -1102,6 +1102,22 @@ pub trait WorkspaceImportResolver {
     ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedUnits;
 }
 
+pub enum DirectoryLinkConfigTargets {
+    Paths(std::sync::Arc<std::collections::BTreeSet<String>>),
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryLinkConfigScanCancelled;
+
+/// The budget governing request resources tied to these snapshot caches.
+#[doc(hidden)]
+pub fn directory_link_retention_budget(
+    caches: &crate::analyzer::AnalyzerSnapshotCaches,
+) -> &brokk_bifrost_core::retention_budget::RetentionBudget {
+    caches.retention_budget()
+}
+
 pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send + Sync {
     fn positional_width(
         &self,
@@ -2333,6 +2349,40 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         Language::from_path(path) == self.knowledge().language()
     }
 
+    /// Existing listing, configuration, signature and dependency inputs read by this language.
+    /// Union incremental-update and exact-byte capture hooks: some languages
+    /// override the former more narrowly than the latter.
+    fn default_reads_directory_link_entry(&self, file: &ProjectFile) -> bool {
+        self.is_listing_path(file.rel_path())
+            || self.is_configuration_input(file)
+            || self.is_configuration_input_path(file.rel_path())
+            || self.is_signature_input(file)
+            || self.is_file_dependency_input(file.rel_path())
+    }
+
+    /// Additional normalized workspace-relative slash paths referenced by
+    /// configuration that need coverage behind certified directory symlinks.
+    fn directory_link_config_targets(
+        &self,
+        _analyzer: &dyn crate::analyzer::i_analyzer::IAnalyzer,
+        _cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Result<std::sync::Arc<DirectoryLinkConfigTargets>, DirectoryLinkConfigScanCancelled> {
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<DirectoryLinkConfigTargets>> =
+            std::sync::OnceLock::new();
+        Ok(std::sync::Arc::clone(EMPTY.get_or_init(|| {
+            std::sync::Arc::new(DirectoryLinkConfigTargets::Paths(std::sync::Arc::new(
+                std::collections::BTreeSet::new(),
+            )))
+        })))
+    }
+
+    /// Whether an omitted entry behind a certified directory symlink may affect
+    /// this language when present in the workspace. Defaults to `true` so new
+    /// languages fail closed until arbitrary listing-backed lookups are audited.
+    fn directory_link_entry_requires_coverage(&self, _file: &ProjectFile) -> bool {
+        true
+    }
+
     /// Inputs that cause a workspace delegate to receive an incremental update.
     fn is_configuration_input(&self, file: &ProjectFile) -> bool {
         self.is_configuration_input_path(file.rel_path())
@@ -2495,8 +2545,9 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _analyzer: &dyn IAnalyzer,
         _models: &crate::analyzer::semantic_model::ResolvedActiveSemanticModels,
-    ) -> Vec<String> {
-        Vec::new()
+    ) -> Result<Vec<String>, brokk_bifrost_resolution_api::operation::services::ExternalInventoryStop>
+    {
+        Ok(Vec::new())
     }
 
     /// The qualified name that the one explicit, non-wildcard import visible
@@ -3377,17 +3428,6 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _receiver: Range,
     ) -> ReceiverTypeParameterDependency {
         ReceiverTypeParameterDependency::Unknown
-    }
-
-    /// Refine source-call proof using language-owned receiver evidence.
-    fn refine_resolved_call_targets(
-        &self,
-        _analyzer: &dyn IAnalyzer,
-        _token: QueryToken<'_>,
-        _file: &ProjectFile,
-        _site: &ExternalCalleeSite<'_>,
-        _targets: &mut [crate::analyzer::usages::call_relations::CallDispatchTarget],
-    ) {
     }
 
     fn rename_provider(&self) -> Option<&'static dyn crate::analyzer::rename::RenameProvider> {
@@ -4575,7 +4615,10 @@ pub trait NativeWorkspaceGraphProvider: Send + Sync {
         _method: &CodeUnit,
         _cancellation: &CancellationToken,
     ) -> NativeMethodOverride {
-        NativeMethodOverride::NoOverride
+        NativeMethodOverride::Incomplete {
+            reason_kind: "method_override_incomplete",
+            reason: "override relation is not modeled by this provider".into(),
+        }
     }
 
     /// Overridable workspace base members `method` overrides, nearest first,
@@ -5662,6 +5705,19 @@ pub fn omission_is_language_wide_input(
     })
 }
 
+/// A directory-link path can only be scoped when its language resolver
+/// propagates refusal for a probe through the link. Scoped file sets refuse
+/// omitted directory-link paths, but live and language-specific probes can
+/// still lose refusal (#20799, #20800, #20801). Once those gaps are fixed,
+/// this withholding can narrow back to per-path scoping.
+pub fn omission_is_language_wide_for_hiding_source(
+    omission: &brokk_bifrost_core::analyzer::project::WorkspaceFileOmission,
+    via_symlink_dir: Option<&std::path::Path>,
+    present: &std::collections::BTreeSet<Language>,
+) -> bool {
+    omission_is_language_wide_input(omission, present) || via_symlink_dir.is_some()
+}
+
 /// Whether a known-path listing omission names only native configuration
 /// metadata for the languages the live selection holds: every present language
 /// that claims the path reads it through the root build authority, and no
@@ -5713,15 +5769,17 @@ const ANALYZABLE_LANGUAGES: &[Language] = &[
 pub(crate) fn selected_external_inventory_providers(
     analyzer: &dyn IAnalyzer,
     models: &crate::analyzer::semantic_model::ResolvedActiveSemanticModels,
-) -> Vec<String> {
-    let mut providers = ANALYZABLE_LANGUAGES
+) -> Result<Vec<String>, brokk_bifrost_resolution_api::operation::services::ExternalInventoryStop> {
+    let mut providers = Vec::new();
+    for support in ANALYZABLE_LANGUAGES
         .iter()
         .filter_map(|&language| language_support(language))
-        .flat_map(|support| support.external_inventory_providers(analyzer, models))
-        .collect::<Vec<_>>();
+    {
+        providers.extend(support.external_inventory_providers(analyzer, models)?);
+    }
     providers.sort_unstable();
     providers.dedup();
-    providers
+    Ok(providers)
 }
 
 /// Every build ecosystem that can derive project topology (#2448), in a stable

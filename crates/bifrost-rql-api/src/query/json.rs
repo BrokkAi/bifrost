@@ -1226,6 +1226,23 @@ fn query_step_to_json(step: &QueryStep) -> Value {
             );
             object.insert(QueryStepField::Depth.label().to_owned(), json!(depth));
         }
+        QueryStep::ValueTransfers {
+            direction,
+            port,
+            depth,
+        } => {
+            object.insert(
+                QueryStepField::ValueTransferDirection
+                    .json_label()
+                    .to_owned(),
+                json!(direction.label()),
+            );
+            object.insert(
+                QueryStepField::ValueTransferPort.json_label().to_owned(),
+                json!(port.label()),
+            );
+            object.insert(QueryStepField::Depth.label().to_owned(), json!(depth));
+        }
         QueryStep::GuardedPaths {
             direction,
             event,

@@ -15,7 +15,7 @@ use crate::analyzer::structural::reference_edges::{
 };
 use crate::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 use crate::analyzer::{CodeUnit, IAnalyzer, Project, ProjectFile, Range};
-use brokk_bifrost_core::analyzer::usages::model::UsageProof;
+use brokk_bifrost_core::analyzer::usages::model::{ReferenceSpelling, UsageProof};
 
 use super::{RenameEdit, RenameFileEdits, RenameResult};
 
@@ -234,6 +234,18 @@ pub fn assemble_exact_rename<'a, H: ExactRenameHooks>(
     if inventory.edges.len() > limits.max_usages {
         return Err(RenameAssemblyIssue::TooManyUsages(inventory.edges.len()));
     }
+    // A convention reference's range spells some other token, never the
+    // target's name, so it carries no editable name range. Refuse on the
+    // recorded kind alone: anchor text can coincide with the member name
+    // (a value named `apply` applied as `apply(0)`), which must not become
+    // an edit.
+    if let Some(edge) = inventory.edges.iter().find(|edge| {
+        edge.site
+            .site_kind
+            .is_some_and(|kind| ReferenceSpelling::from_site_kind(kind).is_implied())
+    }) {
+        return Err(RenameAssemblyIssue::MissingReferenceName(&edge.site));
+    }
 
     let mut files = BTreeMap::new();
     let admit =
@@ -389,4 +401,212 @@ pub fn check_rename_authority(
         return Err(RenameAuthorityChanged);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod convention_reference_rename_tests {
+    use super::*;
+    use crate::analyzer::structural::edges::{EdgeProvenance, OwnerRelation, SiteClass};
+    use crate::analyzer::{
+        CodeUnitIndex, CodeUnitType, DeclarationInfo, Language, SignatureMetadata, TestProject,
+    };
+    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind;
+    use brokk_bifrost_core::analyzer::usages::model::UsageHitKind;
+    use brokk_bifrost_store_api::reference_vocabulary::ReferenceEdgeRow;
+    use std::collections::BTreeSet;
+
+    struct NeverCalledHooks;
+
+    impl ExactRenameHooks for NeverCalledHooks {
+        type FileState = ();
+
+        fn admit_source(
+            &self,
+            _file: &ProjectFile,
+            _source: &str,
+        ) -> Result<Self::FileState, RenameSourceIssue> {
+            Ok(())
+        }
+    }
+
+    struct RefusalAnalyzer {
+        project: TestProject,
+    }
+
+    impl CodeUnitIndex for RefusalAnalyzer {
+        fn project(&self) -> &dyn Project {
+            &self.project
+        }
+        fn languages(&self) -> BTreeSet<Language> {
+            BTreeSet::from([Language::Scala])
+        }
+        fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn declarations(&self, _: &ProjectFile) -> BTreeSet<CodeUnit> {
+            BTreeSet::new()
+        }
+        fn search_definitions(&self, _: &str, _: bool) -> BTreeSet<CodeUnit> {
+            unimplemented!()
+        }
+        fn enclosing_code_unit(&self, _: &ProjectFile, _: &Range) -> Option<CodeUnit> {
+            None
+        }
+        fn enclosing_code_unit_for_lines(
+            &self,
+            _: &ProjectFile,
+            _: usize,
+            _: usize,
+        ) -> Option<CodeUnit> {
+            None
+        }
+        fn get_skeleton(&self, _: &CodeUnit) -> Option<String> {
+            unimplemented!()
+        }
+        fn get_skeleton_header(&self, _: &CodeUnit) -> Option<String> {
+            unimplemented!()
+        }
+        fn get_sources(&self, _: &CodeUnit, _: bool) -> BTreeSet<String> {
+            unimplemented!()
+        }
+        fn signature_metadata(&self, _: &CodeUnit) -> Vec<SignatureMetadata> {
+            Vec::new()
+        }
+    }
+
+    impl IAnalyzer for RefusalAnalyzer {
+        fn update_with_listing(
+            &self,
+            _: &BTreeSet<ProjectFile>,
+            _: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Self {
+            unimplemented!()
+        }
+        fn update_all(&self) -> Self {
+            unimplemented!()
+        }
+        fn is_access_expression(&self, _: &ProjectFile, _: usize, _: usize) -> bool {
+            unimplemented!()
+        }
+        fn find_nearest_declaration(
+            &self,
+            _: &ProjectFile,
+            _: usize,
+            _: usize,
+            _: &str,
+        ) -> Option<DeclarationInfo> {
+            unimplemented!()
+        }
+    }
+
+    fn edge_of(
+        target: &CodeUnit,
+        site_kind: Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind>,
+    ) -> ReferenceEdgeRow {
+        ReferenceEdgeRow {
+            dispatch_extensibility: None,
+            site: EdgeSite {
+                file: target.source().clone(),
+                range: Range {
+                    start_byte: 0,
+                    end_byte: 5,
+                    start_line: 1,
+                    end_line: 1,
+                },
+                ast_id: None,
+                enclosing: None,
+                site_kind,
+            },
+            target: target.clone(),
+            reference_kind: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(
+                None,
+            ),
+            proof: UsageProof::Proven,
+            ambiguous_candidate: false,
+            usage_kind: UsageHitKind::Reference,
+            site_class: SiteClass::UseSite,
+            owner_relation: OwnerRelation::External,
+            provenance: EdgeProvenance::Inverse,
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn convention_edge_is_refused_by_construction() {
+        let root = tempfile::tempdir().expect("temp root");
+        let project = TestProject::new(root.path().to_path_buf(), Language::Scala);
+        let analyzer = RefusalAnalyzer {
+            project: TestProject::new(root.path().to_path_buf(), Language::Scala),
+        };
+        let target = CodeUnit::new(
+            ProjectFile::new(root.path(), "Main.scala"),
+            CodeUnitType::Class,
+            "p",
+            "apply",
+        );
+        let limits = || RenameAssemblyLimits {
+            max_usages: 10,
+            max_files: 10,
+        };
+        let hooks = NeverCalledHooks;
+        let cancellation = CancellationToken::new();
+
+        // A hand-built convention edge (anchor text "apply" coincides with
+        // the member name) is refused before any source is read or edited.
+        let inventory = EdgeDerivationResult {
+            edges: vec![edge_of(
+                &target,
+                Some(ResolutionSiteKind::ConventionReference),
+            )],
+            completeness: EdgeCompleteness::Complete,
+            advisory_inactive_cfg_sites: Vec::new(),
+            provenance: EdgeProvenance::Inverse,
+            generation: 0,
+        };
+        let refused = assemble_exact_rename(
+            &analyzer,
+            &project,
+            &target,
+            "renamed",
+            &inventory,
+            limits(),
+            &cancellation,
+            &hooks,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(RenameAssemblyIssue::MissingReferenceName(site)) if site.site_kind == Some(ResolutionSiteKind::ConventionReference)
+            ),
+            "convention edge must refuse with MissingReferenceName"
+        );
+
+        // The same edge without the convention flag passes the refusal scan
+        // (and then fails later in this fake environment, on the missing
+        // source file), proving the refusal keys on the flag, not the text.
+        let ordinary = EdgeDerivationResult {
+            edges: vec![edge_of(&target, None)],
+            completeness: EdgeCompleteness::Complete,
+            advisory_inactive_cfg_sites: Vec::new(),
+            provenance: EdgeProvenance::Inverse,
+            generation: 0,
+        };
+        let proceeded = assemble_exact_rename(
+            &analyzer,
+            &project,
+            &target,
+            "renamed",
+            &ordinary,
+            limits(),
+            &cancellation,
+            &hooks,
+        );
+        assert!(
+            !matches!(
+                &proceeded,
+                Err(RenameAssemblyIssue::MissingReferenceName(site)) if site.site_kind == Some(ResolutionSiteKind::ConventionReference)
+            ),
+            "ordinary edge must not take the convention refusal"
+        );
+    }
 }

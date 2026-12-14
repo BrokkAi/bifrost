@@ -616,6 +616,9 @@ pub fn selected_rust_workspace_binding_world(
     rust: &RustAnalyzer,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> RustWorkspaceBindingWorldResult {
+    use brokk_bifrost_analysis::analyzer::store_bridge::{
+        SelectedStop, open_selected_from_overlays,
+    };
     let _timing = brokk_bifrost_core::profiling::scope("rust_selected::workspace_binding_world");
     if cancellation.is_cancelled() {
         return RustWorkspaceBindingWorldResult::Cancelled;
@@ -623,43 +626,27 @@ pub fn selected_rust_workspace_binding_world(
     let generation = rust.inner.project().analysis_generation();
     let snapshots = rust.inner.selected_workspace_snapshots();
     let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
-    let (masks, content_mounts) = match rust
-        .inner
-        .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), cancellation)
-    {
-        Ok(SelectedResolutionOverlayInputsOutcome::Ready {
-            masks,
-            content_mounts,
-        }) => (masks, content_mounts),
-        Ok(SelectedResolutionOverlayInputsOutcome::Unavailable(reason)) => {
-            return RustWorkspaceBindingWorldResult::Unavailable(format!("{reason:?}"));
-        }
-        Ok(SelectedResolutionOverlayInputsOutcome::Stale(reason)) => {
-            return RustWorkspaceBindingWorldResult::Stale(format!("{reason:?}"));
-        }
-        Ok(SelectedResolutionOverlayInputsOutcome::Cancelled) => {
-            return RustWorkspaceBindingWorldResult::Cancelled;
-        }
-        Err(error) => {
-            return RustWorkspaceBindingWorldResult::StoreError(error.to_string());
-        }
-    };
-    let input = rust
-        .selected_resolution_operation_input(snapshots.as_ref(), &languages, &masks)
-        .with_content_mounts(content_mounts);
     let operation: Box<dyn RustSelectedOperation<'_> + '_> = match rust
         .inner
-        .analyzer_store()
-        .open_selected_operation(input, cancellation)
-    {
-        Ok(SelectedOperationOpenOutcome::Ready(operation)) => operation,
-        Ok(SelectedOperationOpenOutcome::Unavailable(reason)) => {
+        .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), cancellation)
+        .and_then(|overlays| {
+            open_selected_from_overlays(
+                &rust.inner,
+                overlays,
+                snapshots.as_ref(),
+                &languages,
+                cancellation,
+                |input| rust.with_selected_rust_services(input),
+            )
+        }) {
+        Ok(Ok(operation)) => operation,
+        Ok(Err(SelectedStop::Unavailable(reason))) => {
             return RustWorkspaceBindingWorldResult::Unavailable(format!("{reason:?}"));
         }
-        Ok(SelectedOperationOpenOutcome::Stale(reason)) => {
+        Ok(Err(SelectedStop::Stale(reason))) => {
             return RustWorkspaceBindingWorldResult::Stale(format!("{reason:?}"));
         }
-        Ok(SelectedOperationOpenOutcome::Cancelled) => {
+        Ok(Err(SelectedStop::Cancelled)) => {
             return RustWorkspaceBindingWorldResult::Cancelled;
         }
         Err(error) => {
@@ -669,6 +656,11 @@ pub fn selected_rust_workspace_binding_world(
     let definition_timing = brokk_bifrost_core::profiling::scope("rust_selected::definition_units");
     let definition_units = match operation.rust_binding_definition_units(cancellation) {
         Ok(SelectedRustBindingDefinitionUnitsOutcome::Ready(units)) => units,
+        Ok(SelectedRustBindingDefinitionUnitsOutcome::Unavailable) => {
+            return RustWorkspaceBindingWorldResult::Unavailable(
+                "selected Rust definition inventory unavailable".into(),
+            );
+        }
         Ok(SelectedRustBindingDefinitionUnitsOutcome::Cancelled) => {
             return RustWorkspaceBindingWorldResult::Cancelled;
         }

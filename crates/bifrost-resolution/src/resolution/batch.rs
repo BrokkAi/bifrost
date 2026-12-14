@@ -158,7 +158,7 @@ pub struct WithheldLexicalTargets {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DemandedReferenceEntry {
-    pub(super) answer: super::fact_resolution::SharedAnswer,
+    pub(super) answer: super::fact_resolution::AnswerEntry,
     pub(super) scope: Option<super::ClosedQueryScope>,
     pub(super) withheld: Option<WithheldLexicalTargets>,
     pub(super) consumed_walk: bool,
@@ -263,19 +263,20 @@ impl ForwardCandidateArtifactCache {
     pub(super) fn retain_demanded_reference_answer(
         &mut self,
         key: DemandedReferenceKey,
-        finalized: super::fact_resolution::FinalizedLexicalAnswer,
+        finalized: super::fact_resolution::MemoizedLexicalAnswer,
         query_scope: Option<super::ClosedQueryScope>,
         obligations: super::QueryObligations,
     ) {
         // Ordinary route-discharge receipts are evaluator-local. This memo
         // carries only the immutable lexical value and its query scope/pending
         // assumptions, not whichever unrelated receipts its consumer held.
+        let (answer, withheld, consumed_walk, labelled_incomplete) = finalized.into_parts();
         let mut entry = DemandedReferenceEntry {
-            answer: finalized.answer,
+            answer,
             scope: query_scope,
-            withheld: finalized.withheld,
-            consumed_walk: finalized.consumed_walk,
-            labelled_incomplete: finalized.labelled_incomplete,
+            withheld,
+            consumed_walk,
+            labelled_incomplete,
         };
         let mut scope = obligations;
         if let Some(existing) = self.demanded_reference_answers.get(&key) {
@@ -312,11 +313,16 @@ impl ForwardCandidateArtifactCache {
     /// seed-key profile counts those separately for seeds).
     pub(super) fn demanded_reference_memo_size(&self) -> (usize, usize) {
         let mut bytes = 0_usize;
+        let mut seen_evidence = HashSet::default();
         for (key, answer) in &self.demanded_reference_answers {
             // Instrumentation does not consume a binding, but uses the same
             // recording accessor with a local accounting scope.
             let mut scope = super::QueryObligations::empty();
-            bytes += size_of_val(key) + answer.read(&mut scope).answer.structural_bytes();
+            bytes += size_of_val(key)
+                + answer
+                    .read(&mut scope)
+                    .answer
+                    .structural_bytes(&mut seen_evidence);
         }
         (self.demanded_reference_answers.len(), bytes)
     }
@@ -530,6 +536,13 @@ impl<'a> SelectedContextPathFragmentSource<'a> {
 }
 
 impl BatchResolutionFragmentSource for SelectedContextPathFragmentSource<'_> {
+    fn go_import_publication(
+        &self,
+        definition: SemanticId,
+    ) -> StoreResult<Option<super::selected_context::GoRemoteImportPublication>> {
+        self.base.go_import_publication(definition)
+    }
+
     fn root_reference_token(
         &self,
         reference: SemanticId,
@@ -2315,6 +2328,13 @@ impl SelectedContextOverlayFragmentSource<'_> {
 }
 
 impl BatchResolutionFragmentSource for SelectedContextOverlayFragmentSource<'_> {
+    fn go_import_publication(
+        &self,
+        definition: SemanticId,
+    ) -> StoreResult<Option<super::selected_context::GoRemoteImportPublication>> {
+        self.base.go_import_publication(definition)
+    }
+
     fn root_reference_token(
         &self,
         reference: SemanticId,

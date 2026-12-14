@@ -969,12 +969,17 @@ fn read_project_bounded_bytes_inner(
 /// failure, a breached limit and cancellation are pushed onto `diagnostics`
 /// under `code_prefix` (`rust`, `ruby`) and the shared `limit.*` codes, with
 /// `ecosystem` naming the build tool in each message. Returns the snapshots,
-/// the bytes they hold, and whether acquisition was cancelled.
+/// the bytes they hold, and whether acquisition was cancelled. Matching
+/// listing omissions are reported using `dir_may_contain` for directory scope;
+/// `NotSelected` remains the caller's subset
+/// domain (#20958 tracks subset census semantics).
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn select_dependency_input_snapshots(
     project: &dyn crate::analyzer::Project,
     ecosystem: &str,
     code_prefix: &str,
+    dir_may_contain: impl Fn(&Path) -> bool,
     is_input: impl Fn(&Path) -> bool,
     limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
@@ -989,7 +994,7 @@ pub fn select_dependency_input_snapshots(
 ) {
     let mut selected = Vec::new();
     let mut bytes = 0_u64;
-    let files = match project.all_files_shared() {
+    let listing = match project.all_files_with_omissions() {
         Ok(files) => files,
         Err(error) => {
             diagnostics.push(dependency_diagnostic(
@@ -1000,7 +1005,66 @@ pub fn select_dependency_input_snapshots(
             return (selected, bytes, false);
         }
     };
-    for file in files.iter().filter(|file| is_input(file.rel_path())) {
+    let mut matcher =
+        brokk_bifrost_core::analyzer::project::ListingOmissionMatcher::new(listing.omissions());
+    let sorted_omissions;
+    let omissions: Vec<&brokk_bifrost_core::analyzer::project::WorkspaceFileOmission> =
+        if matcher.has_directory_links() {
+            let mut refs: Vec<_> = listing.omissions().iter().collect();
+            refs.sort_unstable();
+            sorted_omissions = true;
+            refs
+        } else {
+            sorted_omissions = false;
+            listing.omissions().iter().collect()
+        };
+    let mut matching_omissions = Vec::new();
+    for omission in omissions {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            diagnostics.push(dependency_diagnostic(
+                &format!("{code_prefix}.evidence.cancelled"),
+                None,
+                format!("{ecosystem} file acquisition cancelled"),
+            ));
+            return (selected, bytes, true);
+        }
+        if !matcher.omission_may_hide(omission, &dir_may_contain, &is_input) {
+            continue;
+        }
+        // A live listing records admitted files as both files and rows:
+        // contained regular-file symlinks, and non-UTF-8 names read by raw
+        // `OsStr` path. Neither row describes an omitted input.
+        if matches!(
+            omission.reason,
+            brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason::Symlink
+                | brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason::NonUtf8Name
+        ) && listing
+            .files()
+            .contains(&brokk_bifrost_core::analyzer::model::ProjectFile::new(
+                project.root().to_path_buf(),
+                omission.path.clone(),
+            ))
+        {
+            continue;
+        }
+        matching_omissions.push(omission);
+    }
+    if !sorted_omissions {
+        // Some project implementations return parallel-walk rows in arrival order.
+        matching_omissions.sort_unstable();
+    }
+    for omission in matching_omissions {
+        diagnostics.push(dependency_diagnostic(
+            &format!("{code_prefix}.files.omitted"),
+            (!omission.path.as_os_str().is_empty()).then_some(omission.path.as_path()),
+            format!("{ecosystem} input may be omitted: {:?}", omission.reason),
+        ));
+    }
+    for file in listing
+        .files()
+        .iter()
+        .filter(|file| is_input(file.rel_path()))
+    {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             diagnostics.push(dependency_diagnostic(
                 &format!("{code_prefix}.evidence.cancelled"),
@@ -1064,6 +1128,226 @@ mod tests {
     };
     use crate::analyzer::semantic_model::ExternalDiscoveryRead;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#20912: dependency snapshot selection silently missed omitted inputs")]
+    fn dependency_snapshot_omissions_respect_certified_entries() {
+        use crate::analyzer::semantic_model::{BoundedDependencyDiagnostics, DependencyPackLimits};
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
+        };
+        use std::{path::PathBuf, sync::Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let cases: Vec<(R, &str, Option<Vec<&str>>, bool)> = vec![
+            (
+                R::SymlinkToDirectory,
+                "link",
+                Some(vec!["README.md", "Cargo.toml"]),
+                true,
+            ),
+            (
+                R::SymlinkToDirectory,
+                "link",
+                Some(vec!["README.md"]),
+                false,
+            ),
+            (R::SymlinkToDirectory, "link", None, true),
+            (R::NotSupplied, "Cargo.toml", None, true),
+            (R::NotSupplied, "README.md", None, false),
+            (R::DanglingSymlink, "Cargo.toml", None, true),
+            (R::DanglingSymlink, "README.md", None, false),
+            (R::NotSelected, "", None, false),
+        ];
+        for (reason, path, entries, expected) in cases {
+            let row = WorkspaceFileOmission {
+                path: PathBuf::from(path),
+                reason,
+                link_target: (reason == R::SymlinkToDirectory && entries.is_some())
+                    .then(|| PathBuf::from("target")),
+                bounded: None,
+                directory_entries: entries
+                    .map(|e| Arc::from(e.into_iter().map(PathBuf::from).collect::<Vec<_>>())),
+            };
+            let project =
+                FileSetProject::from_listing(dir.path(), Vec::<PathBuf>::new(), vec![row]);
+            let limits = DependencyPackLimits::default();
+            let mut diagnostics = BoundedDependencyDiagnostics::new(&limits);
+            let (selected, bytes, cancelled) = super::select_dependency_input_snapshots(
+                &project,
+                "Cargo",
+                "rust",
+                |_| true,
+                |p| p.file_name().is_some_and(|n| n == "Cargo.toml"),
+                &limits,
+                None,
+                &mut diagnostics,
+            );
+            assert!(selected.is_empty());
+            assert_eq!(bytes, 0);
+            assert!(!cancelled);
+            assert_eq!(
+                diagnostics.diagnostics.len(),
+                usize::from(expected),
+                "{reason:?} {path}"
+            );
+            if expected {
+                assert_eq!(diagnostics.diagnostics[0].code, "rust.files.omitted");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#20912: admitted file symlink rows must not report omitted inputs")]
+    fn dependency_snapshot_admitted_symlink_is_not_omitted() {
+        use crate::analyzer::semantic_model::{BoundedDependencyDiagnostics, DependencyPackLimits};
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use std::path::PathBuf;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let row = WorkspaceFileOmission {
+            path: PathBuf::from("Cargo.toml"),
+            reason: WorkspaceFileOmissionReason::Symlink,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let project =
+            FileSetProject::from_listing(dir.path(), [PathBuf::from("Cargo.toml")], vec![row]);
+        let limits = DependencyPackLimits::default();
+        let mut diagnostics = BoundedDependencyDiagnostics::new(&limits);
+        let (selected, _, cancelled) = super::select_dependency_input_snapshots(
+            &project,
+            "Cargo",
+            "rust",
+            |_| true,
+            |p| p == Path::new("Cargo.toml"),
+            &limits,
+            None,
+            &mut diagnostics,
+        );
+        assert!(!cancelled);
+        assert_eq!(selected.len(), 1);
+        assert!(diagnostics.diagnostics.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20912: admitted non-UTF-8 files were mistaken for omitted inputs")]
+    fn dependency_snapshot_admitted_non_utf8_is_not_omitted() {
+        use crate::analyzer::semantic_model::{BoundedDependencyDiagnostics, DependencyPackLimits};
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from(OsString::from_vec(b"extra\xff.gemspec".to_vec()));
+        std::fs::write(dir.path().join(&path), "Gem::Specification.new\n").unwrap();
+        let row = WorkspaceFileOmission {
+            path: path.clone(),
+            reason: WorkspaceFileOmissionReason::NonUtf8Name,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        for admitted in [false, true] {
+            let files = admitted.then(|| path.clone());
+            let project = FileSetProject::from_listing(dir.path(), files, vec![row.clone()]);
+            let limits = DependencyPackLimits::default();
+            let mut diagnostics = BoundedDependencyDiagnostics::new(&limits);
+            let (selected, bytes, cancelled) = super::select_dependency_input_snapshots(
+                &project,
+                "Bundler",
+                "ruby",
+                |_| true,
+                |candidate| {
+                    candidate
+                        .extension()
+                        .is_some_and(|extension| extension == "gemspec")
+                },
+                &limits,
+                None,
+                &mut diagnostics,
+            );
+            assert!(!cancelled);
+            assert_eq!(selected.len(), usize::from(admitted), "admitted={admitted}");
+            assert_eq!(bytes > 0, admitted, "admitted={admitted}");
+            assert_eq!(
+                diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "ruby.files.omitted"),
+                !admitted,
+                "admitted={admitted}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#20912: certified links retain special entries and excluded directory scope")]
+    fn dependency_snapshot_scoped_special_omissions() {
+        use crate::analyzer::semantic_model::{BoundedDependencyDiagnostics, DependencyPackLimits};
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
+        };
+        use std::{path::PathBuf, sync::Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let make =
+            |path: &str, reason: R, target: Option<&str>, certified: bool| WorkspaceFileOmission {
+                path: PathBuf::from(path),
+                reason,
+                link_target: target.map(PathBuf::from),
+                bounded: None,
+                directory_entries: certified.then(|| Arc::from([PathBuf::from("README.md")])),
+            };
+        let scope = |p: &Path| !p.components().any(|c| c.as_os_str() == "node_modules");
+        for (rows, expected) in [
+            (
+                vec![make("node_modules/ext", R::SymlinkToDirectory, None, false)],
+                0,
+            ),
+            (
+                vec![
+                    make(
+                        "app",
+                        R::SymlinkToDirectory,
+                        Some("node_modules/vendor"),
+                        true,
+                    ),
+                    make(
+                        "node_modules/vendor/package-lock.json",
+                        R::DanglingSymlink,
+                        None,
+                        false,
+                    ),
+                ],
+                1,
+            ),
+        ] {
+            let project = FileSetProject::from_listing(dir.path(), Vec::<PathBuf>::new(), rows);
+            let limits = DependencyPackLimits::default();
+            let mut diagnostics = BoundedDependencyDiagnostics::new(&limits);
+            let (_, _, cancelled) = super::select_dependency_input_snapshots(
+                &project,
+                "npm",
+                "npm",
+                scope,
+                |p| scope(p) && p.file_name().is_some_and(|n| n == "package-lock.json"),
+                &limits,
+                None,
+                &mut diagnostics,
+            );
+            assert!(!cancelled);
+            assert_eq!(diagnostics.diagnostics.len(), expected);
+            if expected == 1 {
+                assert_eq!(diagnostics.diagnostics[0].code, "npm.files.omitted");
+            }
+        }
+    }
 
     #[test]
     fn bounded_reads_accept_exact_and_zero_limits() {

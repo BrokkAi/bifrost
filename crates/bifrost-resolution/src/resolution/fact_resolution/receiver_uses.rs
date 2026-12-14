@@ -220,7 +220,7 @@ impl<'source> DemandFactEvaluationTask<'source> {
             .union(scope);
         assert!(
             self.typed_reference_answers
-                .insert(reference, answer)
+                .insert(reference, AnswerEntry::pending_member_evidence(answer))
                 .is_none(),
             "typed reference answer is inserted only once"
         );

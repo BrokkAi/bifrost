@@ -44,6 +44,8 @@ pub struct GitHistoryOverlay {
 #[derive(Clone, Copy)]
 enum ToolPathArgument {
     StringArray(&'static str),
+    /// Complexity selectors accept directories, including the workspace root.
+    ComplexityArray(&'static str),
     ObjectArrayString(&'static str, &'static str),
     OptionalString(&'static str),
     GetFileContents,
@@ -56,8 +58,8 @@ enum ToolPathArgument {
 
 fn tool_path_arguments(tool_name: &str) -> &'static [ToolPathArgument] {
     use ToolPathArgument::{
-        GetFileContents, LspRequest, ObjectArrayString, OptionalString, QueryCodeScopes,
-        StringArray, WorkspaceFile,
+        ComplexityArray, GetFileContents, LspRequest, ObjectArrayString, OptionalString,
+        QueryCodeScopes, StringArray, WorkspaceFile,
     };
 
     const GET_SUMMARIES: &[ToolPathArgument] = &[StringArray("targets")];
@@ -72,6 +74,7 @@ fn tool_path_arguments(tool_name: &str) -> &'static [ToolPathArgument] {
     const QUERY_CODE: &[ToolPathArgument] = &[QueryCodeScopes, WorkspaceFile("query_file")];
     const SEARCH_FILE_CONTENTS: &[ToolPathArgument] = &[OptionalString("file_path")];
     const COMPLEXITY_FILES: &[ToolPathArgument] = &[StringArray("file_paths")];
+    const SCOPED_COMPLEXITY: &[ToolPathArgument] = &[ComplexityArray("file_paths")];
     const LSP: &[ToolPathArgument] = &[LspRequest];
 
     match tool_name {
@@ -89,9 +92,8 @@ fn tool_path_arguments(tool_name: &str) -> &'static [ToolPathArgument] {
         "search_file_contents" => SEARCH_FILE_CONTENTS,
         "lsp" => LSP,
         "list_function_sources" => SCAN_USAGES_BY_REFERENCE,
-        "compute_cyclomatic_complexity"
-        | "compute_cognitive_complexity"
-        | "report_comment_density_for_files"
+        "compute_cyclomatic_complexity" | "compute_cognitive_complexity" => SCOPED_COMPLEXITY,
+        "report_comment_density_for_files"
         | "report_exception_handling_smells"
         | "report_test_assertion_smells"
         | "report_structural_clone_smells"
@@ -110,6 +112,9 @@ pub fn normalize_tool_arguments(
         match *path_argument {
             ToolPathArgument::StringArray(field) => {
                 normalize_string_array_field(&mut arguments, field, workspace_root)?
+            }
+            ToolPathArgument::ComplexityArray(field) => {
+                normalize_complexity_array_field(&mut arguments, field, workspace_root)?
             }
             ToolPathArgument::ObjectArrayString(array_field, string_field) => {
                 normalize_object_array_string_field(
@@ -217,6 +222,12 @@ pub fn normalize_tool_arguments_for_cli(
                 )?
             }
             ToolPathArgument::OptionalString(field) => normalize_cli_optional_string_field(
+                &mut arguments,
+                field,
+                workspace_root,
+                &mut overlays,
+            )?,
+            ToolPathArgument::ComplexityArray(field) => normalize_cli_complexity_array_field(
                 &mut arguments,
                 field,
                 workspace_root,
@@ -432,6 +443,34 @@ fn normalize_cli_string_array_field(
 ) -> Result<(), String> {
     normalize_string_array_field_with(arguments, field, |raw| {
         normalize_cli_path_argument(raw, workspace_root, overlays)
+    })
+}
+
+fn normalize_cli_complexity_array_field(
+    arguments: &mut Value,
+    field: &str,
+    workspace_root: &Path,
+    overlays: &mut GitHistoryOverlays,
+) -> Result<(), String> {
+    normalize_string_array_field_with(arguments, field, |raw| {
+        if parse_rev_path(raw.trim()).is_some() {
+            return normalize_cli_path_argument(raw, workspace_root, overlays);
+        }
+        normalize_mcp_path_argument(raw, workspace_root).map(workspace_root_as_dot)
+    })
+}
+
+/// An absolute path that names the workspace root normalizes to the empty
+/// relative path, which a selector reads as blank. For a selector that accepts
+/// directories the root is `.`. A relative empty string stays empty (it
+/// normalizes to `None`) and is still rejected as blank.
+fn workspace_root_as_dot(normalized: Option<String>) -> Option<String> {
+    normalized.map(|path| {
+        if path.is_empty() {
+            ".".to_string()
+        } else {
+            path
+        }
     })
 }
 
@@ -695,6 +734,16 @@ fn normalize_string_array_field(
 ) -> Result<(), String> {
     normalize_string_array_field_with(arguments, field, |raw| {
         normalize_mcp_path_argument(raw, workspace_root)
+    })
+}
+
+fn normalize_complexity_array_field(
+    arguments: &mut Value,
+    field: &str,
+    workspace_root: &Path,
+) -> Result<(), String> {
+    normalize_string_array_field_with(arguments, field, |raw| {
+        normalize_mcp_path_argument(raw, workspace_root).map(workspace_root_as_dot)
     })
 }
 
@@ -1250,6 +1299,74 @@ mod tests {
             cyclomatic["inputSchema"]["properties"]["threshold"]["default"],
             10
         );
+        for name in [
+            "compute_cyclomatic_complexity",
+            "compute_cognitive_complexity",
+        ] {
+            let tool = descriptors
+                .iter()
+                .find(|item| item["name"] == name)
+                .expect("complexity descriptor");
+            let schema = &tool["inputSchema"];
+            // `file_paths` is optional: omitted means the whole workspace.
+            assert!(schema.get("required").is_none(), "{name}: {schema}");
+            assert_eq!(schema["properties"]["include_tests"]["default"], false);
+            assert_eq!(schema["properties"]["include_all"]["default"], false);
+            assert_eq!(schema["properties"]["limit"]["minimum"], 1);
+            assert_eq!(schema["properties"]["offset"]["default"], 0);
+        }
+    }
+
+    #[test]
+    fn complexity_paths_normalize_directories_and_globs_and_tolerate_omission() {
+        let root = TempDir::new().expect("workspace");
+        for tool in [
+            "compute_cyclomatic_complexity",
+            "compute_cognitive_complexity",
+        ] {
+            let normalized = normalize_tool_arguments(
+                tool,
+                json!({ "file_paths": ["src/", "**/*.rs"], "include_all": true }),
+                root.path(),
+            )
+            .expect("selectors");
+            assert_eq!(normalized["file_paths"], json!(["src/", "**/*.rs"]));
+            let omitted = normalize_tool_arguments(tool, json!({}), root.path()).expect("omitted");
+            assert_eq!(omitted, json!({}));
+        }
+    }
+
+    #[test]
+    fn complexity_selectors_keep_the_absolute_workspace_root_as_dot() {
+        let root = TempDir::new().expect("workspace");
+        let abs = root.path().display().to_string();
+        let with_slash = format!("{abs}/");
+        let dotted = format!("{abs}/sub/..");
+        for tool in [
+            "compute_cyclomatic_complexity",
+            "compute_cognitive_complexity",
+        ] {
+            let arguments = || json!({ "file_paths": [abs, with_slash, dotted, ""] });
+            let normalized =
+                normalize_tool_arguments(tool, arguments(), root.path()).expect("selectors");
+            assert_eq!(
+                normalized["file_paths"],
+                json!([".", ".", ".", ""]),
+                "{tool}"
+            );
+            let (cli, overlays) =
+                normalize_tool_arguments_for_cli(tool, arguments(), root.path()).expect("cli");
+            assert_eq!(cli["file_paths"], json!([".", ".", ".", ""]), "{tool}");
+            assert!(overlays.is_empty());
+        }
+        // A file-only argument keeps its normalization: the root is no file.
+        let seeds = normalize_tool_arguments(
+            "most_relevant_files",
+            json!({ "seed_file_paths": [abs] }),
+            root.path(),
+        )
+        .expect("seeds");
+        assert_eq!(seeds["seed_file_paths"], json!([""]));
     }
 
     /// Stages and commits `paths` (already written under `repo`'s workdir),

@@ -61,9 +61,7 @@ fn rejects_changed_authority(family: WorkspaceFactFamily) {
             "pkg/__init__.py",
             "import os\n__path__.append(os.path.join(os.path.dirname(__file__), 'pkg'))\n",
         ),
-        WorkspaceFactFamily::PythonDescendants
-        | WorkspaceFactFamily::PythonReverseImports
-        | WorkspaceFactFamily::PythonUsageIndex => (
+        WorkspaceFactFamily::PythonDescendants | WorkspaceFactFamily::PythonReverseImports => (
             "unimported.py",
             "from b import Other\nclass Extra(Other):\n    pass\n",
         ),
@@ -195,4 +193,3 @@ mod python_descendants {
     }
 }
 family_cases!(python_reverse_imports, PythonReverseImports);
-family_cases!(python_usage_index, PythonUsageIndex);

@@ -629,6 +629,12 @@ impl UnitRowItem {
             .find(|field| field.name.as_ref() == name)
             .map(|field| field.value.borrowed());
         if value.is_none()
+            && self.projected_field_names.is_empty()
+            && self.domain.is_row_envelope_path_field(name)
+        {
+            return Ok(Some(CodeQueryRowScalarRef::String(&self.path)));
+        }
+        if value.is_none()
             && self.domain == DetailedCodeQueryDomain::CallSite
             && name == "self_recursion_bound"
         {
@@ -1098,7 +1104,8 @@ impl UnitRowItemTerminal {
                 },
             },
             CodeQueryResultValue::GuardedPath { .. }
-            | CodeQueryResultValue::ContractCase { .. } => return None,
+            | CodeQueryResultValue::ContractCase { .. }
+            | CodeQueryResultValue::ValueTransfer { .. } => return None,
             CodeQueryResultValue::LexicalScope { .. }
             | CodeQueryResultValue::ResolutionCandidate { .. }
             | CodeQueryResultValue::StateEvent { .. }
@@ -1271,6 +1278,11 @@ fn row_path(value: &CodeQueryResultValue) -> &str {
         CodeQueryResultValue::ContractCase { value } => {
             value.exit.file.as_deref().unwrap_or_default()
         }
+        CodeQueryResultValue::ValueTransfer { value } => value
+            .selected_port
+            .site
+            .as_ref()
+            .map_or("", |site| site.file.as_str()),
         CodeQueryResultValue::LoopRelation { value } => &value.path,
         CodeQueryResultValue::FailureHandlerState { value } => &value.path,
         CodeQueryResultValue::StatementReachability { value } => &value.path,
@@ -1861,6 +1873,72 @@ pub struct UnitRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_path_uses_envelope_unless_explicitly_projected() {
+        let mut item = CodeQueryResultItem {
+            value: CodeQueryResultValue::Declaration {
+                value: CodeQueryDeclaration {
+                    path: "src/a.rs".into(),
+                    language: "rust",
+                    kind: "function",
+                    fq_name: "a".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    signature: None,
+                    id: None,
+                    site_id: None,
+                    node_range: None,
+                    semantic_model: None,
+                },
+            },
+            provenance: Vec::new(),
+            provenance_truncated: false,
+            row_projection: Vec::new(),
+        };
+        let wire = serde_json::to_value(&item).unwrap();
+        let mut unit = UnitRowItem::project(&item);
+        assert!(
+            !unit
+                .fields
+                .iter()
+                .any(|field| field.name.as_ref() == "path")
+        );
+        let encoded = serde_json::to_value(&unit).unwrap();
+        assert_eq!(encoded["path"], "src/a.rs");
+        assert!(
+            !encoded["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field["name"] == "path")
+        );
+        assert_eq!(serde_json::to_value(&item).unwrap(), wire);
+        for domain in [
+            DetailedCodeQueryDomain::StructuralMatch,
+            DetailedCodeQueryDomain::Declaration,
+            DetailedCodeQueryDomain::CallSite,
+            DetailedCodeQueryDomain::CallShape,
+            DetailedCodeQueryDomain::CallBinding,
+        ] {
+            unit.domain = domain;
+            assert!(matches!(
+                unit.field("path"),
+                Ok(Some(CodeQueryRowScalarRef::String("src/a.rs")))
+            ));
+        }
+        item.row_projection
+            .push(crate::query::QueryRowProjectionColumn {
+                source: "path".into(),
+                name: "source_path".into(),
+            });
+        let explicit = UnitRowItem::project(&item);
+        assert!(matches!(
+            explicit.field("source_path"),
+            Ok(Some(CodeQueryRowScalarRef::String("src/a.rs")))
+        ));
+        assert!(explicit.field("path").is_err());
+    }
 
     #[test]
     fn unprepared_explicit_demand_field_is_unavailable_without_enumeration() {

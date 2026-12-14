@@ -19,6 +19,7 @@ fn decoded_callable_name_is_not_exclusion_authority_after_a_rename() {
             "pub struct S; impl S {{ pub fn {name}(&self) {{}} pub fn other(&self) {{}} }} pub fn run(x: S) {{ x.{name}(); }}\n"
         )).unwrap();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let target = analyzer
             .get_declarations(&project.file("src/lib.rs"))

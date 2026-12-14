@@ -1767,29 +1767,10 @@ impl RustSourceStorage for AnalyzerStore {
             let Some(macro_arguments) = crate::analyzer::store::source_facts::rust_items::read_rust_macro_argument_attributes(
                 tx, blob_id, 0..=i64::MAX, keep_going,
             )? else { return Ok(None); };
-            let mut statement = tx.prepare_cached(
-                "SELECT declaration, enclosing_scope FROM resolution_rust_impl_declarations
-                 WHERE blob_id=?1 AND enclosing_scope IS NOT NULL ORDER BY declaration",
-            )?;
-            record_rust_inventory_statement();
-            let mut rows = statement.query([blob_id])?;
-            let mut native_impl_scopes = Vec::new();
-            while let Some(row) = rows.next()? {
-                if !keep_going() {
-                    return Ok(None);
-                }
-                native_impl_scopes.push((
-                    SourceDeclarationId::new(row.get(0)?),
-                    brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeId::new(
-                        row.get(1)?,
-                    ),
-                ));
-            }
-            drop(rows);
-            drop(statement);
             let item_facts = RustItemSourceFacts {
                 macro_arguments,
-                native_impl_scopes,
+                // Populated by parsing for publication, not read back from resolution rows.
+                native_impl_scopes: Vec::new(),
                 impl_census_boundaries,
                 contexts,
                 syntax,

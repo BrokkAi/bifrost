@@ -38,13 +38,23 @@ pub(super) fn statement_fact_expansions(
         );
     }
     let mut reuse = brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::Content;
-    let rows = analyzer.statement_source_facts(&seed.file, &mut reuse);
+    let (rows, stopped) =
+        crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+            analyzer.statement_source_facts(&seed.file, &mut reuse)
+        });
     // The facts' verdict joins the query's; without a semantic context there
     // is no query verdict here, so it joins the current captures, where the
     // producer's ambient mark went.
     match semantic.as_mut() {
         Some(semantic) => semantic.join_reuse(reuse),
         None => analyzer.join_reuse_verdict(reuse),
+    }
+    if stopped {
+        super::fold_query_read_incompleteness_backend(
+            diagnostics,
+            [crate::analyzer::QueryReadIncomplete::ProviderNotPrepared],
+        );
+        return Vec::new();
     }
     let range = super::relations::seed_range(seed);
     report_undecided(

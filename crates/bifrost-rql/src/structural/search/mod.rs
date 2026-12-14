@@ -337,7 +337,6 @@ pub use expansions::{
 };
 #[allow(unused_imports)] // Compatibility path for the relocated partition contract.
 pub(crate) use units::plan_steps_preserve_file;
-mod contract_case_value;
 mod failure_handler_state;
 mod field_access;
 mod field_metadata;
@@ -409,7 +408,6 @@ use configuration::{
     ConfigurationFactKey, ConfigurationFactValue, ConfigurationFactsTraversalCache,
     execute_configuration_facts_seed,
 };
-use contract_case_value::ContractCaseValue;
 use control_relations::{ControlRelationKey, ControlRelationTraversalCache, ControlRelationValue};
 use cpp_expressions::CppExpressionValue;
 use cross_domain::{
@@ -436,6 +434,7 @@ use flow_state::{
 use guarded_paths::GuardedPathValue;
 use guards::{GuardKey, GuardValue};
 use literal_occurrences::LiteralOccurrenceValue;
+use located_row::{ContractCaseValue, LocatedRow, ValueTransferValue};
 use locks::LockHeldValue;
 use loop_relations::LoopRelationValue;
 use member_family::{MemberFamilyEdgeValue, MemberFamilyValue};
@@ -466,6 +465,7 @@ mod seed_memo_lifetime_tests;
 mod seeds;
 mod static_capability_admission;
 pub(crate) use static_capability_admission::static_capability_diagnostics_absent;
+mod located_row;
 mod semantic;
 mod taint;
 #[cfg(test)]
@@ -674,6 +674,7 @@ fn pipeline_value_leaf_retains_semantic_artifact(value: &PipelineValue) -> bool 
         | PipelineValue::ControlRelation(_)
         | PipelineValue::BranchRelation(_)
         | PipelineValue::ContractCase(_)
+        | PipelineValue::ValueTransfer(_)
         | PipelineValue::GuardedPath(_)
         | PipelineValue::LoopRelation(_)
         | PipelineValue::Directive(_)
@@ -762,6 +763,7 @@ fn pipeline_trace_value_retains_semantic_artifact(value: &PipelineTraceValue) ->
         | PipelineTraceValue::ControlRelation(_)
         | PipelineTraceValue::BranchRelation(_)
         | PipelineTraceValue::ContractCase(_)
+        | PipelineTraceValue::ValueTransfer(_)
         | PipelineTraceValue::GuardedPath(_)
         | PipelineTraceValue::LoopRelation(_)
         | PipelineTraceValue::Directive(_)
@@ -1299,6 +1301,10 @@ pub(crate) fn fold_query_read_incompleteness_backend(
                 CodeQueryDiagnosticCode::SemanticProviderFailed,
                 format!("internal invariant: {detail}"),
             ),
+            QueryReadIncomplete::ProviderNotPrepared => (
+                CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                "external provider is not prepared".to_owned(),
+            ),
             QueryReadIncomplete::SemanticModelsPending => (
                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                 "semantic models selected but not published".to_owned(),
@@ -1325,6 +1331,9 @@ pub(crate) fn fold_query_read_incompleteness_backend(
                 brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::Detail(detail) | brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::CppParseIncomplete(detail) => (
                     CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                     detail.to_string(),
+                ),
+                brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::NativeReason(_) => (
+                    CodeQueryDiagnosticCode::SemanticAnalysisPartial, cause.as_str().to_owned(),
                 ),
                 brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete => (
                     CodeQueryDiagnosticCode::SemanticAnalysisPartial,
@@ -1877,21 +1886,27 @@ pub use results::code_query_result_json_schema;
 pub use results::{
     CodeQueryContractCase, CodeQueryGuardedPath, ContractCaseKind, ContractCaseKindFilter,
     ContractConstructor, ContractConstructorIdentity, ContractConstructorVariant,
-    ContractErrorConversion, ContractErrorOrigin, ContractErrorOriginKind, ContractOperand,
-    ContractOperandFlow, ContractOperandLeaf, ContractOperandOpenReason, ContractOperandProjection,
-    ContractOutcome, GuardedPathAlternatives, GuardedPathArm, GuardedPathAsyncMode,
-    GuardedPathBinding, GuardedPathCallFrame, GuardedPathCollapsedBranch, GuardedPathContinuation,
-    GuardedPathContinuationKind, GuardedPathDirection, GuardedPathEvent, GuardedPathEventFilter,
-    GuardedPathEventKind, GuardedPathFeasibility, GuardedPathGuard, GuardedPathGuardKind,
-    GuardedPathHeldProofBasis, GuardedPathHeldStatus, GuardedPathHeldValue, GuardedPathLoopSummary,
-    GuardedPathMayPriorEvent, GuardedPathOpenFrontier, GuardedPathOpenKind, GuardedPathPriorEvent,
-    GuardedPathPriorOrdering, GuardedPathProcedureRef, GuardedPathRaiseCertainty,
-    GuardedPathReachingDef, GuardedPathSiteRef,
+    ContractDependency, ContractDependencyRole, ContractErrorConversion, ContractErrorOrigin,
+    ContractErrorOriginKind, ContractOperand, ContractOperandFlow, ContractOperandLeaf,
+    ContractOperandOpenReason, ContractOperandProjection, ContractOutcome, ContractPlace,
+    ContractPort, ContractStateWrite, ContractWriteOccurrence, GuardedPathAlternatives,
+    GuardedPathArm, GuardedPathAsyncMode, GuardedPathBinding, GuardedPathCallFrame,
+    GuardedPathCollapsedBranch, GuardedPathContinuation, GuardedPathContinuationKind,
+    GuardedPathDirection, GuardedPathEvent, GuardedPathEventFilter, GuardedPathEventKind,
+    GuardedPathFeasibility, GuardedPathGuard, GuardedPathGuardKind, GuardedPathHeldProofBasis,
+    GuardedPathHeldStatus, GuardedPathHeldValue, GuardedPathLoopSummary, GuardedPathMayPriorEvent,
+    GuardedPathOpenFrontier, GuardedPathOpenKind, GuardedPathPriorEvent, GuardedPathPriorOrdering,
+    GuardedPathProcedureRef, GuardedPathRaiseCertainty, GuardedPathReachingDef, GuardedPathSiteRef,
 };
 pub use results::{CodeQueryFlowRelation, CodeQueryStateEvent, CodeQueryStateEventRef};
 pub use results::{CodeQueryRelatedSource, CodeQuerySourceSpan};
 pub use results::{CodeQueryRewritePath, CodeQueryRewriteStep};
 pub use results::{CodeQueryRustMarkerImpl, CodeQueryRustMarkerUse};
+pub use results::{
+    CodeQueryValueTransfer, ValueTransferDirection, ValueTransferEndpoint,
+    ValueTransferEndpointKind, ValueTransferPort, ValueTransferProof, ValueTransferSelectedPort,
+    ValueTransferSelectedPortKind, ValueTransferStep, ValueTransferTag,
+};
 pub use results::{
     DetailedQueryResult, DiagnosticHandle, DiagnosticRef, PresentationDiagnostic, QueryDiagnostics,
     QueryResult, QueryResultItem, QueryResultValue,
@@ -3205,6 +3220,7 @@ enum PipelineValue {
     #[allow(dead_code, reason = "Slice 1 execution is a stub")]
     GuardedPath(Box<GuardedPathValue>),
     ContractCase(Box<ContractCaseValue>),
+    ValueTransfer(Box<ValueTransferValue>),
     LoopRelation(Box<LoopRelationValue>),
     Directive(BudgetedArc<DirectiveValue>),
     CppExpression(Box<CppExpressionValue>),
@@ -3438,6 +3454,7 @@ enum PipelineKey {
     BranchRelation(ProjectFile, String),
     GuardedPath(String),
     ContractCase(String),
+    ValueTransfer(String),
     LoopRelation(String),
     Directive(String),
     CppExpression(String),
@@ -3772,6 +3789,7 @@ impl PipelineValue {
             }
             Self::GuardedPath(value) => PipelineKey::GuardedPath(value.row.path_id.clone()),
             Self::ContractCase(value) => PipelineKey::ContractCase(value.row.case_id.clone()),
+            Self::ValueTransfer(value) => PipelineKey::ValueTransfer(value.row.transfer_id.clone()),
             Self::LoopRelation(value) => PipelineKey::LoopRelation(value.row.id.clone()),
             Self::Directive(value) => PipelineKey::Directive(value.row.id.clone()),
             Self::CppExpression(value) => PipelineKey::CppExpression(value.row.id.clone()),
@@ -4361,6 +4379,7 @@ enum PipelineTraceValue {
     BranchRelation(Box<BranchRelationValue>),
     GuardedPath(Box<GuardedPathValue>),
     ContractCase(Box<ContractCaseValue>),
+    ValueTransfer(Box<ValueTransferValue>),
     LoopRelation(Box<LoopRelationValue>),
     Directive(BudgetedArc<DirectiveValue>),
     CppExpression(Box<CppExpressionValue>),
@@ -6218,7 +6237,7 @@ enum DirectImportAccess<'a> {
 enum ImportSourceRead {
     Complete(Vec<ProjectFile>),
     Unsupported,
-    Incomplete,
+    Incomplete(Vec<ProjectFile>),
 }
 
 impl DirectImportAccess<'_> {
@@ -6230,7 +6249,7 @@ impl DirectImportAccess<'_> {
                 } else if graph.forward_relation_complete(std::slice::from_ref(file)) {
                     ImportSourceRead::Complete(graph.imports_of(file))
                 } else {
-                    ImportSourceRead::Incomplete
+                    ImportSourceRead::Incomplete(graph.imports_of(file))
                 }
             }
             Self::Snapshot(topology) => topology
@@ -7033,7 +7052,23 @@ fn execute_with_semantic_overlay(
     analyzer: &dyn IAnalyzer,
     query: &CodeQuery,
     limits: CodeQueryExecutionLimits,
-    execute: impl FnOnce(&AnalyzerQueryScope) -> DetailedCodeQueryResult,
+    mut execute: impl FnMut(&AnalyzerQueryScope) -> DetailedCodeQueryResult,
+) -> CodeQueryResult {
+    let token = CancellationToken::new();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        None,
+        || execute_with_semantic_overlay_once(analyzer, query, limits, &mut execute),
+        || analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &token, &token),
+        |outcome, _| (rust_placement_unready_result(analyzer, outcome), false),
+    )
+}
+
+fn execute_with_semantic_overlay_once(
+    analyzer: &dyn IAnalyzer,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    execute: &mut impl FnMut(&AnalyzerQueryScope) -> DetailedCodeQueryResult,
 ) -> CodeQueryResult {
     let activation = SemanticModelInput::capture(analyzer);
     let _semantic_model_scope = AnalyzerQueryScope::with_semantic_model_input(analyzer, activation);
@@ -7610,6 +7645,109 @@ fn unexecuted_depth_result(
 #[allow(clippy::too_many_arguments)]
 fn execute_request_internal(
     analyzer: &dyn IAnalyzer,
+    _scope: &AnalyzerQueryScope<'_>,
+    workspace: Option<&WorkspaceAnalyzer>,
+    flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    semantic_ir_build_cancellation: Option<&CancellationToken>,
+    cancellation: Option<&CancellationToken>,
+    registrations: Option<(
+        u64,
+        &ProtocolRegistrationSet,
+        Option<&ValueFlowPlanRegistrationSet>,
+        &TaintResultRegistrationSet,
+    )>,
+) -> CodeQueryResponse {
+    let build = semantic_ir_build_cancellation.cloned().unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            let attempt_scope = capturing_read_scope(analyzer, cancellation);
+            execute_request_internal_once(
+                analyzer,
+                &attempt_scope,
+                workspace,
+                flow_state,
+                query,
+                limits,
+                semantic_ir_build_cancellation,
+                cancellation,
+                registrations,
+            )
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, _| {
+            (
+                CodeQueryResponse::Results(rust_placement_unready_result(analyzer, outcome)),
+                false,
+            )
+        },
+    )
+}
+
+fn rust_placement_unready_result(
+    analyzer: &dyn IAnalyzer,
+    outcome: crate::analyzer::i_analyzer::RustPlacementRetryUnready<
+        crate::analyzer::store::StoreError,
+    >,
+) -> CodeQueryResult {
+    use crate::analyzer::ResolutionEnsureOutcome;
+    use crate::analyzer::i_analyzer::RustPlacementRetryUnready;
+    let outcome = match outcome {
+        RustPlacementRetryUnready::Ensure(outcome) => outcome,
+        RustPlacementRetryUnready::InvalidatedAfterEnsure => {
+            if crate::analyzer::i_analyzer::current_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return cancelled_query_result(session_subset(analyzer));
+            }
+            return semantic_ir_unready_result(
+                session_subset(analyzer),
+                CodeQueryDiagnosticCode::SemanticProviderFailed,
+                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                    "Rust declaration placement became unavailable during a concurrent publication",
+                ),
+            );
+        }
+    };
+    match outcome {
+        Ok(ResolutionEnsureOutcome::Cancelled) => cancelled_query_result(session_subset(analyzer)),
+        Ok(ResolutionEnsureOutcome::StillPreparing { .. }) => semantic_ir_unready_result(
+            session_subset(analyzer),
+            CodeQueryDiagnosticCode::SemanticProviderFailed,
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                "resolution is still being prepared",
+            ),
+        ),
+        Ok(ResolutionEnsureOutcome::NotPrepared { .. }) => semantic_ir_unready_result(
+            session_subset(analyzer),
+            CodeQueryDiagnosticCode::SemanticProviderFailed,
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
+                "resolution is not prepared for this snapshot",
+            ),
+        ),
+        Ok(ResolutionEnsureOutcome::Ready(_)) => unreachable!("ready retries before refusal"),
+        Err(error) => semantic_ir_unready_result(
+            session_subset(analyzer),
+            CodeQueryDiagnosticCode::SemanticProviderFailed,
+            brokk_bifrost_core::bounded_prose!("resolution preparation failed: {error}"),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_request_internal_once(
+    analyzer: &dyn IAnalyzer,
     scope: &AnalyzerQueryScope<'_>,
     workspace: Option<&WorkspaceAnalyzer>,
     flow_state: Option<&brokk_bifrost_flow_lib::engine::FlowWorkspaceState>,
@@ -7882,6 +8020,47 @@ pub(crate) fn execute_code_query_detailed_eager_index_in_scope_backend(
     cancellation: Option<&CancellationToken>,
     execution_scope: CodeQueryExecutionScope<'_>,
 ) -> DetailedCodeQueryResult {
+    let build = execution_scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            execute_code_query_detailed_eager_index_in_scope_once(
+                analyzer,
+                flow_state.clone(),
+                query,
+                limits,
+                cancellation,
+                execution_scope.clone(),
+            )
+        },
+        || analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait),
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    PresentQueryRows,
+                    rust_placement_unready_result(analyzer, outcome),
+                    query,
+                    &execution_scope,
+                ),
+                false,
+            )
+        },
+    )
+}
+
+fn execute_code_query_detailed_eager_index_in_scope_once(
+    analyzer: &dyn IAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    execution_scope: CodeQueryExecutionScope<'_>,
+) -> DetailedCodeQueryResult {
     let scope = cancellation_query_scope(analyzer, cancellation);
     let token = scope.token();
     let access_mode = eager_structural_access_mode();
@@ -7914,6 +8093,53 @@ pub(crate) fn execute_code_query_detailed_eager_index_in_scope_backend(
 /// seed-file scope.
 #[doc(hidden)]
 pub(crate) fn execute_code_query_detailed_eager_index_with_row_family_session_in_scope_backend(
+    analyzer: &dyn IAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    row_family_session: &mut CodeQueryRowFamilySession,
+    execution_scope: CodeQueryExecutionScope<'_>,
+) -> DetailedCodeQueryResult {
+    let build = execution_scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    let session = std::cell::RefCell::new(row_family_session);
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            execute_code_query_detailed_eager_index_with_row_family_session_once(
+                analyzer,
+                flow_state.clone(),
+                query,
+                limits,
+                cancellation,
+                &mut session.borrow_mut(),
+                execution_scope.clone(),
+            )
+        },
+        || {
+            row_family_state(&mut session.borrow_mut()).clear_products();
+            analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+        },
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    PresentQueryRows,
+                    rust_placement_unready_result(analyzer, outcome),
+                    query,
+                    &execution_scope,
+                ),
+                false,
+            )
+        },
+    )
+}
+
+fn execute_code_query_detailed_eager_index_with_row_family_session_once(
     analyzer: &dyn IAnalyzer,
     flow_state: impl Into<SemanticFlowResources> + Clone,
     query: &CodeQuery,
@@ -7981,6 +8207,47 @@ pub fn execute_code_query_detailed_eager_index_workspace(
 /// Eager workspace-backed structural execution over an explicit query
 /// execution scope.
 pub(crate) fn execute_code_query_detailed_eager_index_workspace_in_scope_backend(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    execution_scope: CodeQueryExecutionScope<'_>,
+) -> DetailedCodeQueryResult {
+    let build = execution_scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        workspace.analyzer(),
+        cancellation,
+        || {
+            execute_code_query_detailed_eager_index_workspace_in_scope_once(
+                workspace,
+                flow_state.clone(),
+                query,
+                limits,
+                cancellation,
+                execution_scope.clone(),
+            )
+        },
+        || workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait),
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    PresentQueryRows,
+                    rust_placement_unready_result(workspace.analyzer(), outcome),
+                    query,
+                    &execution_scope,
+                ),
+                false,
+            )
+        },
+    )
+}
+
+fn execute_code_query_detailed_eager_index_workspace_in_scope_once(
     workspace: &WorkspaceAnalyzer,
     flow_state: impl Into<SemanticFlowResources> + Clone,
     query: &CodeQuery,
@@ -8167,6 +8434,69 @@ pub(crate) fn execute_code_query_selector_rows_with_row_family_session_backend(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_code_query_detailed_eager_index_workspace_with_semantic_receipt_core<
+    F: QueryRowsFinalizer + Clone,
+>(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    root_allotment: CodeQueryRootAllotment,
+    cancellation: Option<&CancellationToken>,
+    parent_semantic: &SemanticBudget,
+    parent_execution: &SemanticExecutionBudget,
+    artifact_leases: SemanticArtifactLeaseSnapshot,
+    execution_scope: CodeQueryExecutionScope<'_>,
+    row_family_session: Option<&mut CodeQueryRowFamilySession>,
+    finalizer: F,
+) -> F::Output {
+    let build = execution_scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    let session = std::cell::RefCell::new(row_family_session);
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        workspace.analyzer(),
+        cancellation,
+        || {
+            let mut session = session.borrow_mut();
+            execute_code_query_detailed_eager_index_workspace_with_semantic_receipt_core_once(
+                workspace,
+                flow_state.clone(),
+                query,
+                limits,
+                root_allotment,
+                cancellation,
+                parent_semantic,
+                parent_execution,
+                artifact_leases.clone(),
+                execution_scope.clone(),
+                session.as_deref_mut(),
+                finalizer.clone(),
+            )
+        },
+        || {
+            if let Some(session) = session.borrow_mut().as_deref_mut() {
+                row_family_state(session).clear_products();
+            }
+            workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+        },
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    finalizer.clone(),
+                    rust_placement_unready_result(workspace.analyzer(), outcome),
+                    query,
+                    &execution_scope,
+                ),
+                false,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_code_query_detailed_eager_index_workspace_with_semantic_receipt_core_once<
     F: QueryRowsFinalizer,
 >(
     workspace: &WorkspaceAnalyzer,
@@ -8260,30 +8590,49 @@ pub(crate) fn execute_code_query_with_union_strategy(
     strategy: UnionExecutionStrategy,
     capture_profile: bool,
 ) -> DetailedCodeQueryResult {
-    let scope = AnalyzerQueryScope::new(analyzer);
-    let token = scope.token();
-    execute_internal_with_analysis_strategy(
+    let build = CancellationToken::new();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
         analyzer,
-        token,
         None,
-        None,
-        None,
-        None,
-        0,
-        query,
-        limits,
-        None,
-        None,
-        capture_profile,
-        strategy,
-        CODE_QUERY_SCHEDULER_WORKERS,
-        StructuralAccessMode::Auto,
-        OccurrenceDerivationOptions::IDENTITY_ONLY,
-        None,
-        None,
-        CodeQueryExecutionScope::whole_workspace(),
-        None,
-        None,
+        || {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let token = scope.token();
+            execute_internal_with_analysis_strategy(
+                analyzer,
+                token,
+                None,
+                None,
+                None,
+                None,
+                0,
+                query,
+                limits,
+                None,
+                None,
+                capture_profile,
+                strategy,
+                CODE_QUERY_SCHEDULER_WORKERS,
+                StructuralAccessMode::Auto,
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                None,
+                None,
+                CodeQueryExecutionScope::whole_workspace(),
+                None,
+                None,
+            )
+        },
+        || analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &build),
+        |outcome, _| {
+            (
+                finish_unexecuted_query(
+                    PresentQueryRows,
+                    rust_placement_unready_result(analyzer, outcome),
+                    query,
+                    &CodeQueryExecutionScope::whole_workspace(),
+                ),
+                false,
+            )
+        },
     )
 }
 
@@ -8404,36 +8753,55 @@ pub(crate) fn execute_code_query_with_access_mode(
     mode: StructuralAccessMode,
     capture_profile: bool,
 ) -> Result<DetailedCodeQueryResult, String> {
-    let mut failure = None;
-    let scope = AnalyzerQueryScope::new(analyzer);
-    let token = scope.token();
-    let detailed = execute_internal_with_analysis_strategy(
+    let build = CancellationToken::new();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
         analyzer,
-        token,
         None,
-        None,
-        None,
-        None,
-        0,
-        query,
-        limits,
-        None,
-        None,
-        capture_profile,
-        UnionExecutionStrategy::Sequential,
-        CODE_QUERY_SCHEDULER_WORKERS,
-        mode,
-        OccurrenceDerivationOptions::IDENTITY_ONLY,
-        None,
-        Some(&mut failure),
-        CodeQueryExecutionScope::whole_workspace(),
-        None,
-        None,
-    );
-    match failure {
-        Some(failure) => Err(failure),
-        None => Ok(detailed),
-    }
+        || {
+            let mut failure = None;
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let token = scope.token();
+            let detailed = execute_internal_with_analysis_strategy(
+                analyzer,
+                token,
+                None,
+                None,
+                None,
+                None,
+                0,
+                query,
+                limits,
+                None,
+                None,
+                capture_profile,
+                UnionExecutionStrategy::Sequential,
+                CODE_QUERY_SCHEDULER_WORKERS,
+                mode,
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                None,
+                Some(&mut failure),
+                CodeQueryExecutionScope::whole_workspace(),
+                None,
+                None,
+            );
+            match failure {
+                Some(failure) => Err(failure),
+                None => Ok(detailed),
+            }
+        },
+        || analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &build),
+        |outcome, _| {
+            (
+                Ok(finish_unexecuted_query(
+                    PresentQueryRows,
+                    rust_placement_unready_result(analyzer, outcome),
+                    query,
+                    &CodeQueryExecutionScope::whole_workspace(),
+                )),
+                false,
+            )
+        },
+    )
 }
 
 #[cfg(test)]
@@ -8465,6 +8833,51 @@ fn execute_with_receiver_budget_for_test(
 }
 
 fn execute_internal(
+    analyzer: &dyn IAnalyzer,
+    workspace: Option<&WorkspaceAnalyzer>,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    receiver_budget_override: Option<ReceiverAnalysisBudget>,
+    capture_profile: bool,
+) -> DetailedCodeQueryResult {
+    let build = CancellationToken::new();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        cancellation,
+        || {
+            execute_internal_once(
+                analyzer,
+                workspace,
+                query,
+                limits,
+                cancellation,
+                receiver_budget_override,
+                capture_profile,
+            )
+        },
+        || match workspace {
+            Some(workspace) => {
+                workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait)
+            }
+            None => {
+                analyzer.ensure_resolution_for_languages_for_tool(&[Language::Rust], &build, &wait)
+            }
+        },
+        |outcome, _| {
+            (
+                detailed_result_without_evidence(
+                    rust_placement_unready_result(analyzer, outcome),
+                    CodeQueryExecutionBudget::default(),
+                ),
+                false,
+            )
+        },
+    )
+}
+
+fn execute_internal_once(
     analyzer: &dyn IAnalyzer,
     workspace: Option<&WorkspaceAnalyzer>,
     query: &CodeQuery,
@@ -8782,11 +9195,18 @@ fn semantic_ir_ensure_languages(
 
 /// Resolution can cross language boundaries within JVM and JS/TS realms.
 fn resolution_ensure_languages(analyzer: &dyn IAnalyzer, plan: &CodeQueryPlan) -> Vec<Language> {
-    let workspace_languages = analyzer.languages();
     let mut selected = crate::query::plan_code_languages(plan);
     if selected.is_empty() {
-        selected.extend(workspace_languages.iter().copied());
+        selected.extend(analyzer.languages());
     }
+    expand_resolution_ensure_languages(analyzer, selected)
+}
+
+fn expand_resolution_ensure_languages(
+    analyzer: &dyn IAnalyzer,
+    mut selected: Vec<Language>,
+) -> Vec<Language> {
+    let workspace_languages = analyzer.languages();
     if selected.iter().any(|language| {
         matches!(
             language,
@@ -9028,15 +9448,20 @@ fn execute_query_rows_with_finalizer<F: QueryRowsFinalizer>(
     // below) or any IR read. The build token is the host's durable token, never
     // the request deadline: the flight keeps committing after the request
     // returns `StillPreparing`, so a slow file is not cancelled and retried on
-    // every request. Pure structural, symbol, and syntax queries have no read
-    // scope and never reach the ensure.
-    if semantic_ir_read_scope.is_some() || query_plan_requires_resolution(&query.plan) {
+    // every request. Declaration naming can require resolution even for a
+    // purely structural plan, depending on the selected language providers.
+    {
         let build_cancellation = scope
             .semantic_ir_build_cancellation()
             .cloned()
             .unwrap_or_default();
         let wait_cancellation = cancellation.cloned().unwrap_or_default();
-        let ensure_languages = resolution_ensure_languages(analyzer, &query.plan);
+        let ensure_languages =
+            if semantic_ir_read_scope.is_some() || query_plan_requires_resolution(&query.plan) {
+                resolution_ensure_languages(analyzer, &query.plan)
+            } else {
+                Vec::new()
+            };
         let preparation = if ensure_languages.is_empty() {
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(Default::default()))
         } else if let Some(workspace) = workspace {
@@ -9769,6 +10194,7 @@ fn finish_unexecuted_query<F: QueryRowsFinalizer>(
     ))
 }
 
+#[derive(Clone, Copy)]
 struct PresentQueryRows;
 
 impl QueryRowsFinalizer for PresentQueryRows {
@@ -9787,6 +10213,7 @@ impl QueryRowsFinalizer for PresentQueryRows {
     }
 }
 
+#[derive(Clone, Copy)]
 struct ProjectSelectorRows;
 
 impl QueryRowsFinalizer for ProjectSelectorRows {
@@ -13252,6 +13679,9 @@ fn detailed_evidence_for_pipeline_value(
         PipelineValue::ContractCase(value) => {
             value.detailed_evidence(result_index, retained_source)
         }
+        PipelineValue::ValueTransfer(value) => {
+            value.detailed_evidence(result_index, retained_source)
+        }
         PipelineValue::LoopRelation(value) => {
             let byte_span = value.anchor.start_byte..value.anchor.end_byte;
             DetailedCodeQueryEvidence {
@@ -13999,6 +14429,7 @@ fn terminal_source_file(value: &PipelineValue) -> Option<&ProjectFile> {
         PipelineValue::BranchRelation(value) => Some(&value.file),
         PipelineValue::GuardedPath(value) => Some(value.source_file()),
         PipelineValue::ContractCase(value) => Some(value.source_file()),
+        PipelineValue::ValueTransfer(value) => Some(value.source_file()),
         PipelineValue::LoopRelation(value) => Some(&value.file),
         PipelineValue::Directive(value) => Some(&value.file),
         PipelineValue::CppExpression(value) => Some(&value.file),
@@ -14438,6 +14869,7 @@ macro_rules! collect_pipeline_source_files {
             }
             $value_type::GuardedPath(value) => { files.insert(value.source_file().clone()); }
             $value_type::ContractCase(value) => { files.insert(value.source_file().clone()); }
+            $value_type::ValueTransfer(value) => { files.insert(value.source_file().clone()); }
             $value_type::LoopRelation(value) => {
                 files.insert(value.file.clone());
             }
@@ -15531,6 +15963,7 @@ fn detailed_trace_provenance_ref(
         ),
         PipelineTraceValue::GuardedPath(value) => value.detailed_provenance(analyzer, cache),
         PipelineTraceValue::ContractCase(value) => value.detailed_provenance(analyzer, cache),
+        PipelineTraceValue::ValueTransfer(value) => value.detailed_provenance(analyzer, cache),
         PipelineTraceValue::LoopRelation(value) => detailed_provenance_ref_no_identity(
             analyzer,
             DetailedCodeQueryDomain::LoopRelation,
@@ -16474,6 +16907,9 @@ fn pipeline_trace_value(value: &PipelineValue) -> Option<PipelineTraceValue> {
         }
         PipelineValue::GuardedPath(value) => Some(PipelineTraceValue::GuardedPath(value.clone())),
         PipelineValue::ContractCase(value) => Some(PipelineTraceValue::ContractCase(value.clone())),
+        PipelineValue::ValueTransfer(value) => {
+            Some(PipelineTraceValue::ValueTransfer(value.clone()))
+        }
         PipelineValue::LoopRelation(value) => Some(PipelineTraceValue::LoopRelation(value.clone())),
         PipelineValue::Directive(value) => Some(PipelineTraceValue::Directive(value.clone())),
         PipelineValue::CppExpression(value) => {

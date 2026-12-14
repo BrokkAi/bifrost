@@ -402,11 +402,16 @@ macro_rules! lang_epoch {
 // #17096: Java resolution skips comment extras while walking syntax children.
 // #12640: reparse Java class-like metadata so migrated default values cannot
 // mistake previously indexed sealed interfaces for explicitly unsealed types.
+// #20657: #6291 gave union catch parameters a typed gap slot, which allocates a
+// native site and shifts every later dense site ID. Canonical source bridges
+// store those IDs, so the Java bundle rotation alone rebuilt resolution against
+// stale bridges and failed the canonical visibility trigger. As in #14724,
+// rederive Source whenever Java native site coordinates move.
 lang_epoch!(
     Java,
     "java",
     "treesitter/java/",
-    "java-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;no-implicit-constructor-units-2026-07;source-backed-package-modules-2026-07;ast-test-detection-2026-07;callable-arity-metadata-2026-07;annotated-spread-parameter-metadata-2026-07;compact-record-constructors-2026-07;fq-interned-segments-2026-07;field-modifier-metadata-2026-08;static-import-path-kind-2026-08;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;class-like-static-metadata-2026-08;native-callable-modifier-metadata-2026-08;local-anonymous-and-enum-body-owners-2026-08;nested-anonymous-owner-identity-2026-08;enum-constant-body-and-coordinate-local-class-owners-2026-08;same-package-type-identifier-facts-2026-08;native-resolution-visibility-eligibility-2026-09;native-resolution-root-import-anchors-2026-09;declaration-type-parameter-arity-2026-09;coordinated-canonical-source-production-2026-09;structured-package-identity-2026-09;source-owned-declaration-visibility-2026-09;canonical-visibility-storage-2026-09;shared-java-declaration-shapes-2026-09;canonical-java-declaration-types-2026-09;implicit-resource-release-3410;native-static-import-root-demands-2026-09-28;java-array-type-components-2026-09;annotation-and-class-literal-reference-sites-2026-10;java-callable-result-types-2026-10;java-callable-dispatch-extensibility-2026-10;java-same-package-type-or-value-references-2026-10;java-recovered-missing-identifier-gaps-4290-4364-4391-2026-10-03;java-underscore-pattern-identifiers-4366-2026-10;java-package-lookups-cover-placement-j1a-2026-10;java-declaration-parts-bind-nothing-j1b-2026-10;java-default-constructor-site-j1c-2026-10;java-anonymous-written-type-reference-j2a-2026-10;java-for-loop-scope-j3a-2026-10;java-enhanced-for-binder-j3b-2026-10;java-resource-binder-j3c-2026-10;java-record-pattern-arm-binders-j3d-2026-10;java-module-service-type-occurrences-j3e-2026-10;java-resource-initializer-exclusion-j3f-2026-10;java-positioned-canonical-import-segment-references-l2-2026-10;local-write-value-joins-5015-2026-10;unknown-local-incoming-values-5015-2026-10;root-import-kind-facts-5658-2026-10;java-complete-provider-inventory-absence-above-v49-2026-10;java-producer-rules-port-6291-2026-10-23;quicksilver-round5-java-local-type-return-scopes-2026-10;java-super-method-reference-7024-2026-10;java-regex-facts-4365-2026-10;java-structural-expression-statement-kinds-4365-2026-10;java-string-literal-values-7547-2026-10;java-reference-cast-types-7576-2026-10;java-condition-expression-lowering-7720-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;scala-as-instance-of-expression-type-7577-2026-10;8387-ranked-synthetic-names;java-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;java-jvm-dependency-evidence-inputs-9325-2026-11;java-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;java-formal-roles-9447-2026-11-03;java-super-qualified-receiver-lookup-10058-2026-11-05;java-whole-raw-supertype-names-10497-2026-11;java-annotated-type-elements-12120-2026-11;java-constructor-chaining-calls-10319-2026-11;java-update-expression-and-return-value-roles-14640-2026-11;15165-binding-secondary-declaration;15587-source-arenas-scala-java;17040-java-creation-enclosing-skip-extra;17096-java-resolution-comment-extras;12640-java-sealed-class-metadata"
+    "java-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;no-implicit-constructor-units-2026-07;source-backed-package-modules-2026-07;ast-test-detection-2026-07;callable-arity-metadata-2026-07;annotated-spread-parameter-metadata-2026-07;compact-record-constructors-2026-07;fq-interned-segments-2026-07;field-modifier-metadata-2026-08;static-import-path-kind-2026-08;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;class-like-static-metadata-2026-08;native-callable-modifier-metadata-2026-08;local-anonymous-and-enum-body-owners-2026-08;nested-anonymous-owner-identity-2026-08;enum-constant-body-and-coordinate-local-class-owners-2026-08;same-package-type-identifier-facts-2026-08;native-resolution-visibility-eligibility-2026-09;native-resolution-root-import-anchors-2026-09;declaration-type-parameter-arity-2026-09;coordinated-canonical-source-production-2026-09;structured-package-identity-2026-09;source-owned-declaration-visibility-2026-09;canonical-visibility-storage-2026-09;shared-java-declaration-shapes-2026-09;canonical-java-declaration-types-2026-09;implicit-resource-release-3410;native-static-import-root-demands-2026-09-28;java-array-type-components-2026-09;annotation-and-class-literal-reference-sites-2026-10;java-callable-result-types-2026-10;java-callable-dispatch-extensibility-2026-10;java-same-package-type-or-value-references-2026-10;java-recovered-missing-identifier-gaps-4290-4364-4391-2026-10-03;java-underscore-pattern-identifiers-4366-2026-10;java-package-lookups-cover-placement-j1a-2026-10;java-declaration-parts-bind-nothing-j1b-2026-10;java-default-constructor-site-j1c-2026-10;java-anonymous-written-type-reference-j2a-2026-10;java-for-loop-scope-j3a-2026-10;java-enhanced-for-binder-j3b-2026-10;java-resource-binder-j3c-2026-10;java-record-pattern-arm-binders-j3d-2026-10;java-module-service-type-occurrences-j3e-2026-10;java-resource-initializer-exclusion-j3f-2026-10;java-positioned-canonical-import-segment-references-l2-2026-10;local-write-value-joins-5015-2026-10;unknown-local-incoming-values-5015-2026-10;root-import-kind-facts-5658-2026-10;java-complete-provider-inventory-absence-above-v49-2026-10;java-producer-rules-port-6291-2026-10-23;quicksilver-round5-java-local-type-return-scopes-2026-10;java-super-method-reference-7024-2026-10;java-regex-facts-4365-2026-10;java-structural-expression-statement-kinds-4365-2026-10;java-string-literal-values-7547-2026-10;java-reference-cast-types-7576-2026-10;java-condition-expression-lowering-7720-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;scala-as-instance-of-expression-type-7577-2026-10;8387-ranked-synthetic-names;java-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;java-jvm-dependency-evidence-inputs-9325-2026-11;java-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;java-formal-roles-9447-2026-11-03;java-super-qualified-receiver-lookup-10058-2026-11-05;java-whole-raw-supertype-names-10497-2026-11;java-annotated-type-elements-12120-2026-11;java-constructor-chaining-calls-10319-2026-11;java-update-expression-and-return-value-roles-14640-2026-11;15165-binding-secondary-declaration;15587-source-arenas-scala-java;17040-java-creation-enclosing-skip-extra;17096-java-resolution-comment-extras;12640-java-sealed-class-metadata;20657-java-native-site-coordinates;20642-java-twr-convention-sites"
 );
 // Package names now use the shared directive AST interpretation. Old text-based
 // names can contain comments or omit annotated declarations; reparse their units.
@@ -903,6 +908,7 @@ pub fn salt_before_bump<'a>(salt: &'a str, bump: &str) -> &'a str {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub enum TestEpochLanguage {
+    Java,
     Rust,
     Cpp,
     JavaScript,
@@ -914,6 +920,15 @@ pub enum TestEpochLanguage {
 #[doc(hidden)]
 pub fn epoch_before_bump(language: TestEpochLanguage, bump: &str) -> String {
     match language {
+        TestEpochLanguage::Java => {
+            use brokk_bifrost_core::analyzer::language_knowledge::{
+                LanguageKnowledge, ParserFlavor,
+            };
+            compute_epoch_before_bump::<Java>(
+                &brokk_bifrost_jvm::JavaKnowledge.parser_language(ParserFlavor::Default),
+                bump,
+            )
+        }
         TestEpochLanguage::Rust => {
             compute_epoch_before_bump::<Rust>(&tree_sitter_rust::LANGUAGE.into(), bump)
         }
@@ -936,7 +951,6 @@ pub fn epoch_before_bump(language: TestEpochLanguage, bump: &str) -> String {
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-#[doc(hidden)]
 pub fn compute_epoch_before_bump<L: LanguageEpoch>(ts_language: &TsLanguage, bump: &str) -> String {
     compute_epoch::<L>(ts_language, salt_before_bump(L::SALT, bump))
 }
@@ -954,9 +968,60 @@ pub fn cpp_epoch_before_macro_template_return_free_function_ownership() -> Strin
 #[cfg(test)]
 mod query_content_tests {
     use super::{
-        Cpp, JavaScript, Language, LanguageEpoch, Rust, TypeScript, base_epoch_for,
-        compute_epoch_before_bump, normalized_query_contents,
+        Cpp, JavaScript, Kotlin, Language, LanguageEpoch, Python, Rust, Scala, TypeScript,
+        base_epoch_for, compute_epoch_before_bump, normalized_query_contents,
     };
+
+    #[test]
+    fn kotlin_destructuring_conventions_rotate_source_epoch() {
+        const BUMP: &str = "20451-kotlin-destructuring-for-source-sites";
+        let language = &brokk_bifrost_jvm::kotlin::language::LANGUAGE.into();
+        assert_eq!(
+            Kotlin::SALT
+                .split(';')
+                .filter(|entry| *entry == BUMP)
+                .count(),
+            1
+        );
+        assert_ne!(
+            base_epoch_for(Language::Kotlin, language),
+            compute_epoch_before_bump::<Kotlin>(language, BUMP)
+        );
+    }
+
+    #[test]
+    fn scala_path_lowering_panics_rotate_source_epoch() {
+        const BUMP: &str = "20905-scala-path-lowering-panics";
+        let grammar = &brokk_bifrost_jvm::scala::language::LANGUAGE.into();
+        assert_eq!(
+            Scala::SALT
+                .split(';')
+                .filter(|entry| *entry == BUMP)
+                .count(),
+            1
+        );
+        assert_ne!(
+            base_epoch_for(Language::Scala, grammar),
+            compute_epoch_before_bump::<Scala>(grammar, BUMP)
+        );
+    }
+
+    #[test]
+    fn scala_convention_source_sites_rotate_source_epoch() {
+        const BUMP: &str = "20451-scala-convention-source-sites";
+        let grammar = &brokk_bifrost_jvm::scala::language::LANGUAGE.into();
+        assert_eq!(
+            Scala::SALT
+                .split(';')
+                .filter(|entry| *entry == BUMP)
+                .count(),
+            1
+        );
+        assert_ne!(
+            base_epoch_for(Language::Scala, grammar),
+            compute_epoch_before_bump::<Scala>(grammar, BUMP)
+        );
+    }
 
     #[test]
     fn projection_impl_self_rotates_rust_source_epoch() {
@@ -1009,6 +1074,23 @@ mod query_content_tests {
         assert_ne!(
             base_epoch_for(Language::TypeScript, ts),
             compute_epoch_before_bump::<TypeScript>(ts, BUMP)
+        );
+    }
+
+    #[test]
+    fn python_element_coverage_rotates_source_epoch() {
+        const BUMP: &str = "20000-python-element-coverage";
+        let language = &tree_sitter_python::LANGUAGE.into();
+        assert_eq!(
+            Python::SALT
+                .split(';')
+                .filter(|entry| *entry == BUMP)
+                .count(),
+            1
+        );
+        assert_ne!(
+            base_epoch_for(Language::Python, language),
+            compute_epoch_before_bump::<Python>(language, BUMP)
         );
     }
 
@@ -1398,7 +1480,8 @@ lang_epoch!(
     // #17023: coalescing private slots shifts site ordinals in source_native_declaration_bridges.
     // #18485: site ordinals shift for annotations containing binder-introducing expressions.
     // #18540: hazard sites shift bridged receiver-field ordinals; added in #19222.
-    "python-declaration-commit-points-7735-2026-10;python-type-attribute-roots-7673-2026-10;python-callable-receiver-origins-7672-2026-10;python-decorator-reference-owners-7671-2026-10;python-native-definition-presentation-5658-m2-2026-10-26;python-member-operation-names-7182-2026-10;python-recovered-root-module-scope-5658-2026-10;python-conditional-guard-operands-6982-2026-10;python-module-assignment-occurrences-6509-2026-10;python-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;structured-python-import-paths-2026-07;fq-interned-segments-2026-07;python-query-assets-in-brokk-bifrost-python-2026-08;python-setuptools-import-roots-2026-08;python-class-rebinding-navigation-ranges-2026-08;python-setup-py-import-roots-2026-09;coordinated-python-source-production-2026-09;canonical-python-declaration-annotations-2026-09;python-source-only-callable-annotations-2026-09;python-subscripted-and-unnameable-bases-2026-09;python-bracketed-unpacking-self-attributes-2026-09;python-chained-assignment-targets-2026-09;python-class-qualified-call-binding-2026-09;python-type-flow-builtin-class-identities-2026-09;python-type-flow-unmodeled-guards-2026-09;python-scoped-dynamic-writes-3129;python-declared-diverging-calls-3135;python-structured-refinement-targets-3196;canonical-python-generic-return-owner-2026-09;python-implicit-resource-release-3410;python-augmented-string-operand-flows-3386;python-callable-modifier-metadata-2026-09;python-replacement-owned-metadata-links-2771-2026-09-26;python-await-structural-kind-3851-2026-10;python-explicit-export-precedence-and-constructor-attribution-3390-4416-4417-2026-10-03;python-binding-parameter-roles-4323-2026-10;python-comparison-binary-structural-facts-4334-2026-10-03;python-structural-literal-collection-facts-2026-10;python-direct-assignment-shapes-2026-10;python-integer-literal-bounded-values-2026-10;python-decoded-duplicate-dictionary-keys-4335-2026-10;python-callable-arity-4332-2026-10-03;python-decoded-string-values-and-list-literals-4342-2026-10;python-origin-merge-facts-2026-10-04;python-crlf-formal-offsets-2026-10-04;python-regex-zero-width-ranges-4454-2026-10;python-empty-regex-sequence-ranges-2026-10-04;python-node-derived-parameter-offsets-4455-2026-10-04;python-exact-factory-and-access-results-4321-2026-10-06;python-exact-call-result-class-flow-4321-2026-10-06;python-codeql-regex-facts-4650-2026-10;structured-callee-spine-5019-2026-10;python-lexical-loop-initializer-proof-5339-2026-10;python-branch-local-hostname-like-separators-5293-2026-10;python-literal-call-pack-arguments-4648-2026-10;python-typed-variadic-parameter-binders-5658-m4-1-2026-10;python-authored-typed-owners-receiver-roles-and-assignment-values-5658-m4-4c-2026-10;quicksilver-round6-python-regex-structural-annotation-facts-2026-10;python-contains-tests-from-tree-6961-2026-10;python-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;python-native-production-switch-5658-2026-10;python-parenthesized-attribute-roots-10621-2026-11;python-assignment-name-15199-2026-11;15198-multi-name-binding-facts;15587-source-arenas-js-php-py-rb;17023-python-mangled-slot-ordinals;16756-python-final-dispatch;18485-python-annotation-binder-gap;18540-python-escaped-module-mapping-sites"
+    // #20327: a postponed-annotation future import is not a reference-enumeration omission.
+    "python-declaration-commit-points-7735-2026-10;python-type-attribute-roots-7673-2026-10;python-callable-receiver-origins-7672-2026-10;python-decorator-reference-owners-7671-2026-10;python-native-definition-presentation-5658-m2-2026-10-26;python-member-operation-names-7182-2026-10;python-recovered-root-module-scope-5658-2026-10;python-conditional-guard-operands-6982-2026-10;python-module-assignment-occurrences-6509-2026-10;python-gap-reason-mint-provenance-6803-2026-10-24;synthetic-file-scope-code-units-2026-07;structured-python-import-paths-2026-07;fq-interned-segments-2026-07;python-query-assets-in-brokk-bifrost-python-2026-08;python-setuptools-import-roots-2026-08;python-class-rebinding-navigation-ranges-2026-08;python-setup-py-import-roots-2026-09;coordinated-python-source-production-2026-09;canonical-python-declaration-annotations-2026-09;python-source-only-callable-annotations-2026-09;python-subscripted-and-unnameable-bases-2026-09;python-bracketed-unpacking-self-attributes-2026-09;python-chained-assignment-targets-2026-09;python-class-qualified-call-binding-2026-09;python-type-flow-builtin-class-identities-2026-09;python-type-flow-unmodeled-guards-2026-09;python-scoped-dynamic-writes-3129;python-declared-diverging-calls-3135;python-structured-refinement-targets-3196;canonical-python-generic-return-owner-2026-09;python-implicit-resource-release-3410;python-augmented-string-operand-flows-3386;python-callable-modifier-metadata-2026-09;python-replacement-owned-metadata-links-2771-2026-09-26;python-await-structural-kind-3851-2026-10;python-explicit-export-precedence-and-constructor-attribution-3390-4416-4417-2026-10-03;python-binding-parameter-roles-4323-2026-10;python-comparison-binary-structural-facts-4334-2026-10-03;python-structural-literal-collection-facts-2026-10;python-direct-assignment-shapes-2026-10;python-integer-literal-bounded-values-2026-10;python-decoded-duplicate-dictionary-keys-4335-2026-10;python-callable-arity-4332-2026-10-03;python-decoded-string-values-and-list-literals-4342-2026-10;python-origin-merge-facts-2026-10-04;python-crlf-formal-offsets-2026-10-04;python-regex-zero-width-ranges-4454-2026-10;python-empty-regex-sequence-ranges-2026-10-04;python-node-derived-parameter-offsets-4455-2026-10-04;python-exact-factory-and-access-results-4321-2026-10-06;python-exact-call-result-class-flow-4321-2026-10-06;python-codeql-regex-facts-4650-2026-10;structured-callee-spine-5019-2026-10;python-lexical-loop-initializer-proof-5339-2026-10;python-branch-local-hostname-like-separators-5293-2026-10;python-literal-call-pack-arguments-4648-2026-10;python-typed-variadic-parameter-binders-5658-m4-1-2026-10;python-authored-typed-owners-receiver-roles-and-assignment-values-5658-m4-4c-2026-10;quicksilver-round6-python-regex-structural-annotation-facts-2026-10;python-contains-tests-from-tree-6961-2026-10;python-regex-backreference-possessive-final-terminator-7274-7307-7308-2026-11;decorator-argument-roles-9438-2026-11;decorator-comment-parens-9438-2026-11;python-native-production-switch-5658-2026-10;python-parenthesized-attribute-roots-10621-2026-11;python-assignment-name-15199-2026-11;15198-multi-name-binding-facts;15587-source-arenas-js-php-py-rb;17023-python-mangled-slot-ordinals;16756-python-final-dispatch;18485-python-annotation-binder-gap;18540-python-escaped-module-mapping-sites;20327-future-import-not-reference-enumeration;20000-python-element-coverage;21178-pep526-instance-fields"
 );
 
 /// The Python epoch as it stood before the #3451 callable-modifier bump.
@@ -2068,11 +2151,13 @@ pub fn php_epoch_before_conditional_free_function_declarations() -> String {
 // roles change for unchanged source.
 // #7245: Scala test DSL calls are read from the tree, so contains_tests finds
 // `"x" in {...}` and no longer matches ` should ` / ` in ` text in other infix code.
+// #20451: convention gap sites add Scala primary source occurrences.
+// #20905: path and anonymous formal source sites change.
 lang_epoch!(
     pub Scala,
     "scala",
     "treesitter/scala/",
-    "synthetic-file-scope-code-units-2026-07;scala-raw-supertypes-and-traits-2026-07;ast-test-detection-2026-07;curried-constructor-and-parameter-field-semantics-2026-07;recovered-indentation-type-ownership-2026-07;parser-backed-export-facts-2026-07;parameterized-enum-case-declarations-2026-07;supertype-package-prefix-context-2026-07;supertype-lexical-scope-context-2026-07;tree-sitter-scala-bifrost-patches-1016-1068-1073-2026-07;comment-immune-tuple-pattern-binding-names-2026-07;fq-interned-segments-2026-07;scalachess-fqn-recovery-2026-07;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;tree-sitter-scala-0.26.2-2026-08;scala-anonymous-template-code-units-2026-08;package-object-package-scope-2026-08;same-package-type-identifier-facts-2026-08;top-level-extension-declarations-2026-08;declaration-type-parameter-arity-2026-09;scala-type-alias-type-identity-2026-09;callable-modifiers-parameter-types-and-trait-marker-2026-09;canonical-primary-source-ownership-2026-09;recovered-type-header-one-based-range-2026-09;named-given-declarations-2026-09;abstract-val-var-declarations-export-selector-3499-2026-09;scala-native-root-route-facts-2026-10;scala-trait-source-routes-and-scoped-jvm-aliases-2026-10;scala-case-class-companion-routes-2026-10;scala-positioned-import-references-and-scoped-given-routes-2026-10;scala-package-object-module-aliases-2026-10;scala-unqualified-extractor-type-or-value-2026-10;scala-complete-positioned-import-routes-2026-10;scala-qualified-terminal-type-or-value-member-routes-2026-10;scala-owner-continued-type-or-value-routes-2026-10;scala-same-file-imports-and-deduplicated-package-object-exports-3499-4412-2026-10-03;scala-call-argument-state-with-shared-applicability-2026-10;scala-external-provider-type-identity-frontiers-2026-10;scala-contextual-private-protected-visibility-2026-10;scala-singleton-receiver-without-inferred-gap-2026-10;scala-argument-expression-value-transfers-2026-10;scala-selection-value-is-selected-member-2026-10;scala-singleton-owner-selection-root-reference-2026-10;scala-head-ambiguity-only-without-root-reference-2026-10;scala-selection-argument-uses-projected-member-value-2026-10;scala-root-import-activation-ordinal-2026-10;scala-package-segment-demands-term-namespaces-2026-10;scala-value-slot-producer-facts-2026-10;scala-untyped-initializer-value-slots-2026-10;scala-supertype-edges-in-java-shape-2026-10;scala-contextual-parameters-bind-like-ordinary-ones-2026-10;scala-lexical-declarations-for-unitless-binders-2026-10;scala-implicit-case-class-parents-2026-10;scala-primary-constructor-own-declaration-2026-10;scala-case-class-synthesized-members-2026-10;scala-extractor-role-on-head-reference-2026-10;scala-jvm-reconciliation-merge-3-2026-10;scala-jvm-batch-2-merge-2026-10;scala-import-path-qualified-reference-producers-2026-10;scala-object-term-and-lexical-type-path-head-2026-10;scala-this-current-instance-receiver-2026-10;scala-constructor-and-scoped-extension-facts-2026-10-16;scala-lexical-import-qualifier-reference-2026-10;scala-companion-module-constructor-extension-and-anonymous-owner-facts-2026-10-16;local-write-value-joins-5015-2026-10;isolated-mutation-gaps-5015-2026-10;unknown-local-incoming-values-5015-2026-10;jvm-callable-values-local-write-integration-5015-2026-10;scala-qualified-access-boundaries-2026-10;scala-complete-provider-inventory-absence-above-v78-2026-10;scala-ast-type-names-and-lexical-case-class-companions-5177-2026-10;quicksilver-round5-scala-anonymous-template-members-and-recovered-headers-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;8387-ranked-synthetic-names;scala-import-scope-8279-2026-10;scala-bare-term-bindings-6792-2026-11;scala-jvm-dependency-evidence-inputs-9325-2026-11;scala-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;15165-binding-secondary-declaration;15197-multi-name-binding-facts;15745-scala-right-associative-operand-roles;15587-source-arenas-scala-java;7245-shared-test-detection;18802-scala-vararg-spread;15754-scala-infix-tuple-args"
+    "synthetic-file-scope-code-units-2026-07;scala-raw-supertypes-and-traits-2026-07;ast-test-detection-2026-07;curried-constructor-and-parameter-field-semantics-2026-07;recovered-indentation-type-ownership-2026-07;parser-backed-export-facts-2026-07;parameterized-enum-case-declarations-2026-07;supertype-package-prefix-context-2026-07;supertype-lexical-scope-context-2026-07;tree-sitter-scala-bifrost-patches-1016-1068-1073-2026-07;comment-immune-tuple-pattern-binding-names-2026-07;fq-interned-segments-2026-07;scalachess-fqn-recovery-2026-07;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;tree-sitter-scala-0.26.2-2026-08;scala-anonymous-template-code-units-2026-08;package-object-package-scope-2026-08;same-package-type-identifier-facts-2026-08;top-level-extension-declarations-2026-08;declaration-type-parameter-arity-2026-09;scala-type-alias-type-identity-2026-09;callable-modifiers-parameter-types-and-trait-marker-2026-09;canonical-primary-source-ownership-2026-09;recovered-type-header-one-based-range-2026-09;named-given-declarations-2026-09;abstract-val-var-declarations-export-selector-3499-2026-09;scala-native-root-route-facts-2026-10;scala-trait-source-routes-and-scoped-jvm-aliases-2026-10;scala-case-class-companion-routes-2026-10;scala-positioned-import-references-and-scoped-given-routes-2026-10;scala-package-object-module-aliases-2026-10;scala-unqualified-extractor-type-or-value-2026-10;scala-complete-positioned-import-routes-2026-10;scala-qualified-terminal-type-or-value-member-routes-2026-10;scala-owner-continued-type-or-value-routes-2026-10;scala-same-file-imports-and-deduplicated-package-object-exports-3499-4412-2026-10-03;scala-call-argument-state-with-shared-applicability-2026-10;scala-external-provider-type-identity-frontiers-2026-10;scala-contextual-private-protected-visibility-2026-10;scala-singleton-receiver-without-inferred-gap-2026-10;scala-argument-expression-value-transfers-2026-10;scala-selection-value-is-selected-member-2026-10;scala-singleton-owner-selection-root-reference-2026-10;scala-head-ambiguity-only-without-root-reference-2026-10;scala-selection-argument-uses-projected-member-value-2026-10;scala-root-import-activation-ordinal-2026-10;scala-package-segment-demands-term-namespaces-2026-10;scala-value-slot-producer-facts-2026-10;scala-untyped-initializer-value-slots-2026-10;scala-supertype-edges-in-java-shape-2026-10;scala-contextual-parameters-bind-like-ordinary-ones-2026-10;scala-lexical-declarations-for-unitless-binders-2026-10;scala-implicit-case-class-parents-2026-10;scala-primary-constructor-own-declaration-2026-10;scala-case-class-synthesized-members-2026-10;scala-extractor-role-on-head-reference-2026-10;scala-jvm-reconciliation-merge-3-2026-10;scala-jvm-batch-2-merge-2026-10;scala-import-path-qualified-reference-producers-2026-10;scala-object-term-and-lexical-type-path-head-2026-10;scala-this-current-instance-receiver-2026-10;scala-constructor-and-scoped-extension-facts-2026-10-16;scala-lexical-import-qualifier-reference-2026-10;scala-companion-module-constructor-extension-and-anonymous-owner-facts-2026-10-16;local-write-value-joins-5015-2026-10;isolated-mutation-gaps-5015-2026-10;unknown-local-incoming-values-5015-2026-10;jvm-callable-values-local-write-integration-5015-2026-10;scala-qualified-access-boundaries-2026-10;scala-complete-provider-inventory-absence-above-v78-2026-10;scala-ast-type-names-and-lexical-case-class-companions-5177-2026-10;quicksilver-round5-scala-anonymous-template-members-and-recovered-headers-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;8387-ranked-synthetic-names;scala-import-scope-8279-2026-10;scala-bare-term-bindings-6792-2026-11;scala-jvm-dependency-evidence-inputs-9325-2026-11;scala-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;15165-binding-secondary-declaration;15197-multi-name-binding-facts;15745-scala-right-associative-operand-roles;15587-source-arenas-scala-java;7245-shared-test-detection;18802-scala-vararg-spread;15754-scala-infix-tuple-args;20451-scala-convention-source-sites;20905-scala-path-lowering-panics"
 );
 // Salt bumped (#1548 stage 3 fleet): the C# `.scm` query assets moved from this
 // crate's `resources/treesitter/c_sharp/` into `brokk-bifrost-csharp`, so the
@@ -2334,11 +2419,12 @@ lang_epoch!(
 // #9447: structured formal roles change persisted parse-time semantic IR.
 // #15165: Kotlin property_declarations satisfy Declaration via secondary_kind when initialized and Declaration alone when uninitialized.
 // #15197: Kotlin multi_variable_declaration property_declarations record all bound names in extra_names.
+// #20451: direct destructuring and iterator convention sites change canonical source occurrences.
 lang_epoch!(
     pub Kotlin,
     "kotlin",
     "treesitter/kotlin/",
-    "kotlin-gap-reason-mint-provenance-6803-2026-10-24;brokk-tree-sitter-kotlin-0.4.9-2026-11;kotlin-core-indexing-2026-07;kotlin-class-parameter-default-arity-2026-07;kotlin-backtick-identifier-names-2026-07;kotlin-jvm-realm-imports-supertypes-2026-07;kotlin-signature-returns-receivers-2026-07;kotlin-companion-object-marker-2026-07;kotlin-structured-signature-types-2026-08;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;kotlin-constructor-callable-metadata-2026-08;declaration-type-parameter-arity-2026-09;kotlin-type-alias-type-identity-2026-09;kotlin-coordinated-source-facts-parameter-names-enum-types-2026-09;kotlin-call-binding-constructor-identity-2026-09;kotlin-callable-modifier-metadata-2026-09;kotlin-call-navigation-receiver-facts-2026-10;kotlin-class-type-expression-receiver-2026-10;kotlin-scalar-additive-expression-and-file-private-visibility-2026-10;kotlin-labeled-this-receiver-2026-10;local-write-value-joins-5015-2026-10;unknown-local-incoming-values-5015-2026-10;jvm-callable-values-local-write-integration-5015-2026-10;root-import-kind-facts-5658-2026-10;kotlin-jvm-annotation-identity-facade-2026-10;kotlin-class-literal-smart-cast-evidence-2026-10;kotlin-when-subject-lexical-presentation-2026-10;kotlin-constructor-initialization-scope-header-aliases-2026-10;kotlin-complete-provider-inventory-absence-above-v52-2026-10;kotlin-native-point-default-implicit-receiver-frames-above-v53-2026-10;kotlin-intrinsic-root-hierarchy-above-v54-2026-10;kotlin-dispatch-this-argument-value-above-v55-2026-10;kotlin-anonymous-dispatch-this-above-v56-2026-10;kotlin-absolute-class-literal-reflection-above-v57-2026-10;kotlin-local-constructor-initialization-above-v58-2026-10;kotlin-narrow-nullable-function-invoke-property-callable-namespace-above-v59-2026-10;kotlin-for-loop-lexical-bindings-6603-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;8387-ranked-synthetic-names;8651-kotlin-shared-annotation-test-evidence;kotlin-jvm-dependency-evidence-inputs-9325-2026-11;kotlin-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;kotlin-formal-roles-9447-2026-11-03;15165-binding-secondary-declaration;15197-multi-name-binding-facts"
+    "kotlin-gap-reason-mint-provenance-6803-2026-10-24;brokk-tree-sitter-kotlin-0.4.9-2026-11;kotlin-core-indexing-2026-07;kotlin-class-parameter-default-arity-2026-07;kotlin-backtick-identifier-names-2026-07;kotlin-jvm-realm-imports-supertypes-2026-07;kotlin-signature-returns-receivers-2026-07;kotlin-companion-object-marker-2026-07;kotlin-structured-signature-types-2026-08;jvm-query-assets-in-brokk-bifrost-jvm-2026-08;kotlin-constructor-callable-metadata-2026-08;declaration-type-parameter-arity-2026-09;kotlin-type-alias-type-identity-2026-09;kotlin-coordinated-source-facts-parameter-names-enum-types-2026-09;kotlin-call-binding-constructor-identity-2026-09;kotlin-callable-modifier-metadata-2026-09;kotlin-call-navigation-receiver-facts-2026-10;kotlin-class-type-expression-receiver-2026-10;kotlin-scalar-additive-expression-and-file-private-visibility-2026-10;kotlin-labeled-this-receiver-2026-10;local-write-value-joins-5015-2026-10;unknown-local-incoming-values-5015-2026-10;jvm-callable-values-local-write-integration-5015-2026-10;root-import-kind-facts-5658-2026-10;kotlin-jvm-annotation-identity-facade-2026-10;kotlin-class-literal-smart-cast-evidence-2026-10;kotlin-when-subject-lexical-presentation-2026-10;kotlin-constructor-initialization-scope-header-aliases-2026-10;kotlin-complete-provider-inventory-absence-above-v52-2026-10;kotlin-native-point-default-implicit-receiver-frames-above-v53-2026-10;kotlin-intrinsic-root-hierarchy-above-v54-2026-10;kotlin-dispatch-this-argument-value-above-v55-2026-10;kotlin-anonymous-dispatch-this-above-v56-2026-10;kotlin-absolute-class-literal-reflection-above-v57-2026-10;kotlin-local-constructor-initialization-above-v58-2026-10;kotlin-narrow-nullable-function-invoke-property-callable-namespace-above-v59-2026-10;kotlin-for-loop-lexical-bindings-6603-2026-10;canonical-overload-discriminator-7505-v1;7187-jvm-type-parameter-bindings;8387-ranked-synthetic-names;8651-kotlin-shared-annotation-test-evidence;kotlin-jvm-dependency-evidence-inputs-9325-2026-11;kotlin-sbt-configuration-inputs-9325-2026-11;decorator-argument-roles-9438-2026-11;kotlin-formal-roles-9447-2026-11-03;15165-binding-secondary-declaration;15197-multi-name-binding-facts;20451-kotlin-destructuring-for-source-sites"
 );
 
 #[cfg(test)]

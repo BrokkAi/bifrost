@@ -1942,6 +1942,9 @@ fn publish_prepared_semantic_ir_batch_conn(
             params![witness.blob_id(), next],
         )?;
         // The cached cascade cost covers the replaced IR rows.
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_support::execute_clear_blob_cascade_cost_under_audit(&tx, witness.blob_id())?;
+        #[cfg(not(any(test, feature = "test-support")))]
         tx.execute(
             "UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1",
             [witness.blob_id()],

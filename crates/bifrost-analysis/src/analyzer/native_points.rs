@@ -27,6 +27,7 @@ use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
 
 use crate::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 use crate::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+use crate::analyzer::store_bridge::SelectedStop;
 use crate::analyzer::structural::resolution::RejectionReason;
 use crate::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 use crate::analyzer::usages::get_definition::BoundedResolution;
@@ -996,6 +997,7 @@ struct NativePointReference<'a> {
     query: BoundedReceiverQuery<'a>,
     namespace: Option<ResolutionNamespace>,
     call_argument_ordinal: Option<u32>,
+    convention_reference: bool,
 }
 
 #[doc(hidden)]
@@ -1107,37 +1109,25 @@ pub fn open_native_point_operation_with_input<'a>(
             },
         ));
     }
-    let (masks, content_mounts) =
-        match inner.selected_resolution_overlay_inputs(snapshots.as_ref(), cancellation)? {
-            SelectedResolutionOverlayInputsOutcome::Ready {
-                masks,
-                content_mounts,
-            } => (masks, content_mounts),
-            SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-                return Ok(SelectedOperationOpenOutcome::Unavailable(reason));
-            }
-            SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-                return Ok(SelectedOperationOpenOutcome::Stale(reason));
-            }
-            SelectedResolutionOverlayInputsOutcome::Cancelled => {
-                return Ok(SelectedOperationOpenOutcome::Cancelled);
-            }
-        };
-    let input = with_request_hierarchy_crosswalks(
-        inner,
-        SelectedResolutionOperationInput::new(
-            inner.project(),
-            inner.workspace_id(),
+    Ok(
+        match crate::analyzer::store_bridge::open_selected(
+            inner,
             snapshots.as_ref(),
             &languages,
-            &masks,
-        )
-        .with_content_mounts(content_mounts),
-    );
-    let input = with_selected_binary_operation_provider(input, &languages);
-    inner
-        .analyzer_store()
-        .open_selected_operation(prepare_input(input), cancellation)
+            cancellation,
+            |input| {
+                let input = with_request_hierarchy_crosswalks(inner, input);
+                prepare_input(with_selected_binary_operation_provider(input, &languages))
+            },
+        )? {
+            Ok(operation) => SelectedOperationOpenOutcome::Ready(operation),
+            Err(SelectedStop::Cancelled) => SelectedOperationOpenOutcome::Cancelled,
+            Err(SelectedStop::Stale(reason)) => SelectedOperationOpenOutcome::Stale(reason),
+            Err(SelectedStop::Unavailable(reason)) => {
+                SelectedOperationOpenOutcome::Unavailable(reason)
+            }
+        },
+    )
 }
 
 #[doc(hidden)]
@@ -1607,6 +1597,7 @@ pub fn resolve_native_definition_answer_bounded<T>(
             query,
             namespace: reference_namespace,
             call_argument_ordinal: None,
+            convention_reference: false,
         },
         prepare_context,
         after_open,
@@ -1635,6 +1626,7 @@ pub fn resolve_native_definition_bounded_in_batch(
             query,
             namespace: reference_namespace,
             call_argument_ordinal: None,
+            convention_reference: false,
         },
         prepare_context,
         after_open,
@@ -1679,6 +1671,42 @@ pub fn resolve_native_definition_answer_bounded_in_batch<T>(
             query,
             namespace: reference_namespace,
             call_argument_ordinal: None,
+            convention_reference: false,
+        },
+        prepare_context,
+        after_open,
+        project,
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selected context, convention selector and projection are independent inputs"
+)]
+pub fn resolve_native_convention_answer_bounded_in_batch<T>(
+    inner: &TreeSitterAnalyzerCore,
+    query: BoundedReceiverQuery<'_>,
+    reference_namespace: Option<ResolutionNamespace>,
+    batch: Option<&NativePointBatch>,
+    convention_reference: bool,
+    prepare_context: impl FnOnce(
+        &dyn FullSelectedOperation<'_>,
+        &str,
+        &CancellationToken,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
+    after_open: impl FnOnce(),
+    project: impl FnOnce(&SelectedNativeReferenceUnits) -> T,
+) -> BoundedResolution<(DefinitionLookupOutcome, Option<T>)> {
+    resolve_native_definition_reference(
+        inner,
+        NativePointReference {
+            batch,
+            query,
+            namespace: reference_namespace,
+            call_argument_ordinal: None,
+            convention_reference,
         },
         prepare_context,
         after_open,
@@ -1698,6 +1726,7 @@ fn resolve_native_definition_reference<T>(
     project: impl FnOnce(&SelectedNativeReferenceUnits) -> T,
 ) -> BoundedResolution<(DefinitionLookupOutcome, Option<T>)> {
     let query = reference.query;
+    let convention_reference = reference.convention_reference;
     resolve_native_point_bounded(
         inner,
         reference,
@@ -1726,10 +1755,14 @@ fn resolve_native_definition_reference<T>(
                     answer,
                     selected_import_model,
                 );
-                let member = query
-                    .source
-                    .get(query.site.focus_start_byte..query.site.focus_end_byte)
-                    .expect("a resolved reference focus lies inside its source");
+                let member = if convention_reference {
+                    "close"
+                } else {
+                    query
+                        .source
+                        .get(query.site.focus_start_byte..query.site.focus_end_byte)
+                        .expect("a resolved reference focus lies inside its source")
+                };
                 // Interpret absence before adding independent selected-environment scope.
                 state_absent_member(&mut value, member, &owners);
                 append_query_obligation_diagnostics(&mut value, &obligations);
@@ -1846,6 +1879,7 @@ fn resolve_native_point_bounded<T, O>(
         query,
         namespace,
         call_argument_ordinal,
+        convention_reference,
     } = reference;
     let unavailable = |kind: &str, message: String| BoundedResolution::Complete {
         value: unavailable_value(query.site, kind, message, None),
@@ -1992,6 +2026,11 @@ fn resolve_native_point_bounded<T, O>(
                 query.site.focus_end_byte,
             ),
         };
+        let locator = if convention_reference {
+            locator.for_convention_reference()
+        } else {
+            locator
+        };
         let locator = match call_argument_ordinal {
             Some(ordinal) => locator.with_call_argument_ordinal(ordinal),
             None => locator,
@@ -2037,8 +2076,15 @@ fn resolve_native_point_bounded<T, O>(
             }
         })
     };
-    match attempt() {
+    let (result, provider_stopped) =
+        crate::analyzer::i_analyzer::capture_provider_stop_during(query.analyzer, attempt);
+    match result {
         Ok(result) => result,
+        Err(_) if provider_stopped && cancellation.is_cancelled() => cancelled(),
+        Err(_) if provider_stopped => unavailable(
+            "native_context_unavailable",
+            "JVM external provider is not prepared".into(),
+        ),
         Err(error) => {
             let (kind, message) = record_native_point_failure(query.analyzer, error);
             unavailable(kind, message)
@@ -2912,6 +2958,7 @@ pub fn resolve_native_type_bounded(
             query,
             namespace: None,
             call_argument_ordinal: None,
+            convention_reference: false,
         },
         prepare_context,
         after_open,
@@ -2965,6 +3012,7 @@ pub fn resolve_native_observed_value_type_bounded(
             query,
             namespace: None,
             call_argument_ordinal: None,
+            convention_reference: false,
         },
         prepare_context,
         || {},
@@ -3019,6 +3067,7 @@ pub fn resolve_native_call_argument_type_bounded(
             query,
             namespace: None,
             call_argument_ordinal: Some(argument_ordinal),
+            convention_reference: false,
         },
         prepare_context,
         after_open,
@@ -3045,6 +3094,7 @@ pub fn resolve_native_expression_value_type_bounded_in_batch(
             query,
             namespace: None,
             call_argument_ordinal: None,
+            convention_reference: false,
         },
         prepare_context,
         after_open,
@@ -3072,6 +3122,7 @@ pub fn resolve_native_call_argument_type_bounded_in_batch(
             query,
             namespace: None,
             call_argument_ordinal: Some(argument_ordinal),
+            convention_reference: false,
         },
         prepare_context,
         after_open,
@@ -3911,6 +3962,7 @@ pub fn probe_jvm_assignment_value(
             query,
             namespace: None,
             call_argument_ordinal: None,
+            convention_reference: false,
         },
         |operation, path, cancellation| {
             use brokk_bifrost_store::analyzer::store::resolution_operation::JvmImportContext;

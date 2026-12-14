@@ -563,7 +563,7 @@ impl LanguageKnowledge for ScalaKnowledge {
 }
 
 /// Lombok annotations whose generated code reads or writes fields.
-const LOMBOK_FIELD_ACCESS_ANNOTATIONS: &[&str] = &[
+pub(crate) const LOMBOK_FIELD_ACCESS_ANNOTATIONS: &[&str] = &[
     "Data",
     "Value",
     "Getter",

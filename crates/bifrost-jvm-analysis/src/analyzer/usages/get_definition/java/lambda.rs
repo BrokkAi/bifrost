@@ -156,7 +156,7 @@ pub fn java_expression_lambda_result_use(
                 source,
                 node: ty,
             };
-            let resolved = session.query_optional_row(|| {
+            let resolved = session.query_external_optional(|| {
                 java.resolve_type_name_at(
                     token,
                     model_read.clone(),
@@ -252,7 +252,7 @@ pub fn java_expression_lambda_result_use(
                 }
             }
         };
-        let object = session.query_optional_row(|| {
+        let object = session.query_external_optional(|| {
             java.resolve_type_name_with_selected_jdk(
                 token,
                 model_read.clone(),
@@ -1499,7 +1499,7 @@ fn source_signature_type(
                     erasure_name = Some(("Object".to_owned(), dimensions));
                     "java.lang.Object".to_owned()
                 };
-                let resolved = session.query_optional_row(|| {
+                let resolved = session.query_external_optional(|| {
                     java.resolve_type_name_with_selected_jdk(
                         token,
                         model_read.clone(),
@@ -1544,7 +1544,7 @@ fn source_signature_type(
                 unit, dimensions,
             )));
         }
-        let identity = match session.query_optional_row(|| {
+        let identity = match session.query_external_optional(|| {
             java.resolve_type_name_with_selected_jdk(
                 token,
                 model_read.clone(),
@@ -1869,7 +1869,7 @@ fn source_method_result_use(
         .is_some()
         || parsed_returned.as_ref().is_some_and(|parsed| {
             session
-                .query_optional_row(|| {
+                .query_external_optional(|| {
                     java.resolve_type_name_at(
                         token,
                         model_read.clone(),

@@ -1884,11 +1884,651 @@ pub(super) fn combine_implicit_prelude_routes(
 }
 
 #[cfg(test)]
+mod prelude_differential_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::super::Result;
     use super::*;
     use rusqlite::hooks::{AuthAction, Authorization};
     use std::collections::BTreeSet;
     use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct CountingSelectionServices {
+        captures: std::sync::atomic::AtomicUsize,
+        replays: std::sync::atomic::AtomicUsize,
+        derivation_demands: std::sync::atomic::AtomicUsize,
+        failures: std::sync::atomic::AtomicUsize,
+        derivations: Mutex<Vec<(DerivationKindId, DerivationQuestion)>>,
+    }
+
+    impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal
+        for CountingSelectionServices
+    {
+        fn refuse_read_reuse(&self) {}
+    }
+
+    impl super::super::selected_read::SelectedReadRecording for CountingSelectionServices {
+        fn capture(
+            &self,
+            work: &mut dyn FnMut() -> Result<()>,
+        ) -> (Result<()>, Arc<dyn std::any::Any + Send + Sync>) {
+            self.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (work(), Arc::new(()))
+        }
+        fn replay(&self, _receipt: &(dyn std::any::Any + Send + Sync)) {
+            self.replays
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn reusable(&self, _receipt: &(dyn std::any::Any + Send + Sync)) -> bool {
+            true
+        }
+        fn receipt_bytes(&self, _receipt: &(dyn std::any::Any + Send + Sync)) -> usize {
+            64
+        }
+        fn failed(&self, _error: &StoreError, _cancelled: bool) {
+            self.failures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn matches_frame(
+            &self,
+            _owner: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+            _revision: &dyn std::any::Any,
+            _authority: &dyn std::any::Any,
+            _inventory: &dyn brokk_bifrost_resolution::inventory::SelectedMountInventory,
+        ) -> bool {
+            true
+        }
+    }
+
+    impl super::super::resolution_operation::SelectedAnalyzerServices for CountingSelectionServices {
+        fn selected_read_failed(&self, _error: &StoreError, _cancelled: bool) {
+            self.failures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn selected_read_recorder(
+            &self,
+        ) -> Option<super::super::selected_read::SelectedReadRecorder<'_>> {
+            Some(super::super::selected_read::SelectedReadRecorder::new(self))
+        }
+        fn record_selected_dependency(
+            &self,
+            _dependency: &super::super::selected_read::SelectedDependency,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn record_selected_derivation(
+            &self,
+            _inventory: &dyn brokk_bifrost_resolution::inventory::SelectedMountInventory,
+            kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+            question: &brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion,
+        ) {
+            self.derivations
+                .lock()
+                .unwrap()
+                .push((kind, question.clone()));
+            self.derivation_demands
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn declarations_named(
+            &self,
+            _file: &crate::analyzer::ProjectFile,
+            _name: &str,
+        ) -> Vec<crate::analyzer::CodeUnit> {
+            Vec::new()
+        }
+        fn verified_declaration(
+            &self,
+            _expected: &crate::analyzer::CodeUnit,
+        ) -> Option<crate::analyzer::CodeUnit> {
+            None
+        }
+        fn external_inventory_providers(
+            &self,
+            _models: &super::super::active_models::ResolvedActiveSemanticModels,
+        ) -> std::result::Result<
+            Vec<String>,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        > {
+            Ok(Vec::new())
+        }
+        fn active_models(
+            &self,
+        ) -> Option<Arc<super::super::active_models::ResolvedActiveSemanticModels>> {
+            None
+        }
+        fn model_authority(
+            &self,
+        ) -> Option<Arc<dyn super::super::resolution_operation::SelectedModelAuthority + Send + Sync>>
+        {
+            None
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test inspects the selected fixture"
+    )]
+    fn boundary_import_reads_replay_across_scope_flips() {
+        use super::super::resolution_selection::{
+            SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+            tests::qualifier_completion_gap_fixture,
+        };
+        use super::queries::rust::{BoundaryImportKey, BoundaryImportNames, BoundaryImportUnits};
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let cancellation = crate::CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(inventory) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected inventory")
+        };
+        inventory.begin_stage_read().unwrap();
+        let ordinal: u32 = inventory
+            .connection()
+            .query_row(
+                "SELECT mount_ordinal FROM temp.selected_resolution_mounts LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let services = CountingSelectionServices::default();
+        let read = SelectedRead::with_inventory(
+            &inventory,
+            Some(&services),
+            Some(&services),
+            Rc::default(),
+        );
+        let content = read.mount_content_by_ordinal(ordinal).unwrap();
+        let units = read.selection::<BoundaryImportUnits>(&content).unwrap();
+        let key = BoundaryImportKey {
+            content,
+            mount_ordinal: ordinal,
+            semantic_key: 999,
+            units,
+        };
+        assert!(
+            read.selection::<BoundaryImportNames>(&key)
+                .unwrap()
+                .is_empty()
+        );
+        let captured = services.captures.load(SeqCst);
+        let replayed = services.replays.load(SeqCst);
+        inventory.narrow_scope_mounts(&[[1; 32]]).unwrap();
+        read.mount_content_by_ordinal(ordinal).unwrap();
+        assert_eq!(
+            read.selection::<BoundaryImportUnits>(&key.content).unwrap(),
+            key.units
+        );
+        assert!(
+            read.selection::<BoundaryImportNames>(&key)
+                .unwrap()
+                .is_empty()
+        );
+        inventory.reset_scope_mounts().unwrap();
+        read.mount_content_by_ordinal(ordinal).unwrap();
+        assert_eq!(
+            read.selection::<BoundaryImportUnits>(&key.content).unwrap(),
+            key.units
+        );
+        assert!(
+            read.selection::<BoundaryImportNames>(&key)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(services.captures.load(SeqCst), captured);
+        assert!(services.replays.load(SeqCst) >= replayed + 2);
+        inventory.end_stage_read().unwrap();
+    }
+
+    fn rust_boundary_fixture(
+        seal: bool,
+    ) -> (
+        super::super::AnalyzerStore,
+        super::super::WorkspaceId,
+        super::super::WorkspaceSnapshots,
+    ) {
+        use super::super::{AnalyzerStore, WorkspaceId, WorkspaceSnapshots};
+        use crate::CancellationToken;
+        use git2::Oid;
+        use rusqlite::params;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let language = Language::Rust;
+        let python_source = false;
+        let rust_identity = Some(
+            brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(language),
+        );
+        assert!(rust_identity.is_none() || language == Language::Rust);
+        let source_identity = rust_identity;
+        let metadata_identity = source_identity.or(rust_identity);
+        use super::super::resolution::{
+            PreparedResolutionBundle, PreparedResolutionBundleRows, PreparedResolutionRow,
+            PreparedResolutionValue, insert_prepared_bundle_tx,
+        };
+        let storage_language = language.config_label();
+        let fixture_path = "src/lib.rs";
+        let generation = store
+            .ensure_language_epoch_value(storage_language, "6597-test")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch(storage_language, language)
+            .unwrap();
+        let oid = Oid::from_str("0000000000000000000000000000000000000001").unwrap();
+        store
+            .register_blobs(
+                &[
+                    brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, storage_language),
+                    brokk_bifrost_core::gitblob::BlobKey::unvaried(
+                        Oid::from_str("0000000000000000000000000000000000000002").unwrap(),
+                        storage_language,
+                    ),
+                ],
+                generation,
+            )
+            .unwrap();
+        let mut rows = PreparedResolutionBundleRows::default();
+        rows.semantic_catalog.push(PreparedResolutionRow::new(vec![
+            0_i64.into(),
+            [1_u8; 32].into(),
+            PreparedResolutionValue::Null,
+            PreparedResolutionValue::Null,
+            PreparedResolutionValue::Null,
+            PreparedResolutionValue::Null,
+            PreparedResolutionValue::Null,
+        ]));
+        let mut gap_rows =
+            super::super::resolution_prepare::resolution_rows::PreparedGapRows::default();
+        gap_rows.reasons.push(
+            super::super::resolution_prepare::resolution_rows::PreparedGapReasonRow {
+                reason: 2,
+                site: 0,
+                origin: 0,
+            },
+        );
+        let bundle = PreparedResolutionBundle::new(
+            language,
+            rows,
+            Default::default(),
+            Vec::new(),
+            Default::default(),
+            Vec::new(),
+            gap_rows,
+            Vec::new(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let workspace_id = WorkspaceId("a".repeat(64));
+        let writer_workspace = workspace_id.0.clone();
+        let derivation = super::super::rust_unit_summaries::rust_unit_summary_derivation_identity();
+        let list = super::super::surface_relations::surface_list_digest("rust");
+        store.conn.execute(move |conn| {
+            let tx = conn.transaction().unwrap();
+            let _fixture = super::super::sealed_families::Fixture::new(&tx);
+            let blob_id = tx.query_row("SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=x''", params![oid.to_string(), storage_language], |row| row.get::<_, i64>(0)).unwrap();
+            tx.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,python_source_version) VALUES(?1,?2,0,'',0,0,0,0,0,0,0,0,1,?3,?4)", params![blob_id,storage_language,metadata_identity.map(|identity| identity.facts_version),python_source.then_some(1)]).unwrap();
+            if let Some(identity) = source_identity {
+                let _owner = super::super::sealed_families::Scope::new(
+                    &tx, super::super::sealed_families::Owner::SourceFacts,
+                );
+                tx.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,0,0,0,0,0,0,0,1,0,'building')", params![blob_id,identity.facts_version,identity.witness.as_ref().map(|w| w.as_slice())]).unwrap();
+                tx.execute("INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles,role_coverage) VALUES(?1,jsonb('[]'),jsonb('[]'),jsonb('[]'),jsonb('[]'))", [blob_id]).unwrap();
+                tx.execute("INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) VALUES(?1,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1)", [blob_id]).unwrap();
+                tx.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob_id]).unwrap();
+            }
+            assert!(insert_prepared_bundle_tx(&tx, blob_id, storage_language, &bundle, &mut Default::default(), &CancellationToken::new()).unwrap());
+            tx.execute("UPDATE resolution_semantic_catalog SET import_source_site=0,import_start_byte=0,import_end_byte=0,import_route_kind='named' WHERE blob_id=?1 AND local_key=0", [blob_id]).unwrap();
+            tx.execute("INSERT INTO resolution_identities(identity_digest,semantic_language,namespace,spelling) VALUES(zeroblob(32),0,0,'Thing')", []).unwrap();
+            let identity = tx.last_insert_rowid();
+            tx.execute("INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest,source_scope) VALUES(?1,0,zeroblob(32),0)", [blob_id]).unwrap();
+            tx.execute("INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_scoped,end_node,end_lead_scoped,root_terminal,body,end_fixed_key,end_open_tail) VALUES(?1,0,0,0,-1,0,?2,jsonb('[null,null,null,null,[[0],[0]],1]'),'[[0],[0]]',1)", params![blob_id,identity]).unwrap();
+            tx.execute("INSERT INTO source_imports(blob_id,import_id,statement,is_wildcard,is_global,path_kind,declaration_occurrence_id,declaration_start_byte,declaration_end_byte,identifier) VALUES(?1,0,'',0,0,'namespace',0,0,0,'Thing')", [blob_id]).unwrap();
+            tx.execute("INSERT INTO source_rust_import_contexts(blob_id,declaration_occurrence_id,declaration_start_byte,declaration_end_byte,owner_module,visibility,cfg_condition,native_scope) VALUES(?1,0,0,0,'','private','always',0)", [blob_id]).unwrap();
+            tx.execute("INSERT INTO rust_import_targets(blob_id,lang,ordinal,source_import_id,source_context_occurrence_id,module_path,bound_name,is_glob,cfg_condition,is_extern_crate,is_macro_use,leading_absolute) VALUES(?1,'rust',0,0,0,'external','Thing',NULL,NULL,NULL,NULL,NULL)", [blob_id]).unwrap();
+            tx.execute("INSERT INTO source_import_segments VALUES(?1,0,0,'external'),(?1,0,1,'Thing')", [blob_id]).unwrap();
+            tx.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) SELECT 1,'rust','rust_crate',zeroblob(32),zeroblob(32),producer_epoch,?1,1,zeroblob(32),'complete' FROM resolution_producer_epochs WHERE lang='rust'", [derivation.as_slice()]).unwrap();
+            tx.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,?1,'src/lib.rs','declared')", [blob_id]).unwrap();
+            tx.execute_batch("INSERT INTO resolution_unit_summary_containers VALUES(1,'',NULL); INSERT INTO resolution_unit_summary_placements VALUES(1,'',0,NULL); INSERT INTO rust_resolution_unit_summary_placement_attributes_surface(summary_id,container_path,member_ordinal,placement,source_kind) VALUES(1,'',0,'root','declared'); INSERT INTO rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable) VALUES(1,'lib','fixture','2021','std',jsonb('[]'),1,0); INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'external_dependency','crate::Thing',jsonb('{\"evidence\":[{\"import_ordinal\":0}]}'));").unwrap();
+            tx.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,zeroblob(32),1,1)", params![writer_workspace,generation.0]).unwrap();
+            tx.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,zeroblob(32),1,1)", params![writer_workspace,generation.0]).unwrap();
+            if seal { tx.execute("INSERT INTO rust_summary_coordinate_families(summary_id,family,list_digest) VALUES(1,'placement_impl',?1)", [list.as_slice()]).unwrap(); }
+            let overlay_id: i64 = tx.query_row("SELECT id FROM blobs WHERE blob_oid='0000000000000000000000000000000000000002' AND lang='rust'", [], |row| row.get(0)).unwrap();
+            for table in ["blob_meta", "source_fact_manifests", "source_structural_facts", "source_rust_manifests", "source_imports", "source_import_segments", "source_rust_import_contexts", "rust_import_targets", "resolution_fragment_interiors", "resolution_semantic_catalog", "resolution_node_catalog", "resolution_paths"] {
+                let names = tx.prepare(&format!("PRAGMA table_info({table})")).unwrap().query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                let columns = names.join(",");
+                let values = names.iter().map(|name| if name == "blob_id" { "?1" } else if name == "publication_state" { "'building'" } else { name.as_str() }).collect::<Vec<_>>().join(",");
+                tx.execute(&format!("INSERT INTO {table}({columns}) SELECT {values} FROM {table} WHERE blob_id=?2"), params![overlay_id, blob_id]).unwrap();
+            }
+            tx.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [overlay_id]).unwrap();
+            tx.execute("UPDATE resolution_fragment_interiors SET publication_state='complete' WHERE blob_id=?1", [overlay_id]).unwrap();
+            tx.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,1)", params![writer_workspace, storage_language, generation.0]).unwrap();
+            tx.execute("INSERT INTO workspace_heads(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,1)", params![writer_workspace, storage_language, generation.0]).unwrap();
+            tx.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,?2,?3,?4,?5,?6,1)", params![writer_workspace, storage_language, generation.0, fixture_path, oid.to_string(), "b".repeat(64)]).unwrap();
+            drop(_fixture);
+            tx.commit().unwrap();
+        });
+        let snapshots = WorkspaceSnapshots::from_iter([(
+            storage_language.to_owned(),
+            super::super::WorkspaceSnapshotId {
+                workspace_id: workspace_id.clone(),
+                lang: storage_language.to_owned(),
+                generation,
+                revision: 1,
+            },
+        )]);
+        (store, workspace_id, snapshots)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21206: boundary import lookup must record rust_selected_file_unit_set"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test compares exact store derivation reads"
+    )]
+    fn boundary_import_records_selected_unit_set() {
+        use super::super::resolution_selection::{
+            SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+        };
+        use super::queries::rust::{BoundaryImportKey, BoundaryImportNames, BoundaryImportUnits};
+        let (store, workspace, snapshots) = rust_boundary_fixture(false);
+        let cancellation = crate::CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let inventory = match store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        {
+            SelectedResolutionMountInventoryOutcome::Ready(inventory) => inventory,
+            SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                panic!("unavailable: {reason:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Stale(reason) => panic!("stale: {reason:?}"),
+            SelectedResolutionMountInventoryOutcome::Cancelled => panic!("cancelled"),
+        };
+        inventory.begin_stage_read().unwrap();
+        let snapshot = &snapshots["rust"];
+        let before_file_units = super::super::rust_unit_summaries::rust_file_units(
+            inventory.connection(),
+            snapshot,
+            "src/lib.rs",
+        )
+        .unwrap();
+        let before_selected_units =
+            super::super::rust_unit_summaries::rust_selected_file_unit_keys(
+                inventory.connection(),
+                snapshot,
+                "src/lib.rs",
+            )
+            .unwrap();
+        assert_eq!(before_file_units, vec![[0; 32]]);
+        assert!(before_selected_units.is_empty());
+        let ordinal = inventory
+            .connection()
+            .query_row(
+                "SELECT mount_ordinal FROM temp.selected_resolution_mounts LIMIT 1",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap();
+        let services = CountingSelectionServices::default();
+        let read = SelectedRead::with_inventory(
+            &inventory,
+            Some(&services),
+            Some(&services),
+            Rc::default(),
+        );
+        let content = read.mount_content_by_ordinal(ordinal).unwrap();
+        let units = read.selection::<BoundaryImportUnits>(&content).unwrap();
+        assert!(units.is_empty());
+        let key = BoundaryImportKey {
+            content,
+            mount_ordinal: ordinal,
+            semantic_key: 0,
+            units,
+        };
+        assert!(
+            read.selection::<BoundaryImportNames>(&key)
+                .unwrap()
+                .is_empty()
+        );
+        let before_recorded = services.derivations.lock().unwrap().clone();
+        drop(read);
+        inventory.end_stage_read().unwrap();
+        drop(inventory);
+        let (store, workspace, snapshots) = rust_boundary_fixture(true);
+        let snapshot = &snapshots["rust"];
+        let SelectedResolutionMountInventoryOutcome::Ready(inventory) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("sealed Rust inventory")
+        };
+        inventory.begin_stage_read().unwrap();
+        let after_file_units = super::super::rust_unit_summaries::rust_file_units(
+            inventory.connection(),
+            snapshot,
+            "src/lib.rs",
+        )
+        .unwrap();
+        let after_selected_units = super::super::rust_unit_summaries::rust_selected_file_unit_keys(
+            inventory.connection(),
+            snapshot,
+            "src/lib.rs",
+        )
+        .unwrap();
+        assert_eq!(before_file_units, after_file_units);
+        assert_ne!(before_selected_units, after_selected_units);
+        assert!(
+            before_recorded
+                .iter()
+                .filter(
+                    |(kind, question)| kind.0 == "derivation:rust_selected_file_unit_set:v1"
+                        && question.rel_path.as_deref() == Some("src/lib.rs")
+                )
+                .count()
+                >= 2,
+            "both boundary queries must record selected unit membership: {before_recorded:?}"
+        );
+        let read = SelectedRead::with_inventory(
+            &inventory,
+            Some(&services),
+            Some(&services),
+            Rc::default(),
+        );
+        let content = read.mount_content_by_ordinal(ordinal).unwrap();
+        let units = read.selection::<BoundaryImportUnits>(&content).unwrap();
+        let key = BoundaryImportKey {
+            content,
+            mount_ordinal: ordinal,
+            semantic_key: 0,
+            units,
+        };
+        assert!(
+            !read
+                .selection::<BoundaryImportNames>(&key)
+                .unwrap()
+                .is_empty()
+        );
+        let recorded = services.derivations.lock().unwrap();
+        assert!(
+            recorded.iter().any(|(kind, question)| kind.0
+                == "derivation:rust_selected_file_unit_set:v1"
+                && question.rel_path.as_deref() == Some("src/lib.rs")),
+            "selected file unit set is required, recorded: {recorded:?}"
+        );
+        drop(recorded);
+        inventory.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test inspects the real selected overlay"
+    )]
+    fn overlay_mount_does_not_attach_the_persisted_workspace_member() {
+        use super::super::resolution_publication::{
+            ResolutionContentInput, ResolutionContentPublicationOutcome,
+        };
+        use super::super::resolution_selection::{
+            SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
+            SelectedResolutionMountInventoryOutcome, SelectedResolutionOverlayMask,
+        };
+        use brokk_bifrost_core::gitblob::BlobKey;
+        use brokk_bifrost_store_api::workspace_inputs::WorkspaceFileRow;
+        use git2::Oid;
+        let (store, workspace, snapshots) = rust_boundary_fixture(true);
+        let cancellation = crate::CancellationToken::new();
+        let overlay_oid = Oid::from_str("0000000000000000000000000000000000000002").unwrap();
+        let key = BlobKey::unvaried(overlay_oid, "rust");
+        let input = ResolutionContentInput::Parsed {
+            key: key.clone(),
+            semantic_language: Language::Rust,
+        };
+        let ResolutionContentPublicationOutcome::Ready(receipt) = store
+            .admit_cached_selected_content(
+                &snapshots["rust"],
+                "src/lib.rs",
+                &key,
+                &input,
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("overlay content must be admitted")
+        };
+        let content = SelectedResolutionContentMountRequest::new(
+            receipt.witness().clone(),
+            WorkspaceFileRow {
+                rel_path: "src/lib.rs".into(),
+                blob_oid: overlay_oid,
+                decision: None,
+            },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let mask = SelectedResolutionOverlayMask::replacement("rust", "src/lib.rs");
+        let SelectedResolutionMountInventoryOutcome::Ready(inventory) = store
+            .open_selected_resolution_mount_inventory_with_content_mounts(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[mask],
+                &[content],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("overlay inventory")
+        };
+        inventory.begin_stage_read().unwrap();
+        let (mounted, attached): (i64, i64) = inventory.connection().query_row(
+            "SELECT mount.blob_id, attachment.blob_id FROM temp.selected_resolution_mounts mount JOIN temp.selected_unit_member_blobs attachment ON attachment.summary_id=1 AND attachment.member_ordinal=0 WHERE mount.persisted_relative_path='src/lib.rs'", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_ne!(mounted, attached);
+        let count: i64 = inventory.connection().query_row(
+            "SELECT count(*) FROM temp.selected_resolution_mounts mount JOIN temp.selected_unit_member_blobs attachment ON attachment.summary_id=1 AND attachment.member_ordinal=0 AND attachment.blob_id=mount.blob_id WHERE mount.persisted_relative_path='src/lib.rs'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 0);
+        let binding = inventory.reader_binding().unwrap();
+        assert!(!binding.proves_published_rust_summary());
+        let ordinal: u32 = inventory.connection().query_row("SELECT mount_ordinal FROM temp.selected_resolution_mounts WHERE persisted_relative_path='src/lib.rs'", [], |row| row.get(0)).unwrap();
+        let services = CountingSelectionServices::default();
+        let read = SelectedRead::with_inventory(
+            &inventory,
+            Some(&services),
+            Some(&services),
+            Rc::default(),
+        );
+        let content = read.mount_content_by_ordinal(ordinal).unwrap();
+        let units = read
+            .selection::<super::queries::rust::BoundaryImportUnits>(&content)
+            .unwrap();
+        let key = super::queries::rust::BoundaryImportKey {
+            content,
+            mount_ordinal: ordinal,
+            semantic_key: 0,
+            units,
+        };
+        assert!(
+            read.selection::<super::queries::rust::BoundaryImportNames>(&key)
+                .unwrap()
+                .is_empty()
+        );
+        inventory.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn implicit_prelude_plan_seeks_parent_in_all_statistics_states() {
+        use super::super::planner_statistics::pinned_plans::{
+            explain_pin, pinned, prepare_pin_context,
+        };
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+        let store = super::super::AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        prepare_pin_context(&conn);
+        let query = pinned("rust_implicit_prelude_inputs");
+        for state in ["none", "representative", "history"] {
+            match state {
+                "none" => PlannerStatisticsState::BOTH[0].install(&conn),
+                "representative" => PlannerStatisticsState::BOTH[1].install(&conn),
+                "history" => {
+                    PlannerStatisticsState::BOTH[1].install(&conn);
+                    conn.execute_batch(include_str!("tests/prelude_history_stats.sql"))
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let plan = explain_pin(&conn, &query);
+            assert!(
+                plan.iter().all(
+                    |p| !p.contains("MATERIALIZE selected_rust_container_placements")
+                        && !p.contains("AUTOMATIC")
+                ),
+                "{state}: {plan:#?}"
+            );
+            let recursive = plan
+                .iter()
+                .position(|p| p == "RECURSIVE STEP")
+                .unwrap_or_else(|| panic!("{state}: {plan:#?}"));
+            let parent_probe = plan[recursive + 1..]
+                .iter()
+                .take_while(|p| !p.starts_with("MATERIALIZE placements"))
+                .find(|p| p.starts_with("SEARCH parent "));
+            assert!(
+                parent_probe.is_some_and(|p| p.contains(
+                    "SEARCH parent USING PRIMARY KEY (summary_id=? AND placement_ordinal=?)"
+                )),
+                "{state}: {plan:#?}"
+            );
+        }
+    }
 
     #[test]
     fn implicit_prelude_requires_route_agreement() {
@@ -2059,6 +2699,23 @@ mod tests {
                 );
             }
         }
+        for view in [
+            "selected_rust_container_placements",
+            "selected_unit_member_blobs",
+            "surface_dense",
+        ] {
+            let kind: String = connection
+                .query_row(
+                    "SELECT type FROM temp.sqlite_schema WHERE name=?1",
+                    [view],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(kind, "view", "{view} must use the production view");
+        }
+        let mut boundary_seen = BTreeSet::new();
+        let mut ordinal_seen = false;
+        let mut prelude_seen = false;
         let mut observed = BTreeSet::new();
         for query in registry::queries() {
             connection.flush_prepared_statement_cache();
@@ -2083,6 +2740,37 @@ mod tests {
             connection
                 .authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)
                 .unwrap();
+            if query.name == "MountContentByOrdinal" {
+                ordinal_seen = true;
+                assert!(query.selection_stable);
+            }
+            if matches!(query.name, "BoundaryImportUnits" | "BoundaryImportNames") {
+                assert!(query.selection_stable);
+                boundary_seen.insert(query.name);
+            }
+            if query.name == "RustImplicitPreludeInputs" {
+                prelude_seen = true;
+                assert!(query.selection_stable);
+                let reads = reads.lock().unwrap();
+                eprintln!("RustImplicitPreludeInputs authorizer reads: {reads:?}");
+                for (database, relation) in [
+                    ("temp", "selected_rust_container_placements"),
+                    ("temp", "selected_unit_member_blobs"),
+                    ("temp", "surface_dense"),
+                    ("temp", "selected_resolution_mounts"),
+                    ("temp", "selected_resolution_transient_placements"),
+                    ("temp", "selected_rust_unplaced_placements"),
+                    ("main", "resolution_unit_summary_placements"),
+                    ("main", "source_rust_module_scopes"),
+                    ("main", "surface_sets"),
+                    ("main", "surface_ids"),
+                ] {
+                    assert!(
+                        reads.contains(&(database.to_owned(), relation.to_owned())),
+                        "prelude authorizer did not traverse {database}.{relation}: {reads:?}"
+                    );
+                }
+            }
             for (database, relation) in reads.lock().unwrap().iter() {
                 if !catalog.contains(&(database.clone(), relation.clone())) {
                     eprintln!(
@@ -2127,6 +2815,12 @@ mod tests {
                 // verification mode, rather than trusting a query's label.
             }
         }
+        assert!(prelude_seen, "prelude query must be registered");
+        assert!(ordinal_seen, "ordinal query must be registered");
+        assert_eq!(
+            boundary_seen,
+            BTreeSet::from(["BoundaryImportNames", "BoundaryImportUnits"])
+        );
         assert!(observed.contains(&("main".to_owned(), "live_code_units".to_owned())));
         assert!(observed.contains(&(
             "temp".to_owned(),

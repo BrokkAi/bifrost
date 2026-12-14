@@ -55,6 +55,16 @@ impl WalkUnits for super::ForeignReader<'_> {
     }
 }
 
+impl WalkUnits for super::super::unit_summaries::SnapshotForeignReader<'_> {
+    fn fetch(&mut self, unit_key: [u8; 32]) -> Result<Option<i64>> {
+        super::super::unit_summaries::SnapshotForeignReader::fetch(self, unit_key)
+    }
+
+    fn note(&mut self, unit_key: [u8; 32], kind: ReadKind) {
+        super::super::unit_summaries::SnapshotForeignReader::note(self, unit_key, kind);
+    }
+}
+
 pub(crate) const ENDPOINT_ROW_SQL: &str =
     "SELECT 1 FROM main.rust_resolution_unit_summary_exports_surface
     WHERE summary_id = ?1 AND module_path = ?2 AND namespace = ?3 AND name = ?4

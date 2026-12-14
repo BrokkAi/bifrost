@@ -8,7 +8,10 @@ use crate::refs::{ProtocolRef, TaintResultRef, ValueFlowPlanRef};
 use crate::structural::{
     CodeQueryJoinKey, CodeQueryRowField, CodeQueryRowScalarType, DetailedCodeQueryDomain,
 };
-use crate::structural::{ContractCaseKindFilter, GuardedPathDirection, GuardedPathEventFilter};
+use crate::structural::{
+    ContractCaseKindFilter, GuardedPathDirection, GuardedPathEventFilter, ValueTransferDirection,
+    ValueTransferPort,
+};
 use brokk_bifrost_analysis::analyzer::common::find_by_label;
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::configuration::{
@@ -639,6 +642,7 @@ pub enum QueryValueKind {
     Declaration,
     GuardedPath,
     ContractCase,
+    ValueTransfer,
     Procedure,
     ProgramPoint,
     ControlEdge,
@@ -898,6 +902,7 @@ impl QueryValueKind {
             | Self::Declaration
             | Self::GuardedPath
             | Self::ContractCase
+            | Self::ValueTransfer
             | Self::Procedure
             | Self::ProgramPoint
             | Self::ControlEdge
@@ -994,6 +999,7 @@ impl QueryValueKind {
             Self::Declaration => "declaration",
             Self::GuardedPath => "guarded_path",
             Self::ContractCase => "contract_case",
+            Self::ValueTransfer => "value_transfer",
             Self::Procedure => "procedure",
             Self::ProgramPoint => "program_point",
             Self::ControlEdge => "control_edge",
@@ -2203,6 +2209,11 @@ pub enum QueryStep {
         kind: ContractCaseKindFilter,
         depth: u8,
     },
+    ValueTransfers {
+        direction: ValueTransferDirection,
+        port: ValueTransferPort,
+        depth: u8,
+    },
     GuardedPaths {
         direction: GuardedPathDirection,
         event: GuardedPathEventFilter,
@@ -2827,6 +2838,7 @@ impl QueryStep {
             Self::EnclosingDecl => QueryStepOp::EnclosingDecl,
             Self::GuardedPaths { .. } => QueryStepOp::GuardedPaths,
             Self::ContractCases { .. } => QueryStepOp::ContractCases,
+            Self::ValueTransfers { .. } => QueryStepOp::ValueTransfers,
             Self::ProcedureOf => QueryStepOp::ProcedureOf,
             Self::ProgramPointOf => QueryStepOp::ProgramPointOf,
             Self::ProgramPointById { .. } => QueryStepOp::ProgramPointById,
@@ -3032,6 +3044,11 @@ impl QueryStep {
             QueryStepOp::ContractCases => Some(Self::ContractCases {
                 kind: ContractCaseKindFilter::All,
                 depth: 1,
+            }),
+            QueryStepOp::ValueTransfers => Some(Self::ValueTransfers {
+                direction: ValueTransferDirection::Upstream,
+                port: ValueTransferPort::Return,
+                depth: 2,
             }),
             QueryStepOp::GuardedPaths => Some(Self::GuardedPaths {
                 direction: GuardedPathDirection::Outgoing,
@@ -3282,6 +3299,9 @@ impl QueryStep {
             ) => Some(QueryValueKind::GuardedPath),
             (Self::ContractCases { .. }, QueryValueKind::Procedure) => {
                 Some(QueryValueKind::ContractCase)
+            }
+            (Self::ValueTransfers { .. }, QueryValueKind::Procedure) => {
+                Some(QueryValueKind::ValueTransfer)
             }
             (Self::ProcedureOf, QueryValueKind::StructuralMatch | QueryValueKind::Declaration) => {
                 Some(QueryValueKind::Procedure)
@@ -3972,6 +3992,14 @@ fn validate_query_steps(
                     "contract-cases depth must be an integer from 0 through 8",
                 ));
             }
+            QueryStep::ValueTransfers { depth, .. }
+                if *depth > super::schema::MAX_GUARDED_PATH_DEPTH =>
+            {
+                return Err(QueryError::new(
+                    child_path(&step_path, "depth"),
+                    "value-transfers depth must be an integer from 0 through 8",
+                ));
+            }
             QueryStep::GuardedPaths {
                 direction,
                 event,
@@ -4079,7 +4107,7 @@ fn validate_query_steps(
             QueryStep::CppFacts(_) => "structural_match",
             QueryStep::EnclosingDecl => enclosing_decl_input_expectation(),
             QueryStep::GuardedPaths { .. } => "procedure, call_site, or structural_match",
-            QueryStep::ContractCases { .. } => "procedure",
+            QueryStep::ContractCases { .. } | QueryStep::ValueTransfers { .. } => "procedure",
             QueryStep::ProcedureOf => "structural_match or declaration",
             QueryStep::ProgramPointOf => "structural_match",
             QueryStep::ProgramPointById { .. } => "procedure",
@@ -5452,6 +5480,45 @@ impl CodeQuery {
         false
     }
 
+    /// Whether a query explicitly reads a code row's path envelope.
+    pub fn uses_row_envelope_path_fields(&self) -> bool {
+        let mut pending = vec![&self.plan];
+        while let Some(plan) = pending.pop() {
+            for (index, step) in plan.steps.iter().enumerate() {
+                let names: Vec<&str> = match step {
+                    QueryStep::Filter(predicates) => predicates
+                        .iter()
+                        .flat_map(|predicate| {
+                            std::iter::once(predicate.field.as_str()).chain(
+                                match &predicate.operand {
+                                    QueryRowPredicateOperand::Field(name) => Some(name.as_str()),
+                                    _ => None,
+                                },
+                            )
+                        })
+                        .collect(),
+                    QueryStep::Project(columns) => columns
+                        .iter()
+                        .map(|column| column.source.as_str())
+                        .collect(),
+                    _ => continue,
+                };
+                let mut prefix = plan.clone();
+                prefix.steps.truncate(index);
+                let mut nodes = 0;
+                if let Ok(domain) = validate_plan(&prefix, "", 0, &mut nodes)
+                    && domain.fields().iter().any(|(name, field)| {
+                        names.contains(&name.as_str()) && field.row_envelope_path
+                    })
+                {
+                    return true;
+                }
+            }
+            pending.extend(plan.source.child_plans());
+        }
+        false
+    }
+
     /// Whether a validated selector compares a site value to a literal,
     /// including through aliases and nested plans.
     pub fn uses_typed_site_value_literals(&self) -> bool {
@@ -5552,6 +5619,15 @@ impl CodeQuery {
         let mut nodes = 0;
         validate_plan(&self.plan, "", 0, &mut nodes)
             .map(|domain| (domain.kind, domain.output_fields()))
+    }
+
+    /// Validate the fields available to relational consumers of a row.
+    pub fn validate_relational_row_fields(
+        &self,
+    ) -> Result<(QueryValueKind, Vec<(String, CodeQueryRowField)>), QueryError> {
+        let mut nodes = 0;
+        validate_plan(&self.plan, "", 0, &mut nodes)
+            .map(|domain| (domain.kind, domain.relational_fields()))
     }
 
     /// Fields that query steps can explicitly request at this point, including
@@ -5811,6 +5887,29 @@ impl ValidatedDomain {
                 .collect();
         }
         input_row_fields(None, self.kind)
+    }
+
+    fn relational_fields(&self) -> Vec<(String, CodeQueryRowField)> {
+        if let Some(projected) = &self.projected_fields {
+            return projected.clone();
+        }
+        if let Some(pair) = &self.pair {
+            return pair
+                .iter()
+                .zip(["left", "right"])
+                .flat_map(|(side, prefix)| {
+                    side.relational_fields()
+                        .into_iter()
+                        .map(move |(name, field)| (format!("{prefix}.{name}"), field))
+                })
+                .collect();
+        }
+        DetailedCodeQueryDomain::from_query_value_kind(self.kind)
+            .row_fields()
+            .iter()
+            .filter(|field| !field.explicit_only)
+            .map(|field| (field.name.to_string(), *field))
+            .collect()
     }
 
     fn output_fields(&self) -> Vec<(String, CodeQueryRowField)> {

@@ -374,6 +374,7 @@ pub fn elsewhere() {\n    use super::*;\n    let _ = missing::Other;\n}\n"
     ) -> Corpus {
         let project = build(files);
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().expect("persisted store").as_ref(),
         );
@@ -427,6 +428,7 @@ pub fn elsewhere() {\n    use super::*;\n    let _ = missing::Other;\n}\n"
 
     #[test]
     fn glob_sources_rows_equal_master_in_both_statistics_states_and_the_view_scan_is_gone() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         // The block with no recorded extent: erase its local scope columns.
         let no_extent = INNER.find("pub fn no_extent() {").unwrap() + "pub fn no_extent() ".len();
         let equivalence = corpus(

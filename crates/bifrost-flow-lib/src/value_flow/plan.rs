@@ -5529,8 +5529,18 @@ impl ValueFlowPlan {
                     binding
                         .port_step(CallBindingPort::Result(&result))
                         .incomplete
+                })
+                // The plan delivers a directly awaited lazy call's return at
+                // the await's resume (#18156), which closes this port.
+                .filter(|reason| {
+                    *reason != CallBindingPortIncomplete::AwaitResumeDelivery
+                        || await_resume_return(binding).is_none()
                 });
-            if let Some(reason @ brokk_bifrost_analysis::analyzer::semantic::CallBindingPortIncomplete::LoneResultOfMultiResultCallee) = open_result {
+            if let Some(
+                reason @ (CallBindingPortIncomplete::LoneResultOfMultiResultCallee
+                | CallBindingPortIncomplete::UnmodeledAwait),
+            ) = open_result
+            {
                 let cause = ValueFlowIncompleteCause::CallBindingPort {
                     call: binding.call().clone(),
                     callee: binding.callee().clone(),
@@ -5557,6 +5567,13 @@ impl ValueFlowPlan {
                 let count = call_binding_rule_count(binding);
                 append_binding_carriers(binding, &mut carrier_candidates, &mut relation_admission)?;
                 relation_count += count;
+            }
+            if let Some((formal, result)) = await_resume_return(input.value()) {
+                relation_admission.admit(1)?;
+                carrier_candidates.push(ValueFlowCarrier::Port(formal));
+                carrier_candidates.push(ValueFlowCarrier::for_value(result));
+                relation_admission.appended_relation_carriers(2);
+                relation_count += 1;
             }
         }
         // Whole-value call rules above are sufficient for scalar values, but a
@@ -17264,6 +17281,8 @@ struct CallerOriginIndex<'snapshot> {
     member_owners: HashSet<&'snapshot brokk_bifrost_analysis::analyzer::semantic::ValueHandle>,
     addressed_places:
         HashMap<brokk_bifrost_analysis::analyzer::semantic::ValueId, Vec<Option<AccessPathRoot>>>,
+    /// Resume values of directly awaited calls (#18156).
+    await_results: HashSet<brokk_bifrost_analysis::analyzer::semantic::ValueId>,
 }
 
 impl<'snapshot> CallerOriginIndexes<'snapshot> {
@@ -17323,11 +17342,24 @@ impl<'snapshot> CallerOriginIndexes<'snapshot> {
                         brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::heap::exact_addressed_pointer_root(snapshot.procedure(), alias));
                 }
             }
+            let semantics = snapshot.procedure().semantics();
+            let await_results = semantics
+                .call_sites()
+                .iter()
+                .filter_map(|call| {
+                    brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(
+                        snapshot.procedure(),
+                        call.id,
+                    )
+                })
+                .map(|direct| direct.result)
+                .collect();
             self.entries.push(CallerOriginIndex {
                 snapshot,
                 incoming,
                 member_owners,
                 addressed_places,
+                await_results,
             });
             self.entries.len() - 1
         };
@@ -17455,7 +17487,14 @@ fn caller_origin_paths<'snapshot>(
             }
             continue;
         }
-        let Some(relations) = incoming.get(&current.value) else {
+        // A directly awaited call's resume value is the body's returned
+        // object, not an alias of the awaited coroutine (#18156): it is its
+        // own storage root, as a call result is, so the body's returned
+        // members project there.
+        let Some(relations) = incoming
+            .get(&current.value)
+            .filter(|_| !index.await_results.contains(&current.value.id()))
+        else {
             // A value no relation defines is its own storage root, the same
             // canonicalization the oracle applies to a value with no load
             // origin.
@@ -17698,6 +17737,7 @@ fn append_projected_call_location_rules<'snapshot>(
     let path_limits = call_location_oracle_limits(limits.max_access_path());
     let (coverage_proof, coverage_completeness) = binding_coverage_quality(bindings);
     let mut complete = true;
+    let mut returns = Vec::new();
     for binding in bindings.bindings() {
         match binding {
             CallBinding::Receiver { actual, formal, .. } => {
@@ -17887,26 +17927,30 @@ fn append_projected_call_location_rules<'snapshot>(
                 {
                     complete = false;
                 }
-                let actual = CallArgumentEndpoint::Value(result.clone());
-                let formal_locations = formal_location_carriers(callee_snapshot, formal, demanded);
-                complete &= append_projected_location_rules(
-                    ProjectedLocationRuleInputs {
-                        bindings,
-                        actual: &actual,
-                        mapping_proof: coverage_proof.clone(),
-                        mapping_completeness: coverage_completeness.clone(),
-                        kind: CallFlowRuleKind::NormalReturn,
-                        callee_locations: &formal_locations,
-                        caller_snapshot,
-                        max_origins,
-                        path_limits,
-                    },
-                    caller_origins,
-                    output,
-                )?;
+                returns.push((formal.clone(), result.clone()));
             }
             CallBinding::ImplicitArgument { .. } | CallBinding::ExceptionalReturn { .. } => {}
         }
+    }
+    returns.extend(await_resume_return(bindings));
+    for (formal, result) in returns {
+        let actual = CallArgumentEndpoint::Value(result);
+        let formal_locations = formal_location_carriers(callee_snapshot, &formal, demanded);
+        complete &= append_projected_location_rules(
+            ProjectedLocationRuleInputs {
+                bindings,
+                actual: &actual,
+                mapping_proof: coverage_proof.clone(),
+                mapping_completeness: coverage_completeness.clone(),
+                kind: CallFlowRuleKind::NormalReturn,
+                callee_locations: &formal_locations,
+                caller_snapshot,
+                max_origins,
+                path_limits,
+            },
+            caller_origins,
+            output,
+        )?;
     }
     Ok(complete)
 }
@@ -18372,6 +18416,9 @@ fn call_binding_port_reason(reason: CallBindingPortIncomplete) -> &'static str {
         CallBindingPortIncomplete::LoneResultOfMultiResultCallee => {
             "lone result of multi-result callee"
         }
+        CallBindingPortIncomplete::UnmodeledAwait => {
+            "awaited result of a callee the await does not run"
+        }
         _ => "incomplete call binding port",
     }
 }
@@ -18438,7 +18485,55 @@ fn visit_call_rule_bindings(
             )?,
         }
     }
+    if let Some((formal, result)) = await_resume_return(bindings) {
+        visit(
+            CallFlowRuleKind::NormalReturn,
+            ValueFlowCarrier::Port(formal),
+            ValueFlowCarrier::for_value(result),
+            ProofStatus::Proven,
+            EvidenceCompleteness::Complete,
+            None,
+        )?;
+    }
     Ok(())
+}
+
+/// The callee's normal-return port and the await resume value a directly
+/// awaited lazy call's return reaches (#18156). Native bindings leave that
+/// call's result, the constructed coroutine or future, open with
+/// `AwaitResumeDelivery` and bind no return. The plan delivers the return at
+/// the await's resume value instead. The return edge lands that fact at the
+/// call's continuation; the resume's own relation only adds to the value, and
+/// taint liveness retains it until the resume defines it. Any other opening
+/// of the result port keeps it open.
+fn await_resume_return(
+    bindings: &CallBindings,
+) -> Option<(
+    ProcedurePortHandle,
+    brokk_bifrost_analysis::analyzer::semantic::ValueHandle,
+)> {
+    let call = bindings.call();
+    let procedure = call.procedure();
+    let result = procedure.value_handle(procedure.semantics().call_site(call.id())?.result?)?;
+    if bindings
+        .port_step(CallBindingPort::Result(&result))
+        .incomplete
+        != Some(CallBindingPortIncomplete::AwaitResumeDelivery)
+    {
+        return None;
+    }
+    let direct =
+        brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(
+            procedure,
+            call.id(),
+        )
+        .expect("native bindings deliver at the resume only for a direct await");
+    Some((
+        ProcedurePortHandle::normal_return(bindings.callee().clone()),
+        procedure
+            .value_handle(direct.result)
+            .expect("an await result is a live semantic value"),
+    ))
 }
 
 fn merge_call_rule_proof(candidate: &ProofStatus, binding: ProofStatus) -> ProofStatus {

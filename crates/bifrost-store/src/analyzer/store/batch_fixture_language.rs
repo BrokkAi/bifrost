@@ -49,6 +49,9 @@ use super::unit_summaries::{
 };
 use super::{AnalyzerStore, GenerationId, Result, StoreError, WorkspaceId, WorkspaceSnapshotId};
 
+/// A live summary id and interface digest, or none.
+type LiveAnswer = Option<(i64, Vec<u8>)>;
+
 /// Generous fixed bound so a regression in convergent fixtures trips an
 /// assertion instead of running forever.
 const MAX_FIXTURE_UNITS: usize = 64;
@@ -288,6 +291,32 @@ pub struct FixtureLanguage {
     force_reuse_unit: Option<i64>,
     /// Extraction calls, for the warm retained-path assertion.
     extractions: Arc<std::sync::atomic::AtomicUsize>,
+    /// A bounded resource each derived output holds until its commit drops it.
+    output_permits: Option<Arc<PermitPool>>,
+    /// The window cap this language reports.
+    window_cap: Option<usize>,
+    /// Fixpoint rounds this language allows instead of the driver's default.
+    rounds: Option<i64>,
+    /// Refuse exactly this derivation attempt (1-based) of the unit.
+    refuse_attempt: Option<(i64, u32)>,
+    /// This unit's answer ignores everything it reads: its output is the same
+    /// whatever its peers do, so recovering it moves no output.
+    stable_unit: Option<i64>,
+    /// Fail this unit's batch derivation with a cancelled error.
+    cancel_error_unit: Option<i64>,
+    /// Refuse this unit's second extraction, as a unit whose inputs fail to
+    /// assemble in a fixpoint turn.
+    refuse_extraction_on_retry: Option<i64>,
+    /// Replaces `dependency_live_summary` for a key; `None` hides the unit
+    /// from direct-dependency reads, as Rust's attached-topology rule can.
+    dependency_live: Mutex<HashMap<[u8; 32], LiveAnswer>>,
+    /// The request-scoped budget memory and token each worker reader carried.
+    product_contexts: Mutex<
+        Vec<(
+            Arc<super::rust_unit_summaries::staged::StagedMemory>,
+            CancellationToken,
+        )>,
+    >,
     hooks: Arc<dyn FixtureHooks>,
     hook_context: FixtureHooksContext,
     /// Answers by unit key from `derive`, consumed by `write_language_rows`.
@@ -317,6 +346,15 @@ impl FixtureLanguage {
             certify_unchanged: false,
             force_reuse_unit: None,
             extractions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            output_permits: None,
+            window_cap: None,
+            rounds: None,
+            refuse_extraction_on_retry: None,
+            cancel_error_unit: None,
+            refuse_attempt: None,
+            stable_unit: None,
+            dependency_live: Mutex::new(HashMap::new()),
+            product_contexts: Mutex::new(Vec::new()),
             hooks,
             hook_context: FixtureHooksContext::default(),
             staged: Mutex::new(BTreeMap::new()),
@@ -324,6 +362,74 @@ impl FixtureLanguage {
             derive_attempts: Mutex::new(HashMap::new()),
             extraction_attempts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Every derived output holds one permit of `pool` until it commits.
+    pub fn with_output_permits(mut self, pool: Arc<PermitPool>) -> Self {
+        self.output_permits = Some(pool);
+        self
+    }
+
+    /// Fail `unit_id`'s batch derivation with a cancelled error, as a language
+    /// that observes the request token does.
+    pub fn with_cancel_error_on_unit(mut self, unit_id: i64) -> Self {
+        self.cancel_error_unit = Some(unit_id);
+        self
+    }
+
+    /// Refuse `unit_id`'s `attempt`-th batch derivation only.
+    pub fn with_refusal_on_attempt(mut self, unit_id: i64, attempt: u32) -> Self {
+        self.refuse_attempt = Some((unit_id, attempt));
+        self
+    }
+
+    /// Make `unit_id`'s answer independent of what it reads.
+    pub fn with_stable_answer(mut self, unit_id: i64) -> Self {
+        self.stable_unit = Some(unit_id);
+        self
+    }
+
+    /// Allow `rounds` fixpoint rounds.
+    pub fn with_fixpoint_rounds(mut self, rounds: i64) -> Self {
+        self.rounds = Some(rounds);
+        self
+    }
+
+    /// Refuse `unit_id`'s second extraction with missing source facts.
+    pub fn with_extraction_refusal_on_retry(mut self, unit_id: i64) -> Self {
+        self.refuse_extraction_on_retry = Some(unit_id);
+        self
+    }
+
+    /// Report this window cap to the driver.
+    pub fn with_window_cap(mut self, cap: usize) -> Self {
+        self.window_cap = Some(cap);
+        self
+    }
+
+    /// Answer direct-dependency reads of `unit_key` with `answer` instead of
+    /// the shared live-summary predicate.
+    pub fn with_dependency_live(self, unit_key: [u8; 32], answer: Option<(i64, Vec<u8>)>) -> Self {
+        self.dependency_live
+            .lock()
+            .expect("fixture dependency lock")
+            .insert(unit_key, answer);
+        self
+    }
+
+    /// The request-scoped budget memory and cancellation each worker reader
+    /// carried, in derivation order.
+    #[cfg(test)]
+    pub(super) fn product_contexts(
+        &self,
+    ) -> Vec<(
+        Arc<super::rust_unit_summaries::staged::StagedMemory>,
+        CancellationToken,
+    )> {
+        self.product_contexts
+            .lock()
+            .expect("fixture product context lock")
+            .clone()
     }
 
     pub fn with_force_reuse_unit(mut self, unit_id: i64) -> Self {
@@ -481,6 +587,15 @@ impl FixtureLanguage {
             }
             hash.finish()
         };
+        if self.stable_unit == Some(unit.unit_id) {
+            let mut hash = CanonicalHasher::new(b"bifrost-p5a-fixture-stable:v1");
+            hash.field("unit", &unit.unit_key);
+            return Ok(FixtureAnswer {
+                surface: spec.surface_for(self.revision_epoch),
+                degraded: false,
+                interface: hash.finish(),
+            });
+        }
         Ok(FixtureAnswer {
             surface,
             degraded,
@@ -521,6 +636,40 @@ impl UnitSummaryLanguage for FixtureLanguage {
 
     fn uses_rust_feature_roster(&self) -> bool {
         false
+    }
+
+    fn fixpoint_rounds(&self) -> i64 {
+        self.rounds
+            .unwrap_or(super::unit_summaries::FIXPOINT_ROUNDS)
+    }
+
+    fn dependency_live_summary(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        producer_epoch: &str,
+        unit_key: &[u8; 32],
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        if let Some(answer) = self
+            .dependency_live
+            .lock()
+            .expect("fixture dependency lock")
+            .get(unit_key)
+        {
+            return Ok(answer.clone());
+        }
+        self.live_summary(conn, snapshot, producer_epoch, unit_key)
+    }
+
+    fn stage_schedule_keys(&self, conn: &Connection) -> Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO temp.unit_schedule_keys(unit_id, unit_key)
+             SELECT candidates.unit_id, candidates.unit_key
+             FROM temp.unit_summary_candidates AS candidates
+             JOIN temp.unit_schedule_units AS scheduled ON scheduled.unit_id = candidates.unit_id",
+        )?
+        .execute([])?;
+        Ok(())
     }
 
     fn stage(&self, conn: &Connection, _snapshot: &WorkspaceSnapshotId) -> Result<()> {
@@ -797,29 +946,19 @@ fn fixture_outputs(spec: &FixtureUnit, answer: &FixtureAnswer) -> UnitOutputs {
 
 impl BatchSummaryLanguage for FixtureLanguage {
     type WorkerInput = ();
+    type WorkerEnv<'env> = ();
+    type PassContext = ();
+    type TurnPayload = ();
+    type CommitTail = ();
+    type AttestedToken = ();
 
-    fn staged_unit_keys(&self, conn: &Connection) -> Result<Vec<(i64, [u8; 32])>> {
-        Ok(conn
-            .prepare_cached(
-                "SELECT unit_id, unit_key FROM temp.unit_summary_candidates ORDER BY unit_id",
-            )?
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, Vec<u8>>(1)?.try_into().map_err(|_| {
-                        rusqlite::Error::InvalidColumnType(
-                            1,
-                            "unit_key".into(),
-                            rusqlite::types::Type::Blob,
-                        )
-                    })?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+    fn max_window_units(&self) -> Option<usize> {
+        self.window_cap
     }
 
     fn extract_worker_input(
         &self,
+        _context: &Self::PassContext,
         conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
         _producer_epoch: &str,
@@ -836,6 +975,11 @@ impl BatchSummaryLanguage for FixtureLanguage {
                 .expect("fixture extraction attempts lock");
             let attempt = attempts.entry(unit_id).or_insert(0);
             *attempt += 1;
+            if self.refuse_extraction_on_retry == Some(unit_id) && *attempt > 1 {
+                return Err(StoreError::missing_required_source_facts(format!(
+                    "fixture unit {unit_id}: extraction refused"
+                )));
+            }
         }
         let unit = self.inputs(conn, snapshot, unit_id)?;
         if allow_reuse && self.force_reuse_unit == Some(unit_id) {
@@ -844,6 +988,8 @@ impl BatchSummaryLanguage for FixtureLanguage {
                 member_inputs: Vec::new(),
                 reusable: Some([0xaa; 32]),
                 charge: None,
+                topology_reads: None,
+                topology_selections: None,
                 input: (),
             });
         }
@@ -854,6 +1000,8 @@ impl BatchSummaryLanguage for FixtureLanguage {
             member_inputs: Vec::new(),
             reusable: None,
             charge: None,
+            topology_reads: None,
+            topology_selections: None,
             input: (),
         })
     }
@@ -862,10 +1010,13 @@ impl BatchSummaryLanguage for FixtureLanguage {
         &self,
         input: &PreparedWorkerInput<()>,
         reader: &mut SnapshotForeignReader<'_>,
-    ) -> Result<UnitOutputs> {
+    ) -> Result<(UnitOutputs, Self::TurnPayload)> {
         let unit = &input.unit;
         if self.cancel_on_unit == Some(unit.unit_id) {
             self.cancellation.cancel();
+        }
+        if self.cancel_error_unit == Some(unit.unit_id) {
+            return Err(StoreError::cancelled("fixture derivation cancelled"));
         }
         if self.busy_unit == Some(unit.unit_id) {
             let mut error = StoreError::new("injected SQLITE_BUSY");
@@ -881,6 +1032,12 @@ impl BatchSummaryLanguage for FixtureLanguage {
             *attempt += 1;
             *attempt
         };
+        if self.refuse_attempt == Some((unit.unit_id, attempt)) {
+            return Err(StoreError::missing_required_source_facts(format!(
+                "{}: fixture refusal of attempt {attempt}",
+                unit.label
+            )));
+        }
         let refuse_on_retry = self
             .hook_context
             .refuse_on_retry
@@ -901,6 +1058,12 @@ impl BatchSummaryLanguage for FixtureLanguage {
                 unit.label
             )));
         }
+        if let Some((budget, token)) = reader.product_context() {
+            self.product_contexts
+                .lock()
+                .expect("fixture product context lock")
+                .push((Arc::clone(&budget.rust_staged_memory), token.clone()));
+        }
         let dependencies = reader.dependencies(unit);
         let answer = self.answer_for(reader.conn(), unit, &dependencies, reader)?;
         self.staged
@@ -909,7 +1072,80 @@ impl BatchSummaryLanguage for FixtureLanguage {
             .insert(unit.unit_key, answer.clone());
         self.hooks
             .after_unit_derived(unit.unit_id, &answer, &self.hook_context);
-        Ok(fixture_outputs(spec, &answer))
+        let mut outputs = fixture_outputs(spec, &answer);
+        if let Some(pool) = &self.output_permits {
+            let permit = pool
+                .acquire(std::time::Duration::from_millis(400))
+                .ok_or_else(|| {
+                    StoreError::new(format!("{}: fixture output permits exhausted", unit.label))
+                })?;
+            outputs.derived_rows = Some(super::unit_summaries::UnitDerivedRows::new(permit));
+        }
+        Ok((outputs, ()))
+    }
+}
+
+/// A bounded pool of output permits. A worker takes one before it returns its
+/// output and the output's commit drops it, so a window larger than the pool
+/// starves: the extra workers wait for permits only a commit can free.
+pub struct PermitPool {
+    capacity: usize,
+    available: Mutex<usize>,
+    freed: std::sync::Condvar,
+    timeouts: std::sync::atomic::AtomicUsize,
+}
+
+impl PermitPool {
+    pub fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity,
+            available: Mutex::new(capacity),
+            freed: std::sync::Condvar::new(),
+            timeouts: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn available(&self) -> usize {
+        *self.available.lock().expect("permit pool lock")
+    }
+
+    /// Acquisitions that gave up waiting.
+    pub fn timeouts(&self) -> usize {
+        self.timeouts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn acquire(self: &Arc<Self>, timeout: std::time::Duration) -> Option<OutputPermit> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut available = self.available.lock().expect("permit pool lock");
+        while *available == 0 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                self.timeouts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            available = self
+                .freed
+                .wait_timeout(available, remaining)
+                .expect("permit pool lock")
+                .0;
+        }
+        *available -= 1;
+        Some(OutputPermit(Arc::clone(self)))
+    }
+}
+
+/// One held permit of a [`PermitPool`], returned on drop.
+pub struct OutputPermit(Arc<PermitPool>);
+
+impl Drop for OutputPermit {
+    fn drop(&mut self) {
+        *self.0.available.lock().expect("permit pool lock") += 1;
+        self.0.freed.notify_one();
     }
 }
 

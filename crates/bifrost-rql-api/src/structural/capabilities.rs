@@ -124,7 +124,7 @@ pub fn spec_supports_feature(spec: &dyn StructuralSpec, feature: QueryFeature) -
         }
         QueryFeature::Role(role) => {
             spec.supports_role(role)
-                && (!role.list_match_checks_coverage()
+                && (!role.support_requires_certified_kinds()
                     || !spec.certified_role_kinds(role).is_empty())
         }
         QueryFeature::KindRole(kind, role) => {

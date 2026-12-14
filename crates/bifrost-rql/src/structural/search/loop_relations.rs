@@ -146,7 +146,8 @@ pub(super) fn loop_relation_expansions<'a>(
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { stop, .. } => stop.cause(),
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled => Some(DerivationExecutionCause::Cancelled),
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::BudgetRefusal => Some(DerivationExecutionCause::Budget),
-                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticModelsPending
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProviderNotPrepared
+                | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticModelsPending
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(_)
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::InternalInvariant(_)
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(_) => Some(DerivationExecutionCause::Provider),

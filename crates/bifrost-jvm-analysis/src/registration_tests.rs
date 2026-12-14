@@ -1548,3 +1548,256 @@ mod lexical_definitions {
         );
     }
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20776: Scala structural refinement with a val member panicked in lowering"
+)]
+fn scala_refinement_val_lowers() {
+    use brokk_bifrost_core::analyzer::{Language, model::ProjectFile};
+    use brokk_bifrost_resolution::resolution::{
+        BindingFragmentId, lower_resolution_facts_with_identity_catalog,
+    };
+    for source in [
+        "package structural\nobject User { def call(value: { def selected(): Int; val marker: Int }): Int = value.selected() + value.marker }\nclass Target { def selected(): Int = 1; val marker: Int = 2 }",
+        "object User { def f(x: { var marker: Int }): Int = x.marker }",
+        "object User { def f(x: { type T; def method(a: Int = 1): T }): Int = 1 }",
+        "object User { def f(x: { val inner: { val marker: Int } }): Int = 1 }",
+        "object User { def f(): Int = { type T = { val marker: Int }; 1 } }",
+        "object User { def f(): Int = { val x: { val marker: Int } = ???; 1 } }",
+        "class C { type T = { val marker: Int } }",
+    ] {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let file = ProjectFile::new(std::env::temp_dir(), "Refinement.scala");
+        let parsed = brokk_bifrost_jvm::scala::declarations::parse_scala_file(&file, source, &tree);
+        let facts = &parsed.resolution_facts;
+        assert!(!facts.reference_owners.is_empty());
+        for row in &facts.reference_owners {
+            if let Some(owner) = row.owner {
+                use brokk_bifrost_core::analyzer::resolution_facts::{
+                    ResolutionMemberKind, ResolutionSiteKind,
+                };
+                if facts.sites[owner.index()].kind == ResolutionSiteKind::ValueDeclaration {
+                    assert!(
+                        facts
+                            .member_owners
+                            .iter()
+                            .any(|member| member.member == owner
+                                && member.kind == ResolutionMemberKind::Field)
+                    );
+                }
+            }
+        }
+        lower_resolution_facts_with_identity_catalog(
+            BindingFragmentId::for_test(b"scala-refinement"),
+            Language::Scala,
+            facts,
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20776: refinement member references lost their enclosing callable"
+)]
+fn scala_refinement_and_local_initializer_keep_callable_owners() {
+    use brokk_bifrost_core::analyzer::{
+        Language, model::ProjectFile, resolution_facts::ResolutionIdentifierRole,
+    };
+    use brokk_bifrost_resolution::resolution::{
+        BindingFragmentId, lower_resolution_facts_with_identity_catalog,
+    };
+    let source = "class MarkerType\nobject User { def target(): Int = 1; def m(value: { val marker: MarkerType }): Int = { val x = target(); x } }";
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    assert!(!tree.root_node().has_error());
+    let parsed = brokk_bifrost_jvm::scala::declarations::parse_scala_file(
+        &ProjectFile::new(std::env::temp_dir(), "Owners.scala"),
+        source,
+        &tree,
+    );
+    let facts = &parsed.resolution_facts;
+    let method = facts
+        .identifiers
+        .iter()
+        .find(|id| {
+            id.role == ResolutionIdentifierRole::Declaration
+                && facts.names[id.name.index()].spelling == "m"
+        })
+        .unwrap()
+        .site;
+    for name in ["MarkerType", "target"] {
+        let reference = facts
+            .identifiers
+            .iter()
+            .find(|id| {
+                id.role == ResolutionIdentifierRole::Reference
+                    && facts.names[id.name.index()].spelling == name
+            })
+            .unwrap()
+            .site;
+        assert_eq!(
+            facts
+                .reference_owners
+                .iter()
+                .find(|row| row.reference == reference)
+                .map(|row| row.owner),
+            Some(Some(method)),
+            "owner of {name}"
+        );
+    }
+    lower_resolution_facts_with_identity_catalog(
+        BindingFragmentId::for_test(b"scala-owners"),
+        Language::Scala,
+        facts,
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20776: a refinement with no declaration owner must not create a root edge"
+)]
+fn scala_refinement_without_declaration_owner_is_unknown() {
+    use brokk_bifrost_core::analyzer::{
+        Language, model::ProjectFile, resolution_facts::ResolutionIdentifierRole,
+    };
+    use brokk_bifrost_resolution::resolution::{
+        BindingFragmentId, lower_resolution_facts_with_identity_catalog,
+    };
+    let source = "{ val marker: MarkerType }";
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    assert!(!tree.root_node().has_error());
+    let parsed = brokk_bifrost_jvm::scala::declarations::parse_scala_file(
+        &ProjectFile::new(std::env::temp_dir(), "Root.scala"),
+        source,
+        &tree,
+    );
+    let facts = &parsed.resolution_facts;
+    let reference = facts
+        .identifiers
+        .iter()
+        .find(|id| {
+            id.role == ResolutionIdentifierRole::Reference
+                && facts.names[id.name.index()].spelling == "MarkerType"
+        })
+        .unwrap()
+        .site;
+    assert!(
+        !facts
+            .reference_owners
+            .iter()
+            .any(|row| row.reference == reference)
+    );
+    lower_resolution_facts_with_identity_catalog(
+        BindingFragmentId::for_test(b"scala-owner-unknown"),
+        Language::Scala,
+        facts,
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20806: top-level Scala refinement values leaked as root exports and panicked in lowering"
+)]
+fn scala_root_refinement_values_are_not_enclosing_binders_or_exports() {
+    use brokk_bifrost_core::analyzer::{
+        Language,
+        model::ProjectFile,
+        resolution_facts::{ResolutionIdentifierRole, ResolutionMemberKind},
+    };
+    use brokk_bifrost_resolution::resolution::{
+        BindingFragmentId, lower_resolution_facts_with_identity_catalog,
+    };
+    for (source, class_control) in [
+        ("val value: { val marker: MarkerType } = ???", false),
+        ("type T = { val marker: T }", false),
+        ("type T = { var marker: T }", false),
+        ("package p\ntype T = { val marker: T }", false),
+        ("class C { type T = { val marker: MarkerType } }", true),
+    ] {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error(), "{source}");
+        let parsed = brokk_bifrost_jvm::scala::declarations::parse_scala_file(
+            &ProjectFile::new(std::env::temp_dir(), "Refinement.scala"),
+            source,
+            &tree,
+        );
+        let facts = &parsed.resolution_facts;
+        let marker = facts
+            .identifiers
+            .iter()
+            .find(|id| {
+                id.role == ResolutionIdentifierRole::Declaration
+                    && facts.names[id.name.index()].spelling == "marker"
+            })
+            .expect("refinement marker")
+            .site;
+        assert!(
+            !facts
+                .root_exports
+                .iter()
+                .any(|row| row.declaration == marker),
+            "{source}"
+        );
+        if class_control {
+            assert!(
+                facts
+                    .binders
+                    .iter()
+                    .any(|binder| binder.declaration == marker)
+            );
+            assert!(facts.member_owners.iter().any(
+                |member| member.member == marker && member.kind == ResolutionMemberKind::Field
+            ));
+        } else {
+            assert!(
+                !facts
+                    .binders
+                    .iter()
+                    .any(|binder| binder.declaration == marker),
+                "{source}"
+            );
+        }
+        let reference = facts
+            .identifiers
+            .iter()
+            .find(|id| {
+                id.role == ResolutionIdentifierRole::Reference
+                    && matches!(
+                        facts.names[id.name.index()].spelling.as_str(),
+                        "MarkerType" | "T"
+                    )
+            })
+            .expect("written type reference")
+            .site;
+        assert!(
+            facts
+                .reference_owners
+                .iter()
+                .find(|row| row.reference == reference)
+                .is_none_or(|row| row.owner.is_some()),
+            "type reference must not become a root edge: {source}"
+        );
+        lower_resolution_facts_with_identity_catalog(
+            BindingFragmentId::for_test(b"scala-root-refinement"),
+            Language::Scala,
+            facts,
+        );
+    }
+}

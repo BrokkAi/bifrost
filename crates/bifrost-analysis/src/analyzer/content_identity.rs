@@ -243,6 +243,7 @@ mod tests {
         };
         use std::os::unix::ffi::OsStringExt;
         let omission = |name: &[u8]| WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: std::ffi::OsString::from_vec(name.to_vec()).into(),
             reason: WorkspaceFileOmissionReason::NonUtf8GitPath,

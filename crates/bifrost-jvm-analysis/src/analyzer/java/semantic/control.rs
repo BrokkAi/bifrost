@@ -786,7 +786,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .collect::<Result<Vec<_>, _>>()?;
         let terminals = initializers
             .iter()
-            .map(|(declarator, _, _)| self.point(builder, *declarator, Vec::new()))
+            .map(|(declarator, name, _)| {
+                if name.is_some() && declarator.kind() == "variable_declarator" {
+                    self.source_point(builder, *declarator, Vec::new())
+                } else {
+                    self.point(builder, *declarator, Vec::new())
+                }
+            })
             .collect::<Result<Vec<_>, _>>()?;
         self.edge(builder, entry, EdgeTarget::normal(expression_entries[0]))?;
         for (index, (declarator, name, initializer)) in initializers.iter().enumerate().rev() {
@@ -969,6 +975,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     value: target,
                     flow,
                 } => {
+                    self.record_source_point(builder, node, terminal)?;
                     self.append_effect(
                         builder,
                         terminal,
@@ -1170,6 +1177,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         if let Some((target, carrier)) = self.assignment_target(builder, write, left)? {
+            if matches!(&target, CompoundAssignmentTarget::Binding { .. }) {
+                self.record_source_point(builder, node, write)?;
+            }
             let left_scalar = self
                 .claimable_this_field_type(left)
                 .and_then(JavaScalarType::from_type);
@@ -1459,6 +1469,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let terminal = self.point(builder, node, Vec::new())?;
         let old = self.expression_value(builder, operand, expression_value_kind(operand))?;
         let computed = self.value(builder, terminal, SemanticValueKind::Temporary)?;
+        // Attest through a point source, not the point's own mapping, which
+        // the computed temporary takes: only the expression result denotes
+        // the update's value.
+        self.record_source_point(builder, node, terminal)?;
         // `x++` on a primitive integral binding adds exactly one. The
         // consumer applies it in the binding's domain, where overflow wraps
         // and becomes unknown; any other operand stays language-defined.
@@ -2017,13 +2031,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let source = self.prepared.source();
         let left_literal = java_numeric_literal(source, left);
         let right_literal = java_numeric_literal(source, right);
-        let ordered_relation = match operator.kind() {
-            "<" => Some(IntegerComparison::LessThan),
-            "<=" => Some(IntegerComparison::LessThanOrEqual),
-            ">" => Some(IntegerComparison::GreaterThan),
-            ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-            _ => None,
-        };
+        let ordered_relation = IntegerComparison::from_operator(operator.kind());
         if let Some(relation) = ordered_relation {
             let (subject, constant, literal, relation) = match (left_literal, right_literal) {
                 (Some(literal), None) => (right, left, literal, relation.reverse()),
@@ -2582,6 +2590,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
                 let terminal = if let Some(value_node) = first_named_child(node) {
                     let point = self.point(builder, node, Vec::new())?;
+                    if builder
+                        .resolve_completion(
+                            scope,
+                            &CompletionRequest::new(CompletionKind::Return, None),
+                        )?
+                        .is_some_and(|route| route.segment.is_empty())
+                    {
+                        self.record_source_point(builder, node, point)?;
+                    }
                     let source = self.expression_value(
                         builder,
                         value_node,
@@ -3580,7 +3597,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "field_access" => {
                 let object = required_field(node, "object")?;
-                let access = self.point(builder, node, Vec::new())?;
+                let access = self.source_point(builder, node, Vec::new())?;
                 let base = self.expression_value(builder, object, expression_value_kind(object))?;
                 let (location, kind) = self.field_memory_location(builder, access, node, base)?;
                 self.append_effect(
@@ -3625,7 +3642,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "array_access" => {
                 let array = required_field(node, "array")?;
                 let index = required_field(node, "index")?;
-                let access = self.point(builder, node, Vec::new())?;
+                let access = self.source_point(builder, node, Vec::new())?;
                 let base = self.expression_value(builder, array, expression_value_kind(array))?;
                 let index_value = self.index_value(builder, index)?;
                 let location = self.session.add_memory_location(
@@ -4947,7 +4964,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), JavaLoweringError> {
-        let invoke = self.point(builder, node, Vec::new())?;
+        let invoke = self.source_point(builder, node, Vec::new())?;
         let normal = self.point(builder, node, Vec::new())?;
         let exceptional = self.point(builder, node, Vec::new())?;
         // Keep transient callable/exception values anchored to the callable
@@ -5196,6 +5213,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         next: EdgeTarget,
     ) -> Result<(), JavaLoweringError> {
         let result = self.expression_value(builder, node, SemanticValueKind::Callable)?;
+        if node.kind() == "lambda_expression" {
+            self.record_source_point(builder, node, entry)?;
+        }
         let target = self.procedure_targets.get(&node.id()).cloned();
         let resolution = target
             .as_ref()

@@ -203,9 +203,27 @@ impl KotlinAnalyzer {
         };
         let query_scope = AnalyzerQueryScope::new(self);
         let token = query_scope.token();
-        let external = self.external_declarations(
+        let external = match self.external_declarations(
             crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
-        );
+        ) {
+            Ok(external) => external,
+            Err(_) => {
+                return KotlinExternalRootHierarchyAnswer {
+                    status: match crate::analyzer::jvm::hierarchy::provider_stop_family_status(
+                        cancellation,
+                    ) {
+                        ExternalMemberFamilyStatus::Cancelled => {
+                            KotlinExternalRootHierarchyStatus::Cancelled
+                        }
+                        _ => KotlinExternalRootHierarchyStatus::Incomplete(
+                            KotlinExternalRootHierarchyIncompleteReason::HierarchyFactsUnavailable,
+                        ),
+                    },
+                    descendants: Vec::new(),
+                    visited: 0,
+                };
+            }
+        };
         let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(analyzer);
         let mut closure = brokk_bifrost_jvm::ExternalSupertypeClosure::default();
         build_kotlin_external_root_hierarchy(

@@ -688,6 +688,7 @@ fn native_hierarchy_import_gap_receipts_match_cold_for_each_class() {
         })
         .collect();
     IMPORT_TEST_HOOK.with(|h| h.borrow_mut().as_mut().unwrap().disabled = false);
+    let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
     let scope = AnalyzerQueryScope::new(workspace.analyzer());
     let memo = analyzer.tree_sitter_analyzer().active_query_request_memo::<crate::analyzer::jvm::native_hierarchy::RequestHierarchyImports>().unwrap();
     for (unit, ((expected, reads), receipt)) in units.iter().zip(cold.iter()) {
@@ -738,6 +739,7 @@ fn native_hierarchy_import_store_failure_is_not_retained() {
         .iter()
         .map(|name| class_unit(analyzer, name))
         .collect();
+    let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
     let scope = AnalyzerQueryScope::new(workspace.analyzer());
     let memo = analyzer.tree_sitter_analyzer().active_query_request_memo::<crate::analyzer::jvm::native_hierarchy::RequestHierarchyImports>().unwrap();
     IMPORT_TEST_HOOK.with(|h| {
@@ -941,6 +943,7 @@ fn native_ancestor_content_gap_replays_within_request() {
     let reasons = crate::analyzer::jvm::native_hierarchy::HIERARCHY_TEST_REASONS
         .with(|reasons| std::mem::take(&mut *reasons.borrow_mut()));
     assert!(reasons.contains(&"java-source-access-open"), "{reasons:?}");
+    let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
     let scope = AnalyzerQueryScope::new(analyzer);
     let memo = kotlin.tree_sitter_analyzer().active_query_request_memo::<crate::analyzer::jvm::native_hierarchy::RequestNativeAncestors>().unwrap();
     let (built, built_receipt) = QueryReadReceipt::capture(analyzer, || {

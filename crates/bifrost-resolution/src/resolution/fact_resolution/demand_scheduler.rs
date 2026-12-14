@@ -3338,7 +3338,15 @@ fn poll_qualified_member_consumer<'source>(
                             ..
                         } => {
                             member_owners = evidence.member_owners;
-                            answer
+                            let completion = super::dedupe_access_denials(
+                                operation.hierarchy,
+                                answer.completion(),
+                            );
+                            if &completion == answer.completion() {
+                                answer
+                            } else {
+                                super::answer_with_completion(answer, completion)
+                            }
                         }
                         Read::Cancelled(completion) => {
                             wait.completion = wait.completion.combine(&completion);
@@ -7305,14 +7313,15 @@ mod tests {
                     Vec::new(),
                     ResolutionCompletion::incomplete([reason]),
                 ));
-                frame
-                    .answers
-                    .insert(owner_root.reference, Arc::clone(&binding));
+                frame.answers.insert(
+                    owner_root.reference,
+                    AnswerEntry::no_member_lookup(Arc::clone(&binding)),
+                );
                 frame
                     .reference_frame_mut()
                     .unwrap()
                     .answers
-                    .insert(owner_root.reference, binding);
+                    .insert(owner_root.reference, AnswerEntry::no_member_lookup(binding));
                 scheduler.tasks[owner].claims.push(reference);
                 scheduler.claims.insert(
                     reference,

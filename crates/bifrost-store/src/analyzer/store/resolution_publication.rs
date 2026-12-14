@@ -261,26 +261,6 @@ fn publication_receipt_tx(
     Ok(Some(PublishedResolutionContent::new(witness, membership)))
 }
 
-fn current_content_head(
-    conn: &rusqlite::Connection,
-    owner: &WorkspaceSnapshotId,
-) -> Result<Option<WorkspaceSnapshotId>> {
-    let revision = conn
-        .prepare_cached(
-            "SELECT revision FROM workspace_heads
-         WHERE workspace_id=?1 AND lang=?2 AND generation=?3",
-        )?
-        .query_row(
-            params![owner.workspace_id.as_str(), owner.lang, owner.generation.0],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(revision.map(|revision| WorkspaceSnapshotId {
-        revision,
-        ..owner.clone()
-    }))
-}
-
 pub(in crate::analyzer::store) fn rust_head_needs_summaries_sql() -> String {
     let derivation_identity = super::rust_unit_summaries::rust_unit_summary_derivation_identity();
     let list_digest = super::surface_relations::surface_list_digest("rust");
@@ -361,42 +341,76 @@ pub(in crate::analyzer::store) fn rust_head_needs_summaries_sql() -> String {
     )
 }
 
-/// Writer-side head summary-repair check.
-///
-/// The recorded attempt tuple is one PK read in steady state. Only when it does
-/// not name this head, derivation identity and parsed-content sequence does the
-/// single main-table `EXISTS` run. `sync_parsed_seq` is the sequence observed at
-/// publication time; a no-op cache hit never reaches this function.
-fn rust_head_needs_summaries(
+/// Bind a head attempt to the producer epoch as well as the derivation rules.
+#[doc(hidden)]
+pub fn rust_summary_attempt_identity(
+    derivation_identity: &[u8; 32],
+    producer_epoch: &str,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"bifrost:rust-summary-attempt:v1\0");
+    hash.update(derivation_identity);
+    hash.update(producer_epoch.as_bytes());
+    hash.finalize().into()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn active_rust_producer_epoch(conn: &rusqlite::Connection) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust'",
+        )?
+        .query_row([], |row| row.get(0))
+        .optional()?)
+}
+
+/// Check the epoch, active route attempt, and recorded head attempt before
+/// running the summary scan. Returns whether a pass is needed and, when the
+/// recorded attempt missed, the sequence and epoch observed for a conditional
+/// no-work attempt record.
+pub(in crate::analyzer::store) fn rust_head_needs_summaries_read_only(
     conn: &rusqlite::Connection,
     head: &WorkspaceSnapshotId,
-) -> Result<bool> {
-    let derivation_identity = super::rust_unit_summaries::rust_unit_summary_derivation_identity();
+) -> Result<(bool, Option<(i64, String)>)> {
     let recorded = conn
         .prepare_cached(
-            "SELECT head_parsed_seq, summary_attempted_revision,
-                    summary_attempted_derivation_identity, summary_attempted_seq
-             FROM main.rust_crate_reconciliations
-             WHERE workspace_id=?1 AND generation=?2",
+            "SELECT r.head_parsed_seq, r.summary_attempted_revision,
+                    r.summary_attempted_derivation_identity, r.summary_attempted_seq,
+                    (SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust'),
+                    EXISTS(SELECT 1 FROM main.rust_package_route_active_attempts AS active
+                           WHERE active.workspace_id=r.workspace_id
+                             AND active.generation=r.generation
+                             AND active.revision=?3)
+             FROM main.rust_crate_reconciliations AS r
+             WHERE r.workspace_id=?1 AND r.generation=?2",
         )?
         .query_row(
-            params![head.workspace_id.as_str(), head.generation.0],
+            params![head.workspace_id.as_str(), head.generation.0, head.revision],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<i64>>(1)?,
                     row.get::<_, Option<Vec<u8>>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    if let Some((seq, Some(revision), Some(identity), Some(attempted_seq))) = &recorded
+    if let Some((seq, Some(revision), Some(identity), Some(attempted_seq), Some(epoch), false)) =
+        &recorded
         && *revision == head.revision
-        && identity.as_slice() == derivation_identity.as_slice()
         && *attempted_seq == *seq
     {
-        return Ok(false);
+        let expected = rust_summary_attempt_identity(
+            &super::rust_unit_summaries::rust_unit_summary_derivation_identity(),
+            epoch,
+        );
+        if identity.as_slice() == expected.as_slice() {
+            return Ok((false, None));
+        }
     }
     let sql = rust_head_needs_summaries_sql();
     let needs: bool = conn.query_row(
@@ -404,27 +418,39 @@ fn rust_head_needs_summaries(
         params![head.workspace_id.as_str(), head.generation.0, head.revision],
         |row| row.get(0),
     )?;
-    // The roster is complete for this content sequence, so no summary pass is
-    // needed. Record the attempt (conditionally on the observed sequence) to
-    // regain the one-PK-read steady state after later content changes.
-    if !needs && let Some(seq) = recorded.as_ref().map(|row| row.0) {
-        conn.prepare_cached(
-            "UPDATE main.rust_crate_reconciliations
-             SET summary_attempted_revision=?3,
-                 summary_attempted_derivation_identity=?4,
-                 summary_attempted_seq=head_parsed_seq
-             WHERE workspace_id=?1 AND generation=?2 AND revision=?3
-               AND head_parsed_seq=?5",
-        )?
-        .execute(params![
-            head.workspace_id.as_str(),
-            head.generation.0,
-            head.revision,
-            derivation_identity.as_slice(),
-            seq
-        ])?;
+    let observed = recorded.and_then(|(seq, _, _, _, epoch, _)| epoch.map(|epoch| (seq, epoch)));
+    Ok((needs, observed))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rust_head_needs_summaries(
+    conn: &rusqlite::Connection,
+    head: &WorkspaceSnapshotId,
+) -> Result<bool> {
+    let (needs, observed) = rust_head_needs_summaries_read_only(conn, head)?;
+    if !needs && let Some(observed) = observed {
+        record_unneeded_head_summary_attempt(conn, head, observed)?;
     }
     Ok(needs)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_unneeded_head_summary_attempt(
+    conn: &rusqlite::Connection,
+    head: &WorkspaceSnapshotId,
+    (seq, epoch): (i64, String),
+) -> Result<()> {
+    let identity = rust_summary_attempt_identity(
+        &super::rust_unit_summaries::rust_unit_summary_derivation_identity(),
+        &epoch,
+    );
+    conn.prepare_cached("UPDATE main.rust_crate_reconciliations
+            SET summary_attempted_revision=?3, summary_attempted_derivation_identity=?4,
+                summary_attempted_seq=head_parsed_seq
+            WHERE workspace_id=?1 AND generation=?2 AND revision=?3
+              AND head_parsed_seq=?5 AND EXISTS(SELECT 1 FROM main.resolution_producer_epochs WHERE lang='rust' AND producer_epoch=?6)")?
+        .execute(params![head.workspace_id.as_str(), head.generation.0, head.revision, identity.as_slice(), seq, epoch])?;
+    Ok(())
 }
 
 pub(super) fn publish_selected_parsed_content_conn(
@@ -433,10 +459,7 @@ pub(super) fn publish_selected_parsed_content_conn(
     path: String,
     prepared: PreparedParsedBlobRows,
     cancellation: CancellationToken,
-) -> Result<(
-    ResolutionContentPublicationOutcome,
-    Option<WorkspaceSnapshotId>,
-)> {
+) -> Result<ResolutionContentPublicationOutcome> {
     let Some(resolution) = prepared.resolution.as_ref() else {
         return Err(StoreError::corrupt(
             "selected resolution content requires a prepared resolution bundle",
@@ -451,12 +474,16 @@ pub(super) fn publish_selected_parsed_content_conn(
             "selected resolution content requires a prepared resolution bundle for each projection",
         ));
     }
-    let mut refresh_head = None;
+    let epochs = super::writer::rust_resolution_epoch_for_connection(conn);
     let result = super::resolution::with_resolution_progress_handler(conn, &cancellation, |conn| {
+        let mut _rust_write = Vec::new();
         if cancellation.is_cancelled() {
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if cancellation.is_cancelled() {
+            return Ok(ResolutionContentPublicationOutcome::Cancelled);
+        }
         if let Some(outcome) = validate_owner_conn(&tx, &owner, resolution.producer_epoch())? {
             return Ok(outcome);
         }
@@ -475,13 +502,14 @@ pub(super) fn publish_selected_parsed_content_conn(
                 },
             ));
         }
-        let rust_head = if owner.lang == "rust" {
-            current_content_head(&tx, &owner)?
-        } else {
-            None
-        };
-        let write =
-            super::source_publication::publish_selected_source_tx(&tx, &prepared, &cancellation);
+        let write = super::source_publication::publish_selected_source_tx(
+            &tx,
+            &prepared,
+            &cancellation,
+            &owner.workspace_id,
+            epochs.as_deref(),
+            &mut _rust_write,
+        );
         if cancellation.is_cancelled() {
             tx.rollback()?;
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
@@ -507,13 +535,12 @@ pub(super) fn publish_selected_parsed_content_conn(
             tx.rollback()?;
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
         }
-        if let Some(head) = rust_head
-            && (head == owner || rust_head_needs_summaries(&tx, &head)?)
-        {
-            refresh_head = Some(head);
-        }
         if known_damaged {
             super::source_publication::finish_damaged_repair(&tx, &cancellation)?;
+        }
+        if cancellation.is_cancelled() {
+            tx.rollback()?;
+            return Ok(ResolutionContentPublicationOutcome::Cancelled);
         }
         tx.commit()?;
         if cancellation.is_cancelled() {
@@ -530,9 +557,9 @@ pub(super) fn publish_selected_parsed_content_conn(
             if (error.is_sqlite_interrupted() || error.is_cancelled())
                 && cancellation.is_cancelled() =>
         {
-            Ok((ResolutionContentPublicationOutcome::Cancelled, None))
+            Ok(ResolutionContentPublicationOutcome::Cancelled)
         }
-        result => result.map(|outcome| (outcome, refresh_head)),
+        result => result,
     }
 }
 
@@ -546,11 +573,6 @@ impl AnalyzerStore {
             .execute(move |conn| rust_head_needs_summaries(conn, &head))
     }
 
-    fn parsed_content_owner_is_head(&self, owner: &WorkspaceSnapshotId) -> Result<bool> {
-        let conn = self.checkout_read_conn()?;
-        Ok(current_content_head(&conn, owner)?.as_ref() == Some(owner))
-    }
-
     #[doc(hidden)]
     pub fn publish_selected_parsed_content_rows(
         &self,
@@ -559,34 +581,12 @@ impl AnalyzerStore {
         prepared: PreparedParsedBlobRows,
         cancellation: &CancellationToken,
     ) -> Result<ResolutionContentPublicationOutcome> {
-        // All revisions of this projection share the incarnation, including
-        // a newer head affected by publication for a historical owner.
-        let incarnation =
-            (owner.lang == "rust").then(|| self.capture_workspace_projection_incarnation(owner));
         let owner = owner.clone();
         let path = persisted_relative_path.to_owned();
         let cancellation = cancellation.clone();
-        let (outcome, refresh_head) = self.conn.execute(move |conn| {
+        self.conn.execute(move |conn| {
             publish_selected_parsed_content_conn(conn, owner, path, prepared, cancellation)
-        })?;
-        // Keep the original content owner. Refresh summaries and routes for
-        // the affected head only, after the content transaction commits.
-        if matches!(&outcome, ResolutionContentPublicationOutcome::Ready(_))
-            && let Some(head) = refresh_head
-            && self.parsed_content_owner_is_head(&head)?
-        {
-            let refresh = incarnation
-                .expect("a parsed content refresh head is Rust")
-                .and_then(|incarnation| {
-                    self.reconcile_rust_crates_unless_current_with_probe(&head, incarnation, None)
-                });
-            if let Err(error) = refresh
-                && (!error.is_stale_generation() || self.parsed_content_owner_is_head(&head)?)
-            {
-                return Err(error);
-            }
-        }
-        Ok(outcome)
+        })
     }
 
     #[doc(hidden)]
@@ -639,6 +639,7 @@ impl AnalyzerStore {
             let result = super::resolution::with_resolution_progress_handler(conn, &cancellation, |conn| {
             if cancellation.is_cancelled() { return Ok(ResolutionContentPublicationOutcome::Cancelled); }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if cancellation.is_cancelled() { return Ok(ResolutionContentPublicationOutcome::Cancelled); }
             let expected_epoch = match &input {
                 ResolutionContentInput::Parsed { key: expected, .. } => {
                     assert_eq!(expected, &key, "cached parsed input has its parse identity");
@@ -1279,6 +1280,11 @@ pub(super) fn publish_resolution_capsule_on(
     if cancellation.is_cancelled() {
         return Ok(ResolutionContentPublicationOutcome::Cancelled);
     }
+    // Retain the guard until after the transaction commits or rolls back.
+    let rust_epoch = (owner.lang == "rust")
+        .then(|| super::writer::rust_resolution_epoch_for_connection(conn))
+        .flatten();
+    let mut _rust_write = None;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if let Some(outcome) = validate_owner_conn(&tx, &owner, prepared.bundle.producer_epoch())? {
         return Ok(outcome);
@@ -1380,6 +1386,17 @@ pub(super) fn publish_resolution_capsule_on(
                     },
                 ));
             }
+        }
+    }
+    if owner.lang == "rust" {
+        let affects_rust: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_oid = ?1 AND lang = 'rust')
+                 OR EXISTS(SELECT 1 FROM workspace_file_versions WHERE blob_oid = ?1 AND lang = 'rust')",
+            [&oid_text],
+            |row| row.get(0),
+        )?;
+        if affects_rust {
+            _rust_write = rust_epoch.as_ref().map(|epoch| epoch.enter());
         }
     }
     let blob_key = super::BlobKey::unvaried(oid, &owner.lang);

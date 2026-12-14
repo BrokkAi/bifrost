@@ -264,18 +264,16 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
         name: &str,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<SelectedTypeProofRead<bool>> {
         let scope = AnalyzerQueryScope::new(self.analyzer);
-        Ok(
-            match brokk_bifrost_rust::graph_support::reference_context_of(
-                self.rust_analyzer(),
-                scope.token(),
-                file,
-            )
-            .implicit_prelude_contains_type(name)
+        let rust = self.rust_analyzer();
+        Ok(brokk_bifrost_rust::graph_support::with_usage_read_frame(
+            rust,
+            || match brokk_bifrost_rust::owner_proof::RustOwnerProof::new(rust, scope.token())
+                .and_then(|proof| proof.implicit_prelude_contains_type(file, name))
             {
                 Ok(contains) => SelectedTypeProofRead::Available(contains),
                 Err(_) => SelectedTypeProofRead::Unavailable,
             },
-        )
+        ))
     }
     fn standard_type_root(
         &self,
@@ -297,15 +295,16 @@ impl SelectedTypeHeadSource for RustTypeContext<'_, '_> {
             _ => return Ok(SelectedTypeProofRead::Available(false)),
         };
         let scope = AnalyzerQueryScope::new(self.analyzer);
-        let context = brokk_bifrost_rust::graph_support::reference_context_of(
-            self.rust_analyzer(),
-            scope.token(),
-            file,
-        );
-        Ok(match context.implicit_prelude_contains_type(prelude_type) {
-            Ok(contains) => SelectedTypeProofRead::Available(contains),
-            Err(_) => SelectedTypeProofRead::Unavailable,
-        })
+        let rust = self.rust_analyzer();
+        Ok(brokk_bifrost_rust::graph_support::with_usage_read_frame(
+            rust,
+            || match brokk_bifrost_rust::owner_proof::RustOwnerProof::new(rust, scope.token())
+                .and_then(|proof| proof.implicit_prelude_contains_type(file, prelude_type))
+            {
+                Ok(contains) => SelectedTypeProofRead::Available(contains),
+                Err(_) => SelectedTypeProofRead::Unavailable,
+            },
+        ))
     }
 
     fn external_type_root(

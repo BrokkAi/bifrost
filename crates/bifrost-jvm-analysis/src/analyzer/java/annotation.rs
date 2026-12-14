@@ -443,16 +443,34 @@ fn external_route_resolution(
 ) -> JavaAnnotationTypeResolution {
     use crate::analyzer::java::annotation::JavaAnnotationTypeStatus as Status;
     let overlay = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
-    if route_kind == JavaAnnotationTypeRoute::QualifiedName
-        && let Some(head) =
-            java.resolve_type_name_with_external(token, overlay.clone(), file, &components[0])
-    {
+    let head = if route_kind == JavaAnnotationTypeRoute::QualifiedName {
+        match java.resolve_type_name_with_external(token, overlay.clone(), file, &components[0]) {
+            Ok(head) => head,
+            Err(_) => {
+                return JavaAnnotationTypeResolution::gap(
+                    Status::Incomplete,
+                    "external provider not prepared",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(head) = head {
         return JavaAnnotationTypeResolution::gap(
             Status::Incomplete,
             format!("qualified annotation head is an external type in scope: {head:?}"),
         );
     }
-    let external = java.external_declarations(overlay);
+    let external = match java.external_declarations(overlay) {
+        Ok(external) => external,
+        Err(_) => {
+            return JavaAnnotationTypeResolution::gap(
+                Status::Incomplete,
+                "external provider not prepared",
+            );
+        }
+    };
     let recorder = QueryGapRecorder::new(java);
     let fq_name = route.join(".");
     let declared = external.get(&recorder, &fq_name);
@@ -511,5 +529,40 @@ fn external_route_resolution(
         source_declaration: None,
         declaration_range: None,
         artifact,
+    }
+}
+
+#[cfg(test)]
+mod unprepared_tests {
+    use super::*;
+    use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::model::Language;
+
+    #[test]
+    fn unprepared_annotation_route_returns_incomplete_without_a_target() {
+        let source = "@dep.Flag class App {}";
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("App.java", source)
+            .build();
+        let java = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let file = project.file("App.java");
+        let range = Range {
+            start_byte: 0,
+            end_byte: "@dep.Flag".len(),
+            start_line: 1,
+            end_line: 1,
+        };
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&java);
+        let result = with_external_data_stop_for_test(|| {
+            resolve_java_annotation_type(&java, &file, source, &range, &CancellationToken::new())
+        });
+        assert_eq!(
+            result.status,
+            JavaAnnotationTypeStatus::Incomplete,
+            "{result:?}"
+        );
+        assert!(result.fq_name.is_none() && result.artifact.is_none());
+        assert!(scope.read_completion().is_err());
     }
 }

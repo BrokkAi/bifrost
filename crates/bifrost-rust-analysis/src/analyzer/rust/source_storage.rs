@@ -49,6 +49,7 @@ impl<T: brokk_bifrost_analysis::analyzer::store::StoreApi + ?Sized> RustSourceSt
                 module_names: stored.module_names,
                 imports: stored.imports,
                 impl_spans: stored.impl_spans,
+                blob_oid: Some(oid),
             }),
         )
     }

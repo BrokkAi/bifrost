@@ -600,6 +600,7 @@ fn npm_lock_activation_rows(
         project,
         "npm",
         "npm",
+        super::is_js_ts_discovery_directory,
         |path| {
             brokk_bifrost_analysis::analyzer::semantic_model::DependencyResolver::is_discovery_candidate(
                 &super::dependency_packs::NpmDependencyResolver,
@@ -3708,16 +3709,18 @@ fn read_json_bounded(path: &Path, max_bytes: u64) -> Result<Value, String> {
 fn read_json_bytes_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let metadata = path
         .metadata()
-        .map_err(|error| format!("could not inspect JSON metadata: {error}"))?;
+        .map_err(|error| format!("could not inspect JSON metadata: {:?}", error.kind()))?;
     if metadata.len() > max_bytes {
         return Err(format!(
             "JSON metadata exceeds configured limit {max_bytes}"
         ));
     }
-    let file =
-        File::open(path).map_err(|error| format!("could not open JSON metadata: {error}"))?;
+    let file = File::open(path)
+        .map_err(|error| format!("could not open JSON metadata: {:?}", error.kind()))?;
     let bytes = read_bounded_bytes(file, max_bytes).map_err(|error| match error {
-        BoundedReadError::Io(error) => format!("could not read JSON metadata: {error}"),
+        BoundedReadError::Io(error) => {
+            format!("could not read JSON metadata: {:?}", error.kind())
+        }
         BoundedReadError::LimitExceeded => {
             format!("JSON metadata exceeds configured limit {max_bytes}")
         }
@@ -3887,6 +3890,68 @@ mod producer_tests {
                     self.lock.as_bytes().to_vec(),
                 ),
             )
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20912: npm omission scope and linked special inputs")]
+    fn npm_omissions_respect_directory_scope_and_certified_links() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
+        };
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let make =
+            |path: &str, reason: R, target: Option<&str>, certified: bool| WorkspaceFileOmission {
+                path: PathBuf::from(path),
+                reason,
+                link_target: target.map(PathBuf::from),
+                bounded: None,
+                directory_entries: certified.then(|| Arc::from([PathBuf::from("README.md")])),
+            };
+        for (rows, expected) in [
+            (
+                vec![make("node_modules/ext", R::SymlinkToDirectory, None, false)],
+                false,
+            ),
+            (
+                vec![
+                    make(
+                        "app",
+                        R::SymlinkToDirectory,
+                        Some("node_modules/vendor"),
+                        true,
+                    ),
+                    make(
+                        "node_modules/vendor/package-lock.json",
+                        R::DanglingSymlink,
+                        None,
+                        false,
+                    ),
+                ],
+                true,
+            ),
+        ] {
+            let project = FileSetProject::from_listing(dir.path(), Vec::<PathBuf>::new(), rows);
+            let limits = DependencyPackLimits::default();
+            let mut diagnostics = BoundedDependencyDiagnostics::new(&limits);
+            let (_, cancelled, _) = npm_lock_activation_rows(
+                &project,
+                &[],
+                &limits,
+                None,
+                &mut diagnostics,
+                &[],
+                limits.producer.max_artifact_bytes,
+            );
+            assert!(!cancelled);
+            assert_eq!(
+                diagnostics
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "npm.files.omitted"),
+                expected
+            );
         }
     }
 

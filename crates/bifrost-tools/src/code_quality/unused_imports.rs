@@ -817,7 +817,9 @@ fn reference_rows_missing(
             OccurrenceIncompleteReason::FactsUnavailable => {
                 return Some(UnusedImportsIncompleteReason::FactsUnavailable);
             }
-            OccurrenceIncompleteReason::NamespaceUnknown(_)
+            // This report uses token identities, not enclosing declarations.
+            OccurrenceIncompleteReason::PlacementUnpublished(_)
+            | OccurrenceIncompleteReason::NamespaceUnknown(_)
             | OccurrenceIncompleteReason::AmbiguousRole { .. }
             | OccurrenceIncompleteReason::RoleUnsupported(_) => {}
         }
@@ -969,6 +971,7 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&workspace);
         let result =
             unused_imports_for_file(workspace.analyzer(), &project.file("src/consumer.rs"));
         assert!(result.completeness.is_complete(), "{result:?}");
@@ -1005,6 +1008,13 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let result =
             unused_imports_for_file(workspace.analyzer(), &project.file("src/consumer.rs"));
         assert!(result.completeness.is_complete(), "{result:?}");

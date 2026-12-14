@@ -386,6 +386,16 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
                 if let Some(thrown) = call.thrown {
                     retained[thrown.index()] = true;
                 }
+                // A directly awaited lazy call's return lands on its await's
+                // resume value at the call's continuation, before the resume
+                // point defines that value (#18156).
+                if let Some(direct) =
+                    crate::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(
+                        procedure, call.id,
+                    )
+                {
+                    retained[direct.result.index()] = true;
+                }
             }
             for capture in semantics.captures() {
                 retained[capture.callable.index()] = true;
@@ -810,6 +820,7 @@ impl<'plan, Hook: TaintObservationHook> TaintFlowProblem<'plan, Hook> {
         output: &mut Vec<(TaintFact, AttributedTaintFunction, Hook::Evidence)>,
     ) -> Vec<ActiveTaint<Hook::Evidence>> {
         self.apply_phase(point, ValueFlowObservationPhase::BeforeEffects, &mut active);
+
         self.append_meetings(
             point,
             ValueFlowObservationPhase::BeforeEffects,

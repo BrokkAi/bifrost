@@ -42,6 +42,9 @@ use brokk_bifrost_semantic::analyzer::semantic::service::ProgramSemanticsLowerer
 
 use brokk_bifrost_semantic::analyzer::semantic::service::SemanticAdapterIdentity;
 
+use brokk_bifrost_analysis::analyzer::semantic::structural_identity::{
+    StructuralNodeIndex, index_for_lowering, record_source_point, source_point,
+};
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
 use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExactArtifact;
@@ -190,7 +193,7 @@ fn lower_go_file(
         method_inventory,
         indirect_callable_targets,
         predeclared_type_readings,
-        initial_work,
+        mut initial_work,
     ) = match enumerate_procedures(file, prepared, budget, cancellation)? {
         ProcedureEnumeration::Complete {
             value,
@@ -227,6 +230,22 @@ fn lower_go_file(
                 work,
             });
         }
+    };
+
+    let remaining = budget
+        .limits()
+        .nested_entries
+        .saturating_sub(initial_work.nested_entries);
+    let structural_node_index = match index_for_lowering(
+        &brokk_bifrost_go::structural::GO_STRUCTURAL_SPEC,
+        prepared,
+        remaining,
+        budget,
+        cancellation,
+        &mut initial_work,
+    )? {
+        Ok(index) => index,
+        Err(outcome) => return Ok(outcome),
     };
 
     let import_bindings = go_import_bindings(prepared.tree().root_node(), prepared.source());
@@ -277,6 +296,7 @@ fn lower_go_file(
             lower_procedure(
                 prepared,
                 &struct_field_anchors,
+                &structural_node_index,
                 spec,
                 package_shadowing,
                 &package_values,
@@ -6243,6 +6263,7 @@ struct GoCallResolutionGapContext<'a> {
 
 struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     procedure_id: ProcedureId,
+    structural_node_index: &'procedure StructuralNodeIndex,
     constant_references: &'procedure HashMap<usize, GoConstantBinding<'tree>>,
     package_constants: &'procedure HashMap<Box<str>, Option<GoConstantBinding<'tree>>>,
     package_constant_specs: &'procedure HashMap<Box<str>, Option<Node<'tree>>>,
@@ -7009,6 +7030,7 @@ enum GoLiteralAggregateKind {
 fn lower_procedure<'tree>(
     prepared: &'tree PreparedSyntaxTree,
     struct_field_anchors: &'tree HashMap<(usize, Box<str>), SourceAnchor>,
+    structural_node_index: &StructuralNodeIndex,
     spec: &ProcedureSpec<'tree>,
     package_shadowing: PredeclaredShadowing,
     package_values: &HashSet<Box<str>>,
@@ -7075,6 +7097,7 @@ fn lower_procedure<'tree>(
         })?;
     }
     let mut context = LoweringContext {
+        structural_node_index,
         constant_references: &spec.constant_references,
         package_constants: &spec.package_constants,
         package_constant_specs: &spec.package_constant_specs,
@@ -8241,6 +8264,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 builder,
                 name,
                 spec,
+                false,
                 declared_type.clone().or(inferred_type),
                 declared_storage.or(inferred.storage_kind),
                 if declared_index_value_copy != MemoryValueCopy::Unknown {
@@ -8277,6 +8301,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         let names = expression_sequence(left);
         let values = expression_sequence(right);
         let name_count = names.len();
+        let single_binding = name_count == 1 && values.len() == 1;
         for (index, name) in names.into_iter().enumerate() {
             if !is_go_binding_reference_kind(name.kind()) {
                 continue;
@@ -8287,6 +8312,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 builder,
                 name,
                 declaration,
+                single_binding,
                 inferred.type_identity,
                 inferred.storage_kind,
                 inferred.index_value_copy,
@@ -8379,6 +8405,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     builder,
                     name,
                     declaration,
+                    false,
                     (index == 0).then(|| first_binding_type.clone()).flatten(),
                     None,
                     MemoryValueCopy::Unknown,
@@ -8397,6 +8424,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         builder: &mut ProcedureCfgBuilder,
         name_node: Node<'tree>,
         declaration: Node<'tree>,
+        attest_identifier: bool,
         identity: Option<GoTypeIdentity>,
         storage: Option<GoStorageKind>,
         index_value_copy: MemoryValueCopy,
@@ -8423,7 +8451,17 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         {
             return Ok(());
         }
-        let metadata = self.session.add_value_mapping(builder, name_node)?;
+        let metadata = if attest_identifier {
+            let anchor = source_anchor(name_node, 0).map_err(GoLoweringError::Invalid)?;
+            self.session.add_mapping_with_ast_identity(
+                builder,
+                anchor,
+                SourceMappingKind::Exact,
+                self.structural_node_index.identity(name_node),
+            )?
+        } else {
+            self.session.add_value_mapping(builder, name_node)?
+        };
         let value =
             self.session
                 .add_value_with_metadata(builder, metadata, SemanticValueKind::Local)?;
@@ -12237,7 +12275,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             self.session.add_target_edge(builder, decision, when_true)?;
             self.session
                 .add_target_edge(builder, decision, when_false)?;
-            self.record_guard(
+            self.session.add_guard_for_targets(
                 builder,
                 decision,
                 GuardPredicate::ConstantBoolean { value },
@@ -12350,7 +12388,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     }
                 };
                 let (holds, fails) = guard.arms(when_true, when_false);
-                self.record_guard(
+                self.session.add_guard_for_targets(
                     builder,
                     decision,
                     guard.predicate,
@@ -12982,25 +13020,6 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             .then_some(value)
     }
 
-    /// Publish one guard fact for a decision this lowerer just made.
-    ///
-    /// Arms must already have been added as edges; the IR validator enforces
-    /// that.
-    #[allow(clippy::too_many_arguments)]
-    fn record_guard(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        predicate: GuardPredicate,
-        subject: Option<ValueId>,
-        when_true: Option<EdgeTarget>,
-        when_false: Option<EdgeTarget>,
-    ) -> Result<(), GoLoweringError> {
-        self.session
-            .add_guard_for_targets(builder, point, predicate, subject, when_true, when_false)?;
-        Ok(())
-    }
-
     /// Peel transparent condition wrappers once. Parentheses and logical
     /// negation change no value identity; only negation changes polarity.
     fn peel_condition_wrappers(
@@ -13068,13 +13087,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             return Ok(None);
         };
 
-        let ordered_relation = match operator.kind() {
-            "<" => Some(IntegerComparison::LessThan),
-            "<=" => Some(IntegerComparison::LessThanOrEqual),
-            ">" => Some(IntegerComparison::GreaterThan),
-            ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-            _ => None,
-        };
+        let ordered_relation = IntegerComparison::from_operator(operator.kind());
         if let Some(relation) = ordered_relation {
             let left_integer = go_integer_literal_value(self.prepared.source(), left).is_some();
             let right_integer = go_integer_literal_value(self.prepared.source(), right).is_some();
@@ -13568,6 +13581,17 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             }
         }
         self.append_effect(builder, terminal, SemanticEffect::ProcedureReturn { value })?;
+        // A defer can rewrite only named results; unnamed results are fixed
+        // here, where ProcedureReturn is published.
+        if value.is_some() && !self.has_defer {
+            record_source_point(
+                &mut self.session,
+                builder,
+                node,
+                terminal,
+                Some(self.structural_node_index),
+            )?;
+        }
         self.abrupt(
             builder,
             terminal,
@@ -13957,6 +13981,38 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 value,
                 boundary,
             )?;
+            let name = node_text(self.prepared.source(), left_items[0]);
+            let target = name.filter(|name| *name != "_").and_then(|name| {
+                if node.kind() == "short_var_declaration" {
+                    self.local_declaration_value(name, left_items[0].start_byte())
+                        .or_else(|| self.binding_value(name, node.start_byte()))
+                } else {
+                    self.binding_value(name, node.start_byte())
+                }
+            });
+            if target.is_some() {
+                record_source_point(
+                    &mut self.session,
+                    builder,
+                    node,
+                    boundary,
+                    Some(self.structural_node_index),
+                )?;
+            }
+            if node.kind() == "short_var_declaration"
+                && let Some(name) = name
+                && self
+                    .local_declaration_value(name, left_items[0].start_byte())
+                    .is_some()
+            {
+                record_source_point(
+                    &mut self.session,
+                    builder,
+                    left_items[0],
+                    boundary,
+                    Some(self.structural_node_index),
+                )?;
+            }
         } else if let Some(values) = multi_result_values {
             let mut unresolved_identifier_values = Vec::new();
             for (name_node, value) in left_items.iter().zip(values.iter().copied()) {
@@ -16164,7 +16220,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             self.session.add_target_edge(builder, decision, when_true)?;
             self.session
                 .add_target_edge(builder, decision, when_false)?;
-            self.record_guard(
+            self.session.add_guard_for_targets(
                 builder,
                 decision,
                 GuardPredicate::ConstantBoolean { value: false },
@@ -17727,6 +17783,13 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     unreachable!("the selector load guard proves a memory place");
                 };
                 debug_assert_eq!(kind, MemoryAccessKind::Field);
+                record_source_point(
+                    &mut self.session,
+                    builder,
+                    node,
+                    access,
+                    Some(self.structural_node_index),
+                )?;
                 self.append_effect(
                     builder,
                     access,
@@ -19140,7 +19203,17 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         deferred: bool,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<ProgramPointId, GoLoweringError> {
-        let invoke = self.session.add_node_point(builder, node, Vec::new())?;
+        let invoke = if deferred {
+            self.session.add_node_point(builder, node, Vec::new())?
+        } else {
+            source_point(
+                &mut self.session,
+                builder,
+                node,
+                Vec::new(),
+                Some(self.structural_node_index),
+            )?
+        };
         let normal = self.session.add_node_point(builder, node, Vec::new())?;
         let exceptional = self.session.add_node_point(builder, node, Vec::new())?;
         let function = required_field(node, "function")?;

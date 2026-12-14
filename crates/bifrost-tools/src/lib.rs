@@ -8,6 +8,7 @@ pub mod code_quality;
 pub mod cyclomatic_complexity_diff;
 pub mod diff_analysis;
 pub mod diff_scoring;
+pub mod file_graph;
 pub mod file_tools;
 pub mod function_sources;
 pub mod model_context;

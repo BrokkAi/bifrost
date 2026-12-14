@@ -22,6 +22,7 @@ struct GuardEntry {
 #[derive(Default)]
 struct State {
     guards: HashMap<ConnectionTag, GuardEntry>,
+    permanent_guards: HashMap<ConnectionTag, GuardEntry>,
 }
 
 const MODE_IDLE: u8 = 0;
@@ -315,6 +316,7 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 fn clear_connection(tag: ConnectionTag) {
     let mut state = state().lock().expect("authorizer state poisoned");
     state.guards.remove(&tag);
+    state.permanent_guards.remove(&tag);
 }
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
@@ -405,7 +407,6 @@ pub(super) fn has_inventory_observer(conn: &Connection) -> bool {
     existing_inventory_observer(conn).is_some()
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub(super) fn compose_guard(
     conn: &Connection,
     guard: impl for<'a> Fn(AuthContext<'a>) -> Authorization + Send + Sync + 'static,
@@ -432,6 +433,20 @@ pub(super) fn compose_guard(
             inventory_observer,
         },
     )
+}
+
+/// Install a connection-lifetime guard that test cleanup must preserve.
+pub(super) fn install_permanent_guard(
+    conn: &Connection,
+    guard: impl for<'a> Fn(AuthContext<'a>) -> Authorization + Send + Sync + 'static,
+) -> rusqlite::Result<()> {
+    compose_guard(conn, guard)?;
+    let tag = connection_tag(conn).expect("a guarded connection has a catalog tag");
+    with_state(|state| {
+        let entry = state.guards.get(&tag).expect("installed guard").clone();
+        assert!(state.permanent_guards.insert(tag, entry).is_none());
+    });
+    Ok(())
 }
 
 /// Restore the composed authorizer even on an early return or unwind.
@@ -761,14 +776,24 @@ pub(super) fn restore_guard_on_drop(conn: &Connection) -> Restore<'_> {
     Restore(conn, previous)
 }
 
-#[cfg(test)]
-pub(super) fn clear_fixture_authorizer(conn: &Connection) {
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn clear_test_authorizer(conn: &Connection) -> rusqlite::Result<()> {
     let tag = connection_tag(conn);
-    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-        .expect("clear fixture authorizer");
+    let permanent =
+        tag.and_then(|tag| with_state(|state| state.permanent_guards.get(&tag).cloned()));
+    if let Some(entry) = permanent {
+        return install_guard(conn, entry);
+    }
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     if let Some(tag) = tag {
         with_state(|state| {
             state.guards.remove(&tag);
         });
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn clear_fixture_authorizer(conn: &Connection) {
+    clear_test_authorizer(conn).expect("clear fixture authorizer");
 }

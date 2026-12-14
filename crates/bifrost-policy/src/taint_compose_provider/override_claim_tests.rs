@@ -377,7 +377,7 @@ fn override_claim_binding_and_external_continuations() {
                 OracleLimits::default(),
             )
             .unwrap();
-            let model = covering_model(&models, &call, Some(&result), &universe);
+            let model = covering_model(&models, &call, Some(&result), &universe, &[]);
             let quality = continuation_quality(&models, model.as_ref(), &call, Some(&result));
             let expected = if exact {
                 HopQuality::CERTAIN

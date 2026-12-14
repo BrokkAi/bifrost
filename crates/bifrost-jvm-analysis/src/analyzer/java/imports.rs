@@ -89,10 +89,10 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             || -> HashSet<CodeUnit> {
                 let scope = AnalyzerQueryScope::new(self);
                 let token = scope.token();
-                self.resolve_imports(token, file)
-                    .values()
-                    .cloned()
-                    .collect()
+                match &**self.resolve_imports(token, file) {
+                    Ok(imports) => imports.values().cloned().collect(),
+                    Err(_) => HashSet::default(),
+                }
             },
         )
     }
@@ -133,7 +133,9 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             {
                 let cache_key = file.clone();
                 let cache_value = facts.package_name;
-                if cache_fill.is_complete() {
+                if cache_fill.is_complete()
+                    && !brokk_bifrost_analysis::analyzer::i_analyzer::provider_stop_recorded()
+                {
                     self.memo_caches
                         .package_names
                         .insert(cache_key, Arc::from(cache_value));
@@ -430,7 +432,11 @@ impl ImportAnalysisProvider for JavaAnalyzer {
             {
                 let cache_key = target;
                 let cache_value = referencing;
-                if !gap && facts_complete && cache_fill.is_complete() {
+                if !gap
+                    && facts_complete
+                    && cache_fill.is_complete()
+                    && !brokk_bifrost_analysis::analyzer::i_analyzer::provider_stop_recorded()
+                {
                     self.memo_caches
                         .referencing_files
                         .insert(cache_key, cache_value);
@@ -710,14 +716,20 @@ impl JavaAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashMap<String, CodeUnit>>> {
+    ) -> Arc<
+        brokk_bifrost_core::retention_budget::Accounted<
+            Result<HashMap<String, CodeUnit>, brokk_bifrost_jvm::ExternalDataStop>,
+        >,
+    > {
         crate::analyzer::jvm::hierarchy::derived_read(
             &self.memo_caches.resolved_imports,
             self,
             file,
             || {
                 let resolved = self.resolve_imports_uncached(token, file);
-                let bytes = super::cache::weight_import_map(file, &resolved) as usize;
+                let bytes = resolved
+                    .as_ref()
+                    .map_or(0, |map| super::cache::weight_import_map(file, map) as usize);
                 (resolved, bytes)
             },
         )
@@ -727,7 +739,7 @@ impl JavaAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> HashMap<String, CodeUnit> {
+    ) -> Result<HashMap<String, CodeUnit>, brokk_bifrost_jvm::ExternalDataStop> {
         let imports = self.inner.import_info_of(token, file);
         let resolved = self.resolve_import_infos(token, &imports);
         // The memo above answers from workspace sources only. A single-type
@@ -750,9 +762,9 @@ impl JavaAnalyzer {
                 })
         });
         if open_entry {
-            QueryGapRecorder::new(self).whole_index(&self.external_declaration_index());
+            QueryGapRecorder::new(self).whole_index(self.external_declaration_index()?.as_ref());
         }
-        resolved
+        Ok(resolved)
     }
 
     pub(crate) fn resolve_import_infos(
@@ -778,7 +790,7 @@ impl JavaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
-    ) -> Option<JavaTypeResolution> {
+    ) -> Result<Option<JavaTypeResolution>, brokk_bifrost_jvm::ExternalDataStop> {
         self.resolve_type_name_with_selected_jdk(token, packs, file, raw_name, None)
     }
 
@@ -789,8 +801,10 @@ impl JavaAnalyzer {
         file: &ProjectFile,
         raw_name: &str,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
-    ) -> Option<JavaTypeResolution> {
-        let name = JavaTypeName::from_normalized_spelling(raw_name)?;
+    ) -> Result<Option<JavaTypeResolution>, brokk_bifrost_jvm::ExternalDataStop> {
+        let Some(name) = JavaTypeName::from_normalized_spelling(raw_name) else {
+            return Ok(None);
+        };
         self.resolve_type_name_at(token, packs, file, &name, selected_jdk_identity, None)
     }
 
@@ -834,20 +848,22 @@ impl JavaAnalyzer {
         name: &JavaTypeName,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
-    ) -> Option<JavaTypeResolution> {
-        match self.resolve_type_name_outcome_at(
-            token,
-            packs,
-            file,
-            name,
-            selected_jdk_identity,
-            site,
-        ) {
-            TypeNameOutcome::Resolved(resolution) => Some(resolution),
-            TypeNameOutcome::BoundMiss | TypeNameOutcome::Stopped | TypeNameOutcome::Unbound => {
-                None
-            }
-        }
+    ) -> Result<Option<JavaTypeResolution>, brokk_bifrost_jvm::ExternalDataStop> {
+        Ok(
+            match self.resolve_type_name_outcome_at(
+                token,
+                packs,
+                file,
+                name,
+                selected_jdk_identity,
+                site,
+            )? {
+                TypeNameOutcome::Resolved(resolution) => Some(resolution),
+                TypeNameOutcome::BoundMiss
+                | TypeNameOutcome::Stopped
+                | TypeNameOutcome::Unbound => None,
+            },
+        )
     }
 
     /// [`Self::resolve_type_name_at`] with the reason a name did not resolve: the
@@ -861,7 +877,7 @@ impl JavaAnalyzer {
         name: &JavaTypeName,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
-    ) -> TypeNameOutcome {
+    ) -> Result<TypeNameOutcome, brokk_bifrost_jvm::ExternalDataStop> {
         self.with_type_ladder(
             token,
             packs,
@@ -905,17 +921,20 @@ impl JavaAnalyzer {
                 // itself: a name found there is not unbound, and with no JDK the
                 // tier finds nothing, which is the case this answers.
                 matches!(ladder.bind(name.first()), NameBinding::Unbound)
-                    && super::unshadowed::names_only_through_implicit_java_lang(
-                        self,
-                        packs,
-                        None,
-                        ladder.external.get(),
-                        file,
-                        site,
-                        name.first(),
-                    )
+                    && ladder.external.get().is_ok_and(|external| {
+                        super::unshadowed::names_only_through_implicit_java_lang(
+                            self,
+                            packs,
+                            None,
+                            external,
+                            file,
+                            site,
+                            name.first(),
+                        )
+                    })
             },
         )
+        .unwrap_or(false)
     }
 
     #[allow(clippy::too_many_arguments)] // The ladder's full lookup state.
@@ -928,7 +947,7 @@ impl JavaAnalyzer {
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
         read: impl FnOnce(&TypeLadder<'_, '_, '_>) -> R,
-    ) -> R {
+    ) -> Result<R, brokk_bifrost_jvm::ExternalDataStop> {
         let recorder = QueryGapRecorder::new(self);
         let surface_recorder = match site {
             Some(site) => recorder.at_type_lookup(
@@ -941,14 +960,24 @@ impl JavaAnalyzer {
         };
         let surface_empty = std::cell::Cell::new(false);
         let external = LazyExternal::deferred(|| {
-            let external = match selected_jdk_identity {
-                Some(digest) => self.external_declarations_for_jdk_identity(packs.clone(), digest),
-                None => self.external_declarations(packs.clone()),
-            };
+            let (external, stopped) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                    self,
+                    || match selected_jdk_identity {
+                        Some(digest) => {
+                            self.external_declarations_for_jdk_identity(packs.clone(), digest)
+                        }
+                        None => self.external_declarations(packs.clone()),
+                    },
+                );
+            if stopped {
+                return Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared);
+            }
+            let external = external?;
             // Only an actual external step owns these gaps. Preparing a source
             // answer must not make an unrelated missing jar its dependency.
             surface_empty.set(external.empty_surface(&surface_recorder));
-            external
+            Ok(external)
         });
         let access_package = self.package_name_of(file).unwrap_or_default();
         let ladder = TypeLadder {
@@ -965,7 +994,16 @@ impl JavaAnalyzer {
             imports: self.inner.import_info_of(token, file),
             site,
         };
-        read(&ladder)
+        let (value, stopped) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                self,
+                || read(&ladder),
+            );
+        match (external.stop(), stopped) {
+            (Some(stop), _) => Err(stop),
+            (None, true) => Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared),
+            (None, false) => Ok(value),
+        }
     }
 
     /// The FQN a file's explicit non-static single-type import binds to
@@ -1041,7 +1079,7 @@ impl JavaAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
-    ) -> Option<JvmExternalMember> {
+    ) -> Result<Option<JvmExternalMember>, brokk_bifrost_jvm::ExternalDataStop> {
         self.resolve_member_name_with_selected_jdk(token, packs, file, raw_name, None)
     }
 
@@ -1052,7 +1090,7 @@ impl JavaAnalyzer {
         file: &ProjectFile,
         raw_name: &str,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
-    ) -> Option<JvmExternalMember> {
+    ) -> Result<Option<JvmExternalMember>, brokk_bifrost_jvm::ExternalDataStop> {
         self.resolve_member_name_at(
             token,
             packs,
@@ -1075,14 +1113,14 @@ impl JavaAnalyzer {
         member_name: &str,
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         kind: JvmMemberKind,
-    ) -> Option<JvmExternalMember> {
+    ) -> Result<Option<JvmExternalMember>, brokk_bifrost_jvm::ExternalDataStop> {
         let external = match selected_jdk_identity {
             Some(digest) => self.external_declarations_for_jdk_identity(packs, digest),
             None => self.external_declarations(packs),
-        };
+        }?;
         let recorder = QueryGapRecorder::new(self);
         let access_package = self.package_name_of(file).unwrap_or_default();
-        match owner.witness() {
+        Ok(match owner.witness() {
             Some(witness) => external.resolve_member_of_unshadowed_owner(
                 &recorder,
                 witness,
@@ -1097,7 +1135,7 @@ impl JavaAnalyzer {
                 &access_package,
                 kind,
             ),
-        }
+        })
     }
 
     /// Resolve `Owner.member`. The owner is resolved through the type ladder at
@@ -1117,27 +1155,31 @@ impl JavaAnalyzer {
         selected_jdk_identity: Option<&SelectedJdkIdentity>,
         site: Option<&UseSite<'_>>,
         kind: JvmMemberKind,
-    ) -> Option<JvmExternalMember> {
+    ) -> Result<Option<JvmExternalMember>, brokk_bifrost_jvm::ExternalDataStop> {
         let normalized = raw_name.trim();
         if normalized.is_empty() {
-            return None;
+            return Ok(None);
         }
         let external = match selected_jdk_identity {
             Some(digest) => self.external_declarations_for_jdk_identity(packs.clone(), digest),
             None => self.external_declarations(packs.clone()),
-        };
+        }?;
         let recorder = QueryGapRecorder::new(self);
         if external.empty_surface(&recorder) {
-            return None;
+            return Ok(None);
         }
         // `Owner.member` is a canonical or already-normalized spelling: the
         // member is its last segment and the owner is read as a type name.
-        let (owner_spelling, member_name) = normalized.rsplit_once('.')?;
+        let Some((owner_spelling, member_name)) = normalized.rsplit_once('.') else {
+            return Ok(None);
+        };
         if member_name.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let owner = JavaTypeName::from_normalized_spelling(owner_spelling)?;
-        let JavaTypeResolution::External(hit) = self.resolve_type_name_at(
+        let Some(owner) = JavaTypeName::from_normalized_spelling(owner_spelling) else {
+            return Ok(None);
+        };
+        let Some(JavaTypeResolution::External(hit)) = self.resolve_type_name_at(
             token,
             packs.clone(),
             file,
@@ -1146,7 +1188,7 @@ impl JavaAnalyzer {
             site,
         )?
         else {
-            return None;
+            return Ok(None);
         };
         self.resolve_member_of_hit(packs, file, &hit, member_name, selected_jdk_identity, kind)
     }
@@ -1244,9 +1286,9 @@ fn resolution_fqn(resolution: &JavaTypeResolution) -> String {
 }
 
 impl TypeLadder<'_, '_, '_> {
-    fn surface_empty(&self) -> bool {
-        self.external.get();
-        self.surface_empty.get()
+    fn surface_empty(&self) -> Result<bool, brokk_bifrost_jvm::ExternalDataStop> {
+        self.external.get()?;
+        Ok(self.surface_empty.get())
     }
 
     fn lookup_recorder<'a>(&'a self, name: &'a str, tier: LookupTier) -> QueryGapRecorder<'a> {
@@ -1283,7 +1325,9 @@ impl TypeLadder<'_, '_, '_> {
                 }
                 None => *self.recorder,
             };
-            self.external.get().record_all_gaps(&recorder);
+            if let Ok(external) = self.external.get() {
+                external.record_all_gaps(&recorder);
+            }
         };
         if missed.is_empty() {
             record(LookupTier::Outcome.label());
@@ -1291,7 +1335,11 @@ impl TypeLadder<'_, '_, '_> {
         for tier in missed {
             record(tier);
         }
-        outcome
+        if self.external.stop().is_some() {
+            TypeNameOutcome::Stopped
+        } else {
+            outcome
+        }
     }
 
     fn resolve_name(&self, name: &JavaTypeName) -> TypeNameOutcome {
@@ -1300,7 +1348,12 @@ impl TypeLadder<'_, '_, '_> {
             NameBinding::BoundMiss => return TypeNameOutcome::BoundMiss,
             NameBinding::Stopped => return TypeNameOutcome::Stopped,
             NameBinding::Unbound if name.is_dotted() => {
-                return TypeNameOutcome::from_option(self.package_qualified(name));
+                let result = self.package_qualified(name);
+                return if self.external.stop().is_some() {
+                    TypeNameOutcome::Stopped
+                } else {
+                    TypeNameOutcome::from_option(result)
+                };
             }
             NameBinding::Unbound => return TypeNameOutcome::Unbound,
         };
@@ -1322,13 +1375,14 @@ impl TypeLadder<'_, '_, '_> {
         if let Some(unit) = java_source_class_by_fqn(self.java, self.token, &fqn) {
             return Some(JavaTypeResolution::Source(unit));
         }
-        if self.surface_empty() {
+        if self.surface_empty().ok()? {
             return None;
         }
 
         let recorder = self.lookup_recorder(&fqn, LookupTier::PackageQualified);
         self.external
             .get()
+            .ok()?
             .resolve_qualified_name(&recorder, &fqn, self.access_package)
             .map(|found| JavaTypeResolution::External(found.into()))
     }
@@ -1389,7 +1443,10 @@ impl TypeLadder<'_, '_, '_> {
                         Err(MemberTypeStopped)
                     }
                     MemberTypeStep::Incomplete(blame) => {
-                        self.external.get().record_all_gaps(&recorder);
+                        self.external
+                            .get()
+                            .map_err(|_| MemberTypeStopped)?
+                            .record_all_gaps(&recorder);
                         self.report(format!(
                             "jvm.member_type.inherited_unresolved: {name} in {}",
                             blame.fq_name()
@@ -1398,16 +1455,19 @@ impl TypeLadder<'_, '_, '_> {
                     }
                 }
             }
-            JavaTypeResolution::External(_) if self.surface_empty() => Ok(None),
+            JavaTypeResolution::External(_)
+                if self.surface_empty().map_err(|_| MemberTypeStopped)? =>
+            {
+                Ok(None)
+            }
             JavaTypeResolution::External(_) => Ok(self
                 .misses
                 .probe_at(
                     LookupTier::MemberType.label(),
-                    self.external.get().resolve_qualified_name(
-                        &recorder,
-                        &fqn,
-                        self.access_package,
-                    ),
+                    self.external
+                        .get()
+                        .map_err(|_| MemberTypeStopped)?
+                        .resolve_qualified_name(&recorder, &fqn, self.access_package),
                 )
                 .map(|found| JavaTypeResolution::External(found.into()))),
         }
@@ -1441,9 +1501,10 @@ impl TypeLadder<'_, '_, '_> {
                     return self.stop_ambiguous(name, LookupTier::MemberType, &names, &candidates);
                 }
                 EnclosingMemberType::Incomplete { enclosing } => {
-                    self.external
-                        .get()
-                        .record_all_gaps(&self.lookup_recorder(name, LookupTier::MemberType));
+                    let Ok(external) = self.external.get() else {
+                        return NameBinding::Stopped;
+                    };
+                    external.record_all_gaps(&self.lookup_recorder(name, LookupTier::MemberType));
                     self.report(format!(
                         "jvm.member_type.inherited_unresolved: {name} in {enclosing}"
                     ));
@@ -1454,16 +1515,29 @@ impl TypeLadder<'_, '_, '_> {
                 // package, the gap lowers certainty and the tiers below still
                 // bind (#14293).
                 EnclosingMemberType::OpenSupertype(open) => {
-                    self.external
-                        .get()
-                        .record_all_gaps(&self.lookup_recorder(name, LookupTier::MemberType));
+                    let Ok(external) = self.external.get() else {
+                        return NameBinding::Stopped;
+                    };
+                    external.record_all_gaps(&self.lookup_recorder(name, LookupTier::MemberType));
                     self.report(open.gap(name));
                 }
             }
         }
-        self.bind_single_type_imports(name)
-            .or_else(|| self.same_package(name).map(NameBinding::Hit))
-            .unwrap_or_else(|| self.bind_on_demand(name))
+        let single = self.bind_single_type_imports(name);
+        if self.external.stop().is_some() {
+            return NameBinding::Stopped;
+        }
+        if let Some(binding) = single {
+            return binding;
+        }
+        let same_package = self.same_package(name);
+        if self.external.stop().is_some() {
+            return NameBinding::Stopped;
+        }
+        if let Some(binding) = same_package {
+            return NameBinding::Hit(binding);
+        }
+        self.bind_on_demand(name)
     }
 
     /// The type a canonical name denotes: a workspace class, else an external
@@ -1474,11 +1548,12 @@ impl TypeLadder<'_, '_, '_> {
         if let Some(unit) = java_source_class_by_fqn(self.java, self.token, fqn) {
             return Some(JavaTypeResolution::Source(unit));
         }
-        if self.surface_empty() {
+        if self.surface_empty().ok()? {
             return None;
         }
         self.external
             .get()
+            .ok()?
             .resolve_explicit_import(&recorder, fqn, self.access_package)
             .map(|found| JavaTypeResolution::External(found.into()))
     }
@@ -1495,7 +1570,7 @@ impl TypeLadder<'_, '_, '_> {
         if let Some(unit) = java_source_class_by_fqn(self.java, self.token, canonical) {
             return Some(JavaTypeResolution::Source(unit));
         }
-        if self.surface_empty() {
+        if self.surface_empty().ok()? {
             return None;
         }
         let scope = self.site.and_then(|site| {
@@ -1503,7 +1578,7 @@ impl TypeLadder<'_, '_, '_> {
                 self.java,
                 self.packs.clone(),
                 self.selected_jdk_identity,
-                self.external.get(),
+                self.external.get().ok()?,
                 self.file,
                 site,
                 name,
@@ -1513,6 +1588,7 @@ impl TypeLadder<'_, '_, '_> {
             Some(scope) => self
                 .external
                 .get()
+                .ok()?
                 .resolve_explicit_import_in_unshadowed_scope(
                     &recorder,
                     canonical,
@@ -1522,6 +1598,7 @@ impl TypeLadder<'_, '_, '_> {
             None => self
                 .external
                 .get()
+                .ok()?
                 .resolve_explicit_import(&recorder, canonical, self.access_package)
                 .map(ExplicitImportHit::from),
         }
@@ -1638,15 +1715,17 @@ impl TypeLadder<'_, '_, '_> {
         if let Some(unit) = java_source_class_by_fqn(self.java, self.token, &fqn) {
             return Some(JavaTypeResolution::Source(unit));
         }
-        if self.surface_empty() {
+        if self.surface_empty().ok()? {
             return None;
         }
         self.misses
             .probe_at(
                 LookupTier::SamePackage.label(),
-                self.external
-                    .get()
-                    .resolve_same_package(&recorder, self.access_package, name),
+                self.external.get().ok()?.resolve_same_package(
+                    &recorder,
+                    self.access_package,
+                    name,
+                ),
             )
             .map(|found| JavaTypeResolution::External(found.into()))
     }
@@ -1658,6 +1737,9 @@ impl TypeLadder<'_, '_, '_> {
     /// ambiguity the compiler would reject, reported with no target instead of
     /// being resolved by order.
     fn bind_on_demand(&self, name: &str) -> NameBinding {
+        let Ok(external) = self.external.get() else {
+            return NameBinding::Stopped;
+        };
         let recorder = self.lookup_recorder(name, LookupTier::OnDemand);
 
         let mut found = Vec::<(JavaTypeResolution, bool)>::new();
@@ -1672,10 +1754,10 @@ impl TypeLadder<'_, '_, '_> {
                 {
                     keep(JavaTypeResolution::Source(unit), true);
                 }
-                if !self.surface_empty()
+                if !self.surface_empty.get()
                     && let Some(external_type) = self.misses.probe_at(
                         LookupTier::OnDemand.label(),
-                        self.external.get().resolve_wildcard_import(
+                        external.resolve_wildcard_import(
                             &recorder,
                             &package,
                             name,
@@ -1690,24 +1772,20 @@ impl TypeLadder<'_, '_, '_> {
                 if let Some(unit) = java_source_class_by_fqn(self.java, self.token, &fqn) {
                     keep(JavaTypeResolution::Source(unit), false);
                 }
-                if !self.surface_empty()
+                if !self.surface_empty.get()
                     && let Some(external_type) = self.misses.probe_at(
                         LookupTier::OnDemand.label(),
-                        self.external.get().resolve_qualified_name(
-                            &recorder,
-                            &fqn,
-                            self.access_package,
-                        ),
+                        external.resolve_qualified_name(&recorder, &fqn, self.access_package),
                     )
                 {
                     keep(JavaTypeResolution::External(external_type.into()), false);
                 }
             }
         }
-        if !self.surface_empty()
+        if !self.surface_empty.get()
             && let Some(external_type) = self.misses.probe_at(
                 LookupTier::OnDemand.label(),
-                self.external.get().resolve_java_lang(&recorder, name),
+                external.resolve_java_lang(&recorder, name),
             )
         {
             keep(JavaTypeResolution::External(external_type.into()), false);
@@ -1776,9 +1854,10 @@ impl TypeLadder<'_, '_, '_> {
     /// and an unacquired JDK stays a query obligation handled elsewhere. It
     /// records the index's gaps and no new reason.
     fn stop_bound_miss(&self, name: &str, unresolved: &[(String, bool)]) -> NameBinding {
-        self.external
-            .get()
-            .record_all_gaps(&self.lookup_recorder(name, LookupTier::ExplicitImport));
+        let Ok(external) = self.external.get() else {
+            return NameBinding::Stopped;
+        };
+        external.record_all_gaps(&self.lookup_recorder(name, LookupTier::ExplicitImport));
         let jdk_obligation = unresolved.iter().all(|(_, java_package)| *java_package)
             && !self.java.active_semantic_models().is_some_and(|models| {
                 brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::jdk_declaration_extraction_selected(&models)
@@ -1815,9 +1894,10 @@ impl TypeLadder<'_, '_, '_> {
             .iter()
             .all(|candidate| matches!(candidate, Some(JavaTypeResolution::Source(_))));
         if !all_workspace {
-            self.external
-                .get()
-                .record_all_gaps(&self.lookup_recorder(name, tier));
+            let Ok(external) = self.external.get() else {
+                return NameBinding::Stopped;
+            };
+            external.record_all_gaps(&self.lookup_recorder(name, tier));
             self.report(format!("jvm.import.ambiguous: {}", names.join(", ")));
         }
         NameBinding::Stopped
@@ -2267,6 +2347,141 @@ mod tests {
             None,
             Some(&site),
         )
+        .expect("external provider available")
+    }
+
+    #[test]
+    fn competing_imports_acquire_once_per_stopped_lookup() {
+        use crate::analyzer::jvm::external::{
+            ConsumedJvmModels, with_acquisition_observer, with_external_data_stop_for_test,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "App.java",
+                "import a.Widget; import b.Widget; class App { Widget value; }",
+            )
+            .build();
+        let java = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let file = project.file("App.java");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&attempts);
+        with_acquisition_observer(
+            move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                with_external_data_stop_for_test(|| {
+                    for expected in 1..=2 {
+                        let scope = AnalyzerQueryScope::new(&java);
+                        let result = java.resolve_type_name_with_external(
+                            scope.token(),
+                            ConsumedJvmModels::unowned(None),
+                            &file,
+                            "Widget",
+                        );
+                        assert!(matches!(
+                            result,
+                            Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared)
+                        ));
+                        assert_eq!(attempts.load(Ordering::SeqCst), expected);
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn unprepared_external_import_stops_before_same_package_and_retries() {
+        use crate::analyzer::jvm::external::{
+            external_identity_or_unprepared, with_external_data_stop_for_test,
+        };
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::capture_query_reads;
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("app/X.java", "package app; class X {}")
+            .file("app/Y.java", "package app; class Y {}")
+            .file(
+                "app/App.java",
+                "package app; import dep.X; class App { X value; }",
+            )
+            .build();
+        let java = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let file = project.file("app/App.java");
+        let (sentinel, reads) = capture_query_reads(&java, || {
+            with_external_data_stop_for_test(|| {
+                for _ in 0..2 {
+                    let scope = AnalyzerQueryScope::capturing_read_incompleteness(&java);
+                    let result = java.resolve_type_name_with_external(
+                        scope.token(),
+                        crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                        &file,
+                        "X",
+                    );
+                    assert!(matches!(
+                        result,
+                        Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared)
+                    ));
+                    assert!(
+                        scope
+                            .captured_read_incompleteness()
+                            .iter()
+                            .any(|reason| matches!(
+                                reason.base_cause(),
+                                QueryReadIncomplete::ProviderNotPrepared
+                            ))
+                    );
+                }
+                let scope = AnalyzerQueryScope::new(&java);
+                let source_only = java
+                    .resolve_type_name_with_external(
+                        scope.token(),
+                        crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                        &file,
+                        "Y",
+                    )
+                    .expect("a sibling stop must not poison a source-only lookup");
+                assert!(source_only.is_some(), "source declaration must resolve");
+                assert!(
+                    !java.external_index.is_built(),
+                    "stop must not publish an index"
+                );
+                external_identity_or_unprepared(java.external_declaration_index(), Language::Java)
+            })
+        });
+        assert!(reads.channels().bound_to_execution());
+        assert!(reads.publishable_keys().is_none());
+        let scope = AnalyzerQueryScope::new(&java);
+        let resolved = java
+            .resolve_type_name_with_external(
+                scope.token(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &file,
+                "X",
+            )
+            .expect("provider can be prepared");
+        assert!(
+            resolved.is_none(),
+            "the explicit import shadows the workspace class: {resolved:?}"
+        );
+        let prepared =
+            external_identity_or_unprepared(java.external_declaration_index(), Language::Java);
+        assert_ne!(sentinel, prepared);
+        let fresh = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let fresh_scope = AnalyzerQueryScope::new(&fresh);
+        let fresh_answer = fresh
+            .resolve_type_name_with_external(
+                fresh_scope.token(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &file,
+                "X",
+            )
+            .expect("fresh provider can be prepared");
+        assert_eq!(format!("{resolved:?}"), format!("{fresh_answer:?}"));
     }
 
     #[test]

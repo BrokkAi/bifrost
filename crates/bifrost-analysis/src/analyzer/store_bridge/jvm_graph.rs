@@ -2,7 +2,8 @@
 use super::graph_workers::run_analyzer_graph_stages;
 
 use super::graph_unit::{
-    GraphUnitFile, GraphUnitRules, project_native_graph_definitions, stage_unit_reference_edges,
+    GraphUnitFile, GraphUnitRules, ProjectionRefusal, project_native_graph_definitions,
+    projection_refusal, stage_unit_reference_edges,
 };
 use crate::CancellationToken;
 use crate::analyzer::operation::stage::{
@@ -15,6 +16,7 @@ use crate::analyzer::store::*;
 use crate::analyzer::{IAnalyzer, Language, ProjectFile};
 use crate::hash::HashMap;
 use brokk_bifrost_core::analyzer::common::language_for_file;
+use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 use brokk_bifrost_resolution_api::resolution::snapshot_api::{
     SelectedFactResolutionBlueprintApi, SelectedFactResolutionBlueprintHandle,
@@ -29,6 +31,7 @@ use super::native_graph::NativeGraphBatch as JvmGraphBatch;
 
 struct JvmGraphStageAdapter<'a> {
     analyzer: &'a dyn IAnalyzer,
+    session_budget: Option<ReceiverAnalysisBudget>,
 }
 /// Expose the adapter contract so the same golden pass checks future activation.
 #[cfg(any(test, feature = "test-support"))]
@@ -126,6 +129,7 @@ impl GraphStageAdapter for JvmGraphStageAdapter<'_> {
             &mut rules,
             files,
             maximum_batch_size.min(MAX_GRAPH_STAGE_READ_BATCH_SIZE),
+            self.session_budget,
             cancellation,
             context_metrics,
             &mut NativeReferenceEdgeBatchProjector::new(self.analyzer),
@@ -216,6 +220,12 @@ impl GraphUnitRules for JvmGraphUnitRules {
             if cancellation.is_cancelled() {
                 break;
             }
+            // A bounded session exhausted by an earlier file must not open
+            // forward operations (and their first seed-page reads) for
+            // later files; the accumulated incomplete summary stands.
+            if projection_refusal(cancellation, session) == ProjectionRefusal::BudgetExceeded {
+                break;
+            }
             let lexical = operation.forward_lexical_source(&fragments);
             let lexical = SeamProfiled::observing(&*lexical);
             summary.accumulate(
@@ -243,6 +253,16 @@ impl GraphUnitRules for JvmGraphUnitRules {
 }
 #[doc(hidden)]
 pub trait JvmGraphStageExt {
+    /// Stage JVM graph units. `session_budget` is a per-unit cap on the
+    /// forward staging resolution session's receiver analysis (definition
+    /// projection only observes a stop the session already reached):
+    /// `None` is unbounded and byte-identical to the historical behavior;
+    /// `Some(budget)` gives each staged unit its own bounded session.
+    /// Context publication stays unbounded in both cases. Exhaustion
+    /// surfaces as a `Native` outcome whose summary and enumeration
+    /// completions are `Incomplete` carrying the `Cancelled` reason
+    /// (verified by the JVM graph staging test); it is not reported
+    /// as a `Cancelled` outcome.
     #[allow(clippy::too_many_arguments)]
     fn stage_jvm_graph_units(
         &self,
@@ -252,6 +272,7 @@ pub trait JvmGraphStageExt {
         worker_count: usize,
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
+        session_budget: Option<ReceiverAnalysisBudget>,
         stage: &mut JvmBatchStager<'_>,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageResult>>;
 }
@@ -265,12 +286,16 @@ impl JvmGraphStageExt for dyn FullSelectedOperation<'_> + '_ {
         worker_count: usize,
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
+        session_budget: Option<ReceiverAnalysisBudget>,
         stage: &mut JvmBatchStager<'_>,
     ) -> Result<SelectedResolutionOperationOutcome<GraphStageResult>> {
         run_analyzer_graph_stages(
             self,
             analyzer,
-            &JvmGraphStageAdapter { analyzer },
+            &JvmGraphStageAdapter {
+                analyzer,
+                session_budget,
+            },
             files,
             maximum_batch_size,
             worker_count,
@@ -278,5 +303,114 @@ impl JvmGraphStageExt for dyn FullSelectedOperation<'_> + '_ {
             context_metrics,
             |payload| payload.replay(cancellation, |batch| stage(&batch.source, &batch.edges)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::store_bridge::graph_unit::tests::{
+        KernelFakeBlueprint, KernelFakeLexical, KernelFakeOperation, KernelFakeTyped,
+    };
+    use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+
+    fn run_jvm_batches(
+        budget: Option<ReceiverAnalysisBudget>,
+        exhaust_on_call: Option<usize>,
+        pre_exhaust: bool,
+        pre_cancelled: bool,
+    ) -> (usize, FactResolutionBatchSummary) {
+        let root = tempfile::tempdir().unwrap();
+        let files = ["a.java", "b.java", "c.java"].map(|name| ProjectFile::new(root.path(), name));
+        let unit_files: Vec<GraphUnitFile<'_>> = files
+            .iter()
+            .map(|file| GraphUnitFile {
+                file,
+                path: selected_path_key(file.rel_path()),
+                fragment: BindingFragmentId::at_ordinal(0),
+            })
+            .collect();
+        let mut import_gaps = HashMap::default();
+        for unit_file in &unit_files {
+            import_gaps.insert(unit_file.path.clone(), Vec::new());
+        }
+        let rules = JvmGraphUnitRules {
+            storage: "java",
+            language: Language::Java,
+            import_gaps,
+        };
+        let mut operation = KernelFakeOperation::new();
+        operation.exhaust_on_jvm_call = exhaust_on_call;
+        let cancellation = CancellationToken::new();
+        if pre_cancelled {
+            cancellation.cancel();
+        }
+        let session = match budget {
+            Some(budget) => ResolutionSession::bounded(budget, Some(&cancellation)),
+            None => ResolutionSession::unbounded(),
+        };
+        if pre_exhaust {
+            assert!(!session.summary_step(), "zero allowance must refuse");
+        }
+        let blueprint = KernelFakeBlueprint::new();
+        let lexical = KernelFakeLexical;
+        let typed = KernelFakeTyped;
+        let summary = rules
+            .stage_unit_batches(
+                &operation,
+                &blueprint,
+                &unit_files,
+                &lexical,
+                &typed,
+                &session,
+                &cancellation,
+                1,
+                &mut |_batch| Ok(()),
+            )
+            .unwrap();
+        (operation.jvm_stage_calls.get(), summary)
+    }
+
+    #[test]
+    fn jvm_batches_stop_opening_files_after_budget_exhaustion() {
+        let budget = ReceiverAnalysisBudget {
+            max_summary_expansions: 2,
+            ..ReceiverAnalysisBudget::default()
+        };
+        let (calls, summary) = run_jvm_batches(Some(budget), Some(1), false, false);
+        assert_eq!(calls, 1, "later files must not be opened");
+        let completion = format!("{:?}", summary.completion);
+        assert!(completion.starts_with("Incomplete("), "{completion}");
+        let enumeration = format!("{:?}", summary.reference_enumeration_completion);
+        assert!(enumeration.starts_with("Incomplete("), "{enumeration}");
+        assert_eq!(summary.reference_count, 1);
+    }
+
+    #[test]
+    fn jvm_batches_open_no_file_when_session_already_exhausted() {
+        let budget = ReceiverAnalysisBudget {
+            max_summary_expansions: 0,
+            ..ReceiverAnalysisBudget::default()
+        };
+        let (calls, summary) = run_jvm_batches(Some(budget), None, true, false);
+        assert_eq!(calls, 0, "no file may be opened");
+        assert_eq!(summary.reference_count, 0);
+        assert_eq!(format!("{:?}", summary.completion), "Complete");
+    }
+
+    #[test]
+    fn jvm_batches_caller_cancel_still_opens_no_file() {
+        let (calls, summary) =
+            run_jvm_batches(Some(ReceiverAnalysisBudget::default()), None, false, true);
+        assert_eq!(calls, 0, "caller cancellation behaviour unchanged");
+        assert_eq!(summary.reference_count, 0);
+    }
+
+    #[test]
+    fn jvm_batches_open_every_file_without_exhaustion() {
+        let (calls, summary) = run_jvm_batches(None, None, false, false);
+        assert_eq!(calls, 3);
+        assert_eq!(summary.reference_count, 3);
+        assert_eq!(format!("{:?}", summary.completion), "Complete");
     }
 }

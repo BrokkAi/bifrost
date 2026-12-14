@@ -379,6 +379,11 @@ target's wildcard export-name surface and `wildcard_inventory_closed`, then
 publish a synthetic route binding with an absence proof. They do not enumerate
 export halves. Python already reads `resolution_import_selectors` directly.
 
+Occurrence-target completion identifies a declaration; an annotation-only field
+with a collector-admitted receiver write has the same instance-field identity
+as its untyped counterpart. A type-level marker such as ClassVar describes intent
+to a type checker and is not runtime binding evidence.
+
 ### Ordered root import pairing
 
 The shared root pairing step reads one target's export inventory through a
@@ -572,6 +577,8 @@ gap in an unrelated crate cannot hide a candidate, so it cannot make the answer
 incomplete.
 
 ### Generated item surfaces
+
+Direct ancestors cover workspace-declared traits; their completeness leaves built-in-only derives at the existing answer until the pending derive-proof integration, a known limitation.
 
 For unexpanded Rust attribute and derive macros, resolution assumes the macro
 preserves the annotated item's name, binding, authored generics, defaults and

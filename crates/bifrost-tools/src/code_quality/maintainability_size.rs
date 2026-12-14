@@ -549,6 +549,23 @@ pub fn report_long_method_and_god_object_smells(
     analyzer: &dyn IAnalyzer,
     params: ReportLongMethodAndGodObjectSmellsParams,
 ) -> ReportLongMethodAndGodObjectSmellsResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || report_long_method_and_god_object_smells_once(analyzer, params.clone()),
+        |result, _| {
+            crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                result,
+                crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+            )
+        },
+    )
+}
+
+fn report_long_method_and_god_object_smells_once(
+    analyzer: &dyn IAnalyzer,
+    params: ReportLongMethodAndGodObjectSmellsParams,
+) -> ReportLongMethodAndGodObjectSmellsResult {
     crate::code_quality::with_read_completion(analyzer, || {
         long_method_and_god_object_report(analyzer, params)
     })
@@ -1006,8 +1023,10 @@ mod tests {
             ComputeCyclomaticComplexityParams {
                 file_paths: vec!["Both.java".to_string()],
                 threshold: 1,
+                ..Default::default()
             },
-        );
+        )
+        .expect("valid complexity arguments");
         assert!(result.report.contains("Both.first"), "{}", result.report);
         assert!(result.report.contains("Both.second"), "{}", result.report);
     }
@@ -1094,8 +1113,10 @@ mod tests {
                 ComputeCyclomaticComplexityParams {
                     file_paths: vec!["Many.java".to_string()],
                     threshold: 1,
+                    ..Default::default()
                 },
-            );
+            )
+            .expect("valid complexity arguments");
             assert_eq!(result.truncated, cut, "count: {count}");
             assert_eq!(
                 result
@@ -1110,8 +1131,10 @@ mod tests {
                 ComputeCognitiveComplexityParams {
                     file_paths: vec!["Many.java".to_string()],
                     threshold: 1,
+                    ..Default::default()
                 },
-            );
+            )
+            .expect("valid complexity arguments");
             assert_eq!(cognitive.truncated, cut, "count: {count}");
             assert_eq!(
                 cognitive
@@ -1192,8 +1215,10 @@ mod tests {
                 ComputeCyclomaticComplexityParams {
                     file_paths: vec!["Boundary.java".to_string()],
                     threshold: 1,
+                    ..Default::default()
                 },
-            );
+            )
+            .expect("valid complexity arguments");
             assert_eq!(
                 result.report.contains("Boundary.run"),
                 expected_finding,
@@ -1220,8 +1245,10 @@ mod tests {
             ComputeCyclomaticComplexityParams {
                 file_paths: vec!["lib.rs".to_string()],
                 threshold: 1,
+                ..Default::default()
             },
-        );
+        )
+        .expect("valid complexity arguments");
         assert!(result.report.contains("branch"), "{}", result.report);
         let size = report_long_method_and_god_object_smells(
             analyzer.analyzer(),

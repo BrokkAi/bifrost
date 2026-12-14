@@ -128,19 +128,20 @@ pub(super) fn insert_source_declaration_visibility_facts_tx(
     )?;
 
     check_cancelled(cancellation)?;
-    tx.execute(
+    super::prepare_source_admission(
+        tx,
         "INSERT INTO source_declaration_visibility_manifests(
            blob_id, facts_version, visibility_count, native_bridge_count,
            metadata_bridge_count
          ) VALUES(?1, ?2, ?3, ?4, ?5)",
-        params![
-            blob_id,
-            SOURCE_DECLARATION_VISIBILITY_VERSION,
-            super::usize_to_i64(visibilities.len())?,
-            super::usize_to_i64(facts.native_declaration_sources.len())?,
-            super::usize_to_i64(metadata_links.len())?,
-        ],
-    )?;
+    )?
+    .execute(params![
+        blob_id,
+        SOURCE_DECLARATION_VISIBILITY_VERSION,
+        super::usize_to_i64(visibilities.len())?,
+        super::usize_to_i64(facts.native_declaration_sources.len())?,
+        super::usize_to_i64(metadata_links.len())?,
+    ])?;
     Ok(())
 }
 

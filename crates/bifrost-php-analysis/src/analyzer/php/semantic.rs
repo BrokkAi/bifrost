@@ -1642,7 +1642,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         )?),
                     ),
                 };
-                self.record_guard(
+                self.session.add_guard_for_targets(
                     builder,
                     decision,
                     predicate,
@@ -1806,13 +1806,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         let predicate = match operator {
             "<" | "<=" | ">" | ">=" => {
-                let relation = match operator {
-                    "<" => IntegerComparison::LessThan,
-                    "<=" => IntegerComparison::LessThanOrEqual,
-                    ">" => IntegerComparison::GreaterThan,
-                    ">=" => IntegerComparison::GreaterThanOrEqual,
-                    _ => unreachable!("ordered operator was matched"),
-                };
+                let relation = IntegerComparison::from_operator(operator)
+                    .expect("ordered operator was matched");
                 let relation = if reversed {
                     relation.reverse()
                 } else {
@@ -1843,27 +1838,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let name = php_variable_name(self.prepared.source(), node);
         let (value, flow) = self.binding_value(name)?;
         matches!(flow, ValueFlowKind::Local | ValueFlowKind::Parameter).then_some(value)
-    }
-
-    /// Publish one guard fact for a decision this lowerer just made.
-    ///
-    /// Literal booleans, exact local and parameter truth tests, and integer
-    /// comparisons are normalized. Everything else this lowerer decides is
-    /// recorded `Opaque` rather than guessed. Arms must already have been
-    /// added as edges; the IR validator enforces that.
-    #[allow(clippy::too_many_arguments)]
-    fn record_guard(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        predicate: GuardPredicate,
-        subject: Option<ValueId>,
-        when_true: Option<EdgeTarget>,
-        when_false: Option<EdgeTarget>,
-    ) -> Result<(), PhpLoweringError> {
-        self.session
-            .add_guard_for_targets(builder, point, predicate, subject, when_true, when_false)
-            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7685,6 +7659,67 @@ mod tests {
     }
 
     #[test]
+    fn strict_temporary_census_fixture_family() {
+        let fixtures = [
+            (
+                "expressions",
+                "<?php function f($a, $b) { return ($a + $b) * ($a - $b); }",
+            ),
+            (
+                "closures",
+                "<?php function f($x) { $g = function($y) use ($x) { return $x + $y; }; return $g($x); }",
+            ),
+            (
+                "exceptions",
+                "<?php function f($x) { try { throw $x; } catch (Exception $e) { handle($e); } finally { cleanup(); } }",
+            ),
+            (
+                "conditionals",
+                "<?php function f($a, $b, $c) { if ($a && $b) { $x = $a ? $b : $c; } elseif ($b || $c) { $x = $b ?? $c; } else { $x = $c; } return $x; }",
+            ),
+            (
+                "assignments",
+                "<?php function f($obj, $xs, $a, $b) { $a += $b; $obj->value = $a; $xs[0] = $b; return $obj->value + $xs[0]; }",
+            ),
+            (
+                "loops",
+                "<?php function f($xs) { foreach ($xs as $x) { if ($x) continue; break; } while ($xs) { array_pop($xs); if ($xs) break; } return $xs; }",
+            ),
+            // Destructuring and unbound local reads lack Value gaps; tracked separately.
+            (
+                "class",
+                "<?php class C { function method($x) { return $this->value($x); } }",
+            ),
+        ];
+        let mut failures = Vec::new();
+        let mut procedure_counts = Vec::new();
+        for (name, source) in fixtures {
+            let procedures = lower_php(source);
+            procedure_counts.push((name, procedures.len()));
+            for procedure in procedures {
+                let reads = procedure.strict_temporary_census();
+                if !reads.is_empty() {
+                    failures.push((name, format!("{:?}", procedure.locator), reads));
+                }
+            }
+        }
+        // Every lowered callable, nested ones included, must reach the census.
+        assert_eq!(
+            procedure_counts,
+            [
+                ("expressions", 1),
+                ("closures", 2),
+                ("exceptions", 1),
+                ("conditionals", 1),
+                ("assignments", 1),
+                ("loops", 1),
+                ("class", 1),
+            ]
+        );
+        assert!(failures.is_empty(), "uncovered reads: {failures:#?}");
+    }
+
+    #[test]
     #[hardwon("#18787: unpacked PHP member and constructor calls gained a false exact arity")]
     fn php_unpack_has_no_positional_arity() {
         let source = "<?php $o->m(...$xs); new C(...$xs); $o->m($xs); new C($xs);";
@@ -8008,6 +8043,11 @@ class Foo {
                     &[],
                 );
             assert!(reads.is_empty(), "uncovered reads: {reads:?}");
+            let strict_reads = procedure.strict_temporary_census();
+            assert!(
+                strict_reads.is_empty(),
+                "strict uncovered reads: {strict_reads:?}"
+            );
         }
         assert!(procedures.iter().flat_map(|p| &p.values).any(|v| matches!(&v.kind, SemanticValueKind::LanguageDefined(label) if label.as_ref() == "php.array_value")));
         let procedure = &procedures[0];

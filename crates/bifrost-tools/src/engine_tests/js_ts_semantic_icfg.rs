@@ -966,6 +966,7 @@ mod js_ts_extraction_tests {
                 ),
             ],
         );
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         // This fixture bypasses the production semantic choke points, so it
         // ensures the stored IR the oracle reads directly.
         let ensure = fixture

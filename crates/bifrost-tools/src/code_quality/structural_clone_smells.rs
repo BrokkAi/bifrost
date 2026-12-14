@@ -69,6 +69,23 @@ pub fn report_structural_clone_smells(
     analyzer: &dyn IAnalyzer,
     params: ReportStructuralCloneSmellsParams,
 ) -> ReportStructuralCloneSmellsResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || report_structural_clone_smells_once(analyzer, params.clone()),
+        |result, _| {
+            crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                result,
+                crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+            )
+        },
+    )
+}
+
+fn report_structural_clone_smells_once(
+    analyzer: &dyn IAnalyzer,
+    params: ReportStructuralCloneSmellsParams,
+) -> ReportStructuralCloneSmellsResult {
     crate::code_quality::with_read_completion(analyzer, || {
         structural_clone_smells_report(analyzer, params)
     })

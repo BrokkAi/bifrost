@@ -702,6 +702,7 @@ impl AnalyzerStore {
             if cancellation.is_cancelled() {
                 return Err(StoreError::new("Python runtime provider publication cancelled"));
             }
+            let mut _retained_rust_write = None;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(not_after) = not_after { Self::check_activation_write_deadline(not_after)?; }
             if base_snapshot.lang != "python" {
@@ -733,7 +734,7 @@ impl AnalyzerStore {
             let configuration_path = match &configuration {
                 RuntimeConfigurationChange::Keep => None,
                 RuntimeConfigurationChange::Set(input) => {
-                    input.retain(&tx)?;
+                    _retained_rust_write = input.retain(&tx)?;
                     Some(input.relative_path())
                 }
                 RuntimeConfigurationChange::Withdraw => Some(PYTHON_RUNTIME_SELECTION_PATH),

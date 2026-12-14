@@ -42,7 +42,9 @@ fn normalize_path_lexically(path: PathBuf) -> PathBuf {
             Component::ParentDir => {
                 normalized.pop();
             }
-            Component::Normal(part) => normalized.push(part),
+            Component::Normal(part) => {
+                crate::path_normalization::push_literal_component(&mut normalized, part);
+            }
             Component::RootDir | Component::Prefix(_) => normalized.push(component.as_os_str()),
         }
     }
@@ -310,6 +312,7 @@ mod tests {
 mod git_file_properties {
     use std::path::{Component, PathBuf};
 
+    use brokk_bifrost_test_macros::hardwon;
     use proptest::prelude::*;
 
     use super::{PinnedRevisionTree, RevisionPathDecision, normalize_path_lexically};
@@ -318,6 +321,33 @@ mod git_file_properties {
         let mut path = PathBuf::from(root);
         path.extend(stack);
         path
+    }
+
+    /// Windows reserves DOS device names (`AUX`, `CON`, `NUL`, `PRN`,
+    /// `COM1`-`COM9`, `LPT1`-`LPT9`) with any extension, and libgit2 rejects
+    /// them while staging. A fixture that `commit_all` stages must not use one.
+    fn is_windows_dos_device_stem(stem: &str) -> bool {
+        let stem = stem.to_ascii_lowercase();
+        matches!(stem.as_str(), "aux" | "con" | "nul" | "prn")
+            || ["com", "lpt"].iter().any(|prefix| {
+                stem.strip_prefix(prefix)
+                    .is_some_and(|number| matches!(number.as_bytes(), [b'1'..=b'9']))
+            })
+    }
+
+    #[test]
+    #[hardwon(
+        "#21131: a generated `aux.k` made Windows libgit2 reject the committed fixture as `invalid path`"
+    )]
+    fn windows_dos_device_stems_are_recognized() {
+        for stem in ["aux", "con", "nul", "prn", "com1", "com9", "lpt1", "lpt9"] {
+            assert!(is_windows_dos_device_stem(stem), "{stem}");
+        }
+        for stem in [
+            "aux1", "com0", "com10", "lpt0", "lpt10", "conx", "xaux", "au",
+        ] {
+            assert!(!is_windows_dos_device_stem(stem), "{stem}");
+        }
     }
 
     proptest! {
@@ -374,8 +404,13 @@ mod git_file_properties {
                 prop_oneof![8 => 0x20u8..0x7f, 1 => Just(b'\n'), 1 => Just(0u8)],
                 0..48,
             ),
-            name in "[a-z]{1,6}\\.[a-z]{1,3}",
+            stem in "[a-z]{1,6}".prop_filter(
+                "stem is a Windows DOS device name",
+                |stem| !is_windows_dos_device_stem(stem),
+            ),
+            extension in "[a-z]{1,3}",
         ) {
+            let name = format!("{stem}.{extension}");
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let repo = crate::gitblob::test_repo::init_repo(root);

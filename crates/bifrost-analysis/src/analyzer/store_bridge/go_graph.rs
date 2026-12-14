@@ -557,6 +557,7 @@ where
         rules,
         files,
         maximum_batch_size,
+        None,
         cancellation,
         context_metrics,
         projector,

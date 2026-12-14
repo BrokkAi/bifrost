@@ -87,27 +87,15 @@ impl<T: brokk_bifrost_resolution_api::store_api::AnalyzerStoreApi + ?Sized> Anal
         required_existing_additional_storage_languages: &[String],
         cancellation: &CancellationToken,
     ) -> Result<PreparedParsedBlobPreparation> {
-        if crate::analyzer::language_defers_resolution(adapter.language()) {
-            self.prepare_canonical_source_blob_rows(
-                syntax,
-                key,
-                generations,
-                adapter,
-                state,
-                required_existing_additional_storage_languages,
-                cancellation,
-            )
-        } else {
-            self.prepare_parsed_blob_payload(
-                syntax,
-                key,
-                generations,
-                adapter,
-                state,
-                required_existing_additional_storage_languages,
-                cancellation,
-            )
-        }
+        self.prepare_canonical_source_blob_rows(
+            syntax,
+            key,
+            generations,
+            adapter,
+            state,
+            required_existing_additional_storage_languages,
+            cancellation,
+        )
     }
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]

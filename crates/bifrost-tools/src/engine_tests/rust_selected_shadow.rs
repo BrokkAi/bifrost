@@ -158,6 +158,7 @@ mod tests {
         }
         let fixture = project.build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let site = rust_shadow_site(source, spelling);
         let tree = rust_shadow_tree(source);
@@ -238,6 +239,7 @@ mod tests {
             None,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         assert!(analyzer.all_declarations().next().is_some());
         let file = fixture.file("src/child.rs");
         let site = rust_shadow_site(source, "bytes");
@@ -317,6 +319,7 @@ mod tests {
             None,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(&reopened);
         assert!(reopened.all_declarations().next().is_some());
         let replayed = {
             let _scope = AnalyzerQueryScope::new(&reopened);
@@ -359,6 +362,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let target = analyzer
             .declarations(&file)
@@ -400,6 +404,7 @@ mod tests {
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let site = rust_shadow_site(source, "target");
         let tree = rust_shadow_tree(source);
@@ -690,6 +695,7 @@ mod tests {
 
         assert_eq!(native, RustRenameSafetyOutcome::Safe);
         let file = fixture.file("src/lib.rs");
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let target = analyzer
             .declarations(&file)
             .into_iter()
@@ -733,6 +739,7 @@ mod tests {
                 .file("src/api.rs", "pub fn target() {}\n")
                 .build();
             let analyzer = RustAnalyzer::new(fixture.project_dyn());
+            super::super::ensure_test_analyzer_resolution(&analyzer);
             let target = analyzer
                 .declarations(&fixture.file("src/api.rs"))
                 .into_iter()
@@ -795,6 +802,7 @@ mod tests {
                 .file("src/lib.rs", source)
                 .build();
             let analyzer = RustAnalyzer::new(fixture.project_dyn());
+            super::super::ensure_test_analyzer_resolution(&analyzer);
             let target = analyzer
                 .declarations(&fixture.file("src/lib.rs"))
                 .into_iter()
@@ -847,6 +855,7 @@ mod tests {
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let target = analyzer
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1064,6 +1073,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let site = rust_shadow_site(source, "local");
         let tree = rust_shadow_tree(source);
@@ -1143,6 +1153,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let site = rust_shadow_site(source, "Local");
         let tree = rust_shadow_tree(source);
@@ -1225,6 +1236,7 @@ mod tests {
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let caller = analyzer
             .declarations(&file)
@@ -1386,10 +1398,9 @@ mod tests {
         else {
             panic!("selected declaration");
         };
-        let (candidates, completion) = operation
+        let brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustRowBindingCandidatesOutcome::Ready((candidates, completion)) = operation
             .rust_row_binding_candidates(&target, &names.map(str::to_owned), &[], &cancellation)
-            .unwrap()
-            .expect("named reverse candidates");
+            .unwrap() else { panic!("named reverse candidates unavailable") };
         (
             candidates
                 .into_iter()
@@ -1419,6 +1430,7 @@ mod tests {
             )
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let file = fixture.file("src/api.rs");
         assert!(
             disk.declarations(&file)
@@ -1433,6 +1445,7 @@ mod tests {
                 "pub use crate::types::*;\npub fn renamed() {}\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&editor);
         let renamed = editor
             .declarations(&file)
             .into_iter()
@@ -1486,6 +1499,7 @@ mod tests {
         let disk =
             RustAnalyzer::new_with_config_store_context(project, Default::default(), context, None)
                 .unwrap();
+        super::super::ensure_test_analyzer_resolution(&disk);
         let file = fixture.file("src/defs.rs");
         assert!(
             disk.declarations(&file)
@@ -1524,6 +1538,7 @@ mod tests {
                 ),
             ],
         ));
+        super::super::ensure_test_analyzer_resolution(&editor);
         let renamed = editor
             .declarations(&file)
             .into_iter()
@@ -1553,6 +1568,7 @@ mod tests {
             .file("src/caller.rs", "pub fn caller(_: crate::Alias) {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let target = analyzer
             .declarations(&fixture.file("src/a.rs"))
             .into_iter()
@@ -1605,6 +1621,7 @@ mod tests {
                 ),
             ],
         ));
+        super::super::ensure_test_analyzer_resolution(&editor);
         let renamed = editor
             .declarations(&fixture.file("src/a.rs"))
             .into_iter()
@@ -1634,6 +1651,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let target = analyzer
             .all_declarations()
             .find(|unit| unit.identifier() == "target")
@@ -1822,6 +1840,7 @@ impl SearchToolsService {
         }
         let fixture = project.build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let mut proven = 0;
         for (name, count) in [
             ("scan_target", 1),
@@ -1882,6 +1901,7 @@ impl SearchToolsService {
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let target = analyzer
             .all_declarations()
             .find(|unit| unit.identifier() == "Foo")
@@ -1952,6 +1972,7 @@ impl SearchToolsService {
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let target = analyzer
             .all_declarations()
             .find(|unit| unit.identifier() == "target")
@@ -2061,6 +2082,7 @@ impl SearchToolsService {
             .file("src/lib.rs", source)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let declarations = analyzer.all_declarations().collect::<Vec<_>>();
         let declaration = |name, start_text| {
@@ -2153,6 +2175,7 @@ impl SearchToolsService {
             .file("src/lib.rs", source)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let declarations = analyzer.all_declarations().collect::<Vec<_>>();
         let target_declaration_starts = source
@@ -2238,6 +2261,7 @@ impl SearchToolsService {
             .file("src/lib.rs", "pub fn target() {}\npub fn caller() { target(); }\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let file = fixture.file("src/lib.rs");
         assert!(
             disk.all_declarations()
@@ -2247,6 +2271,7 @@ impl SearchToolsService {
             fixture.root(),
             &[(&file.abs_path(), "pub fn target() {}\npub fn caller() {}\n")],
         ));
+        super::super::ensure_test_analyzer_resolution(&prepared);
         assert!(
             prepared
                 .declarations(&file)
@@ -2282,6 +2307,7 @@ impl SearchToolsService {
             fixture.root(),
             &[(&file.abs_path(), "pub fn different() {}\n")],
         ));
+        super::super::ensure_test_analyzer_resolution(&changed);
         // The new bytes are hydrated on demand, so the request answers from
         // them. The property that matters is that it cannot reuse the earlier
         // prepared facts: `target` and `caller` are gone from the buffer.
@@ -2307,6 +2333,7 @@ impl SearchToolsService {
                 "pub fn target() {}\npub fn caller() { target(); }\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&cleared);
         let RustSelectedReferenceIndexOutcome::Ready(cleared_index) =
             build_rust_selected_reference_index(&cleared, &CancellationToken::default())
         else {
@@ -2347,6 +2374,7 @@ impl SearchToolsService {
                 .file("src/other.rs", "pub fn other() {}\n")
                 .build();
             let disk = RustAnalyzer::new(fixture.project_dyn());
+            super::super::ensure_test_analyzer_resolution(&disk);
             let target = disk
                 .all_declarations()
                 .find(|unit| unit.identifier() == "target")
@@ -2363,6 +2391,7 @@ impl SearchToolsService {
                 fixture.root(),
                 &[(&root.abs_path(), source)],
             ));
+            super::super::ensure_test_analyzer_resolution(&selected);
             match build_rust_selected_reference_index(&selected, &CancellationToken::default()) {
                 RustSelectedReferenceIndexOutcome::Ready(index) => {
                     let answer = index.inverse_for(&target);
@@ -2387,6 +2416,7 @@ impl SearchToolsService {
                 fixture.root(),
                 &[(&root.abs_path(), "mod api; mod caller;\n")],
             ));
+            super::super::ensure_test_analyzer_resolution(&cleared);
             let RustSelectedReferenceIndexOutcome::Ready(index) =
                 build_rust_selected_reference_index(&cleared, &CancellationToken::default())
             else {
@@ -2446,6 +2476,7 @@ impl SearchToolsService {
      {
         let fixture = root_topology_fixture();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let target = disk
             .all_declarations()
             .find(|unit| unit.identifier() == "target")
@@ -2462,6 +2493,7 @@ impl SearchToolsService {
             fixture.root(),
             &[(&root.abs_path(), "mod api;\n")],
         ));
+        super::super::ensure_test_analyzer_resolution(&removed);
         assert!(
             !deep_caller_is_proven_complete(&removed, &target, &deep),
             "a descendant of a removed module stayed proven"
@@ -2475,6 +2507,7 @@ impl SearchToolsService {
                 fixture.root(),
                 &[(&root.abs_path(), source)],
             ));
+            super::super::ensure_test_analyzer_resolution(&kept);
             assert!(
                 deep_caller_is_proven_complete(&kept, &target, &deep),
                 "an unchanged edge lost its placement: {source:?}"
@@ -2496,6 +2529,7 @@ impl SearchToolsService {
             .file("src/other.rs", "pub fn other() {}\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let target = disk
             .all_declarations()
             .find(|unit| unit.identifier() == "target")
@@ -2523,6 +2557,7 @@ impl SearchToolsService {
                 fixture.root(),
                 &[(&root.abs_path(), source)],
             ));
+            super::super::ensure_test_analyzer_resolution(&selected);
             let RustSelectedReferenceIndexOutcome::Ready(index) =
                 build_rust_selected_reference_index(&selected, &CancellationToken::default())
             else {
@@ -2550,6 +2585,7 @@ impl SearchToolsService {
                 "mod api;\ninclude!(\"splice.rs\");\n// edited\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&kept);
         let RustSelectedReferenceIndexOutcome::Ready(index) =
             build_rust_selected_reference_index(&kept, &CancellationToken::default())
         else {
@@ -2583,6 +2619,7 @@ impl SearchToolsService {
             .file("src/m/child.rs", "pub fn child_caller() { crate::api::target(); }\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let target = disk
             .all_declarations()
             .find(|unit| unit.identifier() == "target")
@@ -2610,6 +2647,7 @@ impl SearchToolsService {
                 fixture.root(),
                 &[(&root.abs_path(), source)],
             ));
+            super::super::ensure_test_analyzer_resolution(&selected);
             for file in [&root, &child] {
                 assert!(
                     !deep_caller_is_proven_complete(&selected, &target, file),
@@ -2663,6 +2701,7 @@ impl SearchToolsService {
             )
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let target = disk
             .all_declarations()
             .find(|unit| unit.identifier() == "target")
@@ -2677,6 +2716,7 @@ impl SearchToolsService {
             fixture.root(),
             &[(&root.abs_path(), "mod api;\ninclude!(\"host_b.rs\");\n")],
         ));
+        super::super::ensure_test_analyzer_resolution(&one_dropped);
         assert!(
             has_proven_caller_edge(&one_dropped, &target, &shared),
             "host_b.rs still includes shared.rs, so its placement must survive"
@@ -2687,6 +2727,7 @@ impl SearchToolsService {
             fixture.root(),
             &[(&root.abs_path(), "mod api;\n")],
         ));
+        super::super::ensure_test_analyzer_resolution(&none_left);
         assert!(
             !has_proven_caller_edge(&none_left, &target, &shared),
             "no host includes shared.rs any more, so it must be unplaced"
@@ -2711,6 +2752,7 @@ impl SearchToolsService {
             )
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let target = disk
             .all_declarations()
             .find(|unit| unit.identifier() == "target")
@@ -2726,6 +2768,7 @@ impl SearchToolsService {
             fixture.root(),
             &[(&root.abs_path(), comment_edit.as_str())],
         ));
+        super::super::ensure_test_analyzer_resolution(&comment_only);
         assert!(
             deep_caller_is_proven_complete(&comment_only, &target, &child),
             "a comment-only edit unplaced the child of a #[path] inline module"
@@ -2736,6 +2779,7 @@ impl SearchToolsService {
             fixture.root(),
             &[(&root.abs_path(), lib("elsewhere", "").as_str())],
         ));
+        super::super::ensure_test_analyzer_resolution(&retargeted);
         assert!(
             !deep_caller_is_proven_complete(&retargeted, &target, &child),
             "a retargeted inline #[path] left the old child placed"
@@ -2764,6 +2808,7 @@ impl SearchToolsService {
             .file("src/nested.rs", "pub fn nested() {}\n")
             .build();
         let analyzer = fixture.workspace_analyzer(Default::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -2844,6 +2889,7 @@ impl SearchToolsService {
             )
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let source = "use crate::api::*;\npub fn call() { helper(); }\n";
         let file = fixture.file("src/user.rs");
         let lookup = |analyzer: &RustAnalyzer| {
@@ -2877,6 +2923,7 @@ impl SearchToolsService {
                 "mod api; mod user;\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&selected);
         if let RustDefinitionShadowResult::Complete { definitions, .. } = lookup(&selected) {
             panic!(
                 "the selected root no longer mounts caller.rs, yet the glob lookup is complete: {definitions:?}"
@@ -2901,6 +2948,7 @@ impl SearchToolsService {
             )
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let source = "use crate::api::*;\npub fn call() { missing(); }\n";
         let file = fixture.file("src/user.rs");
         let lookup = |analyzer: &RustAnalyzer| {
@@ -2935,6 +2983,7 @@ impl SearchToolsService {
                 "mod api; mod user;\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&selected);
         if let RustDefinitionShadowResult::Complete { definitions, .. } = lookup(&selected) {
             panic!(
                 "the glob source caller.rs is unplaced, so its missing name is not proven absent: {definitions:?}"
@@ -2970,6 +3019,7 @@ impl SearchToolsService {
             )
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let file = fixture.file(lookup_file);
         let lookup = |analyzer: &RustAnalyzer| {
             let site = rust_shadow_site(lookup_source, name);
@@ -3002,6 +3052,7 @@ impl SearchToolsService {
             .collect::<Vec<_>>();
         let selected =
             disk.with_saved_edits(saved_project_with_edits(fixture.root(), &borrowed_edits));
+        super::super::ensure_test_analyzer_resolution(&selected);
         (before, lookup(&selected))
     }
 
@@ -3094,6 +3145,7 @@ impl SearchToolsService {
             .file("right/src/leaf.rs", "pub fn leaf() {}\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let left_leaf = fixture.file("left/src/leaf.rs");
         let right_leaf = fixture.file("right/src/leaf.rs");
         let routes_asked = |analyzer: &RustAnalyzer| {
@@ -3131,6 +3183,7 @@ impl SearchToolsService {
                 "pub fn leaf() { let _edited = 1; }\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&selected);
         assert_eq!(
             routes_asked(&selected),
             on_disk,
@@ -3183,6 +3236,7 @@ impl SearchToolsService {
             .file("right/src/lib.rs", "pub fn right() {}\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         let leaf = fixture.file("left/src/leaf.rs");
         {
             let _scope = AnalyzerQueryScope::new(&disk);
@@ -3199,6 +3253,7 @@ impl SearchToolsService {
                 "#[path = \"../../left/src/leaf.rs\"] mod shared;\npub fn right() {}\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&selected);
         let _scope = AnalyzerQueryScope::new(&selected);
         if let Ok(routes) = <RustAnalyzer as RustSource>::file_routes(&selected, &leaf, None) {
             assert!(
@@ -3219,6 +3274,7 @@ impl SearchToolsService {
             .file("src/lib.rs", "pub fn target() {}\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&disk);
         assert!(
             disk.all_declarations()
                 .any(|unit| unit.identifier() == "target")
@@ -3231,6 +3287,7 @@ impl SearchToolsService {
                 "pub fn caller() { crate::target(); }\n",
             )],
         ));
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         // A buffer for a file no persisted mount carries is hydrated the same
         // way, so the first call answers instead of refusing.
         assert!(
@@ -3261,6 +3318,7 @@ impl SearchToolsService {
             .file("src/dep.rs", "pub fn target() -> usize { 1 }\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let catalog = WorkspaceUsageCatalog::build(&analyzer);
         let selected = BTreeSet::from([UsageEcosystem::Rust]);
         let cancellation = CancellationToken::default();
@@ -3306,6 +3364,7 @@ impl SearchToolsService {
             saved_project_with_edits(fixture.root(), &[(&file.abs_path(), buffer)]),
         );
 
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let mut site = rust_shadow_site(buffer, "BufferWidget");
         site.path = rel_path_string(&file);
         let tree = rust_shadow_tree(buffer);
@@ -3368,6 +3427,7 @@ impl SearchToolsService {
             .file("src/model.rs", "pub fn target() -> usize { 1 }\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let site = rust_shadow_site(source, "alias");
         let tree = rust_shadow_tree(source);
@@ -3484,6 +3544,7 @@ impl SearchToolsService {
             .file("src/lib.rs", &source)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
         let file = fixture.file("src/lib.rs");
         let site = rust_shadow_site(&source, "model");
         let tree = rust_shadow_tree(&source);
@@ -3541,7 +3602,9 @@ impl SearchToolsService {
             .iter()
             .map(|(path, source)| (path.as_path(), *source))
             .collect::<Vec<_>>();
-        disk.with_saved_edits(saved_project_with_edits(fixture.root(), &borrowed))
+        let selected = disk.with_saved_edits(saved_project_with_edits(fixture.root(), &borrowed));
+        super::super::ensure_test_analyzer_resolution(&selected);
+        selected
     }
 
     /// The definition lookup of the last `spelling` in `source`, which the
@@ -3587,6 +3650,7 @@ impl SearchToolsService {
             .file("src/gated.rs", "pub struct Gated;")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        super::super::ensure_test_analyzer_resolution(&rust);
         let result = edited_lookup(&rust, &fixture, "src/lib.rs", source, "Gated");
         let definitions = match result {
             RustDefinitionShadowResult::Complete { definitions, .. }
@@ -3778,6 +3842,7 @@ impl SearchToolsService {
             SelectedResolutionOverlayMask,
         };
         let analyzer = fixture.workspace_analyzer(Default::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -3897,6 +3962,7 @@ impl SearchToolsService {
                 .file("src/caller.rs", "pub fn call() { crate::top(); }\n")
                 .build();
             let disk = RustAnalyzer::new(fixture.project_dyn());
+            super::super::ensure_test_analyzer_resolution(&disk);
             let target = disk
                 .all_declarations()
                 .find(|unit| unit.identifier() == "top")
@@ -3964,6 +4030,7 @@ fn selected_operation_jvm_hooks_preserve_explicit_model_authority() {
         context,
     )
     .unwrap();
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let analyzer = workspace.analyzer();
     assert!(analyzer.active_semantic_models().is_none());
     let cancellation = CancellationToken::new();
@@ -4086,6 +4153,7 @@ fn pending_macro_frontier_drops_follow_store_owner_across_threads() {
             context,
         )
         .unwrap();
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         (workspace, store_owner, workspace_id)
     };
     let drop_pending = |project: &Arc<dyn brokk_bifrost_core::analyzer::project::Project>,

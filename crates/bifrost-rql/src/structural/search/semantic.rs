@@ -65,6 +65,29 @@ use brokk_bifrost_core::execution_memory_budget::{
 };
 use brokk_bifrost_rql::WitnessTraversal;
 
+fn aggregate_coverage_reasons(reasons: Vec<String>) -> Vec<String> {
+    let mut indices = HashMap::<String, usize>::default();
+    let mut ordered: Vec<(String, usize)> = Vec::new();
+    for reason in reasons {
+        if let Some(&index) = indices.get(&reason) {
+            ordered[index].1 += 1;
+        } else {
+            indices.insert(reason.clone(), ordered.len());
+            ordered.push((reason, 1));
+        }
+    }
+    ordered
+        .into_iter()
+        .map(|(reason, count)| {
+            if count == 1 {
+                reason
+            } else {
+                format!("{reason} x{count}")
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct SemanticSourceSnapshot {
     source: Arc<str>,
@@ -2511,7 +2534,7 @@ impl<'a> SemanticQueryContext<'a> {
                 outcome: label,
                 status,
                 coverage,
-                coverage_reasons,
+                coverage_reasons: aggregate_coverage_reasons(coverage_reasons),
                 call_site_count,
                 semantic_unsupported,
                 exceeded_limit,
@@ -2686,6 +2709,11 @@ impl<'a> SemanticQueryContext<'a> {
             .semantics()
             .call_site(candidate.call.id())?;
         let point = candidate.procedure.point_handle(call.point)?;
+        debug_assert_eq!(
+            point.procedure().artifact().key().path().as_path(),
+            file.rel_path(),
+            "CallBinding.program_point_id must belong to its row file"
+        );
         Some((
             call_site_wire_id(&candidate.call),
             program_point_wire_id(&point),
@@ -8621,9 +8649,7 @@ fn node_at_exact_range<'tree>(
         if node.start_byte() == range.start_byte && node.end_byte() == range.end_byte {
             found = Some(node);
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("named child exists"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     found
 }
@@ -9622,6 +9648,20 @@ mod inline_project;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21024: repeated candidate reasons inflated diagnostic payloads"
+    )]
+    fn coverage_reason_aggregation_keeps_order_and_counts() {
+        use super::aggregate_coverage_reasons;
+        assert!(aggregate_coverage_reasons(Vec::new()).is_empty());
+        let values = ["a", "b", "a", "c", "b", "a"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(aggregate_coverage_reasons(values), ["a x3", "b x2", "c"]);
+    }
+
     use super::super::CodeQuerySemanticRowLimits;
     use super::inline_project::{BuiltInlineTestProject, InlineTestProject};
     use super::*;
@@ -9640,6 +9680,29 @@ mod tests {
     use crate::structural::search::dispatch::DispatchCompleteness;
     use brokk_bifrost_analysis::test_support::source_anchor;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn missing_source_call_point_is_reported_incomplete() {
+        let source = "function check(x) {}\nfunction f() { check(1); }\n";
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("main.js", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("main.js");
+        let mut context =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let start = source.find("check(1)").unwrap();
+        let range = crate::analyzer::Range {
+            start_byte: start,
+            end_byte: start + 7,
+            start_line: 1,
+            end_line: 1,
+        };
+        assert!(context.call_site_identity_at_source(&file, range).is_none());
+        assert!(context.take_diagnostics().iter().any(|d| d.code
+            == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+            && d.impact == CodeQueryDiagnosticImpact::Incomplete));
+    }
 
     #[test]
     #[hardwon(

@@ -280,6 +280,7 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
         config: AnalyzerConfig,
     ) {
         let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             topologies(
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -369,6 +370,7 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             config.clone(),
         )
         .unwrap();
+        prepare_rust_for_test(&warm);
         let initial = topologies(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 warm.store().unwrap().as_ref(),
@@ -408,6 +410,7 @@ fn literal_edits_reuse_symbolic_consumers_with_current_answers() {
             *store.crate_statement_counter.lock().unwrap() = Some(counter.clone());
             file.write(source(literal)).unwrap();
             warm = warm.update(&BTreeSet::from([file.clone()]));
+            prepare_rust_for_test(&warm);
             *store.crate_statement_counter.lock().unwrap() = None;
             let statements = counter.load(Ordering::Relaxed);
             assert!(statements > 0);
@@ -576,10 +579,12 @@ fn dirty_frontier_chains_compare_current_pass_outputs_before_cutoff() {
             .build();
         let config = AnalyzerConfig::default();
         let warm = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&warm);
         let before = summaries(&warm);
         let file = project.file("a/src/lib.rs");
         file.write("pub fn item() {}\npub fn added() {}\n").unwrap();
         let updated = warm.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&updated);
         let after = summaries(&updated);
         assert_eq!(
             before["b"].1 != after["b"].1,
@@ -592,6 +597,7 @@ fn dirty_frontier_chains_compare_current_pass_outputs_before_cutoff() {
             "C must see B's current-pass output, and cut off only when equal"
         );
         let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             live_crate_rows(
                 &brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -652,6 +658,7 @@ fn body_edits_reuse_symbolic_consumers_in_read_and_unread_files() {
             .build();
         let config = AnalyzerConfig::default();
         let warm = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&warm);
         let (before, _) = selected_b(&warm);
         let file = project.file(format!("a/src/{changed_file}.rs"));
         file.write(if changed_file == "read" {
@@ -661,12 +668,14 @@ fn body_edits_reuse_symbolic_consumers_in_read_and_unread_files() {
         })
         .unwrap();
         let updated = warm.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&updated);
         assert_eq!(
             selected_b(&updated).0,
             before,
             "#11187: {changed_file} body edit reuses the symbolic consumer"
         );
         let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
         let paths = [
             "a/src/lib.rs",
             "a/src/read.rs",
@@ -760,6 +769,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let workspace =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&workspace);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -784,6 +794,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let upgraded =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&upgraded);
         assert!(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 upgraded.store().unwrap().as_ref()
@@ -827,6 +838,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let recovered =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&recovered);
         assert!(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 recovered.store().unwrap().as_ref()
@@ -910,6 +922,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             let repaired =
                 WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                     .unwrap();
+            prepare_rust_for_test(&repaired);
             let actual: Vec<u8> = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(repaired.store().unwrap().as_ref()).read_conn().unwrap().query_row(
                 "SELECT consumed.consumed_interface_digest FROM resolution_unit_summary_versions version
                  JOIN resolution_unit_summary_consumed_units consumed USING(summary_id)
@@ -946,6 +959,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let file = project.file("a/src/lib.rs");
         file.write(&source).unwrap();
         let updated = workspace.update(&BTreeSet::from([file.clone()]));
+        prepare_rust_for_test(&updated);
         let events = take_selected_publication_events_for_test(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 updated.store().unwrap().as_ref(),
@@ -985,6 +999,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         );
         let paths = ["a/src/lib.rs", "b/src/lib.rs", "c/src/lib.rs"];
         let fresh = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             crate::engine_tests::rust_unit_summaries::tests::rendered_rust_answers(
                 &updated, &paths
@@ -1006,6 +1021,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let updated =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&updated);
         let recovered = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.store().unwrap().as_ref(),
         )
@@ -1063,6 +1079,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let public_source = source.replace("input:u8)->u8", "input:u64)->u64");
         file.write(&public_source).unwrap();
         let public = updated.update(&BTreeSet::from([file.clone()]));
+        prepare_rust_for_test(&public);
         let events = take_selected_publication_events_for_test(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 public.store().unwrap().as_ref(),
@@ -1073,6 +1090,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             "signature control did not re-derive the edited provider: {events:?}"
         );
         let fresh = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             crate::engine_tests::rust_unit_summaries::tests::rendered_rust_answers(&public, &paths),
             crate::engine_tests::rust_unit_summaries::tests::rendered_rust_answers(&fresh, &paths)
@@ -1105,6 +1123,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         let public =
             WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&public);
         take_selected_publication_events_for_test(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 public.store().unwrap().as_ref(),
@@ -1117,6 +1136,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         file.write(format!("fn another_private_helper() {{}}\n{public_source}"))
             .unwrap();
         let rebuilt = public.update(&BTreeSet::from([file.clone()]));
+        prepare_rust_for_test(&rebuilt);
         let consumer_queries = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             rebuilt.store().unwrap().as_ref(),
         )
@@ -1143,6 +1163,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             "old frontier recipe authorized dependent reuse instead of full derivation: {events:?}"
         );
         let fresh = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             crate::engine_tests::rust_unit_summaries::tests::rendered_rust_answers(
                 &rebuilt, &paths
@@ -1153,6 +1174,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
         file.write(public_source.replace("pub struct Token;", "pub struct RenamedToken;"))
             .unwrap();
         let renamed = rebuilt.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&renamed);
         let events = take_selected_publication_events_for_test(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 renamed.store().unwrap().as_ref(),
@@ -1163,6 +1185,7 @@ fn reopened_private_helper_insertion_reloads_frontiers_before_public_control() {
             "renamed imported item did not re-solve its dependent: {events:?}"
         );
         let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             crate::engine_tests::rust_unit_summaries::tests::rendered_rust_answers(
                 &renamed, &paths
@@ -1204,6 +1227,7 @@ fn identical_inputs_derive_identical_obligations_in_independent_stores() {
     let mut observed = Vec::new();
     for _ in 0..2 {
         let analyzer = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_for_test(&analyzer);
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         )
@@ -1303,6 +1327,7 @@ fn obligation_only_edit(project: &BuiltInlineTestProject, edited: &str) -> Oblig
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&warm);
     let before = identities(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             warm.store().unwrap().as_ref(),
@@ -1334,6 +1359,7 @@ fn obligation_only_edit(project: &BuiltInlineTestProject, edited: &str) -> Oblig
     store.observe_rust_content_consumer_queries_for_test();
     file.write(edited).unwrap();
     warm = warm.update(&BTreeSet::from([file.clone()]));
+    prepare_rust_for_test(&warm);
     let queries = store.take_rust_content_consumer_queries_for_test();
     drop(store_owner);
     let after = identities(
@@ -1471,6 +1497,7 @@ fn scheduled_targets_are_read_once_per_pass_and_answers_match_fresh() {
         let project = star(crates);
         let config = AnalyzerConfig::default();
         let warm = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&warm);
         let rows = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             warm.store().unwrap().as_ref(),
         )
@@ -1486,7 +1513,9 @@ fn scheduled_targets_are_read_once_per_pass_and_answers_match_fresh() {
         file.write("pub struct Shared;\npub fn base() {}\npub fn added() {}\n")
             .unwrap();
         let updated = warm.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&updated);
         let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
         let paths = (0..crates)
             .map(|index| format!("p{index}/src/lib.rs"))
             .collect::<Vec<_>>();

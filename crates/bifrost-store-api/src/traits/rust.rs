@@ -65,12 +65,17 @@ pub trait RustStoreApi: Send + Sync {
         &self,
         snapshots: &WorkspaceSnapshots,
         rel_paths: &[String],
-    ) -> Result<(usize, Vec<RustSummaryBindingSurfaceRow>)>;
+    ) -> Result<RustBindingRead<(usize, Vec<RustSummaryBindingSurfaceRow>)>>;
+    fn rust_summary_certified_binding_surfaces(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        rel_paths: &[String],
+    ) -> Result<RustBindingRead<(Vec<String>, Vec<RustSummaryBindingSurfaceRow>)>>;
     fn rust_summary_complete_binding_surfaces(
         &self,
         snapshots: &WorkspaceSnapshots,
         rel_paths: &[String],
-    ) -> Result<Option<Vec<RustSummaryBindingSurfaceRow>>>;
+    ) -> Result<RustBindingRead<Option<Vec<RustSummaryBindingSurfaceRow>>>>;
     fn rust_summary_binding_surface_rows(
         &self,
         snapshots: &WorkspaceSnapshots,
@@ -88,10 +93,6 @@ pub trait RustStoreApi: Send + Sync {
         snapshots: &WorkspaceSnapshots,
         candidates: &[(i64, String)],
     ) -> Result<Vec<RustSummaryModuleCandidateRow>>;
-    fn rust_summary_package_rows(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-    ) -> Result<Vec<RustSummaryPackageRow>>;
     fn rust_copy_absence_question(
         &self,
         snapshots: &WorkspaceSnapshots,

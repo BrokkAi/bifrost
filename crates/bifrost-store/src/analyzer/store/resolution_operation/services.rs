@@ -172,8 +172,14 @@ impl SelectedAnalyzerServices for UnrecordedSelectedServices {
     fn verified_declaration(&self, _expected: &CodeUnit) -> Option<CodeUnit> {
         None
     }
-    fn external_inventory_providers(&self, _models: &ResolvedActiveSemanticModels) -> Vec<String> {
-        Vec::new()
+    fn external_inventory_providers(
+        &self,
+        _models: &ResolvedActiveSemanticModels,
+    ) -> std::result::Result<
+        Vec<String>,
+        brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+    > {
+        Ok(Vec::new())
     }
     fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
         None

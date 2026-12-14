@@ -1356,9 +1356,7 @@ impl FlowStateDerivation {
                                         return false;
                                     }
                                     if !gap.is_implicit_drop_omission()
-                                        && !(procedure.artifact().key().language().language()
-                                            == Language::Rust
-                                            && macro_sources.contains(&gap.source))
+                                        && !rust_macro_source(procedure, gap, macro_sources)
                                     {
                                         return false;
                                     }
@@ -8387,11 +8385,7 @@ fn rust_scope_frame_facts(
                     .insert(span);
             }
         }
-        for child_index in (0..node.child_count()).rev() {
-            if let Some(child) = node.child(child_index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut stack);
     }
 
     let bindings = environment
@@ -11181,6 +11175,15 @@ struct DeadWriteCleanupGapCacheEntry {
     classes: Arc<[CleanupGapClass]>,
 }
 
+fn rust_macro_source(
+    procedure: &ProcedureHandle,
+    gap: &SemanticGap,
+    macro_sources: &[SourceMappingId],
+) -> bool {
+    procedure.artifact().key().language().language() == Language::Rust
+        && macro_sources.contains(&gap.source)
+}
+
 fn is_unconditional_non_drop_blocker(
     semantics: &ProcedureSemantics,
     procedure: &ProcedureHandle,
@@ -11204,8 +11207,7 @@ fn is_unconditional_non_drop_blocker(
                         SemanticGapSubject::Procedure
                             | SemanticGapSubject::FutureConstruction
                             | SemanticGapSubject::FutureActivation
-                    ) || !(procedure.artifact().key().language().language() == Language::Rust
-                        && macro_sources.contains(&gap.source))
+                    ) || !rust_macro_source(procedure, gap, macro_sources)
                 })
         }
         FlowStateIncompleteReason::SelectedPropertyEndpointUnavailable { .. } => false,

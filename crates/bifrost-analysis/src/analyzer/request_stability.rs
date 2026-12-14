@@ -246,7 +246,9 @@ pub fn request_stable_incomplete(reason: &QueryReadIncomplete) -> bool {
     match reason {
         QueryReadIncomplete::Attributed(data) => request_stable_incomplete(data.cause()),
         // Belongs to the leader request.
-        QueryReadIncomplete::Cancelled | QueryReadIncomplete::BudgetRefusal => false,
+        QueryReadIncomplete::Cancelled
+        | QueryReadIncomplete::ProviderNotPrepared
+        | QueryReadIncomplete::BudgetRefusal => false,
         // Never content or reusable.
         QueryReadIncomplete::InternalInvariant(_) => false,
         QueryReadIncomplete::ProofStopped { stop, .. } => match stop {
@@ -309,6 +311,7 @@ fn request_stable_gap_origin(
             | ResolutionGapKind::CompilationImportsUnenumerated
             | ResolutionGapKind::UnsupportedLiteralReceiver
             | ResolutionGapKind::UnknownMacroMeaning
+            | ResolutionGapKind::ConventionBoundary
             | ResolutionGapKind::UnsuffixedIntegerLiteral
             | ResolutionGapKind::UnsuffixedFloatLiteral => true,
         },

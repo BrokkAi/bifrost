@@ -23,6 +23,18 @@ use crate::{
     PolicyRunCompletion, PolicyWorkReport, SchemaVersionOrigin, SchemaVersionResolution,
 };
 
+pub(crate) fn prepare_test_resolution(analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer) {
+    let token = brokk_bifrost_core::CancellationToken::new();
+    let outcome = analyzer.ensure_resolution_for_tool(&token, &token).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
+}
+
 pub(crate) fn close_match_snapshot()
 -> std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot> {
     close_match_snapshot_with_completeness("complete")

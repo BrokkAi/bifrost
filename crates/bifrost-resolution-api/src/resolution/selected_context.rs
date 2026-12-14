@@ -1034,8 +1034,6 @@ impl ExternalTypeImportRoutes {
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
 pub struct SelectedContextIdentities {
-    unindexed_go_imports:
-        Arc<std::sync::Mutex<HashMap<SemanticId, super::UnindexedExternalFrontier>>>,
     numbers: Arc<std::sync::Mutex<super::CanonicalIdentityNumbers>>,
     /// The stable name and evidence of each named incompleteness reason this
     /// context minted, by identity number, so an answer carrying the reason
@@ -1334,7 +1332,6 @@ struct NamedReasonEntry {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub enum PreparedContextIdentityField {
-    UnindexedGoImports,
     Numbers,
     NamedReasons,
     RustPreludeReferences,
@@ -1466,42 +1463,6 @@ impl SelectedContextIdentities {
         Self::default()
     }
 
-    pub fn record_unindexed_go_import(
-        &self,
-        definition: SemanticId,
-        provider: super::UnindexedExternalFrontier,
-    ) {
-        assert!(
-            provider.member.is_none(),
-            "an import frontier has no member yet"
-        );
-        let previous = self
-            .unindexed_go_imports
-            .lock()
-            .expect("unindexed Go imports are not poisoned")
-            .insert(definition, provider.clone());
-        assert!(previous.is_none_or(|previous| previous == provider));
-    }
-
-    pub fn has_unindexed_go_imports(&self) -> bool {
-        !self
-            .unindexed_go_imports
-            .lock()
-            .expect("unindexed Go imports are not poisoned")
-            .is_empty()
-    }
-
-    pub fn unindexed_go_import(
-        &self,
-        definition: SemanticId,
-    ) -> Option<super::UnindexedExternalFrontier> {
-        self.unindexed_go_imports
-            .lock()
-            .expect("unindexed Go imports are not poisoned")
-            .get(&definition)
-            .cloned()
-    }
-
     /// Whether this request has minted any selected-context identities yet.
     /// A cached context can be restored only into an unused identity space so
     /// its stable numbers cannot collide with values minted by this request.
@@ -1510,11 +1471,6 @@ impl SelectedContextIdentities {
             .lock()
             .expect("model members are not poisoned")
             .is_empty()
-            && self
-                .unindexed_go_imports
-                .lock()
-                .expect("unindexed Go imports are not poisoned")
-                .is_empty()
             && self
                 .numbers
                 .lock()
@@ -1606,12 +1562,6 @@ impl SelectedContextIdentities {
     /// own identity table independently.
     pub fn isolated_clone(&self) -> Self {
         Self {
-            unindexed_go_imports: Arc::new(std::sync::Mutex::new(
-                self.unindexed_go_imports
-                    .lock()
-                    .expect("unindexed Go imports are not poisoned")
-                    .clone(),
-            )),
             numbers: Arc::new(std::sync::Mutex::new(
                 self.numbers
                     .lock()
@@ -1741,14 +1691,6 @@ impl SelectedContextIdentities {
             .model_members
             .lock()
             .expect("model members are not poisoned")
-            .clone();
-        *self
-            .unindexed_go_imports
-            .lock()
-            .expect("unindexed Go imports are not poisoned") = other
-            .unindexed_go_imports
-            .lock()
-            .expect("unindexed Go imports are not poisoned")
             .clone();
         *self
             .numbers
@@ -2994,7 +2936,6 @@ impl SelectedContextIdentities {
         classify: impl Fn(PreparedContextIdentityField) -> PreparedContextIdentityPolicy,
     ) {
         let Self {
-            unindexed_go_imports,
             numbers,
             named_reasons,
             rust_prelude_references,
@@ -3035,11 +2976,6 @@ impl SelectedContextIdentities {
             };
         }
 
-        classify_field!(
-            unindexed_go_imports,
-            UnindexedGoImports,
-            "unindexed Go imports"
-        );
         classify_field!(numbers, Numbers, "canonical numbers");
         classify_field!(named_reasons, NamedReasons, "named reasons");
         classify_field!(
@@ -3192,6 +3128,7 @@ pub struct SelectedResolutionContextSet {
     callable_import_boundaries: BTreeSet<BindingNodeId>,
     package_bridges: Box<[SelectedPackageBridgeDescriptor]>,
     go_import_bindings: Box<[SelectedGoImportBindingDescriptor]>,
+    go_import_binding_index: HashMap<(SelectedResolutionMountOrdinal, SemanticId), Vec<usize>>,
     /// Every carried mount's root reverse inventory evidence, combined once at
     /// construction for the same reason.
     root_reverse_inventory_completion: ResolutionCompletion,
@@ -3241,6 +3178,16 @@ impl SelectedResolutionContextInputs {
     }
 }
 
+/// Per-publication Go import evidence; `None` is an indexed provider.
+pub type GoImportPublication =
+    HashMap<SemanticId, BTreeSet<Option<super::UnindexedExternalFrontier>>>;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct GoRemoteImportPublication {
+    pub imports: Arc<GoImportPublication>,
+    pub completion: ResolutionCompletion,
+}
+
 /// Request-owned metadata for paths already published under one explicit token.
 /// Candidate bodies and indexes remain in the selected request's SQL rows.
 #[derive(Clone)]
@@ -3251,6 +3198,8 @@ pub struct SelectedContextPathPublication {
     pub context_digest: [u8; 32],
     pub callable_static_import_boundaries: Box<[BindingNodeId]>,
     pub contextual_reverse_inventory_completion: ResolutionCompletion,
+    /// Evidence owned by this publication, including indexed imports as None.
+    pub go_unindexed_imports: Arc<GoImportPublication>,
     pub go_package_inventory_complete: Option<bool>,
     pub go_package_inventory_fragments: HashMap<BindingFragmentId, bool>,
     pub declaration_access_source: Option<Arc<dyn SelectedDeclarationAccessSource>>,
@@ -3364,6 +3313,19 @@ impl SelectedResolutionContextSet {
         &self.mounts[index].go_import_bindings
     }
 
+    /// Borrow descriptors for one binder without scanning unrelated imports.
+    pub fn go_import_bindings_for_binder(
+        &self,
+        mount: SelectedResolutionMountOrdinal,
+        binder: SemanticId,
+    ) -> impl Iterator<Item = &SelectedGoImportBindingDescriptor> {
+        self.go_import_binding_index
+            .get(&(mount, binder))
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.go_import_bindings[index])
+    }
+
     /// Return the identity handle retained by this immutable context.
     pub fn identity_space(&self) -> SelectedContextIdentities {
         self.identities.clone()
@@ -3454,6 +3416,7 @@ impl SelectedResolutionContextSet {
             callable_import_boundaries: self.callable_import_boundaries.clone(),
             package_bridges: Box::new([]),
             go_import_bindings: Box::new([]),
+            go_import_binding_index: HashMap::default(),
             root_reverse_inventory_completion: self.root_reverse_inventory_completion.clone(),
             context_owned_gap_identities: self.context_owned_gap_identities.clone(),
             identities: self.identities.clone(),
@@ -3487,6 +3450,7 @@ impl SelectedResolutionContextSet {
             root_bridges: _,
             package_bridges: _,
             go_import_bindings: _,
+            go_import_binding_index: _,
             root_reverse_inventory_completion: _,
         } = self;
         let mut additions = HashMap::<_, Vec<_>>::default();
@@ -3947,6 +3911,7 @@ impl SelectedResolutionContextSet {
         let mut root_bridges = Vec::new();
         let mut package_bridges = Vec::new();
         let mut go_import_bindings = Vec::new();
+        let mut go_import_binding_index = HashMap::<_, Vec<usize>>::default();
         let mut root_reverse_inventory_completion = ResolutionCompletion::Complete;
         for mount in &mounts {
             for bridge in &mount.root_bridges {
@@ -3971,7 +3936,13 @@ impl SelectedResolutionContextSet {
                 }
                 package_bridges.push(bridge.clone());
             }
-            go_import_bindings.extend(mount.go_import_bindings.iter().cloned());
+            for binding in &mount.go_import_bindings {
+                go_import_binding_index
+                    .entry((mount.ordinal(), binding.import().definition))
+                    .or_default()
+                    .push(go_import_bindings.len());
+                go_import_bindings.push(binding.clone());
+            }
             // Complete is the identity operand. Combining it would clone the
             // accumulated inventory once for every otherwise complete mount.
             if !matches!(
@@ -3989,6 +3960,7 @@ impl SelectedResolutionContextSet {
             callable_import_boundaries: BTreeSet::new(),
             package_bridges: package_bridges.into_boxed_slice(),
             go_import_bindings: go_import_bindings.into_boxed_slice(),
+            go_import_binding_index,
             root_reverse_inventory_completion,
             context_owned_gap_identities: BTreeSet::new(),
             identities,
@@ -4053,6 +4025,7 @@ impl SelectedResolutionContextSet {
             callable_import_boundaries,
             package_bridges,
             go_import_bindings,
+            go_import_binding_index: _,
             root_reverse_inventory_completion,
             declaration_access_source,
             context_owned_gap_identities,
@@ -5784,6 +5757,10 @@ impl SelectedResolutionContextSet {
         for binding in &self.go_import_bindings {
             binding.charge_retained(heap);
         }
+        heap.map(&self.go_import_binding_index);
+        for indices in self.go_import_binding_index.values() {
+            heap.vec(indices);
+        }
         self.root_reverse_inventory_completion.charge_retained(heap);
         heap.btree_set(&self.callable_import_boundaries);
         heap.btree_set(&self.context_owned_gap_identities);
@@ -5798,13 +5775,6 @@ impl SelectedContextIdentities {
                 .lock()
                 .expect("identity numbers are not poisoned")
                 .charge_retained(heap)
-        });
-        heap.arc(&self.unindexed_go_imports, |imports, heap| {
-            let imports = imports.lock().expect("unindexed imports are not poisoned");
-            heap.map(&imports);
-            for provider in imports.values() {
-                provider.charge_retained(heap);
-            }
         });
         heap.arc(&self.named_reasons, |reasons, heap| {
             let reasons = reasons.lock().expect("named reasons are not poisoned");

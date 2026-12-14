@@ -73,4 +73,17 @@ pub(crate) mod test_git_support;
 
 pub use cancellation::CancellationToken;
 
+/// The stack size a Bifrost host gives the thread that runs the policy
+/// pipeline.
+///
+/// Policy lowering and evaluation walk a bounded but deep chain of large
+/// frames (#4573), so the CLI gives its whole command this stack instead of a
+/// platform main-thread default. Every host that runs the pipeline directly
+/// uses the same size. The MCP server sizes its tokio worker and blocking-pool
+/// threads to it because tokio's 2 MiB default overflowed on the Go
+/// cross-package `run_policy` fixture (#17725). The policy and RQL worker
+/// pools use it as well. This lives in core so those lower-level crates can
+/// share it without depending on the higher-level runtime crate.
+pub const POLICY_HOST_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 pub mod allocation_size;

@@ -1261,6 +1261,7 @@ pub(crate) struct ClassSetAcquisitionCuts<'workspace, 'provider> {
 }
 
 impl<'workspace, 'provider> ClassSetAcquisitionCuts<'workspace, 'provider> {
+    #[cfg(test)]
     pub(crate) fn new(
         state: TypeFlowSummaryState,
         workspace: &'workspace WorkspaceAnalyzer,
@@ -1269,7 +1270,29 @@ impl<'workspace, 'provider> ClassSetAcquisitionCuts<'workspace, 'provider> {
         field_slots: &FieldSlotIndex,
         disabled_cuts: HashSet<DurableProcedureKey>,
     ) -> Self {
-        let behavior = class_set_behavior(provider_behavior, field_slots.digest());
+        let input = SemanticModelInput::capture(workspace.analyzer());
+        Self::new_with_input_digest(
+            state,
+            workspace,
+            provider,
+            provider_behavior,
+            field_slots,
+            disabled_cuts,
+            crate::type_flow::field_slots::active_semantic_model_pack_digest(&input),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_input_digest(
+        state: TypeFlowSummaryState,
+        workspace: &'workspace WorkspaceAnalyzer,
+        provider: &'provider crate::value_flow::WorkspaceValueFlowProvider<'workspace>,
+        provider_behavior: IcfgProviderBehaviorIdentity,
+        field_slots: &FieldSlotIndex,
+        disabled_cuts: HashSet<DurableProcedureKey>,
+        active_pack: StableDigest,
+    ) -> Self {
+        let behavior = class_set_behavior(provider_behavior, field_slots.digest(), active_pack);
         Self {
             workspace,
             provider,
@@ -2619,7 +2642,7 @@ pub(crate) struct SummaryMaintenanceMetrics {
 }
 
 impl<'plan> PreparedClassSetSummaries<'plan> {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(
         state: TypeFlowSummaryState,
         workspace: &'plan WorkspaceAnalyzer,
@@ -2637,6 +2660,7 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_cuts(
         state: TypeFlowSummaryState,
         workspace: &'plan WorkspaceAnalyzer,
@@ -2645,9 +2669,31 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
         provider_behavior: IcfgProviderBehaviorIdentity,
         cuts: ClassSetCutManifest,
     ) -> Self {
+        let input = SemanticModelInput::capture(workspace.analyzer());
+        Self::new_with_cuts_and_input_digest(
+            state,
+            workspace,
+            plan,
+            field_slots,
+            provider_behavior,
+            cuts,
+            crate::type_flow::field_slots::active_semantic_model_pack_digest(&input),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_cuts_and_input_digest(
+        state: TypeFlowSummaryState,
+        workspace: &'plan WorkspaceAnalyzer,
+        plan: &'plan TypeFlowPlan,
+        field_slots: &FieldSlotIndex,
+        provider_behavior: IcfgProviderBehaviorIdentity,
+        cuts: ClassSetCutManifest,
+        active_pack: StableDigest,
+    ) -> Self {
         let value_flow = plan.value_flow();
         let mut entry_carriers = value_flow.summary_entry_carriers_by_procedure();
-        let behavior = class_set_behavior(provider_behavior, field_slots.digest());
+        let behavior = class_set_behavior(provider_behavior, field_slots.digest(), active_pack);
         let mut carrier_contracts = value_flow
             .carrier_summary_identities()
             .into_iter()
@@ -6474,12 +6520,14 @@ fn live_fact(
 fn class_set_behavior(
     provider: IcfgProviderBehaviorIdentity,
     field_slots: StableDigest,
+    active_pack: StableDigest,
 ) -> SummaryBehaviorKey {
     let derive = |provider: &[u8; 32]| {
         let mut digest = LengthDelimitedDigest::new(CLASS_SET_SUMMARY_BEHAVIOR);
         digest.push(CLASS_SET_SUMMARY_SEMANTICS);
         digest.push(provider);
         digest.push(field_slots.as_bytes());
+        digest.push(active_pack.as_bytes());
         digest.finish()
     };
     SummaryBehaviorKey::from_parts(derive(provider.as_bytes()), derive(provider.read_bytes()))
@@ -6582,6 +6630,105 @@ mod tests {
         solve_value_flow_with_summaries,
     };
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#21304: equal field slots reused class-set summary families across activation states"
+    )]
+    fn class_set_summary_families_include_activation_in_both_behavior_halves() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus, SemanticModelWarmStage,
+        };
+        let (_project, workspace, fields, procedures) =
+            runtime_fixture("class Present:\n    pass\ndef root():\n    return Present()\n");
+        let (plan, provider) = runtime_plan(&workspace, &fields, &procedures["root"]);
+        let state = TypeFlowSummaryState::new(&workspace);
+        let model_free =
+            crate::type_flow::active_semantic_model_pack_digest(&SemanticModelInput::ModelFree);
+        let pending = crate::type_flow::active_semantic_model_pack_digest(
+            &SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::Pending {
+                    stage: SemanticModelWarmStage::SelectedNotPublished,
+                    pending_acquisitions: vec![],
+                    shipped_pack_acquisition: None,
+                },
+            )),
+        );
+        let first = PreparedClassSetSummaries::new_with_cuts_and_input_digest(
+            state.clone(),
+            &workspace,
+            &plan,
+            &fields,
+            provider,
+            ClassSetCutManifest::default(),
+            model_free,
+        );
+        let repeat = PreparedClassSetSummaries::new_with_cuts_and_input_digest(
+            state.clone(),
+            &workspace,
+            &plan,
+            &fields,
+            provider,
+            ClassSetCutManifest::default(),
+            model_free,
+        );
+        let second = PreparedClassSetSummaries::new_with_cuts_and_input_digest(
+            state.clone(),
+            &workspace,
+            &plan,
+            &fields,
+            provider,
+            ClassSetCutManifest::default(),
+            pending,
+        );
+        let root = &procedures["root"];
+        let first_key = &first.surfaces.get(root).expect("root surface").header.key;
+        let repeat_key = &repeat
+            .surfaces
+            .get(root)
+            .expect("repeat root surface")
+            .header
+            .key;
+        let second_key = &second
+            .surfaces
+            .get(root)
+            .expect("pending root surface")
+            .header
+            .key;
+        assert_eq!(first_key, repeat_key);
+        assert_ne!(first_key, second_key);
+        let first_behavior = class_set_behavior(provider, fields.digest(), model_free);
+        let pending_behavior = class_set_behavior(provider, fields.digest(), pending);
+        assert_ne!(first_behavior.as_bytes(), pending_behavior.as_bytes());
+        assert_ne!(first_behavior.read_bytes(), pending_behavior.read_bytes());
+        let surface = first.surfaces.get(root).unwrap().clone();
+        assert!(state.class_set.publish_surface(surface));
+        let discovery = WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default());
+        let mut cuts = ClassSetAcquisitionCuts::new_with_input_digest(
+            state,
+            &workspace,
+            &discovery,
+            provider,
+            &fields,
+            HashSet::default(),
+            pending,
+        );
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        assert!(
+            !cuts
+                .surface_candidates(first_key, &mut request)
+                .expect("identical family lookup")
+                .is_empty()
+        );
+        assert!(
+            cuts.surface_candidates(second_key, &mut request)
+                .expect("different family lookup")
+                .is_empty()
+        );
+    }
 
     #[test]
     #[hardwon(
@@ -10071,7 +10218,13 @@ mod tests {
                 b"bifrost-icfg-provider/workspace-read-behavior/v847",
             ),
         );
-        let old_behavior = class_set_behavior(old_provider, source_fields.digest());
+        let old_behavior = class_set_behavior(
+            old_provider,
+            source_fields.digest(),
+            crate::type_flow::field_slots::active_semantic_model_pack_digest(
+                &SemanticModelInput::capture(source_workspace.analyzer()),
+            ),
+        );
 
         let identity = current.key.procedure.identity();
         let legacy_identity = ProcedureSummaryIdentity::new(
@@ -10731,7 +10884,13 @@ mod tests {
             &second_fields,
             &second_procedures["root"],
         );
-        let second_behavior = class_set_behavior(second_provider_behavior, second_fields.digest());
+        let second_behavior = class_set_behavior(
+            second_provider_behavior,
+            second_fields.digest(),
+            crate::type_flow::field_slots::active_semantic_model_pack_digest(
+                &SemanticModelInput::capture(second_workspace.analyzer()),
+            ),
+        );
         let wrapper_lineage = *first_procedures["wrapper"]
             .artifact()
             .key()

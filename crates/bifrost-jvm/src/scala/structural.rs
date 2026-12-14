@@ -162,7 +162,7 @@ use brokk_bifrost_core::analyzer::tree_walk::{
     expression_target_node, last_named_child, single_named_child_matching,
 };
 
-fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
+pub fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = expression_target_node(expression);
     loop {
         match current.kind() {
@@ -183,7 +183,7 @@ fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
 /// The grammar spells neither operand of a `postfix_expression` in a field, so
 /// the method is read positionally: it is the last identifier of the
 /// expression, and everything before it is the receiver.
-fn postfix_operator_node(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn postfix_operator_node(node: Node<'_>) -> Option<Node<'_>> {
     (0..node.named_child_count())
         .filter_map(|index| node.named_child(index))
         .rfind(|child| matches!(child.kind(), "identifier" | "operator_identifier"))
@@ -254,7 +254,7 @@ fn constructed_type_node(node: Node<'_>) -> Option<Node<'_>> {
     })
 }
 
-fn callable_target_node(node: Node<'_>) -> Option<Node<'_>> {
+pub fn callable_target_node(node: Node<'_>) -> Option<Node<'_>> {
     let mut current = expression_target_node(node);
     while current.kind() == "generic_function" {
         current = current
@@ -272,7 +272,7 @@ fn prefix_argument(node: Node<'_>) -> Option<Node<'_>> {
     last_named_child(node).map(expression_target_node)
 }
 
-fn is_signed_numeric_prefix(node: Node<'_>) -> bool {
+pub(super) fn is_signed_numeric_prefix(node: Node<'_>) -> bool {
     if node.kind() != "prefix_expression" {
         return false;
     }
@@ -382,9 +382,13 @@ fn pattern_name_node<'tree>(pattern: Node<'tree>) -> Option<Node<'tree>> {
 /// pattern or declaration name list in source order, excluding wildcards,
 /// extractor/type heads, infix operators, named-pattern field labels, and
 /// stable-identifier constant matches inside compound patterns.
-fn add_scala_binding_names(sink: &mut RoleSink<'_>, root: Node<'_>, allow_uppercase_top: bool) {
-    let source = sink.source();
+fn scala_pattern_binding_names<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    allow_uppercase_top: bool,
+) -> Vec<Node<'tree>> {
     let mut seen_names = Vec::<&str>::new();
+    let mut names = Vec::new();
     let mut stack = vec![(expression_target_node(root), allow_uppercase_top)];
     while let Some((current, allow_uppercase)) = stack.pop() {
         let current = expression_target_node(current);
@@ -403,7 +407,7 @@ fn add_scala_binding_names(sink: &mut RoleSink<'_>, root: Node<'_>, allow_upperc
                         && !seen_names.contains(&text)
                     {
                         seen_names.push(text);
-                        sink.add_name(current);
+                        names.push(current);
                     }
                 }
             }
@@ -469,6 +473,26 @@ fn add_scala_binding_names(sink: &mut RoleSink<'_>, root: Node<'_>, allow_upperc
             }
             _ => {}
         }
+    }
+    names
+}
+
+/// Binding names of a Scala val/var declaration or definition, in source order.
+pub fn scala_declaration_binding_names<'tree>(node: Node<'tree>, source: &str) -> Vec<Node<'tree>> {
+    match node.kind() {
+        "val_declaration" | "var_declaration" => {
+            let mut cursor = node.walk();
+            node.children_by_field_name("name", &mut cursor)
+                .flat_map(|name| scala_pattern_binding_names(name, source, true))
+                .collect()
+        }
+        "val_definition" | "var_definition" => {
+            let mut cursor = node.walk();
+            node.children_by_field_name("pattern", &mut cursor)
+                .flat_map(|pattern| scala_pattern_binding_names(pattern, source, true))
+                .collect()
+        }
+        _ => node.child_by_field_name("name").into_iter().collect(),
     }
 }
 
@@ -1366,10 +1390,8 @@ impl StructuralSpec for ScalaStructuralSpec {
             | NormalizedKind::Class
             | NormalizedKind::Declaration => {
                 if matches!(node.kind(), "val_declaration" | "var_declaration") {
-                    let mut cursor = node.walk();
-                    let names: Vec<_> = node.children_by_field_name("name", &mut cursor).collect();
-                    for name in names {
-                        add_scala_binding_names(sink, name, true);
+                    for name in scala_declaration_binding_names(node, sink.source()) {
+                        sink.add_name(name);
                     }
                 } else if let Some(name) = node.child_by_field_name("name") {
                     sink.set_name(name);
@@ -1383,7 +1405,9 @@ impl StructuralSpec for ScalaStructuralSpec {
                 "val_definition" | "var_definition" => {
                     if let Some(pattern) = node.child_by_field_name("pattern") {
                         attach_role_with_derived_name(sink, Role::Left, pattern, pattern_name_node);
-                        add_scala_binding_names(sink, pattern, true);
+                        for name in scala_declaration_binding_names(node, sink.source()) {
+                            sink.add_name(name);
+                        }
                     }
                     if let Some(value) = node.child_by_field_name("value") {
                         let value = expression_target_node(value);

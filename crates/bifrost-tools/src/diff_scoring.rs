@@ -2324,6 +2324,43 @@ mod tests {
     }
 
     #[test]
+    fn twice_mounted_rust_function_counts_once_in_cognitive_totals() {
+        const LIB: &str = "#[path = \"shared.rs\"]\nmod api;\n#[path = \"shared.rs\"]\nmod alt;\n";
+        const SHARED: &str =
+            "pub fn gate(a: bool, b: bool) -> u32 {\n    if a && b { 1 } else { 0 }\n}\n";
+
+        // The analyzer reports one physical entry for the one declaration.
+        let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new(&[
+            ("Cargo.toml", MANIFEST),
+            ("src/lib.rs", LIB),
+            ("src/shared.rs", SHARED),
+        ]);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = analyzer
+            .project()
+            .file_by_rel_path(Path::new("src/shared.rs"))
+            .expect("shared.rs");
+        let scores = analyzer.compute_cognitive_complexities(&file);
+        assert_eq!(scores.len(), 1, "{scores:?}");
+
+        // `if` plus the `&&` sequence is 2, once -- not 4.
+        let score = score_two_commits(|root, repo| {
+            write(root, "Cargo.toml", MANIFEST);
+            write(root, "src/lib.rs", LIB);
+            write(
+                root,
+                "src/shared.rs",
+                "pub fn gate(a: bool, b: bool) -> u32 { 0 }\n",
+            );
+            test_repo::commit_all(repo, "base");
+            write(root, "src/shared.rs", SHARED);
+            test_repo::commit_all(repo, "target");
+        });
+        assert_eq!(score.baseline.cognitive_before, 0, "{:?}", score.baseline);
+        assert_eq!(score.baseline.cognitive_after, 2, "{:?}", score.baseline);
+    }
+
+    #[test]
     fn cognitive_baseline_uses_preimage_of_changed_function() {
         let score = score_two_commits(|root, repo| {
             write(root, "Cargo.toml", MANIFEST);
@@ -2351,10 +2388,9 @@ mod tests {
     fn score_diff_observes_caller_cancellation() {
         let dir = tempfile::tempdir().unwrap();
         let repo = test_repo::init_repo(dir.path());
-        write(dir.path(), "Cargo.toml", MANIFEST);
-        write(dir.path(), "src/lib.rs", "pub fn answer() -> i32 { 1 }\n");
+        write(dir.path(), "answer.py", "def answer():\n    return 1\n");
         test_repo::commit_all(&repo, "base");
-        write(dir.path(), "src/lib.rs", "pub fn answer() -> i32 { 2 }\n");
+        write(dir.path(), "answer.py", "def answer():\n    return 2\n");
         test_repo::commit_all(&repo, "target");
         let cancellation = CancellationToken::default();
         cancellation.cancel();
@@ -2378,5 +2414,75 @@ mod tests {
             "cancelled scan must be marked unresolved: {:?}",
             score.verification
         );
+    }
+
+    #[test]
+    fn score_diff_cancelled_cold_rust_reports_incomplete_without_backfill() {
+        use brokk_bifrost_analysis::analyzer::{Language, WorkspaceAnalyzer};
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = test_repo::init_repo(&root);
+        write(&root, "Cargo.toml", MANIFEST);
+        write(&root, "src/lib.rs", "pub fn answer() -> i32 { 1 }\n");
+        test_repo::commit_all(&repo, "base");
+        write(&root, "src/lib.rs", "pub fn answer() -> i32 { 2 }\n");
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let snapshot = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        let rust_fragments = || {
+            store.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors WHERE lang='rust'",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+        };
+        assert!(!store.rust_resolution_context_ready(&snapshot).unwrap());
+        assert_eq!(rust_fragments(), 0);
+        let live = CancellationToken::new();
+        let pinned = workspace.pin_current_view(&live).unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let score = super::DiffScoringSession::default()
+            .score_worktree(
+                &workspace,
+                ScoreDiffParams {
+                    base: None,
+                    target: None,
+                },
+                &DiffAnalysisOptions::default(),
+                &token,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+        assert!(
+            score.incomplete.iter().any(|item| item.reason
+                == crate::result_incomplete::ToolResultIncompleteReason::Cancelled),
+            "{score:?}"
+        );
+        assert!(!store.rust_resolution_context_ready(&snapshot).unwrap());
+        assert_eq!(rust_fragments(), 0);
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &live, &live)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
     }
 }

@@ -12,8 +12,7 @@
 
 use crate::definition::RelationalAssertionPlan;
 use crate::relational::{
-    IrLimits, evaluate_plan_ir_with_budget, lower_relational_assertion_plan, validate_limits,
-    validate_plan_ir,
+    IrLimits, lower_relational_assertion_plan, validate_limits, validate_plan_ir,
 };
 use brokk_bifrost_analysis::CancellationToken;
 use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
@@ -54,6 +53,7 @@ pub fn evaluate_relational_assertion_rows(
         inputs,
         cancellation,
         ExecutionMemoryBudget::unlimited(),
+        crate::relational::MayEvidencePolicy::WithholdAsObligation,
     )
 }
 
@@ -62,6 +62,7 @@ pub(crate) fn evaluate_relational_assertion_rows_with_budget(
     inputs: &[RelationalInput<'_>],
     cancellation: Option<&CancellationToken>,
     memory_budget: Arc<ExecutionMemoryBudget>,
+    may_evidence: crate::relational::MayEvidencePolicy,
 ) -> Result<RelationalAssertionEvaluation, RelationalAssertionEvaluationError> {
     let invalid =
         |error: RelationalAssertionPlanError| RelationalAssertionEvaluationError::InvalidPlan {
@@ -69,7 +70,15 @@ pub(crate) fn evaluate_relational_assertion_rows_with_budget(
         };
     let ir = lower_relational_assertion_plan(plan).map_err(invalid)?;
     validate_plan_ir(&ir).map_err(invalid)?;
-    evaluate_plan_ir_with_budget(&ir, inputs, cancellation, memory_budget)
+    crate::relational::evaluate_plan_ir_with_owner_inputs(
+        &ir,
+        inputs,
+        cancellation,
+        memory_budget,
+        None,
+        None,
+        may_evidence,
+    )
 }
 
 #[cfg(test)]

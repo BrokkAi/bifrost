@@ -204,6 +204,7 @@ mod third { pub type SelfSuper = self::super::z::T; }
         let file = fixture.file("src/lib.rs");
 
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&workspace);
         assert!(
             workspace
                 .analyzer()

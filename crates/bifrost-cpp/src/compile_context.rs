@@ -135,15 +135,11 @@ pub struct CppCompileContexts {
 impl CppCompileContexts {
     pub fn allocated_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
-        let mut bytes = allocation_size(
-            self.by_source
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(PathBuf, Vec<CppCompileContext>)>() + 1),
+        let mut bytes = crate::allocated_cpp_table_bytes::<(PathBuf, Vec<CppCompileContext>)>(
+            self.by_source.capacity(),
         )
-        .saturating_add(allocation_size(
-            self.database_sources
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<PathBuf>() + 1),
+        .saturating_add(crate::allocated_cpp_table_bytes::<PathBuf>(
+            self.database_sources.capacity(),
         ))
         .saturating_add(
             self.host_root
@@ -156,40 +152,27 @@ impl CppCompileContexts {
         for (path, contexts) in &self.by_source {
             bytes = bytes
                 .saturating_add(allocation_size(path.capacity()))
-                .saturating_add(allocation_size(
-                    contexts
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CppCompileContext>()),
-                ));
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(contexts));
             for context in contexts {
                 for paths in [
                     &context.project_include_roots,
                     &context.system_include_roots,
                     &context.forced_includes,
                 ] {
-                    bytes = bytes.saturating_add(allocation_size(
-                        paths
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<PathBuf>()),
-                    ));
+                    bytes = bytes
+                        .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(paths));
                     for path in paths {
                         bytes = bytes.saturating_add(allocation_size(path.capacity()));
                     }
                 }
-                bytes = bytes.saturating_add(allocation_size(
-                    context
-                        .include_search_roots
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CppIncludeSearchRoot>()),
+                bytes = bytes.saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &context.include_search_roots,
                 ));
                 for root in &context.include_search_roots {
                     bytes = bytes.saturating_add(allocation_size(root.path.capacity()));
                 }
-                bytes = bytes.saturating_add(allocation_size(
-                    context
-                        .defined_macros
-                        .capacity()
-                        .saturating_mul(2 * std::mem::size_of::<String>() + 1),
+                bytes = bytes.saturating_add(crate::allocated_cpp_table_bytes::<String>(
+                    context.defined_macros.capacity(),
                 ));
                 for name in &context.defined_macros {
                     bytes = bytes.saturating_add(allocation_size(name.capacity()));

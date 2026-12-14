@@ -241,3 +241,37 @@ fn production_rename_18720_scala_refusal() {
         assert!(error.message.contains("#18786"));
     }
 }
+
+#[test]
+fn scala_value_apply_rename_updates_spelled_references() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, rename::RenameSelection};
+    use brokk_bifrost_core::analyzer::model::Language;
+
+    let source = "class Foo { def apply(i: Int): Int = i; def unary_- : Foo = this }\nobject Main { val apply = new Foo; val x = apply(0); val y = -apply }\n";
+    let fixture = InlineTestProject::with_language(Language::Scala)
+        .file("Main.scala", source)
+        .build();
+    let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let rename = |offset, replacement| {
+        crate::symbol_rename::rename_symbol(
+            workspace.analyzer(),
+            fixture.project(),
+            fixture.file("Main.scala"),
+            RenameSelection::ByteOffset(offset),
+            replacement,
+        )
+    };
+    let result = rename(source.find("val apply").unwrap() + 4, "renamed").unwrap();
+    let mut actual = source.to_owned();
+    for edit in result.files[0].edits.iter().rev() {
+        actual.replace_range(edit.start_byte..edit.end_byte, &edit.new_text);
+    }
+    assert_eq!(
+        actual,
+        source
+            .replace("val apply =", "val renamed =")
+            .replace("= apply(0)", "= renamed(0)")
+            .replace("= -apply", "= -renamed")
+    );
+}

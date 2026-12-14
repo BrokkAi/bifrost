@@ -218,8 +218,20 @@ pub trait StoreLifecycleApi: Send + Sync {
         published: &WorkspaceSnapshots,
     ) -> Result<Box<dyn PendingCandidateFence>>;
     fn building_candidate_fence_id(&self, workspace_id: &WorkspaceId) -> Option<String>;
+    /// A non-blocking Rust placement witness, absent while Rust writes run.
+    fn rust_resolution_write_epoch(&self) -> Option<u64>;
+    fn rust_resolution_write_epoch_for_workspace(&self, workspace_id: &WorkspaceId) -> Option<u64>;
+    fn try_rust_resolution_write_epoch_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<u64>;
+    #[doc(hidden)]
+    fn rust_derivation_override_generation(&self) -> u64;
+    /// Return the carried candidate fence only if it is live and its registry is available.
+    fn try_building_candidate_fence_id(&self, workspace_id: &WorkspaceId) -> Option<String>;
     /// Current carried candidate identity; actual store access still validates its fence.
     fn current_candidate_fence_id(&self, workspace_id: &WorkspaceId) -> Option<String>;
+    fn candidate_context_is_reversible(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool>;
     fn prepare_candidate_context(
         &self,
         workspace_id: &WorkspaceId,

@@ -1039,16 +1039,12 @@ impl ReachedExternalHeaders {
     fn allocated_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
         let payload = match self {
-            Self::Complete(headers) => allocation_size(
-                headers
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<ReachedExternalHeader>()),
-            )
-            .saturating_add(headers.iter().fold(0usize, |bytes, header| {
-                bytes
-                    .saturating_add(allocation_size(header.dependency_name.capacity()))
-                    .saturating_add(allocation_size(header.relative_path.capacity()))
-            })),
+            Self::Complete(headers) => brokk_bifrost_core::hash::allocated_vec_slot_bytes(headers)
+                .saturating_add(headers.iter().fold(0usize, |bytes, header| {
+                    bytes
+                        .saturating_add(allocation_size(header.dependency_name.capacity()))
+                        .saturating_add(allocation_size(header.relative_path.capacity()))
+                })),
             Self::Unavailable(UnavailableCause::Io(error)) => allocation_size(error.capacity()),
             Self::Unavailable(_) => 0,
         };

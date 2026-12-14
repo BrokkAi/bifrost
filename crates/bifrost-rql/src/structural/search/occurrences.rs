@@ -941,11 +941,17 @@ impl OccurrenceTraversalCache {
                     }));
                 }
                 OccurrenceIncompleteReason::NoStructuralAdapter
-                | OccurrenceIncompleteReason::FactsUnavailable => {
+                | OccurrenceIncompleteReason::FactsUnavailable
+                | OccurrenceIncompleteReason::PlacementUnpublished(_) => {
                     let code = CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete;
                     let reason_kind =
                         if matches!(reason, OccurrenceIncompleteReason::NoStructuralAdapter) {
                             2
+                        } else if matches!(
+                            reason,
+                            OccurrenceIncompleteReason::PlacementUnpublished(_)
+                        ) {
+                            4
                         } else {
                             3
                         };
@@ -964,6 +970,8 @@ impl OccurrenceTraversalCache {
                                         None,
                                         if reason_kind == 2 {
                                             "No structural adapter for occurrence analysis"
+                                        } else if reason_kind == 4 {
+                                            "Rust placement is unpublished"
                                         } else {
                                             "Structural occurrence facts are unavailable"
                                         },
@@ -978,6 +986,9 @@ impl OccurrenceTraversalCache {
                     let detail = match reason {
                         OccurrenceIncompleteReason::NoStructuralAdapter => {
                             "has no structural adapter"
+                        }
+                        OccurrenceIncompleteReason::PlacementUnpublished(_) => {
+                            "has unpublished Rust placement"
                         }
                         _ => "has no structural facts in this workspace",
                     };
@@ -1014,7 +1025,9 @@ impl OccurrenceTraversalCache {
                             OccurrenceIncompleteReason::NoStructuralAdapter => {
                                 brokk_bifrost_rql::Incompleteness::Content
                             }
-                            OccurrenceIncompleteReason::FactsUnavailable => {
+                            // Placement can become ready, so its gap is not cacheable content.
+                            OccurrenceIncompleteReason::FactsUnavailable
+                            | OccurrenceIncompleteReason::PlacementUnpublished(_) => {
                                 brokk_bifrost_rql::Incompleteness::Operational(
                                     brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
                                 )

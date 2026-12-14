@@ -17,7 +17,9 @@ use brokk_bifrost_core::analyzer::structural::facts::{
     AssignmentSequenceKind, AssignmentShape, IntegerLiteralValue, Span,
     decode_integer_literal_digits,
 };
-use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+use brokk_bifrost_core::analyzer::structural::kinds::{
+    NormalizedKind, Role, RoleCoverage, RoleCoverageGap,
+};
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, PYTHON_MATERIALIZATION_SUPPORT, SourceExportBinding,
     SourceExportBindingKind, SourceExportFact, SourceExportFacts, SourceExportLocalDefinition,
@@ -33,7 +35,7 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    LoopChildFrequency, RoleSink, StructuralSpec,
+    CollectionCoverage, CollectionElement, LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::{Language, Range};
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -1570,6 +1572,18 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
 }
 
 impl StructuralSpec for PythonStructuralSpec {
+    fn certified_role_kinds(&self, role: Role) -> &'static [NormalizedKind] {
+        if role == Role::Element {
+            &[
+                NormalizedKind::ListLiteral,
+                NormalizedKind::TupleLiteral,
+                NormalizedKind::CollectionLiteral,
+            ]
+        } else {
+            &[]
+        }
+    }
+
     fn decorator_callee_is_implicit_application(&self) -> bool {
         true
     }
@@ -2162,21 +2176,59 @@ impl StructuralSpec for PythonStructuralSpec {
             NormalizedKind::CollectionLiteral
             | NormalizedKind::TupleLiteral
             | NormalizedKind::ListLiteral => {
-                for index in 0..node.named_child_count() {
-                    let Some(child) = node.named_child(index) else {
-                        continue;
-                    };
-                    if child.is_extra() {
-                        continue;
-                    }
-                    let element = python_unwrap_parenthesized(child);
-                    attach_role_with_derived_name(
-                        sink,
-                        Role::Element,
-                        element,
-                        expression_name_node,
-                    );
-                }
+                sink.collection_elements(
+                    node,
+                    CollectionCoverage::After(RoleCoverage::Complete),
+                    |child| child.is_extra(),
+                    |child, _| {
+                        let element = python_unwrap_parenthesized(child);
+                        let plain = matches!(
+                            element.kind(),
+                            "comparison_operator"
+                                | "not_operator"
+                                | "boolean_operator"
+                                | "lambda"
+                                | "conditional_expression"
+                                | "named_expression"
+                                | "as_pattern"
+                                | "await"
+                                | "yield"
+                                | "binary_operator"
+                                | "identifier"
+                                | "keyword_identifier"
+                                | "string"
+                                | "concatenated_string"
+                                | "integer"
+                                | "float"
+                                | "true"
+                                | "false"
+                                | "none"
+                                | "unary_operator"
+                                | "attribute"
+                                | "subscript"
+                                | "call"
+                                | "list"
+                                | "list_comprehension"
+                                | "dictionary"
+                                | "dictionary_comprehension"
+                                | "set"
+                                | "set_comprehension"
+                                | "tuple"
+                                | "parenthesized_expression"
+                                | "generator_expression"
+                                | "ellipsis"
+                        ) || (node.kind() == "dictionary" && element.kind() == "pair");
+                        if plain {
+                            CollectionElement::Include(element)
+                        } else {
+                            CollectionElement::IncludeWithGap(
+                                element,
+                                RoleCoverageGap::UnrepresentedChild,
+                            )
+                        }
+                    },
+                    expression_name_node,
+                );
             }
             NormalizedKind::ObjectProperty => {
                 if let Some(key) = node.child_by_field_name("key") {
@@ -2205,6 +2257,138 @@ impl StructuralSpec for PythonStructuralSpec {
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn collection_grammar_and_coverage() {
+        use brokk_bifrost_core::analyzer::source_facts::PrimarySourceFactCollector;
+        use brokk_bifrost_core::analyzer::structural::spec::RoleSinkStop;
+        use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
+        for (source, owner_kind, child_kinds, incomplete) in [
+            ("x = []", "list", vec![], false),
+            ("x = ()", "tuple", vec![], false),
+            ("x = {}", "dictionary", vec![], false),
+            ("x = (a,)", "tuple", vec!["identifier"], false),
+            (
+                "x = [a, 'b', 2, f(), a.b, [1],]",
+                "list",
+                vec![
+                    "identifier",
+                    "string",
+                    "integer",
+                    "call",
+                    "attribute",
+                    "list",
+                ],
+                false,
+            ),
+            (
+                "x = {(a), b}",
+                "set",
+                vec!["parenthesized_expression", "identifier"],
+                false,
+            ),
+            ("x = {'a': 1,}", "dictionary", vec!["pair"], false),
+            ("x = [*a]", "list", vec!["list_splat"], true),
+            ("x = {**a}", "dictionary", vec!["dictionary_splat"], true),
+            (
+                "x = [-1, 0, 1]",
+                "list",
+                vec!["unary_operator", "integer", "integer"],
+                false,
+            ),
+            ("x = [-a]", "list", vec!["unary_operator"], false),
+            (
+                "def g():\n    x = [(yield 1)]\n",
+                "list",
+                vec!["parenthesized_expression"],
+                false,
+            ),
+            (
+                "x = [(a := 1), a[0]]",
+                "list",
+                vec!["parenthesized_expression", "subscript"],
+                false,
+            ),
+            ("x = [1, , 2]", "list", vec!["integer", "integer"], true),
+        ] {
+            let tree = parse_python(source);
+            let owner = node_of_kind(tree.root_node(), owner_kind)
+                .unwrap_or_else(|| panic!("{source}: {}", tree.root_node().to_sexp()));
+            let mut cursor = owner.walk();
+            let children: Vec<_> = owner
+                .named_children(&mut cursor)
+                .filter(|n| !n.is_extra())
+                .collect();
+            assert_eq!(
+                children.iter().map(|n| n.kind()).collect::<Vec<_>>(),
+                child_kinds,
+                "{source}"
+            );
+            if let Some(pair) = children.iter().find(|n| n.kind() == "pair") {
+                assert_eq!(pair.child_by_field_name("key").unwrap().kind(), "string");
+                assert_eq!(pair.child_by_field_name("value").unwrap().kind(), "integer");
+            }
+            let parents = ParentIndex::new(tree.root_node());
+            let mut facts = PrimarySourceFactCollector::new(source);
+            let mut sink = RoleSink::new(source, &mut facts, usize::MAX, None, &parents);
+            let kind = match owner_kind {
+                "list" => NormalizedKind::ListLiteral,
+                "tuple" => NormalizedKind::TupleLiteral,
+                _ => NormalizedKind::CollectionLiteral,
+            };
+            PYTHON_STRUCTURAL_SPEC.extract(owner, kind, &mut sink);
+            let (_, _, roles, _, coverage, stop) = sink.into_parts();
+            assert_eq!(stop, None, "{source}");
+            assert_eq!(roles.len(), children.len(), "{source}");
+            assert_eq!(coverage.len(), 1, "{source}");
+            assert_eq!(
+                matches!(coverage[0].1, RoleCoverage::Incomplete(_)),
+                incomplete,
+                "{source}"
+            );
+        }
+        let source = "x = [a # trailing comment\n]";
+        let tree = parse_python(source);
+        let owner = node_of_kind(tree.root_node(), "list").unwrap();
+        let parents = ParentIndex::new(tree.root_node());
+        let mut facts = PrimarySourceFactCollector::new(source);
+        let mut sink = RoleSink::new(source, &mut facts, 1, None, &parents);
+        PYTHON_STRUCTURAL_SPEC.extract(owner, NormalizedKind::ListLiteral, &mut sink);
+        let (_, _, roles, _, coverage, stop) = sink.into_parts();
+        assert_eq!(stop, None);
+        assert_eq!(roles.len(), 1);
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].1, RoleCoverage::Complete);
+        let source = "x = [a, b]";
+        let tree = parse_python(source);
+        let owner = node_of_kind(tree.root_node(), "list").unwrap();
+        let parents = ParentIndex::new(tree.root_node());
+        let mut facts = PrimarySourceFactCollector::new(source);
+        let mut sink = RoleSink::new(source, &mut facts, 1, None, &parents);
+        PYTHON_STRUCTURAL_SPEC.extract(owner, NormalizedKind::ListLiteral, &mut sink);
+        let (_, _, _, _, coverage, stop) = sink.into_parts();
+        assert_eq!(stop, Some(RoleSinkStop::Exceeded));
+        assert!(coverage.is_empty());
+        for source in [
+            "x = [a for a in b]",
+            "x = {a for a in b}",
+            "x = {a:b for a in b}",
+            "x = (a for a in b)",
+            "x = a, b",
+            "x = (a)",
+        ] {
+            let tree = parse_python(source);
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+            for owner in ["list", "tuple", "set", "dictionary"] {
+                assert!(
+                    node_of_kind(root, owner).is_none(),
+                    "{source}: {}",
+                    root.to_sexp()
+                );
+            }
+        }
+    }
 
     fn node_of_kind<'tree>(root: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
         let mut pending = vec![root];

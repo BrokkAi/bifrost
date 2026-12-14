@@ -8512,6 +8512,7 @@ pub(super) fn selected_site_quality(
             CodeQueryResultValue::ReceiverAnalysis { .. }
             | CodeQueryResultValue::MemberTargetAnalysis { .. }
             | CodeQueryResultValue::FlowEndpoint { .. }
+            | CodeQueryResultValue::ValueTransfer { .. }
             | CodeQueryResultValue::FlowWitness { .. } => (
                 ProofStatus::Unproven("selector evidence is not exact".into()),
                 EvidenceCompleteness::Partial("selector evidence is not exhaustive".into()),
@@ -9231,6 +9232,13 @@ pub(crate) mod tests {
             .file("narrow-first.rqlp", policy_source(format!("{narrow}\n{broad}")))
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let file = project.file("src/lib.rs");
         let facts = workspace
             .analyzer()
@@ -11225,6 +11233,7 @@ pub(crate) mod tests {
             .file("src/lib.rs", source)
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::prepare_test_resolution(workspace.analyzer());
         let file = project.file("src/lib.rs");
         let declarations = workspace.analyzer().get_declarations(&file);
         let identity = |name: &str| {

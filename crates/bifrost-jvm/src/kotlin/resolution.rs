@@ -8,7 +8,7 @@ use super::declarations::{
     kotlin_class_like_kind, kotlin_has_modifier, kotlin_identifier_text, kotlin_is_data_class,
 };
 use super::syntax::{
-    KOTLIN_TYPE_NODE_KINDS, kotlin_binding_name_nodes, kotlin_binding_node,
+    KOTLIN_TYPE_NODE_KINDS, is_kotlin_wildcard, kotlin_binding_name_nodes, kotlin_binding_node,
     kotlin_call_with_callee, kotlin_callee, kotlin_enclosing_import_header, kotlin_first_token,
     kotlin_function_type_has_context_parameters, kotlin_import_header_segments,
     kotlin_is_declaration_name, kotlin_is_navigation_kind, kotlin_literal_scalar_type,
@@ -59,6 +59,344 @@ pub(crate) const KOTLIN_MEMBER_TYPE_CENSUS: crate::member_type_coverage::MemberT
         )],
         declaration_site: kotlin_member_type_site,
     };
+
+/// The closed-world node-kind census for the pinned Kotlin grammar
+/// (brokk-tree-sitter-kotlin 0.4.9): every named grammar kind in
+/// exactly one category, pinned by `node_census_classifies_every_kotlin_kind`.
+/// A kind classified `unsupported` opens its file with a reference
+/// enumeration gap while the walk still descends.
+pub(crate) const KOTLIN_NODE_CENSUS: crate::member_type_coverage::NodeKindCensus =
+    crate::member_type_coverage::NodeKindCensus {
+        lowered: &[
+            "additive_expression",
+            "annotated_lambda",
+            "annotation",
+            "anonymous_function",
+            "anonymous_initializer",
+            "as_expression",
+            "assignment",
+            "call_expression",
+            "call_suffix",
+            "callable_reference",
+            "catch_block",
+            "check_expression",
+            "class_body",
+            "class_declaration",
+            "class_parameter",
+            "companion_object",
+            "comparison_expression",
+            "constructor_invocation",
+            "context_parameters",
+            "delegation_specifier",
+            "directly_assignable_expression",
+            "enum_class_body",
+            "enum_entry",
+            "equality_expression",
+            "explicit_delegation",
+            "file_annotation",
+            "for_statement",
+            "function_declaration",
+            "function_type",
+            "function_type_parameters",
+            "function_value_parameters",
+            "getter",
+            "import_header",
+            "indexing_expression",
+            "interpolated_identifier",
+            "lambda_literal",
+            "lambda_parameters",
+            "multi_variable_declaration",
+            "multiplicative_expression",
+            "navigation_expression",
+            "navigation_suffix",
+            "not_nullable_type",
+            "nullable_type",
+            "object_declaration",
+            "object_literal",
+            "package_header",
+            "parameter",
+            "parameter_with_optional_type",
+            "parenthesized_expression",
+            "parenthesized_type",
+            "parenthesized_user_type",
+            "postfix_expression",
+            "prefix_expression",
+            "primary_constructor",
+            "property_declaration",
+            "property_delegate",
+            "range_expression",
+            "secondary_constructor",
+            "setter",
+            "simple_identifier",
+            "statements",
+            "string_literal",
+            "super_expression",
+            "this_expression",
+            "type_alias",
+            "type_arguments",
+            "type_identifier",
+            "type_parameter",
+            "type_projection",
+            "user_type",
+            "value_argument",
+            "value_arguments",
+            "variable_declaration",
+            "when_expression",
+            "when_subject",
+        ],
+        descended: &[
+            "backing_field",
+            "character_literal",
+            "collection_literal",
+            "conjunction_expression",
+            "constructor_delegation_call",
+            "context_parameter",
+            "control_structure_body",
+            "destructuring_declaration",
+            "disjunction_expression",
+            "do_while_statement",
+            "elvis_expression",
+            "finally_block",
+            "function_body",
+            "guard_condition",
+            "identifier",
+            "if_expression",
+            "import_alias",
+            "import_list",
+            "indexing_suffix",
+            "infix_expression",
+            "interpolated_expression",
+            "jump_expression",
+            "long_literal",
+            "modifiers",
+            "parameter_modifiers",
+            "range_test",
+            "receiver_type",
+            "source_file",
+            "spread_expression",
+            "try_expression",
+            "type_constraint",
+            "type_constraints",
+            "type_modifiers",
+            "type_parameter_modifiers",
+            "type_parameters",
+            "type_projection_modifiers",
+            "type_test",
+            "unsigned_literal",
+            "when_condition",
+            "when_entry",
+            "while_statement",
+        ],
+        leaf: &[
+            "bin_literal",
+            "binding_pattern_kind",
+            "boolean_literal",
+            "character_escape_seq",
+            "class_modifier",
+            "function_modifier",
+            "hex_literal",
+            "inheritance_modifier",
+            "integer_literal",
+            "interpolation_expression_end",
+            "interpolation_expression_start",
+            "interpolation_identifier_start",
+            "label",
+            "line_comment",
+            "member_modifier",
+            "multiline_comment",
+            "null_literal",
+            "parameter_modifier",
+            "platform_modifier",
+            "property_modifier",
+            "quest",
+            "real_literal",
+            "reification_modifier",
+            "shebang_line",
+            "string_content",
+            "use_site_target",
+            "variance_modifier",
+            "visibility_modifier",
+            "wildcard_import",
+        ],
+        unsupported: &[],
+    };
+
+/// Whether the walk refuses `node`'s subtree as recovered syntax: the node
+/// itself is an ERROR or MISSING node, or an immediate name carrier child
+/// was recovered. Consumers read immediate names before the walk reaches
+/// those names, so the subtree is rejected at this boundary instead.
+fn kotlin_recovered_subtree(node: Node<'_>, source: &str) -> bool {
+    node.is_error()
+        || node.is_missing()
+        || named_children(node).iter().any(|child| {
+            matches!(
+                child.kind(),
+                "simple_identifier"
+                    | "type_identifier"
+                    | "interpolated_identifier"
+                    | "navigation_suffix"
+            ) && crate::recovered_name(*child, source)
+        })
+}
+
+/// A recovered constructor header can swallow a property parameter into an
+/// ERROR, where Kotlin's contextual `val`/`var` may be parsed as a type name.
+/// Only inspect recovered syntax; ordinary type identifiers remain untouched.
+fn recovered_constructor_property<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    let mut stack = vec![(node, None)];
+    while let Some((current, enclosing_error)) = stack.pop() {
+        if matches!(
+            current.kind(),
+            "lambda_literal"
+                | "anonymous_function"
+                | "object_literal"
+                | "class_declaration"
+                | "object_declaration"
+                | "function_declaration"
+                | "class_body"
+        ) {
+            continue;
+        }
+        let error = if current.is_error() {
+            Some(current)
+        } else {
+            enclosing_error
+        };
+        if let Some(recovered) = error
+            && (matches!(current.kind(), "val" | "var")
+                || (current.kind() == "type_identifier"
+                    && matches!(source.get(current.byte_range()), Some("val" | "var"))))
+        {
+            return Some(recovered);
+        }
+        if error.is_some() || current.has_error() {
+            let mut cursor = current.walk();
+            let children = current.children(&mut cursor);
+            if current.kind() == "class_parameter" {
+                stack.extend(
+                    children
+                        .take_while(|child| child.kind() != "=")
+                        .map(|child| (child, error)),
+                );
+            } else {
+                stack.extend(children.map(|child| (child, error)));
+            }
+        }
+    }
+    None
+}
+
+/// The explicit non-reference roles of the closed-world identifier
+/// accounting. Each entry states why the token cannot be a reverse target
+/// of this relation; a token matching none of them and carrying no
+/// identifier row opens its file with a reference enumeration gap.
+///
+/// - `this@Label`: a label selects an enclosing receiver frame; labels are
+///   not declarations and have no `CodeUnit`.
+/// - an enum entry name: the entry is a declaration the source collector
+///   publishes as a field; the resolution producer publishes no
+///   declaration row for entry names.
+/// - a `parameter_with_optional_type` name (a setter parameter or a
+///   function-type parameter): no binder is published for it.
+/// - a `parameter` name the walk reached without a callable context
+///   (a function-type parameter `(cause: Throwable) -> Unit`, or an
+///   anonymous-function parameter outside any callable): the parameter
+///   recorder publishes no row there. A parameter name is never a
+///   reverse target.
+/// - a `for` loop variable whose activation scope is undecided: no binder
+///   is published (a decided loop variable carries a declaration row and
+///   is accounted before this list is consulted).
+fn kotlin_listed_non_reference_role(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "this_expression" | "label" | "enum_entry" => true,
+        "parameter_with_optional_type" => kotlin_is_declaration_name(node),
+        "parameter" => kotlin_is_declaration_name(node),
+        "variable_declaration" => parent
+            .parent()
+            .is_some_and(|grandparent| grandparent.kind() == "for_statement"),
+        _ => false,
+    }
+}
+
+/// The closed-world accounting hooks for Kotlin. Every identifier token
+/// (`simple_identifier`, `type_identifier`, and the
+/// `interpolated_identifier` alias inside string templates) must reach the
+/// shared audit as a published row, a handled spelling, or a listed
+/// non-reference role; anything else opens the file with a reference
+/// enumeration gap. Ordinary named-argument labels reach the audit as
+/// forward label rows published by call finishing; a parameter is never a
+/// reverse target, so the row is accounted as a reference row.
+impl<'source, 'collector, 'declarations> crate::closed_world::ClosedWorldAudit<'source>
+    for KotlinResolutionBuilder<'source, 'collector, 'declarations>
+{
+    fn identifier_kinds(&self) -> &'static [&'static str] {
+        &[
+            "simple_identifier",
+            "type_identifier",
+            "interpolated_identifier",
+        ]
+    }
+
+    fn census_class(&self, kind: &str) -> crate::member_type_coverage::NodeKindClass {
+        KOTLIN_NODE_CENSUS.classify(kind)
+    }
+
+    fn skip_recovered_subtree(&self, node: Node<'source>) -> bool {
+        kotlin_recovered_subtree(node, self.source)
+    }
+
+    fn identifier_is_published(&self, node: Node<'source>) -> bool {
+        self.sites_by_node
+            .get(&node.id())
+            .is_some_and(|site| self.audit_identified_sites.contains(site))
+            || self.handled_identifiers.contains(&node.id())
+    }
+
+    fn identifier_is_listed_non_reference(&self, node: Node<'source>) -> bool {
+        kotlin_listed_non_reference_role(node)
+    }
+
+    fn gap_already_covers(&self, _start_byte: usize, _end_byte: usize) -> bool {
+        // Kotlin accounting never suppresses a token behind an existing
+        // gap range: recovered subtrees are skipped whole above, and every
+        // other gap site this producer publishes sits on its own token.
+        false
+    }
+
+    fn enumeration_gap_scope(&self, _node: Node<'source>) -> ResolutionScopeId {
+        self.package_scope
+    }
+
+    fn prepare_closed_world_audit(&mut self) {
+        self.audit_identified_sites = self
+            .facts
+            .identifiers
+            .iter()
+            .map(|identifier| identifier.site)
+            .collect();
+        self.audit_gap_sites = self
+            .facts
+            .reference_enumeration_gaps
+            .iter()
+            .map(|gap| gap.site)
+            .collect();
+    }
+
+    fn open_enumeration_gap(&mut self, node: Node<'source>, scope: ResolutionScopeId) {
+        let site = self.add_site(node, ResolutionSiteKind::UnsupportedRoute, scope);
+        if self.audit_gap_sites.insert(site) {
+            self.facts
+                .reference_enumeration_gaps
+                .push(ResolutionReferenceEnumerationGapFact {
+                    site,
+                    kind: ResolutionGapKind::UnsupportedRoute,
+                });
+        }
+    }
+}
 
 fn kotlin_member_type_site(declaration: Node<'_>) -> Option<Node<'_>> {
     first_named_child_of_kind(declaration, "type_identifier")
@@ -236,7 +574,10 @@ struct KotlinResolutionBuilder<'source, 'collector, 'declarations> {
     declaration_sources: Vec<(ResolutionSiteId, SourceDeclarationId)>,
     names: HashMap<String, ResolutionNameId>,
     sites_by_node: HashMap<usize, ResolutionSiteId>,
+    call_sites_by_range: HashMap<(usize, usize, ResolutionSiteKind), ResolutionSiteId>,
+    calls_with_facts: HashSet<ResolutionSiteId>,
     initialization_scopes: HashMap<ResolutionSiteId, ResolutionScopeId>,
+    recovered_header_body_scopes: HashMap<ResolutionSiteId, ResolutionScopeId>,
     constructor_headers: HashMap<ResolutionSiteId, WalkContext>,
     pending_applied_types: Vec<(
         ResolutionTypeSlotId,
@@ -258,6 +599,12 @@ struct KotlinResolutionBuilder<'source, 'collector, 'declarations> {
     type_scope_parents: HashMap<ResolutionSiteId, ResolutionScopeId>,
     call_result_slots: HashMap<usize, ResolutionTypeSlotId>,
     handled_identifiers: HashSet<usize>,
+    /// Sites carrying an identifier row, indexed by
+    /// `prepare_closed_world_audit` for the shared accounting pass.
+    audit_identified_sites: HashSet<ResolutionSiteId>,
+    /// Sites that already carry a reference enumeration gap, seeded by
+    /// `prepare_closed_world_audit`, so gap emission is a hash lookup.
+    audit_gap_sites: HashSet<ResolutionSiteId>,
     next_parameters: HashMap<ResolutionSiteId, u32>,
     unstable_smart_cast_bindings: HashSet<ResolutionSiteId>,
     pending_calls: Vec<(
@@ -285,6 +632,16 @@ struct KotlinResolutionBuilder<'source, 'collector, 'declarations> {
     /// Star imports whose root demands wait for the file's references:
     /// the import site and its scope.
     wildcard_imports: Vec<(ResolutionSiteId, ResolutionScopeId)>,
+    /// Annotation constructor invocations whose argument facts finish after
+    /// the walk, with the invocation's context.
+    pending_annotations: Vec<(Node<'source>, WalkContext)>,
+    /// Convention-boundary gap keys already emitted for this file
+    /// (name, namespace); at most one gap per key is published.
+    convention_gap_keys: HashSet<(ResolutionNameId, ResolutionNamespace)>,
+    /// Operator, indexing and `in` constructs whose convention member
+    /// reference is finished after the walk, when every operand slot the
+    /// receiver needs has been published.
+    pending_conventions: Vec<(Node<'source>, WalkContext)>,
 }
 
 pub(super) fn extract_kotlin_resolution<'source>(
@@ -307,7 +664,10 @@ pub(super) fn extract_kotlin_resolution<'source>(
         declaration_sources: Vec::new(),
         names: HashMap::default(),
         sites_by_node: HashMap::default(),
+        call_sites_by_range: HashMap::default(),
+        calls_with_facts: HashSet::default(),
         initialization_scopes: HashMap::default(),
+        recovered_header_body_scopes: HashMap::default(),
         constructor_headers: HashMap::default(),
         pending_applied_types: Vec::new(),
         type_slots_by_node: HashMap::default(),
@@ -324,6 +684,8 @@ pub(super) fn extract_kotlin_resolution<'source>(
         type_scope_parents: HashMap::default(),
         call_result_slots: HashMap::default(),
         handled_identifiers: HashSet::default(),
+        audit_identified_sites: HashSet::default(),
+        audit_gap_sites: HashSet::default(),
         next_parameters: HashMap::default(),
         unstable_smart_cast_bindings: HashSet::default(),
         pending_calls: Vec::new(),
@@ -342,6 +704,9 @@ pub(super) fn extract_kotlin_resolution<'source>(
         value_class_types: HashSet::default(),
         companion_types: HashSet::default(),
         wildcard_imports: Vec::new(),
+        pending_annotations: Vec::new(),
+        convention_gap_keys: HashSet::default(),
+        pending_conventions: Vec::new(),
     };
     builder.extract(root)
 }
@@ -381,20 +746,9 @@ impl<'source, 'collector, 'declarations>
         while let Some((node, mut context)) = stack.pop() {
             // Consumers read immediate names before the walk reaches those names.
             // Reject recovered name carriers at that boundary, preserving siblings.
-            if node.is_error()
-                || node.is_missing()
-                || named_children(node).iter().any(|child| {
-                    matches!(
-                        child.kind(),
-                        "simple_identifier" | "type_identifier" | "navigation_suffix"
-                    ) && crate::recovered_name(*child, self.source)
-                })
-            {
+            if kotlin_recovered_subtree(node, self.source) {
                 let site = self.add_site(node, ResolutionSiteKind::UnsupportedRoute, context.scope);
-                self.facts.gaps.push(ResolutionGapFact::new(
-                    site,
-                    ResolutionGapKind::MalformedSyntax,
-                ));
+                crate::add_malformed_enumeration_gap(&mut self.facts, site);
                 continue;
             }
             if node.kind() == "delegation_specifier"
@@ -454,7 +808,27 @@ impl<'source, 'collector, 'declarations>
                                 .expect("a class initialization scope has a type-body parent")
                         })
                     });
-                    context.scope = body_scope.unwrap_or_else(|| {
+                    let recovered_scope = context.owner_type.and_then(|owner| {
+                        self.recovered_header_body_scopes
+                            .get(&owner)
+                            .copied()
+                            .inspect(|scope| {
+                                let fact = &self.facts.scopes[scope.index()];
+                                assert_eq!(fact.parent, Some(context.scope));
+                                assert_eq!(
+                                    (fact.start_byte, fact.end_byte),
+                                    self.type_scope_ranges[&owner]
+                                );
+                                assert!(
+                                    fact.start_byte <= node.start_byte()
+                                        && fact.end_byte >= node.end_byte()
+                                );
+                                if let Some(initialization_body) = body_scope {
+                                    assert_eq!(*scope, initialization_body);
+                                }
+                            })
+                    });
+                    context.scope = body_scope.or(recovered_scope).unwrap_or_else(|| {
                         self.add_scope(
                             node,
                             context.scope,
@@ -463,7 +837,10 @@ impl<'source, 'collector, 'declarations>
                         )
                     });
                 }
-            } else if matches!(node.kind(), "when_expression" | "for_statement") {
+            } else if matches!(
+                node.kind(),
+                "when_expression" | "for_statement" | "catch_block"
+            ) {
                 context.scope = self.add_scope(
                     node,
                     context.scope,
@@ -494,6 +871,7 @@ impl<'source, 'collector, 'declarations>
                 context.declaration = None;
             }
 
+            self.record_implicit_convention_gaps(node, context);
             match node.kind() {
                 "import_header" => self.record_import(node, context.scope),
                 "object_literal" => {
@@ -567,6 +945,23 @@ impl<'source, 'collector, 'declarations>
                     }
                 }
                 "primary_constructor" | "secondary_constructor" => {
+                    if node.kind() == "primary_constructor"
+                        && let Some(owner) = context.owner_type
+                        && let Some(recovered) = recovered_constructor_property(node, self.source)
+                    {
+                        let body_scope = self.ensure_type_body_scope(owner);
+                        assert!(
+                            self.recovered_header_body_scopes
+                                .insert(owner, body_scope)
+                                .is_none()
+                        );
+                        let gap = self.add_site(
+                            recovered,
+                            ResolutionSiteKind::UnsupportedRoute,
+                            body_scope,
+                        );
+                        crate::add_malformed_enumeration_gap(&mut self.facts, gap);
+                    }
                     if let Some(site) = self.record_constructor(node, context) {
                         if node.kind() == "primary_constructor"
                             && named_children(node).into_iter().any(|parameter| {
@@ -593,13 +988,44 @@ impl<'source, 'collector, 'declarations>
                         }
                     }
                 }
-                "property_declaration" | "when_subject" => self.record_property(node, context),
-                "for_statement" => self.record_loop_variables(node, context),
+                "property_declaration" | "when_subject" => {
+                    self.record_property(node, context);
+                    if node.kind() == "property_declaration"
+                        && first_named_child_of_kind(node, "multi_variable_declaration").is_some()
+                    {
+                        self.pending_conventions.push((node, context));
+                    }
+                }
+                "for_statement" => {
+                    self.record_loop_variables(node, context);
+                    self.pending_conventions.push((node, context));
+                }
+                "multi_variable_declaration"
+                    if node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "lambda_parameters") =>
+                {
+                    self.pending_conventions.push((node, context))
+                }
+                "catch_block" => self.record_catch_parameter(node, context),
                 "assignment" => self.pending_writes.push((node, context)),
                 "prefix_expression" | "postfix_expression"
                     if matches!(kotlin_first_token(node), Some("++" | "--")) =>
                 {
                     self.pending_writes.push((node, context));
+                }
+                "additive_expression"
+                | "multiplicative_expression"
+                | "comparison_expression"
+                | "equality_expression"
+                | "range_expression"
+                | "indexing_expression" => {
+                    self.pending_conventions.push((node, context));
+                }
+                "prefix_expression"
+                    if matches!(kotlin_first_token(node), Some("-" | "+" | "!")) =>
+                {
+                    self.pending_conventions.push((node, context));
                 }
                 "parameter" | "class_parameter" => self.record_parameter(node, context),
                 "lambda_parameters" => self.record_lambda_parameters(node, context),
@@ -628,12 +1054,29 @@ impl<'source, 'collector, 'declarations>
                         site,
                         ResolutionGapKind::UnsupportedExpression,
                     ));
+                    // `x in y` and `x !in y` call `contains` on `y`; the
+                    // convention row is finished after the walk.
+                    let mut cursor = node.walk();
+                    let in_check = node
+                        .children(&mut cursor)
+                        .filter(|child| !child.is_named())
+                        .any(|token| matches!(token.kind(), "in" | "!in"));
+                    if in_check {
+                        self.pending_conventions.push((node, context));
+                    }
                 }
                 "function_type" => {
                     self.ensure_type_slot(node, context.scope, context.declaration);
                 }
                 "nullable_type" => {
                     self.record_nullable_type(node, context.scope);
+                }
+                "annotation" | "file_annotation" => {
+                    for child in named_children(node) {
+                        if child.kind() == "constructor_invocation" {
+                            self.pending_annotations.push((child, context));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -642,7 +1085,11 @@ impl<'source, 'collector, 'declarations>
                 && node
                     .parent()
                     .is_some_and(|parent| parent.kind() == "this_expression");
-            if matches!(node.kind(), "simple_identifier" | "type_identifier") && !is_this_label {
+            if matches!(
+                node.kind(),
+                "simple_identifier" | "type_identifier" | "interpolated_identifier"
+            ) && !is_this_label
+            {
                 self.record_identifier_reference(node, context);
             }
 
@@ -675,7 +1122,9 @@ impl<'source, 'collector, 'declarations>
         self.finish_constructor_aliases();
         self.finish_initializers();
         self.finish_calls();
+        self.finish_annotations();
         self.finish_writes();
+        self.finish_conventions();
         self.finish_smart_casts(root);
         self.finish_import_demands();
         self.finish_supertypes(root);
@@ -683,6 +1132,7 @@ impl<'source, 'collector, 'declarations>
         self.finish_scope_wide_activations();
         self.finish_applied_type_arguments();
         crate::implicit_supertype::publish_written_supertype_names(&mut self.facts);
+        crate::closed_world::audit_closed_world(&mut self, root);
         self.facts.member_type_coverage = crate::member_type_coverage::member_type_coverage(
             root,
             &self.member_type_bodies,
@@ -708,18 +1158,8 @@ impl<'source, 'collector, 'declarations>
         owner: Option<ResolutionSiteId>,
         kind: ResolutionScopeKind,
     ) -> ResolutionScopeId {
-        let id = ResolutionScopeId::try_from_index(self.facts.scopes.len())
-            .expect("Kotlin resolution scope count fits u32");
-        self.facts.scopes.push(ResolutionScopeFact {
-            id,
-            parent: Some(parent),
-            owner,
-            kind,
-            inheritance: ResolutionScopeInheritance::Lexical,
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-        });
-        id
+        self.facts
+            .allocate_lexical_scope(parent, owner, kind, node.start_byte(), node.end_byte())
     }
 
     fn type_body_owner(&self, context: WalkContext) -> Option<ResolutionSiteId> {
@@ -745,17 +1185,16 @@ impl<'source, 'collector, 'declarations>
         scope: ResolutionScopeId,
     ) -> ResolutionSiteId {
         let occurrence = self.collector.intern_node(node);
-        let id = ResolutionSiteId::try_from_index(self.facts.sites.len())
-            .expect("Kotlin resolution site count fits u32");
         self.site_occurrences.push(occurrence);
-        self.facts.sites.push(ResolutionSiteFact {
-            id,
-            scope,
-            kind,
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-        });
-        id
+        let site = self
+            .facts
+            .add_site(scope, kind, node.start_byte(), node.end_byte());
+        if kind == ResolutionSiteKind::Call {
+            self.call_sites_by_range
+                .entry((node.start_byte(), node.end_byte(), kind))
+                .or_insert(site);
+        }
+        site
     }
 
     /// An empty spelling (a MISSING token, empty backticks) is not a name.
@@ -834,12 +1273,7 @@ impl<'source, 'collector, 'declarations>
         site: ResolutionSiteId,
         role: ResolutionTypeSlotRole,
     ) -> ResolutionTypeSlotId {
-        let id = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-            .expect("Kotlin resolution type slot count fits u32");
-        self.facts
-            .type_slots
-            .push(ResolutionTypeSlotFact { id, site, role });
-        id
+        self.facts.allocate_type_slot(site, role)
     }
 
     fn record_package(&mut self, root: Node<'_>, placement: ResolutionSiteId) {
@@ -1848,6 +2282,51 @@ impl<'source, 'collector, 'declarations>
                 activation_start: activation.activation.start_byte,
                 activation_end: activation.activation.end_byte,
             });
+        }
+    }
+
+    /// Publish a `catch` parameter as a local binder in the catch block's
+    /// scope (the walk gives `catch_block` its own block scope), so a
+    /// reference in the catch body binds the parameter rather than an
+    /// outer variable of the same name.
+    fn record_catch_parameter(&mut self, node: Node<'source>, context: WalkContext) {
+        let Some(name_node) = first_named_child_of_kind(node, "simple_identifier") else {
+            return;
+        };
+        let site = self.add_identifier(
+            name_node,
+            ResolutionSiteKind::ValueDeclaration,
+            ResolutionNamespace::Value,
+            ResolutionIdentifierRole::Declaration,
+            context.scope,
+            None,
+        );
+        let source = self.add_declaration_source(node, Some(name_node), site);
+        self.collector
+            .mark_lexical(source, DeclarationKind::Parameter);
+        self.add_binder(site, context.scope, ResolutionBinderKind::Parameter, true);
+        if let Some(type_node) = super::syntax::kotlin_binding_type_node(node) {
+            self.add_declared_type(
+                site,
+                type_node,
+                context.scope,
+                ResolutionTypeSlotRole::DeclaredValue,
+                DeclarationTypeRole::Parameter,
+                None,
+            );
+        } else {
+            let slot = self.add_slot(site, ResolutionTypeSlotRole::DeclaredValue);
+            self.facts
+                .declaration_type_slots
+                .push(DeclarationTypeSlotFact {
+                    declaration: site,
+                    slot,
+                    role: DeclarationTypeRole::Parameter,
+                });
+            self.facts.gaps.push(ResolutionGapFact::new(
+                site,
+                ResolutionGapKind::InferredType,
+            ));
         }
     }
 
@@ -3388,6 +3867,29 @@ impl<'source, 'collector, 'declarations>
         }
 
         let parent = node.parent();
+        // An infix call `left combine right` spells its callee as the
+        // operator identifier between the operands (the grammar shape is
+        // exactly left, operator, right). The operator keeps master's
+        // ordinary unqualified value-reference row below; because infix
+        // eligibility (`infix` modifier) is not modeled yet, the spelling
+        // additionally carries one name-keyed convention-boundary gap in
+        // the Callable namespace on the same site, which is what keeps
+        // reverse completeness fail-closed for the operator name.
+        let infix_operator = if node.kind() == "simple_identifier"
+            && let Some(infix) = parent.filter(|parent| parent.kind() == "infix_expression")
+        {
+            // Comment extras never occupy an operand slot.
+            let children: Vec<Node<'_>> = named_children(infix)
+                .into_iter()
+                .filter(|child| !child.is_extra())
+                .collect();
+            (children.len() >= 3 && children[1].id() == node.id()).then(|| {
+                self.intern_name(kotlin_identifier_text(node, self.source))
+                    .expect("a non-empty operator spelling interned above")
+            })
+        } else {
+            None
+        };
         let is_navigation_receiver = parent.is_some_and(|parent| {
             kotlin_is_navigation_kind(parent.kind())
                 && kotlin_navigation_receiver(parent)
@@ -3602,6 +4104,9 @@ impl<'source, 'collector, 'declarations>
                     reference: site,
                     owner: Some(owner),
                 });
+        }
+        if let Some(name) = infix_operator {
+            self.add_convention_boundary(site, name, ResolutionNamespace::Callable);
         }
     }
 
@@ -4350,6 +4855,12 @@ impl<'source, 'collector, 'declarations>
                     site
                 });
             let callee_kind = self.facts.sites[callee_site.index()].kind;
+            // A call on a value calls `invoke` on the callee expression.
+            // The spelled callee row above cannot nominate that member, so
+            // the call also carries a convention row keyed `invoke` whose
+            // receiver is the callee's value slot. An unresolved receiver
+            // type confirms Undecided, never a silent absence.
+            self.record_invoke_convention(callee, callee_name, call_site, context);
             let callee_namespace = self
                 .facts
                 .identifiers
@@ -4417,6 +4928,7 @@ impl<'source, 'collector, 'declarations>
                 output: result,
                 kind: BindingProjectionKind::TargetCallableResultType,
             });
+            self.calls_with_facts.insert(call_site);
             self.facts.calls.push(ResolutionCallFact {
                 call: call_site,
                 callee: callee_site,
@@ -4457,11 +4969,17 @@ impl<'source, 'collector, 'declarations>
                     .into_iter()
                     .filter(|child| child.kind() == "value_argument")
                 {
-                    let children = named_children(argument);
+                    let children: Vec<Node<'_>> = named_children(argument)
+                        .into_iter()
+                        .filter(|child| !child.is_extra())
+                        .collect();
+                    // An annotation may precede the label (`f(@A x = 1)`),
+                    // so the label is the child the shared helper names,
+                    // wherever it sits among the argument's children.
                     let label_node = children
-                        .first()
+                        .iter()
                         .copied()
-                        .filter(|first| kotlin_named_argument_label(argument, *first));
+                        .find(|child| kotlin_named_argument_label(argument, *child));
                     if label_node.is_some_and(|label| crate::recovered_name(label, self.source)) {
                         self.facts.gaps.push(ResolutionGapFact::new(
                             call_site,
@@ -4530,6 +5048,582 @@ impl<'source, 'collector, 'declarations>
                     Some(input),
                     None,
                 );
+            }
+        }
+    }
+
+    /// Publish one name-keyed convention-boundary gap for `(name,
+    /// namespace)`, at most once per file: the spelling may reach a
+    /// declaration through a construct this producer does not lower to a
+    /// qualified row, so reverse completeness for targets spelled that
+    /// way stays open instead of certifying absence.
+    fn add_convention_boundary(
+        &mut self,
+        site: ResolutionSiteId,
+        name: ResolutionNameId,
+        namespace: ResolutionNamespace,
+    ) {
+        if self.convention_gap_keys.insert((name, namespace)) {
+            // Fresh gap from this pass, deduplicated above by
+            // (name, namespace): push directly instead of the shared
+            // helper's linear scan over the gap list.
+            self.facts.gaps.push(ResolutionGapFact::convention_call(
+                site,
+                ResolutionGapKind::ConventionBoundary,
+                name,
+                namespace,
+            ));
+        }
+    }
+
+    /// Name-keyed boundaries for desugarings whose calls are not yet modeled.
+    /// A single anchor is shared by this node's fresh names; the boundary
+    /// opens only the reverse name frontier, not a positioned reference.
+    fn add_implicit_convention_gaps(
+        &mut self,
+        node: Node<'source>,
+        context: WalkContext,
+        names: &[&str],
+    ) {
+        let mut site = None;
+        for spelling in names {
+            let name = self.intern_synthetic(spelling);
+            if self
+                .convention_gap_keys
+                .contains(&(name, ResolutionNamespace::Callable))
+            {
+                continue;
+            }
+            let site = *site.get_or_insert_with(|| {
+                self.add_site(node, ResolutionSiteKind::UnsupportedRoute, context.scope)
+            });
+            self.add_convention_boundary(site, name, ResolutionNamespace::Callable);
+        }
+    }
+
+    fn record_implicit_convention_gaps(&mut self, node: Node<'source>, context: WalkContext) {
+        match node.kind() {
+            "range_test" => self.add_implicit_convention_gaps(node, context, &["contains"]),
+            "when_condition" => {
+                let subject_when =
+                    node.parent()
+                        .and_then(|entry| entry.parent())
+                        .is_some_and(|when| {
+                            when.kind() == "when_expression"
+                                && first_named_child_of_kind(when, "when_subject").is_some()
+                        });
+                let special = named_children(node)
+                    .iter()
+                    .any(|child| matches!(child.kind(), "range_test" | "type_test"));
+                if subject_when && !special {
+                    self.add_implicit_convention_gaps(node, context, &["equals"]);
+                }
+            }
+            "for_statement" => {
+                self.add_implicit_convention_gaps(node, context, &["iterator", "hasNext", "next"])
+            }
+            "multi_variable_declaration" => {
+                let entries: Vec<_> = named_children(node)
+                    .into_iter()
+                    .filter(|child| child.kind() == "variable_declaration")
+                    .collect();
+                if entries.is_empty() || node.has_error() {
+                    let site =
+                        self.add_site(node, ResolutionSiteKind::UnsupportedRoute, context.scope);
+                    crate::add_malformed_enumeration_gap(&mut self.facts, site);
+                }
+                let names: Vec<String> = (1..=entries.len())
+                    .map(|index| format!("component{index}"))
+                    .collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                self.add_implicit_convention_gaps(node, context, &refs);
+            }
+            "property_delegate" => {
+                let mut names = vec!["getValue", "provideDelegate"];
+                let kind = node
+                    .parent()
+                    .and_then(|parent| first_named_child_of_kind(parent, "binding_pattern_kind"))
+                    .and_then(|binding| binding.utf8_text(self.source.as_bytes()).ok());
+                if kind != Some("val") {
+                    names.push("setValue");
+                }
+                self.add_implicit_convention_gaps(node, context, &names);
+            }
+            _ => {}
+        }
+    }
+
+    /// Publish one per-site convention call, shaped exactly like the
+    /// spelled call `receiver.name(args)` lowers to: a Callable identifier
+    /// keyed by the convention name and qualified by the receiver value
+    /// slot, a call fact with a Receiver transfer and a callable-result
+    /// projection, and the argument inputs. The projection is what lets
+    /// lowering seed the qualified route reverse nomination reads; the
+    /// existing member resolution then decides the site, and an unresolved
+    /// receiver type confirms Undecided, never a silent absence.
+    /// Anchor at the operator token, indexing brackets, or argument list for
+    /// value invoke; never anchor a convention at an identifier. The
+    /// result slot is the convention call's own; no parent expression
+    /// typing is rewired through it.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_convention_call(
+        &mut self,
+        anchor: Node<'source>,
+        call_node: Node<'source>,
+        call_kind: ResolutionSiteKind,
+        name: &str,
+        receiver_input: ResolutionTypeSlotId,
+        arguments: &[ResolutionTypeSlotId],
+        context: WalkContext,
+    ) {
+        let existing_site = self
+            .call_sites_by_range
+            .get(&(call_node.start_byte(), call_node.end_byte(), call_kind))
+            .copied();
+        // A call at this range with a real callee owns the syntax. Its
+        // different convention target is unknown, not a second call fact.
+        if let Some(site) = existing_site
+            && self.calls_with_facts.contains(&site)
+        {
+            let name = self.intern_synthetic(name);
+            self.add_convention_boundary(site, name, ResolutionNamespace::Callable);
+            return;
+        }
+        let callee_site = self.add_site(
+            anchor,
+            ResolutionSiteKind::ConventionReference,
+            context.scope,
+        );
+        let name = self.intern_synthetic(name);
+        self.facts.reference_lookup_requests.push(callee_site);
+        // The synthetic callee has no authored spelling or root route. Its
+        // qualifier is the operand's ExpressionValue slot; any uncertainty
+        // in that receiver remains in the slot's completion.
+        self.facts.typed_receiver_prefix_absences.push(callee_site);
+        self.facts.identifiers.push(PositionedIdentifierFact {
+            site: callee_site,
+            name,
+            role: ResolutionIdentifierRole::Reference,
+            namespace: ResolutionNamespace::Callable,
+            qualifier: Some(receiver_input),
+        });
+        if let Some(owner) = context.declaration {
+            self.facts
+                .reference_owners
+                .push(ResolutionReferenceOwnerFact {
+                    reference: callee_site,
+                    owner: Some(owner),
+                });
+        }
+        let call_site =
+            existing_site.unwrap_or_else(|| self.add_site(call_node, call_kind, context.scope));
+        let receiver = self.add_slot(call_site, ResolutionTypeSlotRole::Receiver);
+        self.facts.type_transfers.push(ResolutionTypeTransferFact {
+            input: receiver_input,
+            output: receiver,
+            kind: ResolutionTypeTransferKind::Receiver,
+            indirection_delta: 0,
+            reference_indirection_delta: 0,
+            value_transform: ResolutionTypeTransferValueTransform::Preserve,
+        });
+        let result = self.add_slot(call_site, ResolutionTypeSlotRole::CallResult);
+        self.facts.binding_projections.push(BindingProjectionFact {
+            reference: callee_site,
+            output: result,
+            kind: BindingProjectionKind::TargetCallableResultType,
+        });
+        self.calls_with_facts.insert(call_site);
+        self.facts.calls.push(ResolutionCallFact {
+            call: call_site,
+            callee: callee_site,
+            receiver: Some(receiver),
+            result,
+            extra_result_slots: Vec::new(),
+            explicit_type_argument_count: 0,
+        });
+        self.facts
+            .invocation_roles
+            .push(ResolutionInvocationRoleFact {
+                site: call_site,
+                role: ResolutionInvocationRole::Direct,
+                receiver: Some(receiver),
+                result: Some(result),
+            });
+        self.facts
+            .callable_receiver_origins
+            .push(ResolutionCallableReceiverOriginFact {
+                reference: callee_site,
+                origin: ResolutionCallableReceiverOrigin::ExplicitExpression,
+            });
+        self.facts
+            .call_argument_lists
+            .push(ResolutionCallArgumentListFact {
+                call: call_site,
+                list_ordinal: 0,
+            });
+        for (ordinal, input) in arguments.iter().enumerate() {
+            crate::call_arguments::publish_jvm_call_argument(
+                &mut self.facts,
+                call_site,
+                0,
+                u32::try_from(ordinal).expect("Kotlin convention arity fits u32"),
+                Some(*input),
+                None,
+            );
+        }
+    }
+
+    /// A spelled callee may bind an invokable value, including a property
+    /// declared in another file. File-wide names cannot prove its binding.
+    fn record_invoke_convention(
+        &mut self,
+        _callee: Node<'source>,
+        _callee_name: Node<'source>,
+        call_site: ResolutionSiteId,
+        _context: WalkContext,
+    ) {
+        let invoke = self.intern_synthetic("invoke");
+        self.add_convention_boundary(call_site, invoke, ResolutionNamespace::Callable);
+    }
+
+    /// Finish the deferred operator, indexing and `in` conventions. Each
+    /// emits one convention row keyed by the operator's member name with
+    /// the receiver operand's slot as qualifier.
+    fn emit_destructuring_components(
+        &mut self,
+        multi: Node<'source>,
+        receiver: ResolutionTypeSlotId,
+        context: WalkContext,
+    ) {
+        if multi.has_error() {
+            return;
+        }
+        let mut cursor = multi.walk();
+        let anchors: Vec<_> = multi
+            .children(&mut cursor)
+            .filter(|n| matches!(n.kind(), "(" | ","))
+            .collect();
+        for (index, entry) in named_children(multi)
+            .into_iter()
+            .filter(|n| n.kind() == "variable_declaration")
+            .enumerate()
+        {
+            let Some(name) = first_named_child_of_kind(entry, "simple_identifier") else {
+                continue;
+            };
+            if is_kotlin_wildcard(name, self.source) {
+                continue;
+            }
+            let Some(anchor) = anchors.get(index).copied() else {
+                continue;
+            };
+            self.emit_convention_call(
+                anchor,
+                anchor,
+                ResolutionSiteKind::Call,
+                &format!("component{}", index + 1),
+                receiver,
+                &[],
+                context,
+            );
+        }
+    }
+
+    fn finish_conventions(&mut self) {
+        for (node, context) in std::mem::take(&mut self.pending_conventions) {
+            let operands: Vec<Node<'_>> = named_children(node)
+                .into_iter()
+                .filter(|child| !child.is_extra())
+                .collect();
+            match node.kind() {
+                "additive_expression"
+                | "multiplicative_expression"
+                | "comparison_expression"
+                | "equality_expression"
+                | "range_expression" => {
+                    if operands.len() != 2 {
+                        continue;
+                    }
+                    let Some((operator, name)) = kotlin_convention_operator(node) else {
+                        continue;
+                    };
+                    if node.kind() == "equality_expression" {
+                        if operands.iter().any(|operand| {
+                            let mut node = *operand;
+                            while node.kind() == "parenthesized_expression" {
+                                let children: Vec<_> = named_children(node)
+                                    .into_iter()
+                                    .filter(|child| !child.is_extra())
+                                    .collect();
+                                let [child] = children.as_slice() else {
+                                    return false;
+                                };
+                                node = *child;
+                            }
+                            node.kind() == "null_literal"
+                        }) {
+                            continue;
+                        }
+                        let name = self.intern_synthetic("equals");
+                        if !self
+                            .convention_gap_keys
+                            .contains(&(name, ResolutionNamespace::Callable))
+                        {
+                            let site = self.add_site(
+                                operator,
+                                ResolutionSiteKind::UnsupportedRoute,
+                                context.scope,
+                            );
+                            self.add_convention_boundary(site, name, ResolutionNamespace::Callable);
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        name,
+                        "plus" | "minus" | "times" | "div" | "rem" | "compareTo"
+                    ) && operands
+                        .iter()
+                        .all(|operand| operand.kind() == "integer_literal")
+                    {
+                        continue;
+                    }
+                    let receiver = self.expression_slot(
+                        operands[0],
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    let right = self.expression_slot(
+                        operands[1],
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    self.emit_convention_call(
+                        operator,
+                        node,
+                        ResolutionSiteKind::Call,
+                        name,
+                        receiver,
+                        &[right],
+                        context,
+                    );
+                }
+                "prefix_expression" => {
+                    let [operand] = operands.as_slice() else {
+                        continue;
+                    };
+                    let Some((operator, name)) = kotlin_convention_operator(node) else {
+                        continue;
+                    };
+                    if matches!(name, "unaryPlus" | "unaryMinus" | "inc" | "dec")
+                        && operand.kind() == "integer_literal"
+                    {
+                        continue;
+                    }
+                    let receiver = self.expression_slot(
+                        *operand,
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    self.emit_convention_call(
+                        operator,
+                        node,
+                        ResolutionSiteKind::Call,
+                        name,
+                        receiver,
+                        &[],
+                        context,
+                    );
+                }
+                "indexing_expression" => {
+                    let [receiver_node, suffix, ..] = operands.as_slice() else {
+                        continue;
+                    };
+                    let mut arguments: Vec<Node<'_>> = Vec::new();
+                    for suffix in operands[1..].iter().copied() {
+                        arguments.extend(
+                            named_children(suffix)
+                                .into_iter()
+                                .filter(|child| !child.is_extra()),
+                        );
+                    }
+                    let receiver = self.expression_slot(
+                        *receiver_node,
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    let argument_slots: Vec<ResolutionTypeSlotId> = arguments
+                        .iter()
+                        .map(|argument| {
+                            self.expression_slot(
+                                *argument,
+                                context,
+                                ResolutionTypeSlotRole::ExpressionValue,
+                            )
+                        })
+                        .collect();
+                    self.emit_convention_call(
+                        *suffix,
+                        node,
+                        ResolutionSiteKind::Call,
+                        "get",
+                        receiver,
+                        &argument_slots,
+                        context,
+                    );
+                }
+                "check_expression" => {
+                    let [element, container] = operands.as_slice() else {
+                        continue;
+                    };
+                    let mut cursor = node.walk();
+                    let Some(operator) = node
+                        .children(&mut cursor)
+                        .find(|child| !child.is_named() && matches!(child.kind(), "in" | "!in"))
+                    else {
+                        continue;
+                    };
+                    let receiver = self.expression_slot(
+                        *container,
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    let argument = self.expression_slot(
+                        *element,
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    self.emit_convention_call(
+                        operator,
+                        node,
+                        ResolutionSiteKind::Call,
+                        "contains",
+                        receiver,
+                        &[argument],
+                        context,
+                    );
+                }
+                "property_declaration" => {
+                    if !node.has_error()
+                        && (0..node.child_count())
+                            .filter_map(|i| node.child(i))
+                            .any(|n| n.kind() == "=")
+                        && let Some(multi) = operands
+                            .iter()
+                            .find(|n| n.kind() == "multi_variable_declaration")
+                        && let Some(initializer) = operands.iter().rev().find(|n| {
+                            !matches!(
+                                n.kind(),
+                                "multi_variable_declaration" | "binding_pattern_kind" | "modifiers"
+                            )
+                        })
+                    {
+                        let receiver = self.expression_slot(
+                            *initializer,
+                            context,
+                            ResolutionTypeSlotRole::ExpressionValue,
+                        );
+                        self.emit_destructuring_components(*multi, receiver, context);
+                    }
+                }
+                "multi_variable_declaration" => {
+                    let receiver = self.expression_slot(
+                        node,
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    self.emit_destructuring_components(node, receiver, context);
+                }
+                "for_statement" => {
+                    if !node.has_error()
+                        && let Some(binding) = kotlin_binding_node(node)
+                        && let Some(iterable) = operands
+                            .iter()
+                            .skip_while(|n| **n != binding)
+                            .nth(1)
+                            .filter(|n| n.kind() != "control_structure_body")
+                        && let Some(anchor) = (0..node.child_count())
+                            .filter_map(|i| node.child(i))
+                            .find(|n| n.kind() == "for")
+                    {
+                        let receiver = self.expression_slot(
+                            *iterable,
+                            context,
+                            ResolutionTypeSlotRole::ExpressionValue,
+                        );
+                        self.emit_convention_call(
+                            anchor,
+                            anchor,
+                            ResolutionSiteKind::Call,
+                            "iterator",
+                            receiver,
+                            &[],
+                            context,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Publish annotation named-key boundary gaps. A named key reads the
+    /// annotation element it names, but the element's namespace differs by
+    /// declaring language (a Kotlin annotation-class constructor property
+    /// is a Value, a Java `@interface` element is a Callable), so the key
+    /// spelling carries both boundaries and no confident member row.
+    /// Positional arguments spell no identifier; their value expressions
+    /// are recorded by the walk.
+    fn finish_annotations(&mut self) {
+        for (invocation, context) in std::mem::take(&mut self.pending_annotations) {
+            // Recovery can leave an invocation whose type was never
+            // published (the walk already recorded the malformed gap and
+            // skipped the type). Finish only invocations whose type facts
+            // exist; never panic on recovered syntax.
+            let Some(user_type) = first_named_child_of_kind(invocation, "user_type") else {
+                continue;
+            };
+            let Some(last_segment) = kotlin_user_type_segments(user_type).last().copied() else {
+                continue;
+            };
+            let Some(type_reference) = self.sites_by_node.get(&last_segment.id()).copied() else {
+                continue;
+            };
+            let Some(arguments) = first_named_child_of_kind(invocation, "value_arguments") else {
+                continue;
+            };
+            for argument in named_children(arguments)
+                .into_iter()
+                .filter(|child| child.kind() == "value_argument")
+            {
+                let children: Vec<Node<'_>> = named_children(argument)
+                    .into_iter()
+                    .filter(|child| !child.is_extra())
+                    .collect();
+                // An annotation may precede the key (`@A(@B key = v)`), so
+                // the key is the child the shared helper names, wherever it
+                // sits among the argument's children.
+                let label_node = children
+                    .iter()
+                    .copied()
+                    .find(|child| kotlin_named_argument_label(argument, *child));
+                if label_node.is_some_and(|label| crate::recovered_name(label, self.source)) {
+                    self.facts.gaps.push(ResolutionGapFact::new(
+                        type_reference,
+                        ResolutionGapKind::MalformedSyntax,
+                    ));
+                    continue;
+                }
+                if let Some(label) = label_node {
+                    let site =
+                        self.add_site(label, ResolutionSiteKind::UnsupportedRoute, context.scope);
+                    self.sites_by_node.insert(label.id(), site);
+                    self.handled_identifiers.insert(label.id());
+                    let name = self
+                        .intern_name(kotlin_identifier_text(label, self.source))
+                        .expect("a non-empty annotation key spelling");
+                    self.add_convention_boundary(site, name, ResolutionNamespace::Value);
+                    self.add_convention_boundary(site, name, ResolutionNamespace::Callable);
+                }
             }
         }
     }
@@ -4734,7 +5828,244 @@ impl<'source, 'collector, 'declarations>
                     ));
                 }
             }
+            self.record_write_conventions(node, &children, context);
         }
+    }
+
+    /// Convention rows for one write: compound assignment calls the
+    /// `plusAssign` family with the binary operator as fall-back, indexing
+    /// writes call `set` (reads call `get`), and `++`/`--` call `inc`/`dec`
+    /// on the operand. Receivers are the lowered left-hand value slots; an
+    /// indexed element has no lowered slot of its own, so its family row
+    /// stays Undecided instead of silent.
+    fn record_write_conventions(
+        &mut self,
+        node: Node<'source>,
+        children: &[Node<'source>],
+        context: WalkContext,
+    ) {
+        let Some(operator_kind) = kotlin_first_token(node) else {
+            return;
+        };
+        let mut cursor = node.walk();
+        let operator = node
+            .children(&mut cursor)
+            .find(|child| !child.is_named() && child.kind() == operator_kind);
+        let Some(operator) = operator else {
+            return;
+        };
+        if node.kind() == "assignment" {
+            let compound = match operator_kind {
+                "+=" => Some(("plusAssign", "plus")),
+                "-=" => Some(("minusAssign", "minus")),
+                "*=" => Some(("timesAssign", "times")),
+                "/=" => Some(("divAssign", "div")),
+                "%=" => Some(("remAssign", "rem")),
+                _ => None,
+            };
+            let Some(left) = children.first().copied() else {
+                return;
+            };
+            let mut receiver_node = left;
+            if left.kind() == "directly_assignable_expression" {
+                let inner: Vec<Node<'_>> = named_children(left)
+                    .into_iter()
+                    .filter(|child| !child.is_extra())
+                    .collect();
+                if inner.len() >= 2 && inner[1].kind() == "indexing_suffix" {
+                    let indexed = inner[0];
+                    let receiver = self.expression_slot(
+                        indexed,
+                        context,
+                        ResolutionTypeSlotRole::ExpressionValue,
+                    );
+                    let mut index_slots: Vec<ResolutionTypeSlotId> = Vec::new();
+                    for suffix in inner[1..].iter().copied() {
+                        for argument in named_children(suffix)
+                            .into_iter()
+                            .filter(|child| !child.is_extra())
+                        {
+                            index_slots.push(self.expression_slot(
+                                argument,
+                                context,
+                                ResolutionTypeSlotRole::ExpressionValue,
+                            ));
+                        }
+                    }
+                    let value_slots: Vec<ResolutionTypeSlotId> = children
+                        .get(1)
+                        .map(|right| {
+                            self.expression_slot(
+                                *right,
+                                context,
+                                ResolutionTypeSlotRole::ExpressionValue,
+                            )
+                        })
+                        .into_iter()
+                        .collect();
+                    if compound.is_some() {
+                        // A compound write reads the element before writing.
+                        self.emit_convention_call(
+                            inner[1],
+                            left,
+                            ResolutionSiteKind::Call,
+                            "get",
+                            receiver,
+                            &index_slots,
+                            context,
+                        );
+                    }
+                    let mut set_arguments = index_slots;
+                    set_arguments.extend(value_slots.iter().copied());
+                    self.emit_convention_call(
+                        inner[1],
+                        left,
+                        ResolutionSiteKind::Call,
+                        "set",
+                        receiver,
+                        &set_arguments,
+                        context,
+                    );
+                    if let Some((assign_name, binary_name)) = compound {
+                        let element = self.expression_slot(
+                            left,
+                            context,
+                            ResolutionTypeSlotRole::ExpressionValue,
+                        );
+                        self.emit_convention_call(
+                            operator,
+                            node,
+                            ResolutionSiteKind::Call,
+                            assign_name,
+                            element,
+                            &value_slots,
+                            context,
+                        );
+                        // The fallback applies only if the assignment operator is
+                        // proven absent. Until that decision is modeled, preserve
+                        // incompleteness rather than claim an unconditional call.
+                        // The gap's site keys only the name and namespace frontier;
+                        // it opens no positioned reference. Reuse the call site.
+                        let site = *self
+                            .call_sites_by_range
+                            .get(&(node.start_byte(), node.end_byte(), ResolutionSiteKind::Call))
+                            .expect("assignment convention has a call site");
+                        let name = self.intern_synthetic(binary_name);
+                        self.add_convention_boundary(site, name, ResolutionNamespace::Callable);
+                    }
+                    return;
+                }
+                if inner.len() == 2 && inner[1].kind() == "navigation_suffix" {
+                    if let Some(member) = named_children(inner[1])
+                        .into_iter()
+                        .find(|child| child.kind() == "simple_identifier")
+                    {
+                        receiver_node = member;
+                    }
+                } else if inner.len() == 1 {
+                    receiver_node = inner[0];
+                }
+            }
+            let Some((assign_name, binary_name)) = compound else {
+                return;
+            };
+            let receiver = self.expression_slot(
+                receiver_node,
+                context,
+                ResolutionTypeSlotRole::ExpressionValue,
+            );
+            let value_slots: Vec<ResolutionTypeSlotId> = children
+                .get(1)
+                .map(|right| {
+                    self.expression_slot(*right, context, ResolutionTypeSlotRole::ExpressionValue)
+                })
+                .into_iter()
+                .collect();
+            self.emit_convention_call(
+                operator,
+                node,
+                ResolutionSiteKind::Call,
+                assign_name,
+                receiver,
+                &value_slots,
+                context,
+            );
+            // Only a proven absence of the assignment operator selects the
+            // binary fallback. Its decision is not modeled yet.
+            // The gap's site keys only the name and namespace frontier;
+            // it opens no positioned reference. Reuse the call site.
+            let site = *self
+                .call_sites_by_range
+                .get(&(node.start_byte(), node.end_byte(), ResolutionSiteKind::Call))
+                .expect("assignment convention has a call site");
+            let name = self.intern_synthetic(binary_name);
+            self.add_convention_boundary(site, name, ResolutionNamespace::Callable);
+            return;
+        }
+        // Prefix/postfix `++` and `--` reach here through pending writes.
+        let name = match operator_kind {
+            "++" => "inc",
+            "--" => "dec",
+            _ => return,
+        };
+        let Some(operand) = children.first().copied() else {
+            return;
+        };
+        if operand.kind() == "indexing_expression" {
+            let inner: Vec<Node<'_>> = named_children(operand)
+                .into_iter()
+                .filter(|child| !child.is_extra())
+                .collect();
+            if inner.len() >= 2 {
+                let receiver = self.expression_slot(
+                    inner[0],
+                    context,
+                    ResolutionTypeSlotRole::ExpressionValue,
+                );
+                let mut index_slots: Vec<ResolutionTypeSlotId> = Vec::new();
+                for suffix in inner[1..].iter().copied() {
+                    for argument in named_children(suffix)
+                        .into_iter()
+                        .filter(|child| !child.is_extra())
+                    {
+                        index_slots.push(self.expression_slot(
+                            argument,
+                            context,
+                            ResolutionTypeSlotRole::ExpressionValue,
+                        ));
+                    }
+                }
+                self.emit_convention_call(
+                    inner[1],
+                    operand,
+                    ResolutionSiteKind::Call,
+                    "get",
+                    receiver,
+                    &index_slots,
+                    context,
+                );
+                self.emit_convention_call(
+                    inner[1],
+                    operand,
+                    ResolutionSiteKind::Call,
+                    "set",
+                    receiver,
+                    &index_slots,
+                    context,
+                );
+            }
+        }
+        let receiver =
+            self.expression_slot(operand, context, ResolutionTypeSlotRole::ExpressionValue);
+        self.emit_convention_call(
+            operator,
+            node,
+            ResolutionSiteKind::Call,
+            name,
+            receiver,
+            &[],
+            context,
+        );
     }
 
     fn initialization_scope(&mut self, owner: ResolutionSiteId) -> ResolutionScopeId {
@@ -4742,20 +6073,16 @@ impl<'source, 'collector, 'declarations>
             return *scope;
         }
         let parent = self.ensure_type_body_scope(owner);
-        let id = ResolutionScopeId::try_from_index(self.facts.scopes.len())
-            .expect("Kotlin resolution scope count fits u32");
         let body = self.facts.scopes[parent.index()];
         // Plain primary-constructor parameters are visible in property
         // initializers and init blocks, but are not instance members.
-        self.facts.scopes.push(ResolutionScopeFact {
-            id,
-            parent: Some(parent),
-            owner: Some(owner),
-            kind: ResolutionScopeKind::Initializer,
-            inheritance: ResolutionScopeInheritance::Lexical,
-            start_byte: body.start_byte,
-            end_byte: body.end_byte,
-        });
+        let id = self.facts.allocate_lexical_scope(
+            parent,
+            Some(owner),
+            ResolutionScopeKind::Initializer,
+            body.start_byte,
+            body.end_byte,
+        );
         self.initialization_scopes.insert(owner, id);
         id
     }
@@ -4796,27 +6123,21 @@ impl<'source, 'collector, 'declarations>
             .find(|scope| scope.owner == Some(owner) && scope.kind == ResolutionScopeKind::TypeBody)
             .map(|scope| scope.id)
             .unwrap_or_else(|| {
-                let id = ResolutionScopeId::try_from_index(self.facts.scopes.len())
-                    .expect("Kotlin resolution scope count fits u32");
                 let &(start_byte, end_byte) = self
                     .type_scope_ranges
                     .get(&owner)
                     .expect("type-body owner has a source range");
-                self.facts.scopes.push(ResolutionScopeFact {
-                    id,
-                    parent: Some(
-                        *self
-                            .type_scope_parents
-                            .get(&owner)
-                            .expect("type-body owner has a lexical parent"),
-                    ),
-                    owner: Some(owner),
-                    kind: ResolutionScopeKind::TypeBody,
-                    inheritance: ResolutionScopeInheritance::Lexical,
+                let parent = *self
+                    .type_scope_parents
+                    .get(&owner)
+                    .expect("type-body owner has a lexical parent");
+                self.facts.allocate_lexical_scope(
+                    parent,
+                    Some(owner),
+                    ResolutionScopeKind::TypeBody,
                     start_byte,
                     end_byte,
-                });
-                id
+                )
             });
         let &(type_start, type_end) = self
             .type_scope_ranges
@@ -5206,6 +6527,44 @@ pub fn kotlin_synthetic_property_name(getter: &str) -> Option<String> {
     })
 }
 
+/// The Kotlin property spellings a Java accessor method is read through, from
+/// the Kotlin producer's own rules (`kotlin_synthetic_property_name`, which
+/// decapitalizes an acronym as a word: `getURL` is `url`):
+///
+/// * `getRest()` is the property the producer names, `rest` decapitalized.
+/// * `isRest()` is the property `isRest`, its own name.
+/// * `setRest(v)` is written through whichever getter the property has, and
+///   the getter is not necessarily in the same class (a subclass can declare
+///   only the setter), so a setter is keyed by BOTH spellings, the plain
+///   property and `isRest`.
+///
+/// The rest after `get`, `is` or `set` must not start with a lowercase ASCII
+/// letter, as in the Kotlin compiler. The shape check (an instance method with
+/// the right parameter count) is left to confirmation: over-keying only fails
+/// closed.
+pub fn kotlin_synthetic_property_spellings(method: &str) -> Vec<String> {
+    let accessor_rest = |prefix: &str| {
+        method.strip_prefix(prefix).filter(|rest| {
+            rest.chars()
+                .next()
+                .is_some_and(|first| !first.is_ascii_lowercase())
+        })
+    };
+    let mut spellings = Vec::new();
+    if let Some(name) = kotlin_synthetic_property_name(method) {
+        spellings.push(name);
+    }
+    if accessor_rest("is").is_some() {
+        spellings.push(method.to_owned());
+    }
+    if let Some(rest) = accessor_rest("set") {
+        spellings.extend(kotlin_synthetic_property_name(&format!("get{rest}")));
+        spellings.push(format!("is{rest}"));
+    }
+    spellings.dedup();
+    spellings
+}
+
 fn kotlin_setter_name(property: &str) -> String {
     if is_boolean_property_name(property) {
         format!(
@@ -5215,6 +6574,50 @@ fn kotlin_setter_name(property: &str) -> String {
     } else {
         format!("set{}", uppercase_first(property))
     }
+}
+
+/// The convention member name an operator token calls, with the token node
+/// as the row anchor. Kotlin's grammar gives these expressions no field
+/// names, so the operator is read among the unnamed children.
+fn kotlin_convention_operator(expression: Node<'_>) -> Option<(Node<'_>, &'static str)> {
+    let mut cursor = expression.walk();
+    let operator = expression
+        .children(&mut cursor)
+        .find(|child| !child.is_named())?;
+    let name = match expression.kind() {
+        "additive_expression" => match operator.kind() {
+            "+" => "plus",
+            "-" => "minus",
+            _ => return None,
+        },
+        "multiplicative_expression" => match operator.kind() {
+            "*" => "times",
+            "/" => "div",
+            "%" => "rem",
+            _ => return None,
+        },
+        "comparison_expression" => match operator.kind() {
+            "<" | "<=" | ">" | ">=" => "compareTo",
+            _ => return None,
+        },
+        "equality_expression" => match operator.kind() {
+            "==" | "!=" => "equals",
+            _ => return None,
+        },
+        "range_expression" => match operator.kind() {
+            ".." => "rangeTo",
+            "..<" => "rangeUntil",
+            _ => return None,
+        },
+        "prefix_expression" => match operator.kind() {
+            "-" => "unaryMinus",
+            "+" => "unaryPlus",
+            "!" => "not",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((operator, name))
 }
 
 /// The operands of a binary arithmetic operator. Kotlin's grammar gives these
@@ -5264,6 +6667,722 @@ mod tests {
                 "{getter}"
             );
         }
+    }
+
+    #[test]
+    fn synthetic_property_spellings_include_boolean_setters_and_nonletters() {
+        for (method, expected) in [
+            ("getURLPath", vec!["urlPath"]),
+            ("isReady", vec!["isReady"]),
+            ("setReady", vec!["ready", "isReady"]),
+            ("get_value", vec!["_value"]),
+            ("get2D", vec!["2D"]),
+            ("getlower", vec![]),
+        ] {
+            assert_eq!(
+                kotlin_synthetic_property_spellings(method),
+                expected,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_census_classifies_every_kotlin_kind() {
+        crate::member_type_coverage::assert_node_census_covers_grammar(
+            brokk_tree_sitter_kotlin::NODE_TYPES,
+            &KOTLIN_NODE_CENSUS,
+        );
+    }
+
+    #[test]
+    fn operator_conventions_publish_qualified_member_rows() {
+        let source = "class P(val v: Int) {\n\
+                      operator fun plus(o: P): P = P(v + o.v)\n\
+                      operator fun minus(o: P): P = this\n\
+                      operator fun times(o: Int): P = this\n\
+                      operator fun div(o: Int): P = this\n\
+                      operator fun rem(o: Int): P = this\n\
+                      operator fun unaryMinus(): P = this\n\
+                      operator fun not(): Boolean = true\n\
+                      operator fun compareTo(o: P): Int = 0\n\
+                      override fun equals(o: Any?): Boolean = true\n\
+                      operator fun inc(): P = this\n\
+                      operator fun contains(o: P): Boolean = true\n\
+                      operator fun get(i: Int): P = this\n\
+                      operator fun set(i: Int, o: P) {}\n\
+                      operator fun plusAssign(o: P) {}\n\
+                    }\n\
+                    fun f(a: P, b: P, xs: MutableList<P>): P {\n\
+                      var x = a\n\
+                      x += b\n\
+                      xs[0] = b\n\
+                      val y = xs[1]\n\
+                      val z = a + b - a * 2 / 2 % 2\n\
+                      val w = -a\n\
+                      val u = +a\n\
+                      val n = !a\n\
+                      val c = a < b\n\
+                      val e = a == b\n\
+                      val i = a in xs\n\
+                      x++\n\
+                      return z\n\
+                    }\n\
+                    fun literals(): Int { return 1 + 2 }\n";
+        let parsed = parse(source, "Operators.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "convention rows keep the file closed-world accounted: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        let convention_rows = |name: &str| {
+            facts
+                .identifiers
+                .iter()
+                .filter(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && identifier.namespace == ResolutionNamespace::Callable
+                        && spelling(facts, identifier.name) == name
+                        && identifier.qualifier.is_some()
+                })
+                .count()
+        };
+        for name in [
+            "plus",
+            "minus",
+            "times",
+            "div",
+            "rem",
+            "unaryPlus",
+            "unaryMinus",
+            "not",
+            "compareTo",
+            "contains",
+            "get",
+            "set",
+            "plusAssign",
+            "inc",
+        ] {
+            let expected = if name == "plus" { 2 } else { 1 };
+            assert_eq!(
+                convention_rows(name),
+                expected,
+                "{name} convention rows (compound fallback stays incomplete)"
+            );
+        }
+        for site in facts
+            .sites
+            .iter()
+            .filter(|site| site.kind == ResolutionSiteKind::ConventionReference)
+        {
+            assert_eq!(
+                facts
+                    .calls
+                    .iter()
+                    .filter(|call| call.callee == site.id)
+                    .count(),
+                1,
+                "every convention reference has exactly one call fact"
+            );
+        }
+        // The binary `plus` row anchors at the operator token, not a name.
+        let plus_start = source.find("a + b").expect("binary plus") + 2;
+        assert!(facts.identifiers.iter().any(|identifier| {
+            spelling(facts, identifier.name) == "plus"
+                && facts.sites[identifier.site.index()].start_byte == plus_start
+        }));
+        // Volume rule: `1 + 2` publishes no row at its operator token.
+        let literal_plus = source.find("1 + 2").expect("literal operands") + 2;
+        assert!(
+            !facts.identifiers.iter().any(|identifier| {
+                spelling(facts, identifier.name) == "plus"
+                    && facts.sites[identifier.site.index()].start_byte == literal_plus
+            }),
+            "all-literal operands publish no convention row"
+        );
+    }
+
+    #[test]
+    fn annotated_named_argument_labels_publish_label_rows() {
+        let source = "annotation class A(val key: Int)\n\
+                      fun g(x: Int = 1) {}\n\
+                      fun f() { g(@A(1) x = 2) }\n\
+                      @A(@A key = 3) fun h() {}\n";
+        let parsed = parse(source, "AnnotatedLabels.kt");
+        let facts = &parsed.resolution_facts;
+        // Ordinary call: the annotated label still selects the parameter.
+        let label_start = source.find("@A(1) x").expect("annotated label") + 6;
+        assert!(
+            facts.named_argument_labels.iter().any(|label| {
+                spelling(facts, label.label) == "x"
+                    && facts.sites[label.reference.index()].start_byte == label_start
+            }),
+            "annotated ordinary-call label publishes its label row: {:?}",
+            facts.named_argument_labels
+        );
+        // Annotation use: the annotated key keeps both convention boundaries.
+        let key_start = source.find("key = 3").expect("annotated key");
+        let boundaries = facts
+            .gaps
+            .iter()
+            .filter(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && facts.sites[gap.site.index()].start_byte == key_start
+            })
+            .count();
+        assert_eq!(
+            boundaries, 2,
+            "annotated annotation key keeps both boundaries"
+        );
+    }
+
+    #[test]
+    fn value_calls_leave_invoke_boundary_without_orphan_reference() {
+        let source = "fun f(g: () -> Unit, h: () -> Unit) { g(); h()() }\n";
+        let parsed = parse(source, "Invoke.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(!facts.calls.is_empty(), "value calls must be visited");
+        assert!(
+            !facts
+                .identifiers
+                .iter()
+                .any(|identifier| spelling(facts, identifier.name) == "invoke"
+                    && facts.sites[identifier.site.index()].kind
+                        == ResolutionSiteKind::ConventionReference)
+        );
+        assert!(facts.gaps.iter().any(|gap| matches!(gap.route(),
+            Some(ResolutionRouteGap::ConventionCall { name, namespace: ResolutionNamespace::Callable })
+                if spelling(facts, name) == "invoke")));
+    }
+
+    #[test]
+    #[hardwon("#20451: convention gaps must not be elided by unrelated names or literal operands")]
+    fn convention_boundaries_respect_actual_syntax() {
+        let source = "fun action() {}\nclass Holder(val action: () -> Unit)\nfun f(h: Holder) { h.action(); val x = 1 in 2 }";
+        let parsed = parse(source, "Boundary.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(facts.gaps.iter().any(|gap| matches!(gap.route(),
+            Some(ResolutionRouteGap::ConventionCall { name, .. }) if spelling(facts, name) == "invoke")));
+        assert!(
+            facts
+                .identifiers
+                .iter()
+                .any(|id| spelling(facts, id.name) == "contains"
+                    && facts.sites[id.site.index()].kind
+                        == ResolutionSiteKind::ConventionReference)
+        );
+        let parsed = parse(
+            "class Box { fun equals(other: Box) = true }\nfun f(a: Box) { val x = a == null; val y = null != a }",
+            "Nulls.kt",
+        );
+        assert!(!parsed.resolution_facts.gaps.iter().any(|gap| matches!(gap.route(),
+            Some(ResolutionRouteGap::ConventionCall { name, .. }) if spelling(&parsed.resolution_facts, name) == "equals")));
+        let parsed = parse(
+            "class Box { fun equals(other: Box) = true }\nfun f(a: Box, b: Box) { val x = a == b }",
+            "Equality.kt",
+        );
+        assert!(
+            !parsed
+                .resolution_facts
+                .identifiers
+                .iter()
+                .any(|id| spelling(&parsed.resolution_facts, id.name) == "equals"
+                    && parsed.resolution_facts.sites[id.site.index()].kind
+                        == ResolutionSiteKind::ConventionReference)
+        );
+        assert!(parsed.resolution_facts.gaps.iter().any(|gap| matches!(gap.route(),
+            Some(ResolutionRouteGap::ConventionCall { name, .. }) if spelling(&parsed.resolution_facts, name) == "equals")));
+    }
+
+    #[test]
+    #[hardwon("#20451: implicit Kotlin conventions must open each reverse name frontier")]
+    fn implicit_convention_names_are_covered() {
+        for (source, expected, absent) in [
+            (
+                "fun f(x: Int, box: Box) = when (x) { in box -> 1; else -> 0 }",
+                vec!["contains"],
+                vec!["equals"],
+            ),
+            (
+                "fun f(x: Int, box: Box) = when (x) { !in box -> 1; else -> 0 }",
+                vec!["contains"],
+                vec!["equals"],
+            ),
+            (
+                "fun f(x: Box, y: Box) = when (x) { y -> 1; else -> 0 }",
+                vec!["equals"],
+                vec!["contains"],
+            ),
+            (
+                "fun f(xs: Box) { for (x in xs) {} }",
+                vec!["iterator", "hasNext", "next"],
+                vec![],
+            ),
+            (
+                "fun f(x: Box) { val (a, b) = x }",
+                vec!["component1", "component2"],
+                vec!["component3"],
+            ),
+            (
+                "class C { val value by delegate }",
+                vec!["getValue", "provideDelegate"],
+                vec!["setValue"],
+            ),
+            (
+                "class C { var value by delegate }",
+                vec!["getValue", "provideDelegate", "setValue"],
+                vec![],
+            ),
+        ] {
+            let parsed = parse(source, "Implicit.kt");
+            let facts = &parsed.resolution_facts;
+            let names: Vec<_> = facts
+                .gaps
+                .iter()
+                .filter_map(|gap| match gap.route() {
+                    Some(ResolutionRouteGap::ConventionCall {
+                        name,
+                        namespace: ResolutionNamespace::Callable,
+                    }) => Some(spelling(facts, name)),
+                    _ => None,
+                })
+                .collect();
+            for name in expected {
+                assert!(names.contains(&name), "missing {name}: {source}: {names:?}");
+            }
+            for name in absent {
+                assert!(
+                    !names.contains(&name),
+                    "unexpected {name}: {source}: {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_calls_only_publish_direct_receivers() {
+        let parsed = parse(
+            "fun f(p: Pair, xs: Bag) { val (a, b) = p; for ((c, d) in xs) {} }",
+            "ImplicitCalls.kt",
+        );
+        let facts = &parsed.resolution_facts;
+        let rows = |name: &str| {
+            facts
+                .identifiers
+                .iter()
+                .filter(|id| {
+                    spelling(facts, id.name) == name
+                        && facts.sites[id.site.index()].kind
+                            == ResolutionSiteKind::ConventionReference
+                })
+                .collect::<Vec<_>>()
+        };
+        for (name, count) in [
+            ("component1", 1),
+            ("component2", 1),
+            ("iterator", 1),
+            ("hasNext", 0),
+            ("next", 0),
+        ] {
+            assert_eq!(rows(name).len(), count, "{name}");
+        }
+        for id in facts.identifiers.iter().filter(|id| {
+            facts.sites[id.site.index()].kind == ResolutionSiteKind::ConventionReference
+        }) {
+            assert_eq!(
+                facts
+                    .calls
+                    .iter()
+                    .filter(|call| call.callee == id.site)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_underscore_destructuring_is_not_a_discard() {
+        for source in [
+            "fun f(p: Pair) { val (`_`, _, c) = p }",
+            "fun f() { val g = { (`_`, _, c) -> c } }",
+        ] {
+            let parsed = parse(source, "QuotedUnderscore.kt");
+            let facts = &parsed.resolution_facts;
+            let count = |name: &str| {
+                facts
+                    .identifiers
+                    .iter()
+                    .filter(|id| {
+                        spelling(facts, id.name) == name
+                            && facts.sites[id.site.index()].kind
+                                == ResolutionSiteKind::ConventionReference
+                    })
+                    .count()
+            };
+            assert_eq!(count("component1"), 1, "{source}");
+            assert_eq!(count("component2"), 0, "{source}");
+            assert_eq!(count("component3"), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn generated_components_and_malformed_destructuring_stay_open() {
+        let parsed = parse(
+            "data class Pair(val a: Int, val b: Int)\nfun f(p: Pair) { val (a, b) = p }",
+            "Generated.kt",
+        );
+        let facts = &parsed.resolution_facts;
+        for expected in ["component1", "component2"] {
+            assert!(facts.gaps.iter().any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::ConventionCall { name, .. }) if spelling(facts, name) == expected)));
+        }
+        let source = "fun f(p: Pair) { val (a, = p }";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&crate::kotlin::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let file = ProjectFile::new(
+            std::env::temp_dir().join("kotlin-native-resolution"),
+            "Malformed.kt",
+        );
+        let malformed = parse_kotlin_file(&file, source, &tree);
+        assert!(
+            !malformed
+                .resolution_facts
+                .reference_enumeration_gaps
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn annotation_named_keys_publish_convention_boundary_gaps() {
+        let source = "annotation class A(val message: String, val count: Int)\n\
+                     @A(message = \"hi\", count = 2)\n\
+                     fun f() {}\n\
+                     @A(\"hello\")\n\
+                     fun g() {}\n";
+        let parsed = parse(source, "Annotations.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "annotation arguments are closed-world accounted: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        for key in ["message", "count"] {
+            let key_start = source
+                .find(&format!("{key} ="))
+                .expect("named annotation key");
+            // No confident member row at the key spelling.
+            assert!(
+                !facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && spelling(facts, identifier.name) == key
+                        && facts.sites[identifier.site.index()].start_byte == key_start
+                }),
+                "annotation key {key} publishes no member row"
+            );
+            // Both namespaces the reader matches (Kotlin constructor
+            // property = Value, Java @interface element = Callable).
+            let mut namespaces: Vec<ResolutionNamespace> = facts
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    gap.kind == ResolutionGapKind::ConventionBoundary
+                        && facts.sites[gap.site.index()].start_byte == key_start
+                })
+                .filter_map(|gap| match gap.route() {
+                    Some(ResolutionRouteGap::ConventionCall { name, namespace })
+                        if spelling(facts, name) == key =>
+                    {
+                        Some(namespace)
+                    }
+                    _ => None,
+                })
+                .collect();
+            namespaces.sort_by_key(|namespace| format!("{namespace:?}"));
+            assert_eq!(
+                namespaces,
+                [ResolutionNamespace::Callable, ResolutionNamespace::Value],
+                "key {key} carries Value and Callable boundaries"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#20604: Kotlin $name string-template interpolations published no reference row")]
+    fn string_template_identifiers_publish_references() {
+        let source = "fun f(x: String, y: Int) { val a = \"$x and ${x.length} and $y\" }\n";
+        let parsed = parse(source, "Template.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(facts.reference_enumeration_gaps.is_empty());
+        for (name, span) in [("x", "\"$x"), ("y", "$y\"")] {
+            // `"$x`: quote, dollar, name. `$y"`: dollar, name, quote.
+            let start = source.find(span).expect("template interpolation")
+                + if name == "x" { 2 } else { 1 };
+            let identifier = facts
+                .identifiers
+                .iter()
+                .find(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && spelling(facts, identifier.name) == name
+                        && facts.sites[identifier.site.index()].start_byte == start
+                        && identifier.namespace == ResolutionNamespace::Value
+                })
+                .unwrap_or_else(|| panic!("$name interpolation {name} has a reference row"));
+            let site = &facts.sites[identifier.site.index()];
+            assert_eq!(&source[site.start_byte..site.end_byte], name);
+        }
+    }
+
+    #[test]
+    fn descended_census_kinds_keep_inner_references_and_stay_closed() {
+        // Guard conditions and range tests have no kind-specific producer
+        // handling, but the walk descends into them and records their
+        // spelled references, so they are classified descended: no
+        // enumeration gap, and the references inside stay recorded.
+        let source = "fun f(x: Int, limit: Int): Int {\n\
+                      return when (x) {\n\
+                        1 if x > 0 -> 10\n\
+                        in 1..limit -> 20\n\
+                        else -> 40\n\
+                      }\n\
+                     }\n";
+        let parsed = parse(source, "Guard.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "descended kinds stay closed: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        for name in ["x", "limit"] {
+            assert!(
+                facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && spelling(facts, identifier.name) == name
+                }),
+                "reference to {name} inside a descended construct is recorded"
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_annotation_type_does_not_panic_and_stays_gapped() {
+        let source = "@lib..A(message = \"hi\")\nfun f() {}\n";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&crate::kotlin::language::LANGUAGE.into())
+            .expect("Kotlin grammar");
+        let tree = parser.parse(source, None).expect("parse");
+        assert!(tree.root_node().has_error(), "fixture is recovered syntax");
+        let file = ProjectFile::new(
+            std::env::temp_dir().join("kotlin-native-resolution"),
+            "Recovered.kt",
+        );
+        // Must not panic in annotation finishing, and the malformed
+        // enumeration gap from the walk must survive.
+        let facts = parse_kotlin_file(&file, source, &tree).resolution_facts;
+        assert!(
+            !facts.reference_enumeration_gaps.is_empty(),
+            "recovered annotation type keeps its enumeration gap"
+        );
+    }
+
+    #[test]
+    fn infix_operator_publishes_convention_boundary_gap() {
+        let source = "class Box { infix fun combine(other: Int): Int = other }\n\
+                     fun f(box: Box): Int { return box combine 3 + (box combine 4) }\n";
+        let parsed = parse(source, "Infix.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "the boundary gap covers the infix spelling: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        let use_start = source.find("box combine").expect("infix use") + 4;
+        // Master's row is restored byte-for-byte: an ordinary unqualified
+        // value reference on the operator token.
+        let row = facts
+            .identifiers
+            .iter()
+            .find(|identifier| {
+                identifier.role == ResolutionIdentifierRole::Reference
+                    && spelling(facts, identifier.name) == "combine"
+                    && facts.sites[identifier.site.index()].start_byte == use_start
+            })
+            .expect("infix operator keeps master's value reference row");
+        assert_eq!(row.namespace, ResolutionNamespace::Value);
+        assert_eq!(row.qualifier, None);
+        assert_eq!(
+            facts.sites[row.site.index()].kind,
+            ResolutionSiteKind::ValueReference
+        );
+        // Exactly one deduplicated ConventionBoundary gap keyed
+        // (Callable, "combine") covers both uses.
+        let boundary: Vec<_> = facts
+            .gaps
+            .iter()
+            .filter(|gap| gap.kind == ResolutionGapKind::ConventionBoundary)
+            .collect();
+        assert_eq!(
+            boundary.len(),
+            1,
+            "one boundary gap per (file, name, namespace)"
+        );
+        assert_eq!(
+            boundary[0].site, row.site,
+            "boundary is anchored on the operator row site"
+        );
+        assert_eq!(facts.sites[boundary[0].site.index()].start_byte, use_start);
+        assert_eq!(
+            boundary[0].route(),
+            Some(ResolutionRouteGap::ConventionCall {
+                name: facts
+                    .names
+                    .iter()
+                    .find(|name| name.spelling == "combine")
+                    .expect("operator name interned")
+                    .id,
+                namespace: ResolutionNamespace::Callable,
+            })
+        );
+    }
+
+    #[test]
+    fn catch_parameter_binds_in_catch_body() {
+        let source = "fun f(): String {\n\
+                        var e = \"outer\"\n\
+                        try { throw RuntimeException(\"x\") } catch (e: Exception) { return e.message ?: e }\n\
+                        return e\n\
+                      }\n";
+        let parsed = parse(source, "Catch.kt");
+        let facts = &parsed.resolution_facts;
+        let catch_start = source.find("catch (e").expect("catch clause") + 7;
+        let catch_site = facts
+            .sites
+            .iter()
+            .find(|site| site.start_byte == catch_start && site.end_byte == catch_start + 1)
+            .expect("catch parameter declaration site");
+        let identifier = facts
+            .identifiers
+            .iter()
+            .find(|identifier| identifier.site == catch_site.id)
+            .expect("catch parameter declaration row");
+        assert_eq!(identifier.role, ResolutionIdentifierRole::Declaration);
+        assert_eq!(spelling(facts, identifier.name), "e");
+        let binder = facts
+            .binders
+            .iter()
+            .find(|binder| binder.declaration == catch_site.id)
+            .expect("catch parameter binder");
+        assert_eq!(binder.kind, ResolutionBinderKind::Parameter);
+        // The binder lives in the catch block's own scope, not the
+        // enclosing function scope that holds the outer `var e`.
+        let outer = facts
+            .binders
+            .iter()
+            .find(|binder| {
+                binder.declaration != catch_site.id
+                    && spelling(
+                        facts,
+                        facts
+                            .identifiers
+                            .iter()
+                            .find(|identifier| identifier.site == binder.declaration)
+                            .expect("binder has an identifier")
+                            .name,
+                    ) == "e"
+            })
+            .expect("outer var e binder");
+        assert_ne!(binder.scope, outer.scope);
+    }
+
+    #[test]
+    fn comments_do_not_shift_infix_or_argument_shapes() {
+        let source = "annotation class A(val message: String)\n\
+                     class Box { infix fun combine(other: Int): Int = other }\n\
+                     fun f(box: Box): Int { return box /* mid */ combine 3 }\n\
+                     @A(\"hello\" /* note */) fun g() {}\n\
+                     @A(/* pre */ message = \"hi\") fun h() {}\n\
+                     fun i(box: Box) {}\n\
+                     @A(box /* c */) fun j() {}\n";
+        let parsed = parse(source, "Comments.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "comment extras open nothing: {:?}",
+            facts.reference_enumeration_gaps
+        );
+        // Infix operator after a comment keeps master's row and its boundary.
+        let combine_start = source.find("combine 3").expect("infix use");
+        assert!(facts.identifiers.iter().any(|identifier| {
+            identifier.role == ResolutionIdentifierRole::Reference
+                && spelling(facts, identifier.name) == "combine"
+                && facts.sites[identifier.site.index()].start_byte == combine_start
+                && identifier.namespace == ResolutionNamespace::Value
+        }));
+        assert!(
+            facts.gaps.iter().any(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && facts.sites[gap.site.index()].start_byte == combine_start
+                    && matches!(
+                        gap.route(),
+                        Some(ResolutionRouteGap::ConventionCall {
+                            namespace: ResolutionNamespace::Callable,
+                            ..
+                        })
+                    )
+            }),
+            "infix operator after a comment has its Callable boundary"
+        );
+        // A positional annotation argument followed by a comment stays an
+        // ordinary value reference, not an annotation boundary.
+        let positional_start = source.find("@A(box").expect("positional use") + 3;
+        let positional = facts
+            .identifiers
+            .iter()
+            .find(|identifier| facts.sites[identifier.site.index()].start_byte == positional_start)
+            .expect("positional annotation value has a reference row");
+        assert_eq!(positional.namespace, ResolutionNamespace::Value);
+        assert_eq!(positional.qualifier, None);
+        // A named key preceded by a comment is still the label, covered by
+        // both boundaries.
+        let key_start = source.find("message =").expect("named key");
+        let key_boundaries = facts
+            .gaps
+            .iter()
+            .filter(|gap| {
+                gap.kind == ResolutionGapKind::ConventionBoundary
+                    && facts.sites[gap.site.index()].start_byte == key_start
+            })
+            .count();
+        assert_eq!(
+            key_boundaries, 2,
+            "comment-prefixed key keeps both boundaries"
+        );
+    }
+
+    #[test]
+    fn listed_identifier_roles_do_not_open_files() {
+        let source = "enum class E { A, B(1) }\n\
+                     typealias Handler = (cause: Throwable) -> Unit\n\
+                     val g = fun(x: Int): Int { return x }\n\
+                     class C {\n\
+                       var p: Int = 0\n\
+                         set(v) { field = v }\n\
+                     }\n\
+                     fun f(xs: List<Int>): Int {\n\
+                       var s = 0\n\
+                       val g = { for (s in xs); s }\n\
+                       return g()\n\
+                     }\n";
+        let parsed = parse(source, "ListedRoles.kt");
+        let facts = &parsed.resolution_facts;
+        assert!(
+            facts.reference_enumeration_gaps.is_empty(),
+            "enum entries, setter parameters and loop variables are listed roles: {:?}",
+            facts.reference_enumeration_gaps
+        );
     }
 
     #[test]
@@ -5432,7 +7551,10 @@ mod tests {
             declaration_sources: Vec::new(),
             names: HashMap::default(),
             sites_by_node: HashMap::default(),
+            call_sites_by_range: HashMap::default(),
+            calls_with_facts: HashSet::default(),
             initialization_scopes: HashMap::default(),
+            recovered_header_body_scopes: HashMap::default(),
             constructor_headers: HashMap::default(),
             pending_applied_types: Vec::new(),
             type_slots_by_node: HashMap::default(),
@@ -5449,6 +7571,8 @@ mod tests {
             type_scope_parents: HashMap::default(),
             call_result_slots: HashMap::default(),
             handled_identifiers: HashSet::default(),
+            audit_identified_sites: HashSet::default(),
+            audit_gap_sites: HashSet::default(),
             next_parameters: HashMap::default(),
             unstable_smart_cast_bindings: HashSet::default(),
             pending_calls: Vec::new(),
@@ -5467,6 +7591,9 @@ mod tests {
             value_class_types: HashSet::default(),
             companion_types: HashSet::default(),
             wildcard_imports: Vec::new(),
+            pending_annotations: Vec::new(),
+            convention_gap_keys: HashSet::default(),
+            pending_conventions: Vec::new(),
         };
 
         std::thread::scope(|scope| {
@@ -6001,6 +8128,7 @@ fun use(bytes: ByteArray, owner: Holder?) {
             "CallProjection.kt",
         );
         let facts = &parsed.resolution_facts;
+        // Ordinary call names do not prove whether another callee is invokable.
         assert_eq!(facts.calls.len(), 1);
         let call = &facts.calls[0];
         assert!(facts.binding_projections.iter().any(|projection| {

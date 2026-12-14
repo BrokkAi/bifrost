@@ -1,6 +1,7 @@
 //! Per-impl body selection. This does not change the existing family census.
 
 use super::*;
+use crate::header_evidence::Implements;
 use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,15 +38,25 @@ pub struct RustMemberOwnerSelection {
 /// Resolve the exact trait contract, then read every known impl's own source
 /// table. The trait plan is the same recorded-read route as member families;
 /// unlike that census this reader never stops at an open inventory.
-pub fn rust_member_owner_selections(
+///
+/// `headers` is the request's context, shared by the owning-trait read and
+/// every residual impl header; the caller reads `headers.operational_gap()`
+/// afterwards to render the request's reason.
+pub fn rust_member_owner_selections<'a>(
     rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
     token: QueryToken<'_>,
     member: &CodeUnit,
-    keep_going: &dyn Fn() -> bool,
+    trait_spellings: &TraitSpellings<'_>,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<Option<RustMemberOwnerSelection>, RustCargoRouteError> {
+    let keep_going = headers.keep_going();
     check_census(keep_going)?;
-    let Some(trait_unit) = owning_trait_of_member_while(rust, token, member, keep_going)? else {
+    // An unproved owner header is not a proven absence: the provider reports
+    // the contract unavailable (open), exactly as it does for any member whose
+    // trait cannot be established.
+    let owner_answer = owning_trait_of_member_while(rust, headers, member)?;
+    let RustImplMemberTrait::Workspace(trait_unit) = owner_answer.value else {
         check_census(keep_going)?;
         return Ok(None);
     };
@@ -144,20 +155,70 @@ pub fn rust_member_owner_selections(
         }
     });
 
-    let (plan, plan_complete) = TraitImplPlan::read_partial(rust, &trait_unit, keep_going)?;
+    let plan_answer = TraitImplPlan::read_partial(rust, &trait_unit, trait_spellings, keep_going)?;
+    let (plan, plan_complete) = plan_answer.value;
     let mut files: Vec<_> = plan.files().collect();
     files.sort();
     files.dedup();
     let mut owners = Vec::new();
     let mut owner_heap_bytes = 0usize;
     let mut census = brokk_bifrost_core::analyzer::model::CodeUnitAllocationCensus::default();
-    let mut complete = plan_complete;
+    let mut complete = plan_complete
+        && matches!(plan_answer.completion, RustProofCompletion::Complete)
+        && matches!(owner_answer.completion, RustProofCompletion::Complete);
+    let trait_file_is_multi_mounted = plan
+        .mounts
+        .borrow_mut()
+        .is_multi_mounted(rust, trait_unit.source());
     for file in files {
         check_census(keep_going)?;
         let read_file = (|| -> Result<(), RustCargoRouteError> {
             let facts = rust.canonical_rust_hierarchy_source_facts(&file, keep_going)?;
             let index = RustHierarchyFileIndex::new(rust, &file, &facts, keep_going)?;
             let syntax = rust.prepared_syntax(token, &file);
+            // Impls the rows do not bind are read natively in one batch. A
+            // header that is not proved to be another trait can only belong to
+            // this trait's owners if it is written as one of the trait's
+            // spellings; any other unproved header is no gap here.
+            // A row cannot be trusted for a multi-mounted file's impl (one
+            // placement's unit) or a cfg-conditional impl (no single world).
+            let rows = plan.bound.get(&file);
+            let bound_ids: Vec<_> = facts
+                .items
+                .impls
+                .iter()
+                .filter(|source| {
+                    rows.is_some_and(|rows| rows.contains_key(&source.declaration.get()))
+                })
+                .map(|source| source.declaration)
+                .collect();
+            // Every declaration file a row trusts has one placement: the
+            // impl's file and the trait's file.
+            let untrusted: HashSet<SourceDeclarationId> = if trait_file_is_multi_mounted
+                || plan.mounts.borrow_mut().is_multi_mounted(rust, &file)
+            {
+                bound_ids.iter().copied().collect()
+            } else {
+                headers.cfg_conditional(&file, &facts, &bound_ids)?
+            };
+            let bound_impls: HashSet<u32> = bound_ids
+                .iter()
+                .filter(|id| !untrusted.contains(id))
+                .map(|id| id.get())
+                .collect();
+            let mut wanted = Vec::new();
+            for source in &facts.items.impls {
+                check_census(keep_going)?;
+                if source.trait_type.is_some()
+                    && !bound_impls.contains(&source.declaration.get())
+                    && source_type_identifier(index.types[&source.trait_type.expect("checked")])
+                        .is_none_or(|name| plan.spellings.contains(name))
+                    && index.contexts.is_primary(&facts, source.context)?
+                {
+                    wanted.push(source.declaration);
+                }
+            }
+            let headers_of = read_impl_headers(headers, &file, &facts, &wanted)?;
             for source in &facts.items.impls {
                 check_census(keep_going)?;
                 let read_owner = (|| -> Result<(), RustCargoRouteError> {
@@ -172,26 +233,26 @@ pub fn rust_member_owner_selections(
                         index
                             .contexts
                             .visible_import_binder(&facts, source.context, keep_going)?;
-                    let bound = plan
-                        .bound
-                        .get(&file)
-                        .is_some_and(|impls| impls.contains_key(&source.declaration.get()));
-                    if !bound
-                        && resolve_rust_hierarchy_source_ref(
-                            rust,
-                            token,
-                            &file,
-                            &index.contexts,
-                            &facts,
-                            source.context,
-                            &binder,
-                            trait_type,
-                            |candidate| is_rust_trait_declaration(rust, candidate),
-                        )?
-                        .as_ref()
-                            != Some(&trait_unit)
-                    {
-                        return Ok(());
+                    let bound = bound_impls.contains(&source.declaration.get());
+                    if !bound {
+                        match headers_of
+                            .get(&source.declaration)
+                            .map(|header| header.implements(&trait_unit))
+                        {
+                            Some(Implements::Proved) => {}
+                            // Proved another trait, or an external one.
+                            Some(Implements::Excluded) => return Ok(()),
+                            // Unproved, or never read (an embedded impl has no
+                            // syntax node to read).
+                            Some(Implements::Gap(_)) | None => {
+                                if source_type_identifier(trait_type)
+                                    .is_none_or(|name| plan.spellings.contains(name))
+                                {
+                                    complete = false;
+                                }
+                                return Ok(());
+                            }
+                        }
                     }
                     // Resolve only a non-generic nominal Self. No substitution,
                     // unification or blanket applicability is attempted here.

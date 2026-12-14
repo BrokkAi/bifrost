@@ -138,6 +138,16 @@ fn certified_numeric_gap_emitters_are_audited() {
             "crates/bifrost-rust/src/resolution.rs",
             "(\"0\", ResolutionGapKind::UnsuffixedIntegerLiteral),",
         ),
+        // The name-keyed gap reader classifies every persisted origin; it reads
+        // no numeric-literal gap and emits none.
+        (
+            "crates/bifrost-store/src/analyzer/store/resolution_operation/jvm_gap_reader.rs",
+            "| ResolutionGapOriginKind::UnsuffixedIntegerLiteral",
+        ),
+        (
+            "crates/bifrost-store/src/analyzer/store/resolution_operation/jvm_gap_reader.rs",
+            "| ResolutionGapOriginKind::UnsuffixedFloatLiteral",
+        ),
         // Request-stable stopped-proof classification enumerates every gap
         // kind; it decides reuse of a recorded reason and emits no gap.
         (

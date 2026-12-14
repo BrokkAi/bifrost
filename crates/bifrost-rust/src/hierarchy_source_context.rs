@@ -485,6 +485,7 @@ mod tests {
             module_names,
             imports: canonical.imports.clone(),
             impl_spans: HashMap::default(),
+            blob_oid: None,
         };
         let contexts = RustSourceContextIndex::new(&hierarchy_facts, &|| true).unwrap();
         let binder = contexts

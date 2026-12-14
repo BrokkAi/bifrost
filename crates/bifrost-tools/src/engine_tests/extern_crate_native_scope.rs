@@ -1576,6 +1576,7 @@ edition = \"2024\"\n";
             }
             let project = builder.build();
             let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::prepare_rust_resolution(&analyzer);
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer.store().expect("fixture builds a store").as_ref(),
             );

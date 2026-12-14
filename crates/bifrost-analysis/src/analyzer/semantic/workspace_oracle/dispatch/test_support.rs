@@ -199,6 +199,17 @@ pub fn external_call_identities(
     source: &str,
 ) -> Vec<(String, MintedIdentity)> {
     let fixture = AnalyzerFixture::new_for_language(language, &[(rel_path, source)]);
+    if language == Language::Rust {
+        let token = crate::CancellationToken::new();
+        let outcome = fixture
+            .analyzer
+            .ensure_resolution_for_languages(&[language], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(outcome, crate::analyzer::ResolutionEnsureOutcome::Ready(_)),
+            "{outcome:?}"
+        );
+    }
     external_call_identities_in(&fixture, rel_path, source)
 }
 

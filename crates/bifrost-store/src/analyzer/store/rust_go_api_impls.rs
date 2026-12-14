@@ -153,6 +153,15 @@ impl AnalyzerStoreRustGoApi for AnalyzerStore {
     ) -> Result<WorkspaceSnapshotId> {
         AnalyzerStore::publish_rust_source_listing(self, snapshot, incarnation, listing, acquired)
     }
+    fn rust_resolution_context_ready(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
+        AnalyzerStore::rust_resolution_context_ready(self, snapshot)
+    }
+    fn rust_selected_summaries_unpublished(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
+        AnalyzerStore::rust_selected_summaries_unpublished(self, snapshot)
+    }
+    fn rust_non_rs_changes_need_reconcile(&self, changed_paths: &[String]) -> Result<bool> {
+        AnalyzerStore::rust_non_rs_changes_need_reconcile(self, changed_paths)
+    }
     fn reconcile_rust_crates_after_changes_with_probe(
         &self,
         previous: &WorkspaceSnapshotId,
@@ -160,6 +169,7 @@ impl AnalyzerStoreRustGoApi for AnalyzerStore {
         incarnation: WorkspaceProjectionIncarnation,
         changed_paths: &[String],
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation> {
         AnalyzerStore::reconcile_rust_crates_after_changes_with_probe(
             self,
@@ -168,6 +178,7 @@ impl AnalyzerStoreRustGoApi for AnalyzerStore {
             incarnation,
             changed_paths,
             non_rs_probe,
+            cancellation,
         )
     }
     fn reconcile_rust_crates_unless_current_with_probe(
@@ -175,12 +186,35 @@ impl AnalyzerStoreRustGoApi for AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
         incarnation: WorkspaceProjectionIncarnation,
         non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation> {
         AnalyzerStore::reconcile_rust_crates_unless_current_with_probe(
             self,
             snapshot,
             incarnation,
             non_rs_probe,
+            cancellation,
+        )
+    }
+    fn reconcile_rust_crates_unless_current_with_probe_and_changes(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        non_rs_probe: Option<NonRsModuleProbe<'_>>,
+        check_offline_non_rs_probes: bool,
+        extra_changed_paths: &[String],
+        non_rs_overflow: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<UnitSummaryReconciliation> {
+        AnalyzerStore::reconcile_rust_crates_unless_current_with_probe_and_changes(
+            self,
+            snapshot,
+            incarnation,
+            non_rs_probe,
+            check_offline_non_rs_probes,
+            extra_changed_paths,
+            non_rs_overflow,
+            cancellation,
         )
     }
     fn rust_copy_absence_answer(

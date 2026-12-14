@@ -31,34 +31,50 @@ pub(in crate::analyzer::store) const fn is_ordinary_key(key: u32) -> bool {
 pub const END: i64 = 1 << 32;
 const BATCH: usize = 256;
 
+// Every active producer that stages an identity holds one coordinate row for it
+// (the host's shared names and fixed root tokens appear in every capsule), so the
+// owners of one (host, digest) are many by design and by construction agree.
+// The lookup therefore asks each coordinate index for the extremes of the
+// authority instead of returning every owner: one seek per extreme, and equal
+// extremes prove all owners agree. Columns: key, ordinary, local min/max,
+// shared min/max (NULL for a class the request does not ask about).
 pub(in crate::analyzer::store) const SEMANTICS_SQL: &str = r#"
 SELECT input.key, (mount.mount_ordinal << 32)+ordinary.local_key,
-       staged.runtime_key, staged.shared_id
+ CASE WHEN input.value->>2=0 THEN (SELECT min(staged.runtime_key) FROM temp.selected_resolution_stage_semantic_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1) AND staged.shared_id IS NULL) END,
+ CASE WHEN input.value->>2=0 THEN (SELECT max(staged.runtime_key) FROM temp.selected_resolution_stage_semantic_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1) AND staged.shared_id IS NULL) END,
+ CASE WHEN input.value->>2<>0 THEN (SELECT min(staged.shared_id) FROM temp.selected_resolution_stage_semantic_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1) AND staged.shared_id IS NOT NULL) END,
+ CASE WHEN input.value->>2<>0 THEN (SELECT max(staged.shared_id) FROM temp.selected_resolution_stage_semantic_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1) AND staged.shared_id IS NOT NULL) END
 FROM json_each(?1) input
 CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=input.value->>0
 LEFT JOIN main.resolution_semantic_catalog ordinary
  ON ordinary.blob_id=mount.blob_id AND ordinary.identity_digest=unhex(input.value->>1)
  AND input.value->>2=0
-LEFT JOIN temp.selected_resolution_stage_semantic_coordinates staged
- ON staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1)
- AND (staged.shared_id IS NOT NULL)=(input.value->>2)
 "#;
 pub(in crate::analyzer::store) const NODES_SQL: &str = r#"
 SELECT input.key, (mount.mount_ordinal << 32)+ordinary.local_key,
-       staged.runtime_key, NULL
+ (SELECT min(staged.runtime_key) FROM temp.selected_resolution_stage_node_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1)),
+ (SELECT max(staged.runtime_key) FROM temp.selected_resolution_stage_node_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1)),
+ NULL, NULL
 FROM json_each(?1) input
 CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=input.value->>0
 LEFT JOIN main.resolution_node_catalog ordinary
  ON ordinary.blob_id=mount.blob_id AND ordinary.identity_digest=unhex(input.value->>1)
-LEFT JOIN temp.selected_resolution_stage_node_coordinates staged
- ON staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1)
 "#;
 pub(in crate::analyzer::store) const PATHS_SQL: &str = r#"
-SELECT input.key, NULL, staged.runtime_key, NULL
+SELECT input.key, NULL,
+ (SELECT min(staged.runtime_key) FROM temp.selected_resolution_stage_path_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1)),
+ (SELECT max(staged.runtime_key) FROM temp.selected_resolution_stage_path_coordinates staged
+  WHERE staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1)),
+ NULL, NULL
 FROM json_each(?1) input
 CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=input.value->>0
-LEFT JOIN temp.selected_resolution_stage_path_coordinates staged
- ON staged.host_ordinal=mount.mount_ordinal AND staged.identity_digest=unhex(input.value->>1)
 "#;
 
 fn require_transaction(connection: &Connection) {
@@ -80,8 +96,9 @@ fn require_host(connection: &Connection, host: SelectedResolutionMountOrdinal) -
     Ok(())
 }
 
-/// The existing host/identity indexes return every active owner. Equal answers
-/// collapse only for this query; conflicting owners are never silently preferred.
+/// One identity of one host and shared/local class. Owners are many, so the
+/// lookup reads the extremes of their authority; conflicting owners are never
+/// silently preferred.
 #[derive(Clone, Copy)]
 struct IdentityRequest {
     digest: [u8; 32],
@@ -95,6 +112,47 @@ impl From<[u8; 32]> for IdentityRequest {
             shared: false,
         }
     }
+}
+
+/// The request identity a staged shared name stands for.
+fn shared_authority(names: &dyn SharedNameInterner, stored: i64) -> i64 {
+    let semantic = codec::decode_semantic(-stored);
+    let name = semantic
+        .shared_name_id()
+        .expect("negative semantic is shared");
+    let name = if name.is_interned() {
+        names.from_persisted(name)
+    } else {
+        name
+    };
+    codec::encode_semantic(SemanticId::shared_name(name))
+}
+
+fn distinct_shared_ids(
+    connection: &Connection,
+    host: SelectedResolutionMountOrdinal,
+    request: &IdentityRequest,
+) -> Result<Vec<i64>> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT DISTINCT shared_id FROM temp.selected_resolution_stage_semantic_coordinates WHERE host_ordinal=?1 AND identity_digest=?2 AND shared_id IS NOT NULL",
+        )?
+        .query_map(params![host.get(), request.digest.as_slice()], |row| {
+            row.get(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn disagreement(
+    host: SelectedResolutionMountOrdinal,
+    request: &IdentityRequest,
+    previous: i64,
+    candidate: i64,
+) -> StoreError {
+    StoreError::new(format!(
+        "selected coordinate authorities disagree: host={host:?}, identity={:?}, previous={previous}, candidate={candidate}",
+        request.digest
+    ))
 }
 
 fn lookup(
@@ -130,37 +188,45 @@ fn lookup(
             }
             let index: usize = row.get(0)?;
             let ordinary: Option<i64> = row.get(1)?;
-            let runtime: Option<i64> = row.get(2)?;
-            let shared: Option<i64> = row.get(3)?;
-            let staged = match (runtime, shared) {
-                (Some(_), Some(_)) => {
-                    return Err(StoreError::new(
-                        "stage coordinate has both local and shared authority",
-                    ));
+            let shared = chunk[index].shared;
+            let (lowest, highest): (Option<i64>, Option<i64>) = if shared {
+                (row.get(4)?, row.get(5)?)
+            } else {
+                (row.get(2)?, row.get(3)?)
+            };
+            // One SQL statement computes both extremes over one row set.
+            assert_eq!(
+                lowest.is_some(),
+                highest.is_some(),
+                "min and max of one row set are both present or both absent"
+            );
+            let staged = match (lowest, highest) {
+                (Some(lowest), Some(highest)) if lowest == highest && !shared => Some(lowest),
+                (Some(lowest), Some(highest)) if lowest == highest => {
+                    Some(shared_authority(names, lowest))
                 }
-                (Some(value), None) => Some(value),
-                (None, Some(value)) => {
-                    let semantic = codec::decode_semantic(-value);
-                    let name = semantic
-                        .shared_name_id()
-                        .expect("negative semantic is shared");
-                    let name = if name.is_interned() {
-                        names.from_persisted(name)
-                    } else {
-                        name
-                    };
-                    Some(codec::encode_semantic(SemanticId::shared_name(name)))
+                (Some(lowest), Some(highest)) if shared => {
+                    // Different raw ids may still name one request identity
+                    // (`from_persisted` aliases), so decide on the decoded values.
+                    let mut decoded = distinct_shared_ids(connection, host, &chunk[index])?
+                        .into_iter()
+                        .map(|raw| shared_authority(names, raw));
+                    let first = decoded.next().expect("an extreme implies an owner row");
+                    if decoded.any(|other| other != first) {
+                        return Err(disagreement(host, &chunk[index], lowest, highest));
+                    }
+                    Some(first)
                 }
-                (None, None) => None,
+                (Some(lowest), Some(highest)) => {
+                    return Err(disagreement(host, &chunk[index], lowest, highest));
+                }
+                _ => None,
             };
             for candidate in [ordinary, staged].into_iter().flatten() {
                 if let Some(previous) = held[index]
                     && previous != candidate
                 {
-                    return Err(StoreError::new(format!(
-                        "selected coordinate authorities disagree: host={host:?}, identity={:?}, previous={previous}, candidate={candidate}",
-                        chunk[index].digest
-                    )));
+                    return Err(disagreement(host, &chunk[index], previous, candidate));
                 }
                 held[index] = Some(candidate);
             }

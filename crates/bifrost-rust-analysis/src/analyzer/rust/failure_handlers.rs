@@ -672,7 +672,6 @@ mod tests {
     };
     use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
     use brokk_bifrost_analysis::analyzer::resolve_analyzer;
-    use brokk_bifrost_analysis::test_support::AnalyzerFixture;
     use brokk_bifrost_core::analyzer::model::Language;
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
     use brokk_bifrost_test_macros::hardwon;
@@ -982,7 +981,8 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (label, source, needle, expected, type_request) in rows {
-            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            let fixture =
+                crate::analyzer::rust::test_support::ready_analyzer_fixture(&[("lib.rs", source)]);
             let analyzer = fixture.analyzer().analyzer();
             let file = ProjectFile::new(fixture.project_root(), "lib.rs");
             let scope = AnalyzerQueryScope::new(analyzer);
@@ -1262,6 +1262,7 @@ mod tests {
         assert_eq!(published, [A::ConstructorName(Some(V::Some))]);
         file.write(edited).unwrap();
         let updated = workspace.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
         assert_eq!(some_answer(&updated, &file, edited), published);
     }
 
@@ -1306,7 +1307,8 @@ mod inner {
     pub fn shadowed(r: Result<u8, u8>) { match r { Ok(_) => {} Err(_) => {} } }
 }
 "#;
-        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let fixture =
+            crate::analyzer::rust::test_support::ready_analyzer_fixture(&[("lib.rs", source)]);
         let workspace = fixture.analyzer();
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let syntax = {

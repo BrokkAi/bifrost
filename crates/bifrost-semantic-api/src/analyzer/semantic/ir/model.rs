@@ -4050,6 +4050,16 @@ pub enum IntegerComparison {
 }
 
 impl IntegerComparison {
+    pub fn from_operator(operator: &str) -> Option<Self> {
+        match operator {
+            "<" => Some(Self::LessThan),
+            "<=" => Some(Self::LessThanOrEqual),
+            ">" => Some(Self::GreaterThan),
+            ">=" => Some(Self::GreaterThanOrEqual),
+            _ => None,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::LessThan => "less_than",

@@ -80,6 +80,22 @@ impl AnalyzerStore {
         self.pin_revision_selection(snapshots.values(), &[])
     }
 
+    pub(super) fn pin_revisions_on_reader(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        conn: &rusqlite::Connection,
+    ) -> Result<RevisionPin> {
+        let snapshots: Vec<_> = snapshots.values().collect();
+        pin_revision_selection_with(
+            self.leases.as_deref(),
+            self.db_path.as_deref(),
+            &self.retiring_probe,
+            &snapshots,
+            &[],
+            &|pending| require_selected_revision_visible(conn, pending).map(|_| ()),
+        )
+    }
+
     /// Install a current snapshot. Even already-held revisions must pass a
     /// generation fence in the same fresh read as the retirement probe.
     #[doc(hidden)]
@@ -97,28 +113,18 @@ impl AnalyzerStore {
         require_current: &[&WorkspaceSnapshotId],
     ) -> Result<RevisionPin> {
         let snapshots: Vec<_> = snapshots.into_iter().collect();
-        if snapshots.is_empty() {
-            return Ok(RevisionPin::from_lease(None));
-        }
-        let Some(registry) = self.leases.as_ref() else {
-            if snapshots.iter().any(|snapshot| {
-                super::candidate_isolation::may_have_local_candidate(&snapshot.workspace_id)
-            }) {
+        pin_revision_selection_with(
+            self.leases.as_deref(),
+            self.db_path.as_deref(),
+            &self.retiring_probe,
+            &snapshots,
+            require_current,
+            &|pending| {
                 let reader = self.checkout_read_conn()?;
-                require_selected_revision_visible(&reader, &snapshots)?;
-            }
-            return Ok(RevisionPin::from_lease(None));
-        };
-        let lease = registry
-            .acquire(snapshots.iter().map(|snapshot| RevisionKey {
-                workspace_id: snapshot.workspace_id.as_str().to_owned(),
-                lang: snapshot.lang.clone(),
-                generation: snapshot.generation.0,
-                revision: snapshot.revision,
-            }))
-            .map_err(StoreError::new)?;
-        self.refuse_retiring_revisions(&lease, require_current, &snapshots)?;
-        Ok(RevisionPin::from_lease(Some(lease)))
+                require_selected_revision_visible(&reader, pending)?;
+                Ok(())
+            },
+        )
     }
 
     /// Pin the current head, the one read where retrying is meaningful: the
@@ -144,82 +150,81 @@ impl AnalyzerStore {
             Err(error) => Err(error),
         }
     }
+}
 
-    /// The lease-acquisition check of `workspace_revisions.retiring`, so its
-    /// ordering in `cache_leases` has one site to hold: the lease file names
-    /// the revisions already, and this read starts a fresh read transaction.
-    /// Publication-owner fences can additionally reject terminal retirement
-    /// (2), including writer staging without a reader lease. Those predicates
-    /// allow pending retirement (1) and do not repeat this acquisition protocol.
-    ///
-    /// A revision some holder in this process already confirmed, and still
-    /// holds, is not read again: the collector's rescan lists it, so it cannot
-    /// be pruned while held. The statement therefore runs on the first holder
-    /// of a revision, not on every checkout.
-    ///
-    /// The statement does not fold into a checkout lookup as the design first
-    /// proposed: the checkout stamp reads only the Rust selection epoch, and
-    /// it runs after the funnel pins, which is too late for the ordering.
-    fn refuse_retiring_revisions(
-        &self,
-        lease: &Lease,
-        require_current: &[&WorkspaceSnapshotId],
-        snapshots: &[&WorkspaceSnapshotId],
-    ) -> Result<()> {
-        let keys = lease.unverified();
-        if keys.is_empty() && require_current.is_empty() {
-            return Ok(());
-        }
-        let db_path = self
-            .db_path
-            .as_deref()
-            .expect("a store with a lease registry has a database file");
-        let mut probe = self.retiring_probe.lock().expect("retiring probe poisoned");
-        if probe.is_none() {
-            *probe = Some(
-                crate::cache_db::open_readonly_temp_connection(db_path).map_err(StoreError::new)?,
-            );
-        }
-        let conn = probe.as_mut().expect("probe opened above");
-        let tx = conn.transaction()?;
-        let contains_pending = require_selected_revision_visible(&tx, snapshots)?;
-        for snapshot in require_current {
-            super::require_current_generation(&tx, &snapshot.lang, snapshot.generation)?;
-        }
-        let mut statement = tx.prepare_cached(REVISION_RETIRING_SQL)?;
-        let mut retired = Vec::new();
-        for key in keys {
-            let retiring: Option<i64> = statement
-                .query_row(
-                    params![key.workspace_id, key.lang, key.generation, key.revision],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            // A missing row is a revision collection already removed.
-            if retiring != Some(0) {
-                retired.push(key);
-            }
-        }
-        // A store rebuilt under the holder (a cache reset) has moved on to a
-        // new generation: that is the stale-generation condition, which is
-        // what the holder's callers already handle.
-        for key in &retired {
-            super::require_current_generation(&tx, &key.lang, super::GenerationId(key.generation))?;
-        }
-        if !retired.is_empty() {
-            return Err(StoreError::revision_retired(format!(
-                "workspace revisions were retired by cache collection: {retired:?}"
-            )));
-        }
-        drop(statement);
-        tx.commit()?;
-        // A subsequent exact public pin must still run the visibility check.
-        if !contains_pending {
-            lease.confirm_unverified();
-        }
-        Ok(())
+/// The lease-acquisition check of `workspace_revisions.retiring`, so its
+/// ordering in `cache_leases` has one site to hold: the lease file names
+/// the revisions already, and this read starts a fresh read transaction.
+/// Publication-owner fences can additionally reject terminal retirement
+/// (2), including writer staging without a reader lease. Those predicates
+/// allow pending retirement (1) and do not repeat this acquisition protocol.
+///
+/// A revision some holder in this process already confirmed, and still
+/// holds, is not read again: the collector's rescan lists it, so it cannot
+/// be pruned while held. The statement therefore runs on the first holder
+/// of a revision, not on every checkout.
+///
+/// The statement does not fold into a checkout lookup as the design first
+/// proposed: the checkout stamp reads only the Rust selection epoch, and
+/// it runs after the funnel pins, which is too late for the ordering.
+fn refuse_retiring_with(
+    db_path: Option<&std::path::Path>,
+    retiring_probe: &std::sync::Mutex<Option<rusqlite::Connection>>,
+    lease: &Lease,
+    require_current: &[&WorkspaceSnapshotId],
+    snapshots: &[&WorkspaceSnapshotId],
+) -> Result<()> {
+    let keys = lease.unverified();
+    if keys.is_empty() && require_current.is_empty() {
+        return Ok(());
     }
+    let db_path = db_path.expect("a store with a lease registry has a database file");
+    let mut probe = retiring_probe.lock().expect("retiring probe poisoned");
+    if probe.is_none() {
+        *probe =
+            Some(crate::cache_db::open_readonly_temp_connection(db_path).map_err(StoreError::new)?);
+    }
+    let conn = probe.as_mut().expect("probe opened above");
+    let tx = conn.transaction()?;
+    let contains_pending = require_selected_revision_visible(&tx, snapshots)?;
+    for snapshot in require_current {
+        super::require_current_generation(&tx, &snapshot.lang, snapshot.generation)?;
+    }
+    let mut statement = tx.prepare_cached(REVISION_RETIRING_SQL)?;
+    let mut retired = Vec::new();
+    for key in keys {
+        let retiring: Option<i64> = statement
+            .query_row(
+                params![key.workspace_id, key.lang, key.generation, key.revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // A missing row is a revision collection already removed.
+        if retiring != Some(0) {
+            retired.push(key);
+        }
+    }
+    // A store rebuilt under the holder (a cache reset) has moved on to a
+    // new generation: that is the stale-generation condition, which is
+    // what the holder's callers already handle.
+    for key in &retired {
+        super::require_current_generation(&tx, &key.lang, super::GenerationId(key.generation))?;
+    }
+    if !retired.is_empty() {
+        return Err(StoreError::revision_retired(format!(
+            "workspace revisions were retired by cache collection: {retired:?}"
+        )));
+    }
+    drop(statement);
+    tx.commit()?;
+    // A subsequent exact public pin must still run the visibility check.
+    if !contains_pending {
+        lease.confirm_unverified();
+    }
+    Ok(())
+}
 
+impl AnalyzerStore {
     /// Insert the `workspace_revisions` rows `snapshots` name, for a test that
     /// selects revisions no build published. A pin refuses a revision with no
     /// row, because collection may have removed it.
@@ -252,7 +257,59 @@ impl AnalyzerStore {
     /// The registry, when this store has a database file to coordinate on.
     #[doc(hidden)]
     pub fn lease_registry(&self) -> Option<&LeaseRegistry> {
-        self.leases.as_ref()
+        self.leases.as_deref()
+    }
+}
+
+fn pin_revision_selection_with(
+    leases: Option<&LeaseRegistry>,
+    db_path: Option<&std::path::Path>,
+    retiring_probe: &std::sync::Mutex<Option<rusqlite::Connection>>,
+    snapshots: &[&WorkspaceSnapshotId],
+    require_current: &[&WorkspaceSnapshotId],
+    fallback: &dyn Fn(&[&WorkspaceSnapshotId]) -> Result<()>,
+) -> Result<RevisionPin> {
+    if snapshots.is_empty() {
+        return Ok(RevisionPin::from_lease(None));
+    }
+    let Some(registry) = leases else {
+        if snapshots.iter().any(|snapshot| {
+            super::candidate_isolation::may_have_local_candidate(&snapshot.workspace_id)
+        }) {
+            fallback(snapshots)?;
+        }
+        return Ok(RevisionPin::from_lease(None));
+    };
+    let lease = registry
+        .acquire(snapshots.iter().map(|snapshot| RevisionKey {
+            workspace_id: snapshot.workspace_id.as_str().to_owned(),
+            lang: snapshot.lang.clone(),
+            generation: snapshot.generation.0,
+            revision: snapshot.revision,
+        }))
+        .map_err(StoreError::new)?;
+    refuse_retiring_with(db_path, retiring_probe, &lease, require_current, snapshots)?;
+    Ok(RevisionPin::from_lease(Some(lease)))
+}
+
+impl super::rust_crates::RustConnectionFactory {
+    pub(super) fn pin_revisions(&self, snapshots: &WorkspaceSnapshots) -> Result<RevisionPin> {
+        let snapshots: Vec<_> = snapshots.values().collect();
+        pin_revision_selection_with(
+            self.leases.as_deref(),
+            self.db_path.as_deref(),
+            &self.retiring_probe,
+            &snapshots,
+            &[],
+            &|pending| {
+                let reader = self.readers.checkout()?;
+                require_selected_revision_visible(
+                    &reader.reader.as_ref().expect("checkout has a reader").conn,
+                    pending,
+                )
+                .map(|_| ())
+            },
+        )
     }
 }
 

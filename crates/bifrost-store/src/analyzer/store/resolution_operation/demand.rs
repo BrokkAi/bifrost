@@ -1131,6 +1131,13 @@ pub(crate) struct ClosedForwardSource<'a> {
     /// inside a reached file can finish without asking the root provider for
     /// another context, so proof reads must also see those hook publications.
     package_inventory: Option<PackageInventoryRows<'a>>,
+    go_import_lookup: Option<
+        &'a dyn Fn(
+            SemanticId,
+        ) -> Result<
+            Option<crate::analyzer::resolution::selected_context::GoRemoteImportPublication>,
+        >,
+    >,
     pub(crate) session: &'a ResolutionSession,
 }
 
@@ -1149,7 +1156,20 @@ impl<'a> ClosedForwardSource<'a> {
             arena,
             session,
             package_inventory: None,
+            go_import_lookup: None,
         }
+    }
+
+    pub(crate) fn with_go_import_lookup(
+        mut self,
+        lookup: &'a dyn Fn(
+            SemanticId,
+        ) -> Result<
+            Option<crate::analyzer::resolution::selected_context::GoRemoteImportPublication>,
+        >,
+    ) -> Self {
+        self.go_import_lookup = Some(lookup);
+        self
     }
 
     pub(crate) fn with_package_inventory_rows(
@@ -1381,6 +1401,17 @@ impl ClosedForwardSource<'_> {
 }
 
 impl BatchResolutionFragmentSource for ClosedForwardSource<'_> {
+    fn go_import_publication(
+        &self,
+        definition: SemanticId,
+    ) -> Result<Option<crate::analyzer::resolution::selected_context::GoRemoteImportPublication>>
+    {
+        match self.go_import_lookup {
+            Some(lookup) => lookup(definition),
+            None => self.base.go_import_publication(definition),
+        }
+    }
+
     fn root_reference_token(
         &self,
         reference: SemanticId,

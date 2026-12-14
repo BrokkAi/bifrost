@@ -107,6 +107,11 @@ impl ScratchCacheDir {
     pub fn bind(&self, command: &mut Command) {
         assert_cache_is_scratch(self.temp.path());
         command.env("JAVA_HOME", "");
+        // Open-pack acquisition depends on the network, the rate limit and the
+        // machine's open-pack cache, and the merge gate disables it for the
+        // whole run. A spawned process must not answer differently on a host
+        // that does not (#20402). A test of acquisition sets "0" afterwards.
+        command.env("BIFROST_OPEN_PACKS_DISABLE", "1");
         command.env(CACHE_DIR_ENV, self.temp.path());
     }
 }

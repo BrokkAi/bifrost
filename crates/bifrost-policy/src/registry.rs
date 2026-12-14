@@ -46,7 +46,7 @@ use super::source::{
     PolicySourceIdentityError, parse_rqlp_source, validate_policy_source_identity,
 };
 
-pub const MAX_REGISTERED_POLICIES: usize = 256;
+pub const MAX_REGISTERED_POLICIES: usize = brokk_bifrost_policy_api::MAX_POLICIES_PER_BATCH;
 pub const MAX_REGISTERED_ENDPOINTS: usize = 4_096;
 pub const MAX_MATCH_DIRECTORIES_PER_POLICY: usize = 64;
 pub const MAX_POLICY_MATCH_DIRECTORY_DEPTH: usize = 32;

@@ -637,6 +637,7 @@ pub struct RelationalPlanIr {
 pub(super) enum OwnFileIdentity {
     RowFile,
     PathScoped(QueryValueKind),
+    ProgramPointWireId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,13 +680,13 @@ impl RelationalPlanIr {
 
     /// A retained upper-bound violation can be witnessed by a subset of the
     /// rows from one file. A clean upper-bound verdict still requires coverage.
-    pub fn is_presence_only_monotone_single_binding(&self) -> bool {
+    pub fn is_presence_only_monotone(&self) -> bool {
         let total_sources = self
             .relations
             .iter()
             .filter(|relation| matches!(relation.op, IrRelationOp::Source { .. }))
             .count();
-        if total_sources != 1 || self.assertions.is_empty() {
+        if total_sources == 0 || self.assertions.is_empty() {
             return false;
         }
         let needed = self.needed_relations();
@@ -695,6 +696,18 @@ impl RelationalPlanIr {
                 continue;
             }
             match &relation.op {
+                IrRelationOp::Join {
+                    left,
+                    right,
+                    kind: IrJoinKind::Inner,
+                    ..
+                } => {
+                    if has_group.get(left.0).copied().unwrap_or(true)
+                        || has_group.get(right.0).copied().unwrap_or(true)
+                    {
+                        return false;
+                    }
+                }
                 IrRelationOp::Join { .. } => return false,
                 IrRelationOp::Source { .. } => {}
                 IrRelationOp::Filter { input, .. } | IrRelationOp::Project { input, .. } => {

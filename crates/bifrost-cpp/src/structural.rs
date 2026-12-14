@@ -1,5 +1,7 @@
 //! C++ structural spec for `query_code`.
 
+use brokk_bifrost_core::analyzer::tree_walk::{has_ancestor_of_kinds, has_recovery_ancestor};
+
 use crate::graph::resolver::cpp_member_call_callee;
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::statement_facts::StatementFactKind;
@@ -74,7 +76,7 @@ pub fn cpp_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite {
         || has_recovery_ancestor(call)
     {
         CallResultUse::Open(CallResultUseOpenReason::RecoveredSyntax)
-    } else if has_deferred_ancestor(call) {
+    } else if has_ancestor_of_kinds(call, &["lambda_expression"]) {
         CallResultUse::Open(CallResultUseOpenReason::DeferredContext)
     } else {
         let mut expression = call;
@@ -146,26 +148,6 @@ fn cpp_type_is_void(type_node: Node<'_>, source: &str) -> bool {
     })
 }
 
-fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.is_error() || parent.is_missing() {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
-fn has_deferred_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "lambda_expression" {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
 fn cpp_static_cast_to_void(call: Node<'_>, source: &str) -> bool {
     if call.kind() != "call_expression" {
         return false;
@@ -210,18 +192,12 @@ pub struct CppCallResultUseIndex {
 
 impl CppCallResultUseIndex {
     pub fn new(root: Node<'_>, source: &str) -> Self {
-        let mut sites = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if matches!(node.kind(), "call_expression" | "new_expression")
-                && !cpp_cast_call(node, source)
-            {
-                sites.push(cpp_call_result_use(node, source));
-            }
-            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
-        }
         Self {
-            inner: CallResultUseIndex::new(sites),
+            inner: CallResultUseIndex::from_tree(root, |node| {
+                (matches!(node.kind(), "call_expression" | "new_expression")
+                    && !cpp_cast_call(node, source))
+                .then(|| cpp_call_result_use(node, source))
+            }),
         }
     }
 

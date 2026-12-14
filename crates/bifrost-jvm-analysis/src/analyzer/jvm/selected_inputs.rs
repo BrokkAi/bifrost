@@ -20,7 +20,6 @@ use super::dependency_discovery::{
 pub(crate) struct SelectedInputs {
     files: Arc<BTreeSet<ProjectFile>>,
     file_set_digest: [u8; 32],
-    omissions_digest: [u8; 32],
     omissions: Arc<Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>>,
     manifests: BTreeMap<PathBuf, ManifestCapture>,
     /// The first manifest the listing names that the disk could not give: gone,
@@ -51,7 +50,7 @@ struct RetainedChecks {
 
 impl RetainedChecks {
     fn same_as(&self, other: &Self) -> bool {
-        omissions_digest(&self.symlinks) == omissions_digest(&other.symlinks)
+        same_omissions(&self.symlinks, &other.symlinks)
             && self.unlisted_parents == other.unlisted_parents
     }
 }
@@ -64,6 +63,90 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: omission validation must compare all evidence and preserve duplicate rows"
+    )]
+    fn omission_comparison_preserves_complete_evidence() {
+        use brokk_bifrost_core::analyzer::project::{
+            BoundedConfigurationEntry, BoundedListingResolver, BoundedTreeOmission,
+            ConfigurationListingError, ListingUnknown, WorkspaceFileOmission,
+            WorkspaceFileOmissionReason,
+        };
+        struct Resolver;
+        impl BoundedListingResolver for Resolver {
+            fn any_omitted_configuration_file(
+                &self,
+                _keep: &dyn Fn(&str, BoundedConfigurationEntry) -> bool,
+                _may_hide_below: &dyn Fn(&str) -> bool,
+                _cancellation: &brokk_bifrost_core::CancellationToken,
+            ) -> Result<bool, ConfigurationListingError> {
+                unimplemented!()
+            }
+            fn omitted_files(&self, _files: &[&str]) -> Result<Vec<String>, ListingUnknown> {
+                unimplemented!()
+            }
+            fn dirs_with_omissions(&self, _dirs: &[&str]) -> Result<Vec<String>, ListingUnknown> {
+                unimplemented!()
+            }
+            fn changed_paths(
+                &self,
+                _other: &dyn BoundedListingResolver,
+            ) -> Result<Vec<String>, ListingUnknown> {
+                unimplemented!()
+            }
+        }
+        let base = WorkspaceFileOmission {
+            path: "link".into(),
+            reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+            link_target: Some("docs".into()),
+            directory_entries: None,
+            bounded: None,
+        };
+        let mut target = base.clone();
+        target.link_target = Some("other".into());
+        let mut empty = base.clone();
+        empty.directory_entries = Some(Arc::from([]));
+        let mut entry = base.clone();
+        entry.directory_entries = Some(Arc::from([PathBuf::from("a")]));
+        let mut bounded = base.clone();
+        bounded.bounded = Some(Arc::new(BoundedTreeOmission::new(
+            git2::Oid::zero(),
+            Vec::<String>::new(),
+        )));
+        let mut other_bounded = base.clone();
+        other_bounded.bounded = Some(Arc::new(BoundedTreeOmission::new(
+            git2::Oid::zero(),
+            vec!["different".to_owned()],
+        )));
+        let mut resolved = base.clone();
+        resolved.bounded = Some(Arc::new(
+            BoundedTreeOmission::new(git2::Oid::zero(), Vec::<String>::new())
+                .with_resolver(Arc::new(Resolver)),
+        ));
+        let row = std::slice::from_ref(&base);
+        assert!(!same_omissions(&[base.clone(), base.clone()], row));
+        for different in [&target, &empty, &entry, &bounded, &resolved] {
+            assert!(!same_omissions(row, std::slice::from_ref(different)));
+        }
+        assert!(!same_omissions(
+            std::slice::from_ref(&empty),
+            std::slice::from_ref(&entry)
+        ));
+        assert!(!same_omissions(
+            std::slice::from_ref(&bounded),
+            std::slice::from_ref(&resolved)
+        ));
+        assert!(!same_omissions(
+            std::slice::from_ref(&bounded),
+            std::slice::from_ref(&other_bounded)
+        ));
+        assert!(same_omissions(
+            &[bounded.clone(), resolved.clone()],
+            &[resolved, bounded]
+        ));
+    }
 
     fn setup() -> (TempDir, Arc<FilesystemProject>) {
         let temp = TempDir::new().unwrap();
@@ -174,7 +257,7 @@ mod tests {
     }
 
     /// A symlink is an omission, not a listed file. Capture stores walk 1's
-    /// omission digest; validation must see the link that appears afterwards.
+    /// omissions; validation must see the link that appears afterwards.
     #[cfg(unix)]
     #[test]
     #[hardwon("#16262: validate_scope compared walk 1's omissions with themselves")]
@@ -188,7 +271,7 @@ mod tests {
                 selected.validate(project.as_ref()),
                 Err(CaptureDrift::FileSet(path)) if path == std::path::Path::new(".")
             ),
-            "a symlink created after capture must change the omission digest"
+            "a symlink created after capture must change the omissions"
         );
     }
 }
@@ -252,20 +335,38 @@ fn digest(files: &BTreeSet<ProjectFile>) -> [u8; 32] {
     hash.finish()
 }
 
-fn omissions_digest(
-    omissions: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
-) -> [u8; 32] {
-    let mut entries = omissions
-        .iter()
-        .map(|item| (&item.path, format!("{:?}", item.reason)))
-        .collect::<Vec<_>>();
-    entries.sort();
-    let mut hash = CanonicalHasher::new(b"jvm-manifest-omissions:v1");
-    for (path, reason) in entries {
-        hash.field("path", path.as_os_str().as_encoded_bytes());
-        hash.field("reason", reason.as_bytes());
+/// Compare every omission occurrence, including whether bounded evidence has a resolver.
+fn same_omissions(
+    left: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
+    right: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
+) -> bool {
+    if left.len() != right.len() {
+        return false;
     }
-    hash.finish()
+    if left.is_empty() {
+        return true;
+    }
+    fn keys(
+        rows: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
+    ) -> Vec<(
+        &brokk_bifrost_core::analyzer::project::WorkspaceFileOmission,
+        Option<bool>,
+    )> {
+        let mut rows = rows
+            .iter()
+            .map(|row| {
+                (
+                    row,
+                    row.bounded
+                        .as_ref()
+                        .map(|bounded| bounded.resolver().is_some()),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
+    keys(left) == keys(right)
 }
 
 #[cfg(test)]
@@ -332,7 +433,6 @@ pub(crate) fn capture_listing(
         }
         SelectedInputs {
             file_set_digest: digest(&files),
-            omissions_digest: omissions_digest(&omissions),
             omissions,
             files,
             manifests,
@@ -383,6 +483,7 @@ fn classify_manifest_paths(
         .into_iter()
         .filter_map(|(path, reason)| {
             Some(WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path,
                 reason: reason?,
@@ -581,7 +682,7 @@ impl SelectedInputs {
                     }
                 }
                 if digest(&current) != self.file_set_digest
-                    || omissions_digest(&omissions) != self.omissions_digest
+                    || !same_omissions(&omissions, &self.omissions)
                 {
                     return Err(CaptureDrift::FileSet(PathBuf::from(".")));
                 }

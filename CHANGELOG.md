@@ -7,6 +7,196 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-14
+
+### Added
+
+- A new extended MCP tool, `file_graph`, returns the whole-workspace file
+  dependency graph (`files`, `edges`, `complete`, `incomplete`) built from the
+  existing import resolution. It takes no arguments in this version
+  (#20851).
+- `compute_cyclomatic_complexity` and `compute_cognitive_complexity` return
+  structured, paginated rows with a completeness account, accept directory,
+  glob and whole-workspace scopes, can exclude tests, and honour
+  cancellation (#20870).
+- RQL gains a Rust `value-transfers` operator
+  (`(value-transfers [:direction "upstream"|"downstream"] [:port ...]
+  [:depth 0..8] SEED)`). It traces where a value at a procedure's `return`,
+  `argument`, `write` or `input` port comes from or goes to, and at
+  `:depth` 1 to 8 crosses proven calls in both directions. A trace stopped by
+  the 16-gap listing cap is reported as `semantic_analysis_partial`, not
+  `execution_budget_exhausted` (#20436, #20511, #20529, #20595, #20623,
+  #20626, #20681, #20933).
+- RQL `contract_cases` rows carry per-case state `dependencies` and writes, and
+  the default `depth=1` no longer implies callee substitution that is not
+  implemented (#20391).
+- Policy document schema is 6, up from 5. Policies that filter, project or
+  join on `path` over the `declaration`, `structural_match`, `call_shape`,
+  `call_site` and `call_binding` row domains now require schema 6, and older
+  engines refuse them. The engine advertises the `branch-relation-runs`
+  capability for the `branch_relation.run_start_ordinal` and
+  `intervening_arms` fields (#21296, #20710).
+- A policy batch may hold up to 1,024 policies, up from 256, in the CLI and
+  MCP, so a full policy catalog runs in one invocation (#21392).
+- RQL `(module :decorators ...)` accepts the `:decorators` role constraint,
+  matching Rust `#[...]` attributes on modules (#21359).
+- PHP fixed double-quoted strings, heredocs and nowdocs without interpolation
+  decode to exact string values for string-value matching (#21394).
+- Python list, tuple, set and dict literals record whether their elements are
+  fully represented, so `count :elements` gives definite answers there. An
+  ordered `:elements [...]` miss on an owner whose elements are not fully
+  represented is now unknown (`structural_role_coverage_incomplete`) instead
+  of false (#21055, #21104).
+- Python `python_implicit_string_concatenation` emits one finding per
+  unparenthesized concatenated group, anchored on the whole group, and
+  separates an unambiguous same-line missing comma from a deliberately wrapped
+  literal (#20542).
+- Rust and Python `await`: a directly awaited `async` body is entered at the
+  await resume, so a value passed into an awaited call reaches the result.
+  `flow_query` observes await value endpoints and selects a method call by
+  its name (#20720, #20811, #20755, #20479).
+- Rust standard-library `Some`, `Ok` and `Err` constructor calls carry the
+  absent-sibling witness of their exclusive variant, and Rust model calls
+  whose formal is the callee's own generic parameter close instead of staying
+  `possible` (#20893, #20524).
+- Rust `get_definition` on a qualified external trait impl header such as
+  `impl std::fmt::Display for X` resolves to the external trait instead of
+  staying incomplete (#20425).
+- A Rust rename that hits the call-site or file limit reports
+  `too_many_callsites` or `too_many_files` instead of `incomplete_analysis`
+  (#20318).
+- Sparse checkouts: tracked paths that are absent because of `skip-worktree`
+  no longer count as workspace files, which removed missing-source omissions
+  on sparse repositories (#21095).
+- JVM dead code no longer reports members that the language reaches without a
+  spelled call: overriding and implementing methods, annotation-driven entry
+  points, launchers, serialization hooks, reflection and functional-interface
+  reach, Scala structural calls, Kotlin operators, Scala `implicit`/`given`
+  members, Java record accessors and component fields. A vetoed member is
+  skipped with an inconclusive reason, not reported (#20672, #20693, #20785,
+  #20924, #20943, #21059, #21412).
+- Rust dead code no longer reports trait implementation methods, associated
+  constants or associated types (#21052).
+
+### Changed
+
+- Rust resolution is prepared on demand, like the other languages: a cold
+  parse stores source facts only, and the first request that needs Rust
+  resolution prepares it. A request whose deadline passes while preparation
+  runs reports a retryable `StillPreparing`, and a read-only or hosted view
+  that was never prepared reports `NotPrepared` instead of an empty answer.
+  Readiness now survives pack activation and is certified from one SQLite
+  snapshot under a wait scoped to Rust writers, so the first Rust request on
+  a busy fresh server answers after preparation instead of failing with no
+  results (#20768, #21084, #21248, #21325).
+- Cache upgrade: in-place migrations 600 (a covering index for convention
+  point lookups) and 601 (triggers that maintain Rust selection epochs)
+  upgrade an existing cache without a cold rebuild. The Java store salt and
+  the Java, Kotlin and Scala resolution bundles change, so the first run
+  after upgrading rebuilds the Java canonical-source and resolution facts
+  and the Kotlin and Scala resolution facts (#21335, #20911, #20688, #20827,
+  #20833).
+- Relational policy assertions honour `(on-unknown :verdict ...)` for
+  explicit `may` evidence. By default a verdict backed by `may` rows is
+  withheld as an unmet obligation instead of published as a `possible`
+  finding; a definite lower bound from a monotone aggregate (`count`,
+  `count-distinct`, `sum`, `max`) still publishes. Policies that need the old
+  findings add `treat-may-as-finding` (#21111).
+- Several answers that could be wrong or unstable now report incomplete or
+  fail closed: Rust `ancestors` for a type with a custom derive, attribute
+  macro or unsupported union root (#21408); a native member lookup whose
+  only candidates were removed by access rules is incomplete with an
+  access-denied reason, not a confident absence, such as a Rust private
+  field (#20430); procedure summaries
+  that are partial or fenced during result-contract derivation (#21093);
+  JS/TS and PHP type flow past an owner whose semantic-model member inventory
+  is open (#20585); Python assertion subjects on an open receiver hierarchy
+  and Python hierarchies after a stopped read (#21397, #21333); Java
+  records with a damaged header and Kotlin classes whose damaged constructor
+  header hides a property (#21314, #21411).
+- Cached keyed fact reads keep only request-local evidence, so an answer no
+  longer depends on which unrelated requests shared its read. Some answers
+  that were incomplete are now complete (#21003).
+- Typed execution causes are kept in taint batch failures, typestate selector
+  stops and RQL receiver failures, and call-relation diagnostics print
+  readable bounded records instead of Rust `Debug` blobs (#20574, #20576,
+  #20339, #20303, #20459).
+- Repeated identical dispatch coverage reasons in `call_bindings`
+  diagnostics are listed once with a repeat count, and `query_code` prints
+  shared diagnostic evidence once per page cluster (#21075, #21176).
+- Directory symlinks: a tracked directory symlink no longer makes the whole
+  workspace `partial_discovery`. Certified, contained links are covered per
+  entry and per language family, configuration inputs through a link keep
+  their coverage, a refused JS/TS `tsconfig` `extends` fails closed, and the
+  cached listing refreshes when an unlisted symlink path is added. Dependency
+  discovery for npm, Python, Ruby, Rust, Go and the JVM honours listing
+  omissions, and the `git check-ignore` step is time- and size-bounded
+  (#20850, #20898, #21041, #21045, #21068, #21144, #21163, #21182, #21254,
+  #21414).
+- A Rust companion pack of a pinned std pack reports the pinned release in its
+  activation decision, not "the project's toolchain is unpinned" (#20675).
+- `analyze_diff` with `call_edges="omit"` no longer waits behind the
+  background workspace build on a cold Rust repository, and refuses a bare
+  repository's worktree endpoint with its documented guidance (#21112,
+  #21223, #21237).
+- `scan_usages_by_reference` and `scan_usages_by_location` validate their
+  arguments before workspace preparation, so a bad argument is reported at
+  once on a fresh Rust workspace (#21129).
+
+### Fixed
+
+- A multi-release JAR no longer breaks JVM resolution on the default route. A
+  JAR whose only versioned entry is `META-INF/versions/9/module-info.class`
+  (for example gson 2.10.1, jackson-databind, kotlin-stdlib and byte-buddy)
+  is selected again, and a well-formed multi-release JAR with versioned
+  classes no longer makes the JVM reader refuse the whole workspace with
+  "JVM selection shards unavailable". Lookups that depend on such a JAR still
+  report incomplete (#21028, #21029).
+- Scala taint runs over a cold JVM workspace no longer fail with
+  `StaleResolution` ("JVM provider inventory changed during the request"):
+  JVM external inventory and catalog bindings are prepared before the policy
+  scope opens (#21275).
+- A repeated sbt `ThisBuild / scalaVersion` with an explicit root project is
+  counted once per owner (#20713).
+- Scala resolution no longer panics on a method with several type-parameter
+  clauses, on structural refinement members, or on repeated parameters,
+  path lowering and typed-lowering violations (#20745, #20804, #20813,
+  #21027).
+- Java: exact binary and source JAR pairs use the binary JAR as the only
+  declaration authority, so one unrelated rejected declaration no longer drops
+  inherited-call bindings; external nested supertypes such as `Map.Entry` are
+  certified; and three leaks that let a partial dependency pack claim more
+  completeness than it certified are closed (#21050, #21166, #21194).
+- Rust: `imports_of` and `importers_of` keep proven edges and avoid
+  full-workspace rebuilds when another file lacks a summary certificate
+  (#20843); whole-graph `usage_graph` and `dead_code` runs no longer fail
+  with a conflicting hierarchy completion (#20952, #21003); cognitive
+  complexity is computed from file declarations, fixing repeated visits of
+  Rust cross-file `impl` blocks (#20601).
+- Python: annotated class fields written in methods resolve as instance
+  fields (#21307); a pending semantic-model view no longer panics the
+  descendant fallback, and class-set caches no longer serve stale hits across
+  semantic-model activation changes (#21312, #21327); a PEP 695 alias keeps a
+  deterministic hierarchy reason (#21429).
+- A deadlock between a catalog writer and a semantic-pack session lookup is
+  removed (#21308).
+
+### Performance
+
+- Rust resolution on large workspaces is cheaper. Cold preparation overlaps
+  parsing with a bounded publisher instead of serializing on SQLite writes;
+  one cold verification pass runs per fresh server, and each crate fills the
+  unit selection only when its probe misses; and bounded or seekable SQL
+  replaces scans in closure binder contexts, active placement, stage
+  allocation, inventory imports, implicit-prelude placement, boundary
+  imports and macro-frontier discovery. Rust `member_family` lookups skip
+  declarations that cannot be trait members (a `value_transfers` query that
+  became 3.3 times slower in CPU recovers) (#20491, #21248, #20361, #20372,
+  #20386, #21071, #21098, #21128, #21270, #21380, #21401, #21240).
+- Warm `run_policy` skips unrelated declarations when preparing procedure
+  summary review candidates, and the semantic-pack shard selector is
+  memoized per catalog handle (#20918, #21133).
+
 ## [0.16.0] - 2026-12-08
 
 ### Added

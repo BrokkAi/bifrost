@@ -1,5 +1,24 @@
 use std::path::{Component, Path, PathBuf};
 
+/// Append one normal component literally.
+///
+/// `PathBuf::push` reparses what it is given: on Windows a component that
+/// starts with a drive-shaped prefix but has no root, such as `a:b.db`,
+/// replaces the whole buffer. Lexical normalizers must preserve every
+/// component instead, including names Win32 cannot represent, because those
+/// spellings still decide namespace questions before any filesystem probe.
+pub fn push_literal_component(path: &mut PathBuf, component: &std::ffi::OsStr) {
+    let ends_with_separator = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|byte| matches!(byte, b'/' | b'\\'));
+    if !path.as_os_str().is_empty() && !ends_with_separator {
+        path.as_mut_os_string().push(std::path::MAIN_SEPARATOR_STR);
+    }
+    path.as_mut_os_string().push(component);
+}
+
 /// Lexically normalize a path while preserving its absolute/relative form.
 ///
 /// On Windows, ordinary and verbatim disk/UNC prefixes collapse to the same
@@ -17,11 +36,18 @@ impl NormalizePath for PathBuf {
                 std::path::Component::Prefix(prefix) => {
                     push_normalized_windows_prefix(&mut normalized, prefix);
                 }
+                #[cfg(not(windows))]
+                std::path::Component::Prefix(_) => {
+                    unreachable!("a non-Windows path has no prefix component")
+                }
                 std::path::Component::CurDir => {}
                 std::path::Component::ParentDir => {
                     normalized.pop();
                 }
-                component => normalized.push(component.as_os_str()),
+                std::path::Component::RootDir => normalized.push(component.as_os_str()),
+                std::path::Component::Normal(name) => {
+                    push_literal_component(&mut normalized, name);
+                }
             }
         }
         normalized

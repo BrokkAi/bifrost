@@ -481,6 +481,30 @@ pub(crate) fn search_symbols_with_cap(
     max_ranked_candidates: usize,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> SearchSymbolsResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        cancellation,
+        || {
+            search_symbols_once(
+                analyzer,
+                params.clone(),
+                max_ranked_candidates,
+                cancellation,
+            )
+        },
+        |result, detail| {
+            result.truncated = true;
+            result.note = merge_invalid_patterns_note(Some(detail), &result.invalid_patterns);
+        },
+    )
+}
+
+fn search_symbols_once(
+    analyzer: &dyn IAnalyzer,
+    params: SearchSymbolsParams,
+    max_ranked_candidates: usize,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> SearchSymbolsResult {
     let _query_scope = AnalyzerQueryScope::with_optional_cancellation(analyzer, cancellation);
     let _scope = profiling::scope("searchtools::search_symbols");
     // Matched declarations and their FQNs come from file reads that may be
@@ -988,7 +1012,27 @@ pub fn get_symbol_locations(
     get_symbol_locations_with_cancellation(analyzer, params, None)
 }
 
+fn published_model_uri_match(analyzer: &dyn IAnalyzer, symbol: &str) -> bool {
+    symbol.starts_with("bifrost-model://") && analyzer.semantic_model_overlay_read().published().is_some_and(|overlay| {
+        let matched = overlay.symbols_at_uri(symbol);
+        !matched.records.is_empty() || matches!(matched.disposition, brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(_))
+    })
+}
+
 pub fn get_symbol_locations_with_cancellation(
+    analyzer: &dyn IAnalyzer,
+    params: SymbolLookupParams,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> SymbolLocationsResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        cancellation,
+        || get_symbol_locations_once(analyzer, params.clone(), cancellation),
+        |_, _| {},
+    )
+}
+
+fn get_symbol_locations_once(
     analyzer: &dyn IAnalyzer,
     params: SymbolLookupParams,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
@@ -1003,6 +1047,12 @@ pub fn get_symbol_locations_with_cancellation(
         }
         if symbol.trim().is_empty() {
             return None;
+        }
+        if published_model_uri_match(analyzer, &symbol) {
+            return Some(Err(path_like_symbol_not_found_input(
+                symbol,
+                PathLikeSymbolGuidanceContext::SymbolLookup,
+            )));
         }
 
         // Every distinct definition the selector names is reported, not
@@ -1159,6 +1209,23 @@ pub fn get_definitions_by_location_with_cancellation(
     GetDefinitionResult { results }
 }
 
+// The LSP position path has already prepared the file's language family.
+pub(super) fn get_definitions_by_location_prepared_with_cancellation(
+    analyzer: &dyn IAnalyzer,
+    params: GetDefinitionParams,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> GetDefinitionResult {
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let results = get_navigation_by_location_prepared(
+        analyzer,
+        scope.token(),
+        params,
+        NavigationOperation::Definition,
+        cancellation,
+    );
+    GetDefinitionResult { results }
+}
+
 pub fn get_declarations_by_location(
     analyzer: &dyn IAnalyzer,
     params: GetDefinitionParams,
@@ -1249,6 +1316,16 @@ fn get_navigation_by_location_with_cancellation(
             .collect();
     }
 
+    get_navigation_by_location_prepared(analyzer, _token, params, operation, cancellation)
+}
+
+fn get_navigation_by_location_prepared(
+    analyzer: &dyn IAnalyzer,
+    _token: QueryToken<'_>,
+    params: GetDefinitionParams,
+    operation: NavigationOperation,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Vec<DefinitionLookupResult> {
     let resolver = WorkspaceFileResolver::for_analyzer(analyzer);
     let mut pending = Vec::new();
     let mut results: Vec<Option<DefinitionLookupResult>> = vec![None; params.references.len()];
@@ -1716,6 +1793,14 @@ pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> 
                 .collect(),
         };
     }
+    get_type_by_location_prepared(analyzer, params)
+}
+
+// The LSP position path has already prepared the file's language family.
+pub(super) fn get_type_by_location_prepared(
+    analyzer: &dyn IAnalyzer,
+    params: GetTypeParams,
+) -> GetTypeResult {
     let query_scope = AnalyzerQueryScope::new(analyzer);
     let resolver = WorkspaceFileResolver::for_analyzer(analyzer);
     let mut pending = Vec::new();
@@ -4240,6 +4325,7 @@ shards:
             .build();
         let workspace =
             project.workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let registration = register_workspace_semantic_models(
             project.root(),

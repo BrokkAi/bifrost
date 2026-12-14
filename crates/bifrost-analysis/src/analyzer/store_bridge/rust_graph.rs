@@ -238,6 +238,7 @@ fn stage_rust_reference_edge_batches_in_files(
         &mut rules,
         &unit_files,
         maximum_batch_size,
+        None,
         cancellation,
         context_metrics,
         &mut projector,

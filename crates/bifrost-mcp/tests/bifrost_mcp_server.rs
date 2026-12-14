@@ -650,6 +650,7 @@ fn bifrost_searchtools_server_speaks_mcp_stdio() {
             "get_symbol_locations",
             "get_symbol_ancestors",
             "most_relevant_files",
+            "file_graph",
             "get_file_contents",
             "search_file_contents",
             "find_files_containing",
@@ -1256,6 +1257,141 @@ fn cognitive_complexity_reports_every_supported_language_in_one_mcp_call() {
         assert!(
             report.contains(&format!("{function}: 3")),
             "missing {function} from report:\n{report}"
+        );
+    }
+
+    drop(stdin);
+    let status = child.wait().expect("wait bifrost");
+    assert!(status.success(), "bifrost exited unsuccessfully: {status}");
+}
+
+#[test]
+fn complexity_tools_publish_structured_rows_paging_and_reject_a_zero_limit() {
+    let workspace = InlineTestProject::new()
+        .file(
+            "src/lib.rs",
+            "pub fn busy(a: bool, b: bool) -> i32 {\n    if a && b { 1 } else if a { 2 } else { 3 }\n}\n\npub fn flat() -> i32 {\n    1\n}\n",
+        )
+        .file(
+            "src/other.rs",
+            "pub fn other(a: bool) -> i32 {\n    if a { 1 } else { 2 }\n}\n",
+        )
+        .file(
+            "src/tests/check_test.rs",
+            "pub fn checks(a: bool) -> i32 {\n    if a { 1 } else { 2 }\n}\n",
+        )
+        .build();
+
+    let mut child = spawn_server(workspace.root(), "searchtools", &[]);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
+    initialize_session(&mut stdin, &mut reader, &mut stderr);
+
+    let listed = round_trip(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    );
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    for name in [
+        "compute_cyclomatic_complexity",
+        "compute_cognitive_complexity",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .expect("complexity descriptor");
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["include_tests"]["default"], false, "{tool}");
+        assert_eq!(properties["include_all"]["default"], false, "{tool}");
+        assert_eq!(properties["limit"]["minimum"], 1, "{tool}");
+        assert!(tool["inputSchema"].get("required").is_none(), "{tool}");
+    }
+
+    let workspace_root = workspace.root().display().to_string();
+    let mut call = |id: u64, name: &str, arguments: Value| {
+        round_trip(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )
+    };
+
+    for (id, name) in [
+        (10, "compute_cyclomatic_complexity"),
+        (11, "compute_cognitive_complexity"),
+    ] {
+        // No `file_paths`: the whole workspace. Tests are excluded by default.
+        let response = call(id, name, json!({ "threshold": 1, "include_all": true }));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["complete"], true, "{result}");
+        assert_eq!(result["scope"]["whole_workspace"], true, "{result}");
+        let paths: Vec<&str> = result["functions"]
+            .as_array()
+            .expect("functions")
+            .iter()
+            .map(|row| row["path"].as_str().expect("path"))
+            .collect();
+        assert!(!paths.contains(&"src/tests/check_test.rs"), "{result}");
+        assert_eq!(paths.len(), 3, "{result}");
+        assert_eq!(result["summary"]["test_functions_excluded"], 1, "{result}");
+        assert_eq!(
+            result["page"]["total"],
+            result["summary"]["functions_matching"]
+        );
+        assert_eq!(result["page"]["truncated"], false, "{result}");
+        let row = &result["functions"][0];
+        assert!(
+            row["declaration_id"]
+                .as_str()
+                .expect("id")
+                .starts_with("decl:v1:"),
+            "{row}"
+        );
+        assert_eq!(row["is_test"], false, "{row}");
+
+        let second = call(
+            id + 10,
+            name,
+            json!({ "include_all": true, "limit": 1, "offset": 1, "include_tests": true }),
+        );
+        let page = &second["result"]["structuredContent"];
+        assert_eq!(page["page"]["returned"], 1, "{page}");
+        assert_eq!(page["page"]["total"], 4, "{page}");
+        assert_eq!(page["page"]["next_offset"], 2, "{page}");
+        assert_eq!(page["page"]["truncated"], true, "{page}");
+        assert_eq!(page["truncated"], true, "{page}");
+
+        let zero = call(id + 20, name, json!({ "limit": 0 }));
+        assert_eq!(zero["error"]["code"], -32602, "{zero}");
+
+        // The absolute workspace root selects the whole workspace, like `.`;
+        // it is not a blank selector.
+        let root = call(
+            id + 30,
+            name,
+            json!({ "file_paths": [workspace_root], "threshold": 1, "include_all": true }),
+        );
+        assert_eq!(root["result"]["isError"], false, "{root}");
+        let by_root = &root["result"]["structuredContent"];
+        assert_eq!(by_root["complete"], true, "{name}: {by_root}");
+        assert_eq!(
+            by_root["functions"].as_array().map(Vec::len),
+            Some(3),
+            "{name}: {by_root}"
+        );
+        assert!(
+            by_root["scope"].get("invalid_paths").is_none(),
+            "{name}: {by_root}"
         );
     }
 
@@ -4851,7 +4987,7 @@ fn legacy_clients_never_see_a_result_type() {
 
 /// The tools whose `structuredContent` shapes are published as contracts.
 /// published tool answers with a shape that is not yet a declared contract.
-const OUTPUT_SCHEMA_TOOLS: [&str; 18] = [
+const OUTPUT_SCHEMA_TOOLS: [&str; 21] = [
     "query_code",
     "query_code_diagnostics",
     "update_paths",
@@ -4870,6 +5006,9 @@ const OUTPUT_SCHEMA_TOOLS: [&str; 18] = [
     "get_definitions_by_location",
     "report_structural_clone_smells",
     "report_test_assertion_smells",
+    "compute_cyclomatic_complexity",
+    "compute_cognitive_complexity",
+    "file_graph",
 ];
 
 #[test]
@@ -7251,7 +7390,16 @@ fn light_lookup_overtakes_long_usage_scan() {
     // release-gate legs and 267.1 s under heavy host load (#10711), so a
     // 120 s cap measured the host rather than the ordering (#13982). The
     // profile's 600 s terminate-after remains the hang detector.
-    const COLD_WORKSPACE_READINESS_BUDGET: Duration = Duration::from_secs(480);
+    //
+    // #20768 moved the whole-workspace Rust crate reconciliation out of that
+    // cold build and into the first resolution-consuming request. For these
+    // 301 detached crate roots the reconciliation takes 60-130 s, so the
+    // first warm-up request below can outlive the server's production 60 s
+    // interactive budget. Its resolution flight is keyed to the session build
+    // token and keeps running after a request deadline, so the warm-up retries
+    // within this same setup budget and joins the flight. The measured
+    // ordering calls keep their production budgets.
+    const COLD_WORKSPACE_SETUP_BUDGET: Duration = Duration::from_secs(480);
     let ready = common::mcp_wire::round_trip_when_ready_with_watchdog(
         &mut stdin,
         &mut reader,
@@ -7265,26 +7413,41 @@ fn light_lookup_overtakes_long_usage_scan() {
                 "arguments": {}
             }
         }),
-        COLD_WORKSPACE_READINESS_BUDGET,
+        COLD_WORKSPACE_SETUP_BUDGET,
     );
     assert_eq!(ready["result"]["isError"], false, "{ready}");
 
-    // Warm the lookup once so the measured run is dispatch plus a cache hit,
-    // not cold workspace readiness or first-touch hydration.
-    let warm = round_trip(
-        &mut stdin,
-        &mut reader,
-        &mut stderr,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 60,
-            "method": "tools/call",
-            "params": {
-                "name": "get_symbol_sources",
-                "arguments": { "symbols": ["hot.rs#Hot"] }
-            }
-        }),
-    );
+    // Warm the lookup until its first-touch hydration settles, so the measured
+    // run is dispatch plus a cache hit, not cold workspace readiness or
+    // first-touch hydration.
+    let warm_deadline = std::time::Instant::now() + COLD_WORKSPACE_SETUP_BUDGET;
+    let warm = loop {
+        let warm = round_trip(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_symbol_sources",
+                    "arguments": { "symbols": ["hot.rs#Hot"] }
+                }
+            }),
+        );
+        let retry = warm["result"]["isError"] == true
+            && warm["result"]["_meta"]["io.bifrost/incomplete"]["completion"]["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == "deadline_exceeded"));
+        if !retry {
+            break warm;
+        }
+        assert!(
+            std::time::Instant::now() < warm_deadline,
+            "first-touch Rust resolution did not settle within {COLD_WORKSPACE_SETUP_BUDGET:?}: {warm}"
+        );
+    };
     assert_eq!(warm["result"]["isError"], false, "{warm}");
 
     // Heavy first on the wire, light second. With fair scheduling the light

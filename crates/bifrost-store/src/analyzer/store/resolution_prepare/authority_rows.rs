@@ -8,7 +8,8 @@ pub(crate) const NODE_PROVENANCE_SQL: &str =
 pub(crate) const SEMANTIC_SITES_SQL: &str =
     "SELECT site, namespace FROM resolution_sites WHERE blob_id=?1 AND site=?2 AND role=?4";
 
-pub(crate) const SEMANTIC_SITES_2_SQL: &str = "SELECT site, namespace FROM resolution_sites WHERE blob_id=?1 AND start_byte=?2 AND end_byte=?3 AND role=?4 ORDER BY site";
+pub(crate) const SEMANTIC_SITES_2_SQL: &str = "SELECT site, namespace FROM resolution_sites WHERE blob_id=?1 AND start_byte=?2 AND end_byte=?3 AND role=?4 AND site_kind IS NOT ?5 ORDER BY site";
+pub(crate) const CONVENTION_SITES_SQL: &str = "SELECT site, namespace FROM resolution_sites WHERE blob_id=?1 AND start_byte=?2 AND end_byte=?3 AND role=?4 AND site_kind=?5 ORDER BY site";
 
 pub(crate) const SEMANTIC_SITES_3_SQL: &str = "SELECT s.site, s.namespace FROM source_declarations d JOIN source_native_declaration_bridges b ON b.blob_id=d.blob_id AND b.declaration_id=d.declaration_id JOIN resolution_sites s ON s.blob_id=b.blob_id AND s.site=b.source_site WHERE d.blob_id=?1 AND d.name_start_byte=?2 AND d.name_end_byte=?3 AND s.role=?4 ORDER BY s.site";
 
@@ -91,6 +92,7 @@ pub(crate) const PINNED_SQL: &[(&str, &str)] = &[
     ("node_provenance_sql", NODE_PROVENANCE_SQL),
     ("semantic_sites_sql", SEMANTIC_SITES_SQL),
     ("semantic_sites_2_sql", SEMANTIC_SITES_2_SQL),
+    ("convention_sites_sql", CONVENTION_SITES_SQL),
     ("semantic_sites_3_sql", SEMANTIC_SITES_3_SQL),
     ("scope_ordinals_sql", SCOPE_ORDINALS_SQL),
     ("semantic_for_identity_sql", SEMANTIC_FOR_IDENTITY_SQL),

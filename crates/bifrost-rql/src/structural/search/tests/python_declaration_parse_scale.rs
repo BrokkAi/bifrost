@@ -1,7 +1,7 @@
 //! Python declaration steps on one large file: a request reads and parses the
 //! file at most once, however many declarations it visits.
 
-use super::super::python_rule_facts::python_parses;
+use super::super::python_rule_facts::{list_concatenation_scans, python_parses};
 use super::*;
 use brokk_bifrost_test_macros::hardwon;
 use std::fmt::Write as _;
@@ -138,4 +138,56 @@ fn cross_file_ancestors_parse_at_most_once_per_class_and_file() {
     );
     assert!(result.results.len() >= classes, "{}", result.render_text());
     assert!(derived_parses <= classes && base_parses <= classes);
+}
+
+/// Every seed of a list looks the list up in a memo: a 10-part concatenation
+/// has 11 seeds, and the list is examined once whether or not it qualifies.
+#[test]
+#[hardwon(
+    "#20454: every seed of a concatenation rescanned the whole list, quadratic in its parts and elements"
+)]
+fn each_list_is_examined_once_however_many_seeds_it_has() {
+    let run = |source: &str| {
+        let (_project, workspace) = inline_project::python_workspace(&[("lists.py", source)]);
+        let mut code_query = CodeQuery::from_source(
+            "(python-implicit-string-concatenation (language python (string_literal)))",
+        )
+        .expect("query");
+        code_query.limit = 1000;
+        execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &code_query,
+        )
+        .results
+        .len()
+    };
+    let parts = (0..10)
+        .map(|index| format!("\"part{index}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let others = (0..20)
+        .map(|index| format!("\"other{index}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let qualifying =
+        format!("# each_list_is_examined_once qualifying\nvalues = [{parts}, {others}]\n");
+    assert_eq!(run(&qualifying), 1);
+    assert_eq!(list_concatenation_scans::count(&qualifying), 1);
+
+    // Ten two-part groups in one list reach the memo from twenty seeds.
+    let groups = (0..10)
+        .map(|index| format!("\"group{index}a\" \"group{index}b\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let many_groups =
+        format!("# each_list_is_examined_once groups\nvalues = [{groups}, {others}]\n");
+    assert_eq!(run(&many_groups), 10);
+    assert_eq!(list_concatenation_scans::count(&many_groups), 1);
+
+    let lonely =
+        format!("# each_list_is_examined_once lonely\nvalues = [{parts}, first, second]\n");
+    assert_eq!(run(&lonely), 0);
+    assert_eq!(list_concatenation_scans::count(&lonely), 1);
 }

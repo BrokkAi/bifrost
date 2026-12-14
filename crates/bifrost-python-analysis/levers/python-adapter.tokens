@@ -27,3 +27,13 @@
 18304-python-module-variable-slots
 18798-python-module-attribute-value-discharge
 19370-python-module-namespace-value
+10157-python-singleton-stub-function-identity
+20269-python-program-point-ast-identity
+5658-r2-delete-python-call-refinement
+5658-r4-type-fallback-removal
+# #18156: Python async bodies are lowered; only unlowered async forms keep point gaps.
+18156-python-async-body
+# #18156: awaiting anything but a direct call result keeps a value-scoped gap.
+18156-python-await-operand-gap
+21178-pep526-instance-fields
+5658-r3b-type-checking-open

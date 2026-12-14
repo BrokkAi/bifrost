@@ -7,11 +7,12 @@ use brokk_bifrost_analysis::analyzer::usages::native_result::{
 
 use std::ops::ControlFlow;
 
-use crate::analyzer::java::JavaAnalyzer;
-
-use crate::analyzer::java::selected_reverse::{JavaSelectedReverseOutcome, jvm_target_analyzer};
-
-use crate::analyzer::java::selected_reverse::java_selected_inverse_detailed_for;
+use super::reverse_hooks::{
+    JavaReverseHooks, JvmReverseLanguageHooks, KotlinReverseHooks, ScalaReverseHooks,
+    jvm_target_analyzer,
+};
+use super::selected_reverse::JvmSelectedReverseOutcome;
+use super::selected_reverse::jvm_selected_inverse_detailed_for;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::reverse::selected_reverse_reference_file;
 
@@ -27,29 +28,46 @@ use brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
 
-use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
-
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 
-use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
-
 use brokk_bifrost_core::analyzer::usages::scan_scope::UsageScanScope;
 use brokk_bifrost_core::hash::HashSet;
 
-/// Native JVM forward-usage discovery. This remains test-support only until
-/// the JVM consumer cutover is approved.
+/// Native JVM forward-usage discovery, parameterized by a language's
+/// reverse hooks (constructor presentation). This remains test-support
+/// only until the JVM consumer cutover is approved.
 #[derive(Default)]
-pub struct JavaNativeUsageStrategy;
+pub struct JvmNativeUsageStrategy<H: JvmReverseLanguageHooks + Default> {
+    hooks: H,
+}
 
-impl JavaNativeUsageStrategy {
-    pub const fn new() -> Self {
-        Self
+/// Pre-cutover Java strategy: the generic JVM strategy over Java hooks.
+pub type JavaNativeUsageStrategy = JvmNativeUsageStrategy<JavaReverseHooks>;
+
+/// Pre-cutover Kotlin strategy: the generic JVM strategy over Kotlin hooks.
+pub type KotlinNativeUsageStrategy = JvmNativeUsageStrategy<KotlinReverseHooks>;
+
+/// Pre-cutover Scala strategy: the generic JVM strategy over Scala hooks.
+pub type ScalaNativeUsageStrategy = JvmNativeUsageStrategy<ScalaReverseHooks>;
+
+impl<H: JvmReverseLanguageHooks + Default> JvmNativeUsageStrategy<H> {
+    pub fn new() -> Self {
+        Self {
+            hooks: H::default(),
+        }
+    }
+
+    fn diagnostics(&self) -> NativeUsageDiagnostics {
+        NativeUsageDiagnostics {
+            strategy: self.hooks.strategy_label(),
+            cancelled_reason: self.hooks.cancelled_reason(),
+        }
     }
 }
 
-impl GraphUsageAnalyzer for JavaNativeUsageStrategy {
+impl<H: JvmReverseLanguageHooks + Default> GraphUsageAnalyzer for JvmNativeUsageStrategy<H> {
     fn proof_authority(&self) -> brokk_bifrost_core::analyzer::usages::model::UsageProofAuthority {
         brokk_bifrost_core::analyzer::usages::model::UsageProofAuthority::Native
     }
@@ -64,11 +82,15 @@ impl GraphUsageAnalyzer for JavaNativeUsageStrategy {
         let Some(primary) = overloads.first() else {
             return GraphUsageOutcome::Resolved(FuzzyResult::empty_success());
         };
-        let Some(java) = jvm_target_analyzer(analyzer, primary) else {
-            return DIAGNOSTICS.failure(
+        let diagnostics = self.diagnostics();
+        let Some(target_analyzer) = jvm_target_analyzer(analyzer, primary) else {
+            return diagnostics.failure(
                 primary,
                 "native_resolution_unavailable",
-                "selected Java analyzer is unavailable".into(),
+                format!(
+                    "selected {} analyzer is unavailable",
+                    self.hooks.language_label()
+                ),
             );
         };
         let cancellation = scan_scope.cancellation().cloned().unwrap_or_default();
@@ -76,46 +98,41 @@ impl GraphUsageAnalyzer for JavaNativeUsageStrategy {
         let mut pending = NativeUsagePending::new(&targets);
         let constructor_targets = overloads
             .iter()
-            .filter(|target| {
-                resolve_analyzer::<JavaAnalyzer>(java).is_some_and(|java| {
-                    java.signature_metadata(target)
-                        .iter()
-                        .any(|metadata| metadata.callable_is_constructor())
-                })
-            })
+            .filter(|target| self.hooks.is_constructor_target(target_analyzer, target))
             .cloned()
             .collect::<HashSet<_>>();
-        let mut projection = JavaUsageProjection {
+        let mut projection = JvmUsageProjection {
             analyzer,
-            java,
+            target_analyzer,
             constructor_targets: &constructor_targets,
             primary,
+            diagnostics: &diagnostics,
         };
         for (target_index, target) in targets.iter().enumerate() {
             if cancellation.is_cancelled() {
-                return DIAGNOSTICS.cancelled(primary);
+                return diagnostics.cancelled(primary);
             }
-            let answer =
-                match java_selected_inverse_detailed_for(analyzer, java, target, &cancellation) {
-                    JavaSelectedReverseOutcome::Ready(answer) => answer,
-                    JavaSelectedReverseOutcome::Unavailable(reason)
-                    | JavaSelectedReverseOutcome::TargetUncovered(reason) => {
-                        return DIAGNOSTICS.failure(
-                            primary,
-                            "native_resolution_unavailable",
-                            reason,
-                        );
-                    }
-                    JavaSelectedReverseOutcome::Stale(reason) => {
-                        return DIAGNOSTICS.failure(primary, "stale_selected_source", reason);
-                    }
-                    JavaSelectedReverseOutcome::Cancelled => return DIAGNOSTICS.cancelled(primary),
-                    JavaSelectedReverseOutcome::StoreError(reason) => {
-                        return DIAGNOSTICS.failure(primary, "native_store_error", reason);
-                    }
-                };
+            let answer = match jvm_selected_inverse_detailed_for(
+                analyzer,
+                target_analyzer,
+                target,
+                &cancellation,
+            ) {
+                JvmSelectedReverseOutcome::Ready(answer) => answer,
+                JvmSelectedReverseOutcome::Unavailable(reason)
+                | JvmSelectedReverseOutcome::TargetUncovered(reason) => {
+                    return diagnostics.failure(primary, "native_resolution_unavailable", reason);
+                }
+                JvmSelectedReverseOutcome::Stale(reason) => {
+                    return diagnostics.failure(primary, "stale_selected_source", reason);
+                }
+                JvmSelectedReverseOutcome::Cancelled => return diagnostics.cancelled(primary),
+                JvmSelectedReverseOutcome::StoreError(reason) => {
+                    return diagnostics.failure(primary, "native_store_error", reason);
+                }
+            };
             if let EdgeCompleteness::Incomplete { reasons } = &answer.edges.completeness {
-                pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                pending.diagnostics.push(diagnostics.diagnostic(
                     target,
                     "native_reference_inventory_incomplete",
                     format!(
@@ -147,16 +164,16 @@ impl GraphUsageAnalyzer for JavaNativeUsageStrategy {
                 };
                 pending
                     .diagnostics
-                    .push(DIAGNOSTICS.diagnostic(target, kind, reason.into()));
+                    .push(diagnostics.diagnostic(target, kind, reason.into()));
             }
             let edges = answer.edges.edges;
-            if let ControlFlow::Break(()) = pending.queue_target_edges::<JavaUsageProjection<'_>>(
+            if let ControlFlow::Break(()) = pending.queue_target_edges::<JvmUsageProjection<'_>>(
                 target_index,
                 edges,
                 scan_scope,
                 &cancellation,
             ) {
-                return DIAGNOSTICS.cancelled(primary);
+                return diagnostics.cancelled(primary);
             }
         }
         match project_pending_files(
@@ -167,25 +184,21 @@ impl GraphUsageAnalyzer for JavaNativeUsageStrategy {
             &cancellation,
         ) {
             Ok(Some(result)) => GraphUsageOutcome::Resolved(result),
-            Ok(None) => DIAGNOSTICS.cancelled(primary),
+            Ok(None) => diagnostics.cancelled(primary),
             Err(diagnostic) => GraphUsageOutcome::TerminalFailure(diagnostic),
         }
     }
 }
 
-const DIAGNOSTICS: NativeUsageDiagnostics = NativeUsageDiagnostics {
-    strategy: "java_native",
-    cancelled_reason: "native Java usage query was cancelled",
-};
-
-struct JavaUsageProjection<'a> {
+struct JvmUsageProjection<'a> {
     analyzer: &'a dyn IAnalyzer,
-    java: &'a dyn IAnalyzer,
+    target_analyzer: &'a dyn IAnalyzer,
     constructor_targets: &'a HashSet<CodeUnit>,
     primary: &'a CodeUnit,
+    diagnostics: &'a NativeUsageDiagnostics,
 }
 
-impl<'a> NativeUsageProjection for JavaUsageProjection<'a> {
+impl<'a> NativeUsageProjection for JvmUsageProjection<'a> {
     type Context = Option<
         brokk_bifrost_analysis::analyzer::structural::reference_edges::ReferenceSiteClassifier<'a>,
     >;
@@ -196,9 +209,13 @@ impl<'a> NativeUsageProjection for JavaUsageProjection<'a> {
         file: &ProjectFile,
         _pending: &[NativeUsageSite],
     ) -> Result<NativeUsageFile<Self::Context>, Self::Error> {
-        let projection =
-            selected_reverse_reference_file(self.analyzer, self.java, file).map_err(|error| {
-                DIAGNOSTICS.diagnostic(self.primary, "stale_selected_source", error.to_string())
+        let projection = selected_reverse_reference_file(self.analyzer, self.target_analyzer, file)
+            .map_err(|error| {
+                self.diagnostics.diagnostic(
+                    self.primary,
+                    "stale_selected_source",
+                    error.to_string(),
+                )
             })?;
         Ok(NativeUsageFile {
             source: projection.source,

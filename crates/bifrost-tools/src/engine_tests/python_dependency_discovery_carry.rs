@@ -342,3 +342,155 @@ fn first_and_last_python_file_still_invalidate() {
         "removing the last .py file changes the workspace language set"
     );
 }
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20912: new and replaced symlink inputs must invalidate carried npm discovery")]
+fn npm_symlink_input_updates_discard_carried_discovery() {
+    use brokk_bifrost_core::analyzer::project::WorkspaceFileListingCache;
+    use brokk_bifrost_core::gitblob::test_repo::{commit_all, init_repo};
+    use std::os::unix::fs::symlink;
+
+    fn npm_discovery(
+        workspace: &WorkspaceAnalyzer,
+    ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryOutcome {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let cancellation = CancellationToken::default();
+        let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: Vec::new(),
+            evidence: Vec::new(),
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let result = workspace.activate_dependency_packs(
+            &AnalyzerConfig::default(),
+            &[DependencyPackEcosystem::Npm],
+            DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &activation,
+                limits: DependencyPackLimits::default(),
+                cancellation: &cancellation,
+            },
+        );
+        assert_eq!(result.ecosystems.len(), 1);
+        result.ecosystems.into_iter().next().unwrap().discovery
+    }
+    fn carried_npm(workspace: &WorkspaceAnalyzer) -> bool {
+        workspace
+            .analyzer()
+            .peek_dependency_discovery_evidence(Language::JavaScript)
+            .is_some()
+    }
+    fn omitted(
+        outcome: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryOutcome,
+    ) -> bool {
+        outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "npm.files.omitted")
+    }
+    const MANIFEST: &str = r#"{"name":"demo","version":"1.0.0"}"#;
+    const LOCK: &str = r#"{"name":"demo","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"demo","version":"1.0.0"}}}"#;
+    for case in ["dangling", "escaping", "replacement"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("package.json"), MANIFEST).unwrap();
+        std::fs::write(root.join("index.js"), "export const x = 1;\n").unwrap();
+        if case == "replacement" {
+            std::fs::write(root.join("package-lock.json"), LOCK).unwrap();
+        }
+        let repo = init_repo(&root);
+        commit_all(&repo, "initial npm workspace");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project =
+            Arc::new(FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap());
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let initial = npm_discovery(&workspace);
+        assert!(initial.complete, "{case}: {initial:?}");
+        assert!(!omitted(&initial), "{case}: {initial:?}");
+        assert!(
+            carried_npm(&workspace),
+            "{case}: discovery must publish evidence"
+        );
+        assert_eq!(cache.walk_count(), 1, "{case}: initial cached walk");
+
+        std::fs::write(root.join("README.md"), "unrelated\n").unwrap();
+        let readme = ProjectFile::new(root.clone(), "README.md");
+        let updated = workspace.update(&BTreeSet::from([readme.clone()]));
+        assert!(
+            !updated.has_update_failure(),
+            "{case}: unrelated update failed"
+        );
+        assert!(
+            lists(&updated, &readme),
+            "{case}: update did not publish README"
+        );
+        assert!(
+            carried_npm(&updated),
+            "{case}: unrelated addition must carry evidence"
+        );
+        assert_eq!(
+            cache.walk_count(),
+            1,
+            "{case}: unrelated addition must not walk"
+        );
+
+        let lock_path = root.join("package-lock.json");
+        if case == "replacement" {
+            assert!(lists(
+                &updated,
+                &ProjectFile::new(root.clone(), "package-lock.json")
+            ));
+            std::fs::remove_file(&lock_path).unwrap();
+        }
+        let target = if case == "escaping" {
+            let outside = temp.path().join("outside-lock.json");
+            std::fs::write(&outside, LOCK).unwrap();
+            outside
+        } else {
+            root.join("missing-lock.json")
+        };
+        symlink(&target, &lock_path).unwrap();
+        let updated = updated.update(&BTreeSet::from([ProjectFile::new(
+            root.clone(),
+            "package-lock.json",
+        )]));
+        assert!(
+            !updated.has_update_failure(),
+            "{case}: symlink update failed"
+        );
+        assert!(!lists(
+            &updated,
+            &ProjectFile::new(root.clone(), "package-lock.json")
+        ));
+        assert!(
+            !carried_npm(&updated),
+            "{case}: stale complete evidence carried"
+        );
+        let warm = npm_discovery(&updated);
+        assert!(!warm.complete && omitted(&warm), "{case}: {warm:?}");
+
+        let cold_project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let cold =
+            WorkspaceAnalyzer::build_ephemeral_footgun(cold_project, AnalyzerConfig::default())
+                .unwrap();
+        let cold = npm_discovery(&cold);
+        assert!(!cold.complete && omitted(&cold), "{case}: {cold:?}");
+        assert_eq!(
+            warm.diagnostics, cold.diagnostics,
+            "{case}: warm/cold diagnostics diverged"
+        );
+        assert_eq!(
+            warm.complete, cold.complete,
+            "{case}: warm/cold completeness diverged"
+        );
+    }
+}

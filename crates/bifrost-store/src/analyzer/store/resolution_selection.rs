@@ -6120,37 +6120,79 @@ impl AnalyzerStore {
             }
         }
 
-        if let Some(mut retained) = conn.take_retained_resolution_selection()
-            && retained.routing_digest == validated.routing_digest()
-        {
-            let current = with_resolution_progress_handler(&mut conn, cancellation, |conn| {
-                if !validated.equals_selected_rows(conn)? {
-                    return Ok(false);
-                }
-                if retained.is_current(conn)? {
-                    return Ok(true);
-                }
-                retained.rebaseline_main_drift(conn, selected_snapshots, cancellation)
-            });
-            match current {
-                Ok(true) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    SELECTION_OPEN_COUNTS.with(|cell| {
-                        let (fresh, reused) = cell.get();
-                        cell.set((fresh, reused + 1));
-                    });
-                    let selected_rows_generation =
-                        Arc::clone(&retained.ready.selected_rows_generation);
-                    let mount_rebaser = MountRebaser::for_persisted_mount_count(
-                        retained.ready.persisted_mount_count,
-                    );
-                    let authorizer = OnceCell::new();
-                    if let Some(existing) =
-                        super::connection_authorizer::existing_inventory_observer(&conn)
-                    {
-                        let _ = authorizer.set(existing);
+        enum RetainedLookupOutcome {
+            Current,
+            RebaselineOk,
+            SelectedRowMismatch,
+            RebaselineNotCurrent,
+        }
+        let emit_lookup_reason = |reason: &'static str| {
+            if crate::profiling::enabled() {
+                crate::profiling::note_with(|| format!("rust_selection.lookup reason={reason}"));
+            }
+        };
+
+        let reusable = match conn.take_retained_resolution_selection() {
+            None => Err("retained_absent"),
+            Some(retained) if retained.routing_digest != validated.routing_digest() => {
+                Err("routing_digest_mismatch")
+            }
+            Some(mut retained) => {
+                let outcome = with_resolution_progress_handler(&mut conn, cancellation, |conn| {
+                    if !validated.equals_selected_rows(conn)? {
+                        return Ok(RetainedLookupOutcome::SelectedRowMismatch);
                     }
-                    return Ok(SelectedResolutionMountInventoryOutcome::Ready(Box::new(
+                    if retained.is_current(conn)? {
+                        return Ok(RetainedLookupOutcome::Current);
+                    }
+                    if retained.rebaseline_main_drift(conn, selected_snapshots, cancellation)? {
+                        Ok(RetainedLookupOutcome::RebaselineOk)
+                    } else {
+                        Ok(RetainedLookupOutcome::RebaselineNotCurrent)
+                    }
+                });
+                match outcome {
+                    Ok(RetainedLookupOutcome::Current) => Ok((retained, None)),
+                    Ok(RetainedLookupOutcome::RebaselineOk) => {
+                        Ok((retained, Some("rebaseline_ok")))
+                    }
+                    Ok(RetainedLookupOutcome::SelectedRowMismatch) => Err("selected_row_mismatch"),
+                    Ok(RetainedLookupOutcome::RebaselineNotCurrent) => {
+                        Err("rebaseline_not_current")
+                    }
+                    Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
+                        schedule_preoperation_selection_cleanup(&mut conn);
+                        emit_lookup_reason("cancelled");
+                        return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
+                    }
+                    Err(error) => {
+                        schedule_preoperation_selection_cleanup(&mut conn);
+                        emit_lookup_reason("error");
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        match reusable {
+            Ok((retained, hit_reason)) => {
+                if let Some(reason) = hit_reason {
+                    emit_lookup_reason(reason);
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                SELECTION_OPEN_COUNTS.with(|cell| {
+                    let (fresh, reused) = cell.get();
+                    cell.set((fresh, reused + 1));
+                });
+                let selected_rows_generation = Arc::clone(&retained.ready.selected_rows_generation);
+                let mount_rebaser =
+                    MountRebaser::for_persisted_mount_count(retained.ready.persisted_mount_count);
+                let authorizer = OnceCell::new();
+                if let Some(existing) =
+                    super::connection_authorizer::existing_inventory_observer(&conn)
+                {
+                    let _ = authorizer.set(existing);
+                }
+                return Ok(SelectedResolutionMountInventoryOutcome::Ready(Box::new(
                         SelectedResolutionMountInventory {
                             textual_hazards: OnceCell::new(),
                             rust_reason_coordinates: RefCell::default(),
@@ -6237,19 +6279,11 @@ impl AnalyzerStore {
                             conn,
                         },
                     )));
-                }
-                Ok(false) => {}
-                Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
-                    schedule_preoperation_selection_cleanup(&mut conn);
-                    return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
-                }
-                Err(error) => {
-                    schedule_preoperation_selection_cleanup(&mut conn);
-                    return Err(error);
-                }
+            }
+            Err(miss_reason) => {
+                emit_lookup_reason(miss_reason);
             }
         }
-
         conn.discard_before_checkin();
         conn.forget_applied_workspace_selection();
         if let Err(error) = ensure_revisioned_workspace_views(&conn) {
@@ -6354,37 +6388,45 @@ impl AnalyzerStore {
             {
                 break (staged, Some((stamp, owned_change_baseline, rust_epoch)));
             }
-            let expected_fingerprint = match &staged {
-                StagedSelection::Ready(ready) => ready.fingerprint,
-                _ => unreachable!("only a ready selection reaches freshness verification"),
-            };
-            let verified = with_resolution_progress_handler(&mut conn, cancellation, |conn| {
-                let tx = conn.transaction()?;
-                let current = read_selected_inventory(&tx, cancellation)?;
-                // This stamp belongs to the same Main snapshot as the exact
-                // inventory comparison. A later commit remains visible to
-                // ordinary reader binding and finish revalidation.
-                let stamp = read_change_stamp(&tx, owned_change_baseline, 0)?;
-                tx.commit()?;
-                Ok((current, stamp))
-            });
-            let (current, stamp) = match verified {
-                Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
-                    schedule_preoperation_selection_cleanup(&mut conn);
-                    return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
+            if stamp.main_schema_version == selection_start_stamp.main_schema_version {
+                let expected_fingerprint = match &staged {
+                    StagedSelection::Ready(ready) => ready.fingerprint,
+                    _ => unreachable!("only a ready selection reaches freshness verification"),
+                };
+                let verified = with_resolution_progress_handler(&mut conn, cancellation, |conn| {
+                    let tx = conn.transaction()?;
+                    let current = read_selected_inventory(&tx, cancellation)?;
+                    // This stamp belongs to the same Main snapshot as the exact
+                    // inventory comparison. A later commit remains visible to
+                    // ordinary reader binding and finish revalidation.
+                    let stamp = read_change_stamp(&tx, owned_change_baseline, 0)?;
+                    let current_rust_epoch = super::rust_selection_epoch(&tx, selected_snapshots)?;
+                    tx.commit()?;
+                    Ok((current, stamp, current_rust_epoch))
+                });
+                let (current, stamp, current_rust_epoch) = match verified {
+                    Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
+                        schedule_preoperation_selection_cleanup(&mut conn);
+                        return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
+                    }
+                    Err(error) => {
+                        schedule_preoperation_selection_cleanup(&mut conn);
+                        return Err(error);
+                    }
+                    Ok(verified) => verified,
+                };
+                match current {
+                    StagedSelection::Ready(current)
+                        if stamp.main_schema_version
+                            == selection_start_stamp.main_schema_version
+                            && current.fingerprint == expected_fingerprint
+                            && current_rust_epoch == rust_epoch =>
+                    {
+                        break (staged, Some((stamp, owned_change_baseline, rust_epoch)));
+                    }
+                    StagedSelection::Ready(_) => {}
+                    other => break (other, None),
                 }
-                Err(error) => {
-                    schedule_preoperation_selection_cleanup(&mut conn);
-                    return Err(error);
-                }
-                Ok(verified) => verified,
-            };
-            match current {
-                StagedSelection::Ready(current) if current.fingerprint == expected_fingerprint => {
-                    break (staged, Some((stamp, owned_change_baseline, rust_epoch)));
-                }
-                StagedSelection::Ready(_) => {}
-                other => break (other, None),
             }
             if remaining_attempts == 0 {
                 schedule_preoperation_selection_cleanup(&mut conn);
@@ -7754,7 +7796,13 @@ pub mod tests {
             .unwrap()
         {
             SelectedResolutionMountInventoryOutcome::Ready(selection) => selection,
-            _ => panic!("published fixture must open a selected inventory"),
+            SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                panic!("fixture unavailable: {reason:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Stale(reason) => {
+                panic!("fixture stale: {reason:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Cancelled => panic!("fixture cancelled"),
         }
     }
 
@@ -10289,8 +10337,11 @@ pub mod tests {
         fn external_inventory_providers(
             &self,
             _models: &super::super::active_models::ResolvedActiveSemanticModels,
-        ) -> Vec<String> {
-            Vec::new()
+        ) -> std::result::Result<
+            Vec<String>,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        > {
+            Ok(Vec::new())
         }
         fn active_models(
             &self,
@@ -13411,10 +13462,174 @@ pub mod tests {
         assert_eq!(absent, empty);
     }
 
+    #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture inspection of staging and freshness witnesses, not an answer read"
+    )]
+    fn inventory_staging_drift_case(schema_drift: bool, persistent: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("cache.db");
+        let identity = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+            Language::Rust,
+        );
+        let (baseline_store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_with_source_identity(
+                AnalyzerStore::open_persistent(&db).unwrap(),
+                Language::Rust,
+                false,
+                Some(identity),
+            );
+        let witness = identity.witness.map(|w| w.to_vec());
+        baseline_store.conn.execute_fixture(move |conn| {
+            let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+            conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,structural_format_identity,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,?2,?3,0,0,0,0,0,0,0,1,0,'building')", params![blob, identity.facts_version, witness]).unwrap();
+            conn.execute("INSERT INTO source_rust_manifests(blob_id,module_facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance,item_facts_version,logical_rows,payload_bytes,macro_facts_version,type_forms_version,macro_contexts_version,census_version,impl_count,boundary_count,arguments_version) VALUES(?1,1,0,0,0,0,2,4,0,1,1,1,1,0,0,1)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_module_scopes(blob_id,ordinal,module_name,imports_macros) VALUES(?1,0,'',1)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_module_inventory(blob_id,ordinal,parent_scope_ordinal,module_name) VALUES(?1,0,0,'')", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_syntax(blob_id,occurrence_id,has_error) VALUES(?1,0,0)", [blob]).unwrap();
+            conn.execute("INSERT INTO source_rust_item_contexts(blob_id,occurrence_id,ordinal,context_kind,start_byte,end_byte,provenance) VALUES(?1,0,0,0,0,0,0)", [blob]).unwrap();
+            conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
+        });
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let cancellation = CancellationToken::new();
+        let mut baseline = match baseline_store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        {
+            SelectedResolutionMountInventoryOutcome::Ready(selection) => selection,
+            SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                panic!("baseline unavailable: {reason:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Stale(reason) => {
+                panic!("baseline stale: {reason:?}")
+            }
+            SelectedResolutionMountInventoryOutcome::Cancelled => panic!("baseline cancelled"),
+        };
+        let fingerprint = baseline.fingerprint();
+        let initial_epoch = baseline.retained_rust_selection_epoch_for_test();
+        let initial_schema: i64 = baseline
+            .connection()
+            .query_row("PRAGMA main.schema_version", [], |r| r.get(0))
+            .unwrap();
+        baseline.conn.discard_before_checkin();
+        drop(baseline);
+        let store = Arc::new(baseline_store);
+        let hook_store = Arc::clone(&store);
+        let calls = std::rc::Rc::new(Cell::new(0));
+        let hook_calls = std::rc::Rc::clone(&calls);
+        let snapshot = snapshots["rust"].clone();
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                AFTER_INVENTORY_STAGING.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetHook;
+        AFTER_INVENTORY_STAGING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let n = hook_calls.get() + 1;
+                hook_calls.set(n);
+                if persistent || n == 1 {
+                    let snapshot = snapshot.clone();
+                    hook_store.conn.execute_fixture(move |writer| {
+                        if schema_drift {
+                            writer.execute_batch(&format!("CREATE TABLE unrelated_21231_schema_probe_{n}(v INTEGER)")).unwrap();
+                        } else {
+                            let unit = [u8::try_from(n).unwrap(); 32];
+                            writer.execute(
+                                "INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',?2,?3,?4,1)",
+                                params![snapshot.workspace_id.0, snapshot.generation.0, unit, snapshot.revision],
+                            ).unwrap();
+                        }
+                    });
+                }
+            }));
+        });
+        let outcome = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap();
+        if persistent {
+            assert_eq!(calls.get(), SELECTED_INVENTORY_ACQUISITION_ATTEMPTS);
+            assert!(matches!(
+                outcome,
+                SelectedResolutionMountInventoryOutcome::Stale(
+                    SelectedResolutionStale::MountInventoryChanged
+                )
+            ));
+        } else {
+            assert_eq!(calls.get(), 2);
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = outcome else {
+                panic!("one drift must retry and return ready");
+            };
+            assert_eq!(selection.fingerprint(), fingerprint);
+            let current_epoch =
+                super::super::rust_selection_epoch(selection.connection(), &snapshots).unwrap();
+            assert_eq!(
+                selection.retained_rust_selection_epoch_for_test(),
+                current_epoch
+            );
+            let current_schema: i64 = selection
+                .connection()
+                .query_row("PRAGMA main.schema_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                selection.retained().stamp.main_schema_version,
+                current_schema
+            );
+            if schema_drift {
+                assert_eq!(current_epoch, initial_epoch);
+                assert!(current_schema > initial_schema);
+            } else {
+                assert!(current_epoch > initial_epoch);
+                assert_eq!(current_schema, initial_schema);
+                let staged: i64 = selection
+                    .connection()
+                    .query_row(
+                        "SELECT count(*) FROM temp.selected_rust_roster_bindings",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(staged, 1);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21231: Rust input changes during staging must retry even when mounts match")]
+    fn inventory_staging_retries_rust_epoch_drift() {
+        inventory_staging_drift_case(false, false);
+        inventory_staging_drift_case(false, true);
+    }
+
+    #[test]
+    #[hardwon(
+        "#21231: schema changes during staging must retry even when mounts and Rust epoch match"
+    )]
+    fn inventory_staging_retries_schema_drift() {
+        inventory_staging_drift_case(true, false);
+        inventory_staging_drift_case(true, true);
+    }
+
     #[test]
     #[hardwon("#12171: concurrent macro capsule commits exhausted mount acquisition retries")]
     fn inventory_acquisition_ignores_unrelated_main_publications() {
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        // Pre-create the probe so the hook causes data drift without schema drift.
+        store.advance_data_version_for_test();
         let store = Arc::new(store);
         let calls = std::rc::Rc::new(Cell::new(0));
         let hook_store = Arc::clone(&store);
@@ -13953,8 +14168,8 @@ pub mod tests {
         drop(general);
 
         // At capacity with only a retained idle reader, a general checkout
-        // must still succeed. Nested permits model the other busy reader.
-        let permit = store.active_readers.acquire_concurrency_permit();
+        // must still succeed. A charged slot models the other busy reader.
+        store.active_readers.charge_concurrency_slot();
         // Remove the unretained idle reader while keeping the permit charged.
         {
             let mut state = store.active_readers.state.lock().unwrap();
@@ -13965,7 +14180,7 @@ pub mod tests {
         let general = store.active_read_conn().unwrap();
         general.execute_batch("CREATE TEMP TABLE checkout_8728_probe(x); INSERT INTO checkout_8728_probe VALUES (1);").unwrap();
         drop(general);
-        drop(permit);
+        store.active_readers.release_concurrency_permit();
         drop(open());
         assert_eq!(take_selection_open_counts_for_test(), (1, 0));
     }
@@ -14191,7 +14406,9 @@ pub mod tests {
             )
             .unwrap();
         });
-        store.readers.capacity = 1;
+        std::sync::Arc::get_mut(&mut store.readers)
+            .expect("test store reader pool is unshared before setup")
+            .capacity = 1;
         store.active_readers.capacity = 1;
         let path = "fixture.rust";
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(

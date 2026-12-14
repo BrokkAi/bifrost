@@ -758,6 +758,8 @@ enum GuardedProcedureAuthority {
     Executable,
 }
 
+const MANY_STRUCTURAL_READERS: u32 = u32::MAX;
+
 /// One validated executable body's rows and derived-index cells.
 ///
 /// Immutable and shared: an artifact's base procedure and a guarded candidate
@@ -776,7 +778,10 @@ pub struct ProcedureBody {
     /// artifacts or ownership projections weigh the same body.
     rows_weight: std::sync::OnceLock<u64>,
     index_weight: std::sync::OnceLock<u64>,
-    used_values: std::sync::OnceLock<Box<[bool]>>,
+    /// Per value: 0 when no structural row reads it, the reading point's
+    /// index plus one when exactly one point reads it once, and
+    /// `MANY_STRUCTURAL_READERS` otherwise.
+    used_values: std::sync::OnceLock<Box<[u32]>>,
     has_indexed_return: bool,
     declared_result_classes: Option<Box<[StaticTypeClass]>>,
     id: ProcedureId,
@@ -2280,52 +2285,78 @@ impl ProcedureBody {
         self.has_indexed_return
     }
 
+    fn structural_readers(&self) -> &[u32] {
+        self.used_values.get_or_init(|| {
+            let mut readers = vec![0u32; self.values.len()];
+            for read in self.structural_value_reads() {
+                let reader = &mut readers[read.value.index()];
+                *reader = match (*reader, read.site) {
+                    (0, ValueReadSite::Point(point)) => u32::try_from(point.index())
+                        .ok()
+                        .and_then(|index| index.checked_add(1))
+                        .filter(|reader| *reader != MANY_STRUCTURAL_READERS)
+                        .unwrap_or(MANY_STRUCTURAL_READERS),
+                    _ => MANY_STRUCTURAL_READERS,
+                };
+            }
+            readers.into_boxed_slice()
+        })
+    }
+
     /// Whether the value occurs as an operand in any structural row.
     pub fn value_is_structurally_used(&self, value: ValueId) -> bool {
-        self.used_values.get_or_init(|| {
-            let guards: Vec<_> = self
-                .guard_facts
-                .iter()
-                .map(|g| (g.point, g.subject, g.predicate))
-                .collect();
-            let switch_values: Vec<_> = self
-                .switch_facts
-                .iter()
-                .flat_map(|s| {
-                    s.selector
-                        .into_iter()
-                        .map(|v| (s.point, v, "switch_selector"))
-                        .chain(s.cases.iter().map(|c| (s.point, c.value, "switch_case")))
-                })
-                .collect();
-            let rows = ValueReadRows {
-                points: &self.points,
-                memory_locations: &self.memory_locations,
-                captures: &self.captures,
-                call_sites: &self.call_sites,
-                drops: &self.drops,
-                move_outs: &self.move_outs,
-                scope_ends: &self.scope_ends,
-                pointer_origins: &self.pointer_origins,
-                pointer_aliases: &self.pointer_aliases,
-                pointer_accesses: &self.pointer_accesses,
-                pointer_invalidations: &self.pointer_invalidations,
-                guarded_pattern_projections: &self.guarded_pattern_projections,
-                cleanup_chains: &self.cleanup_chains,
-                guards: &guards,
-                switch_values: &switch_values,
-            };
-            let mut used = vec![false; self.values.len()];
-            for read in read_value_rows(&rows) {
-                used[read.value.index()] = true;
-            }
-            used.into_boxed_slice()
-        })[value.index()]
+        self.structural_readers()[value.index()] != 0
+    }
+
+    /// The point whose single structural read is the value's only one.
+    pub fn sole_structural_reader(&self, value: ValueId) -> Option<ProgramPointId> {
+        match self.structural_readers()[value.index()] {
+            0 | MANY_STRUCTURAL_READERS => None,
+            reader => Some(ProgramPointId::new(reader - 1)),
+        }
+    }
+
+    /// Every operand read by a structural row, one entry per read.
+    fn structural_value_reads(&self) -> Vec<SemanticValueRead> {
+        let guards: Vec<_> = self
+            .guard_facts
+            .iter()
+            .map(|g| (g.point, g.subject, g.predicate))
+            .collect();
+        let switch_values: Vec<_> = self
+            .switch_facts
+            .iter()
+            .flat_map(|s| {
+                s.selector
+                    .into_iter()
+                    .map(|v| (s.point, v, "switch_selector"))
+                    .chain(s.cases.iter().map(|c| (s.point, c.value, "switch_case")))
+            })
+            .collect();
+        read_value_rows(&ValueReadRows {
+            points: &self.points,
+            memory_locations: &self.memory_locations,
+            captures: &self.captures,
+            call_sites: &self.call_sites,
+            drops: &self.drops,
+            move_outs: &self.move_outs,
+            scope_ends: &self.scope_ends,
+            pointer_origins: &self.pointer_origins,
+            pointer_aliases: &self.pointer_aliases,
+            pointer_accesses: &self.pointer_accesses,
+            pointer_invalidations: &self.pointer_invalidations,
+            guarded_pattern_projections: &self.guarded_pattern_projections,
+            cleanup_chains: &self.cleanup_chains,
+            guards: &guards,
+            switch_values: &switch_values,
+        })
     }
 
     /// Reserve the lazy used-value index before artifact admission.
     pub fn used_values_index_reserved_bytes(&self) -> u64 {
-        brokk_bifrost_core::allocation_size::conservative_heap_bytes(self.values.len()) as u64
+        brokk_bifrost_core::allocation_size::conservative_heap_bytes(
+            self.values.len() * size_of::<u32>(),
+        ) as u64
     }
 
     /// Reserve the lazy gap index before artifact admission. The index keeps

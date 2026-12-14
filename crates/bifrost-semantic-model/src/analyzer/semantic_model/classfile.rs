@@ -756,7 +756,19 @@ pub enum ModuleClassStatus {
 }
 
 pub fn is_module_descriptor_entry(entry: &str) -> bool {
-    !entry.starts_with("META-INF/versions/") && entry.ends_with("module-info.class")
+    if let Some(suffix) = entry.strip_prefix("META-INF/versions/") {
+        return suffix.split_once('/').is_some_and(|(release, path)| {
+            is_valid_versioned_release(release) && path == "module-info.class"
+        });
+    }
+    entry.ends_with("module-info.class")
+}
+
+pub(crate) fn is_valid_versioned_release(release: &str) -> bool {
+    release
+        .parse::<u32>()
+        .ok()
+        .is_some_and(|n| n >= 9 && release == n.to_string())
 }
 
 pub fn module_class_status(entry: &str, class: &ClassFile) -> ModuleClassStatus {
@@ -960,13 +972,16 @@ pub fn visit_open_class_archive<R: Read + Seek>(
                 continue;
             }
         };
+        if is_module_descriptor_entry(&name) {
+            continue;
+        }
         if name.starts_with("META-INF/versions/") && name.ends_with(".class") {
             let issue = ClassArchiveIssue::VersionedClass { name };
             notify!(ClassArchiveEvent::Issue(issue), None);
             issue_count += 1;
             continue;
         }
-        if !name.ends_with(".class") || is_module_descriptor_entry(&name) {
+        if !name.ends_with(".class") {
             continue;
         }
         if !notify!(ClassArchiveEvent::Candidate { name: name.clone() }, None) {

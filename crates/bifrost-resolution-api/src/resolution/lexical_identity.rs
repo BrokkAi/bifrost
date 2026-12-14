@@ -1368,6 +1368,7 @@ pub fn gap_origin_label(origin: LoweringGapOrigin) -> &'static [u8] {
             ResolutionGapKind::UnsupportedExpressionType => {
                 b"extracted:unsupported-expression-type"
             }
+            ResolutionGapKind::ConventionBoundary => b"extracted:convention-boundary",
         },
         LoweringGapOrigin::QualifiedReference => b"lowering:qualified-reference",
         LoweringGapOrigin::UnsupportedActivation(hoisting) => match hoisting {

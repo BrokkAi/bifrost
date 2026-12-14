@@ -134,6 +134,7 @@ pub enum SelectedRustSourceDefinition {
 pub enum SelectedRustDefinitionSemanticOutcome {
     Found(SemanticId),
     Missing,
+    Unavailable,
     Cancelled,
 }
 
@@ -142,12 +143,22 @@ pub enum SelectedRustDefinitionSemanticOutcome {
 pub enum SelectedRustBindingDefinitionOutcome {
     Found(SelectedRustBindingDefinition),
     Missing,
+    Unavailable,
     Cancelled,
 }
 
 #[doc(hidden)]
 pub enum SelectedRustBindingDefinitionUnitsOutcome {
     Ready(BTreeMap<SelectedRustBindingDefinition, CodeUnit>),
+    Unavailable,
+    Cancelled,
+}
+
+#[doc(hidden)]
+pub enum SelectedRustRowBindingCandidatesOutcome {
+    Ready(RustRowBindingCandidates),
+    Missing,
+    Unavailable(brokk_bifrost_store_api::selection::MissingDefinitionReason),
     Cancelled,
 }
 
@@ -1454,7 +1465,7 @@ pub trait RustSelectedOperation<'input>: GraphStageOperation<'input> {
         extra_names: &[String],
         seeds: &[SelectedSemanticLocator],
         cancellation: &CancellationToken,
-    ) -> Result<Option<RustRowBindingCandidates>>;
+    ) -> Result<SelectedRustRowBindingCandidatesOutcome>;
 
     fn rust_binding_definition_units(
         &self,

@@ -58,9 +58,7 @@ use crate::kotlin::syntax::{
 };
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
-use brokk_bifrost_core::analyzer::tree_walk::{
-    TreeWalkAction, first_named_child_of_kind, walk_tree_iterative,
-};
+use brokk_bifrost_core::analyzer::tree_walk::{TreeWalkAction, walk_tree_iterative};
 use brokk_bifrost_core::analyzer::usages::common::node_text;
 use brokk_bifrost_core::analyzer::usages::inverted_edges::{
     ClassRangeIndex, FileEdgeScanInput, PerFileEdges,
@@ -551,7 +549,8 @@ fn record_call(call: Node<'_>, token: QueryToken<'_>, scan: &mut KotlinEdgeScan<
 /// Record `::name`, a callable reference. No arity is applied, so the reference
 /// is judged on the name alone.
 fn record_callable_reference(reference: Node<'_>, scan: &mut KotlinEdgeScan<'_>) {
-    let Some(name_node) = first_named_child_of_kind(reference, "simple_identifier") else {
+    let Some((_, name_node)) = crate::kotlin::syntax::kotlin_callable_reference_parts(reference)
+    else {
         return;
     };
     let name = node_text(name_node, scan.source).to_string();

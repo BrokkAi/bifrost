@@ -1033,6 +1033,7 @@ mod tests {
             .build();
         let file = fixture.file("src/lib.rs");
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let candidates = analyzer
             .declarations(&file)
             .into_iter()
@@ -1080,6 +1081,7 @@ mod tests {
             .build();
         let file = fixture.file("src/lib.rs");
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let candidate = analyzer
             .declarations(&file)
             .into_iter()
@@ -1171,6 +1173,7 @@ mod tests {
             None,
         )
         .unwrap();
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let candidate = analyzer
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1482,6 +1485,7 @@ mod tests {
             .file("src/lib.rs", source)
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::engine_tests::prepare_rust_resolution(&_workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
             RustAnalyzer,
         >(_workspace.analyzer())
@@ -1557,6 +1561,7 @@ mod tests {
                 .build();
             let file = fixture.file("src/lib.rs");
             let _workspace = fixture.certified_workspace_analyzer(Default::default());
+            crate::engine_tests::prepare_rust_resolution(&_workspace);
             let analyzer = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
                 RustAnalyzer,
             >(_workspace.analyzer())
@@ -2424,6 +2429,356 @@ mod tests {
             "NUnit test entry point appeared in dead-code report:\n{}",
             result.report
         );
+    }
+    #[test]
+    #[hardwon("#20747: workspace override reached through a base-typed call was reported dead")]
+    fn workspace_overrides_forced_precise_golden() {
+        use brokk_bifrost_analysis::analyzer::IAnalyzer;
+        use brokk_bifrost_analysis::analyzer::languages::language_support_for_hook;
+        use brokk_bifrost_jvm_analysis::analyzer::{
+            java::JavaAnalyzer, kotlin::KotlinAnalyzer, scala::ScalaAnalyzer,
+        };
+        let cases = [
+            (
+                "java_class_marker",
+                Language::Java,
+                "Test.java",
+                "class Base { void foo() {} } class Sub extends Base { @Override void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "java_class_plain",
+                Language::Java,
+                "Test.java",
+                "class Base { void foo() {} } class Sub extends Base { void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "java_interface_marker",
+                Language::Java,
+                "Test.java",
+                "interface Base { void foo(); } class Sub implements Base { @Override public void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "java_interface_plain",
+                Language::Java,
+                "Test.java",
+                "interface Base { void foo(); } class Sub implements Base { public void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "kotlin_class",
+                Language::Kotlin,
+                "Test.kt",
+                "open class Base { open fun foo() {} } class Sub : Base() { override fun foo() {} } fun run() { val b: Base = Sub(); b.foo() }",
+            ),
+            (
+                "kotlin_interface",
+                Language::Kotlin,
+                "Test.kt",
+                "interface Base { fun foo() } class Sub : Base { override fun foo() {} } fun run() { val b: Base = Sub(); b.foo() }",
+            ),
+            (
+                "scala_class",
+                Language::Scala,
+                "Test.scala",
+                "class Base { def foo(): Unit = () } class Sub extends Base { override def foo(): Unit = () } object Use { def run(): Unit = { val b: Base = new Sub(); b.foo() } }",
+            ),
+            (
+                "scala_trait",
+                Language::Scala,
+                "Test.scala",
+                "trait Base { def foo(): Unit } class Sub extends Base { override def foo(): Unit = () } object Use { def run(): Unit = { val b: Base = new Sub(); b.foo() } }",
+            ),
+        ];
+        let mut output = String::new();
+        for (label, lang, path, source) in cases {
+            let content = format!(
+                "package sample{}\n{}",
+                if lang == Language::Java { ";" } else { "" },
+                source.replace(" } ", " }\n")
+            );
+            let fixture = InlineTestProject::with_language(lang)
+                .file(path, &content)
+                .build();
+            let analyzer: Box<dyn IAnalyzer> = match lang {
+                Language::Java => Box::new(JavaAnalyzer::new(fixture.project_dyn())),
+                Language::Kotlin => Box::new(KotlinAnalyzer::new(fixture.project_dyn())),
+                Language::Scala => Box::new(ScalaAnalyzer::new(fixture.project_dyn())),
+                _ => unreachable!(),
+            };
+            let candidate = analyzer
+                .declarations(&fixture.file(path))
+                .into_iter()
+                .find(|unit| unit.is_function() && unit.fq_name() == "sample.Sub.foo")
+                .expect("Sub.foo is indexed");
+            let support = language_support_for_hook(lang, "dead_code").expect("JVM support");
+            let coverage = support
+                .dead_code_coverage(analyzer.as_ref(), std::slice::from_ref(&candidate))
+                .expect("coverage");
+            // Force the underlying precise proof to run, then apply the same
+            // coverage gate that the report applies ahead of routing.
+            let mut skipped = Vec::new();
+            let mut syntax = super::DeclarationSyntaxCache::new(analyzer.as_ref());
+            let precise = super::analyze_candidate(&mut syntax, &candidate, 1000, 1, &mut skipped);
+            let veto = coverage.vetoes.get(&candidate.declaration_id());
+            let reported =
+                veto.is_none() && precise.is_some_and(|finding| finding.total_usage_count == 0);
+            assert!(!reported, "{label}: override reported dead");
+            output.push_str(&format!("{label}: {}\n", veto.expect("override veto")));
+        }
+        assert_eq!(
+            output,
+            concat!(
+                "java_class_marker: dead-code veto: override marker on member\n",
+                "java_class_plain: dead-code veto: workspace supertype declares member foo\n",
+                "java_interface_marker: dead-code veto: override marker on member\n",
+                "java_interface_plain: dead-code veto: workspace supertype declares member foo\n",
+                "kotlin_class: dead-code veto: override marker on member\n",
+                "kotlin_interface: dead-code veto: override marker on member\n",
+                "scala_class: dead-code veto: override marker on member\n",
+                "scala_trait: dead-code veto: override marker on member\n",
+            )
+        );
+    }
+    #[test]
+    #[hardwon("#20747: workspace override reached through a base-typed call was reported dead")]
+    fn scala_override_veto_distinguishes_qualified_private() {
+        use brokk_bifrost_analysis::analyzer::languages::language_support_for_hook;
+        use brokk_bifrost_jvm_analysis::analyzer::scala::ScalaAnalyzer;
+        let fixture = InlineTestProject::with_language(Language::Scala)
+            .file(
+                "Test.scala",
+                r#"
+package sample
+class Base {
+  def plain(): Unit = ()
+  def qualified(): Unit = ()
+  private def hidden(): Unit = ()
+  private[sample] def visible(): Unit = ()
+}
+class Sub extends Base {
+  private def plain(x: Int): Unit = ()
+  private[sample] def qualified(x: Int): Unit = ()
+  def hidden(x: Int): Unit = ()
+  def visible(x: Int): Unit = ()
+}
+"#,
+            )
+            .build();
+        let analyzer = ScalaAnalyzer::new(fixture.project_dyn());
+        let units: Vec<_> = analyzer
+            .declarations(&fixture.file("Test.scala"))
+            .into_iter()
+            .filter(|unit| unit.is_function() && unit.fq_name().starts_with("sample.Sub."))
+            .collect();
+        assert_eq!(units.len(), 4);
+        let coverage = language_support_for_hook(Language::Scala, "dead_code")
+            .unwrap()
+            .dead_code_coverage(&analyzer, &units)
+            .unwrap();
+        for unit in &units {
+            let veto = coverage.vetoes.get(&unit.declaration_id());
+            match unit.terminal_name() {
+                "plain" | "hidden" => assert!(veto.is_none(), "{}: {veto:?}", unit.fq_name()),
+                "qualified" | "visible" => assert!(
+                    veto.is_some_and(|reason| reason.contains("workspace supertype")),
+                    "{}: {veto:?}",
+                    unit.fq_name()
+                ),
+                name => panic!("unexpected member {name}"),
+            }
+        }
+    }
+    #[test]
+    #[hardwon("#20747: workspace override reached through a base-typed call was reported dead")]
+    fn forced_precise_evidence_before_override_veto() {
+        use brokk_bifrost_analysis::analyzer::IAnalyzer;
+        use brokk_bifrost_analysis::analyzer::languages::language_support_for_hook;
+        use brokk_bifrost_jvm_analysis::analyzer::{
+            java::JavaAnalyzer, kotlin::KotlinAnalyzer, scala::ScalaAnalyzer,
+        };
+        let cases = [
+            (
+                "java_class_marker",
+                Language::Java,
+                "Test.java",
+                "class Base { void foo() {} } class Sub extends Base { @Override void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "java_class_plain",
+                Language::Java,
+                "Test.java",
+                "class Base { void foo() {} } class Sub extends Base { void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "java_interface_marker",
+                Language::Java,
+                "Test.java",
+                "interface Base { void foo(); } class Sub implements Base { @Override public void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "java_interface_plain",
+                Language::Java,
+                "Test.java",
+                "interface Base { void foo(); } class Sub implements Base { public void foo() {} } class Use { void run() { Base b = new Sub(); b.foo(); } }",
+            ),
+            (
+                "kotlin_class",
+                Language::Kotlin,
+                "Test.kt",
+                "open class Base { open fun foo() {} } class Sub : Base() { override fun foo() {} } fun run() { val b: Base = Sub(); b.foo() }",
+            ),
+            (
+                "kotlin_interface",
+                Language::Kotlin,
+                "Test.kt",
+                "interface Base { fun foo() } class Sub : Base { override fun foo() {} } fun run() { val b: Base = Sub(); b.foo() }",
+            ),
+            (
+                "scala_class",
+                Language::Scala,
+                "Test.scala",
+                "class Base { def foo(): Unit = () } class Sub extends Base { override def foo(): Unit = () } object Use { def run(): Unit = { val b: Base = new Sub(); b.foo() } }",
+            ),
+            (
+                "scala_trait",
+                Language::Scala,
+                "Test.scala",
+                "trait Base { def foo(): Unit } class Sub extends Base { override def foo(): Unit = () } object Use { def run(): Unit = { val b: Base = new Sub(); b.foo() } }",
+            ),
+        ];
+        for (label, lang, path, source) in cases {
+            let content = format!(
+                "package sample{}\n{}",
+                if lang == Language::Java { ";" } else { "" },
+                source.replace(" } ", " }\n")
+            );
+            let fixture = InlineTestProject::with_language(lang)
+                .file(path, &content)
+                .build();
+            let analyzer: Box<dyn IAnalyzer> = match lang {
+                Language::Java => Box::new(JavaAnalyzer::new(fixture.project_dyn())),
+                Language::Kotlin => Box::new(KotlinAnalyzer::new(fixture.project_dyn())),
+                Language::Scala => Box::new(ScalaAnalyzer::new(fixture.project_dyn())),
+                _ => unreachable!(),
+            };
+            let candidate = analyzer
+                .declarations(&fixture.file(path))
+                .into_iter()
+                .find(|unit| unit.is_function() && unit.fq_name() == "sample.Sub.foo")
+                .expect("Sub.foo indexed");
+            let mut skipped = Vec::new();
+            let mut syntax = super::DeclarationSyntaxCache::new(analyzer.as_ref());
+            let precise = super::analyze_candidate(&mut syntax, &candidate, 1000, 1, &mut skipped);
+            match lang {
+                Language::Scala => {
+                    let finding = precise
+                        .as_ref()
+                        .expect("Scala precise proof yields a finding");
+                    assert_eq!(finding.total_usage_count, 0, "{label}");
+                    assert!(skipped.is_empty(), "{label}: {skipped:?}");
+                }
+                Language::Java => {
+                    let finding = precise
+                        .as_ref()
+                        .expect("Java precise proof yields a one-use finding");
+                    assert_eq!(finding.total_usage_count, 1, "{label}");
+                    assert!(skipped.is_empty(), "{label}: {skipped:?}");
+                }
+                Language::Kotlin => {
+                    assert!(
+                        precise.is_none(),
+                        "{label}: precise proof should be inconclusive"
+                    );
+                    assert!(
+                        skipped
+                            .iter()
+                            .any(|reason| reason.contains("no indexed owner")),
+                        "{label}: {skipped:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let coverage = language_support_for_hook(lang, "dead_code")
+                .unwrap()
+                .dead_code_coverage(analyzer.as_ref(), std::slice::from_ref(&candidate))
+                .unwrap();
+            let veto = coverage.vetoes.get(&candidate.declaration_id());
+            assert!(veto.is_some(), "{label}: override veto missing");
+            let reported =
+                veto.is_none() && precise.is_some_and(|finding| finding.total_usage_count == 0);
+            assert!(!reported, "{label}: override reported dead");
+        }
+    }
+
+    #[test]
+    #[hardwon("#20747: workspace override reached through a base-typed call was reported dead")]
+    fn scala_object_private_methods_do_not_override() {
+        use brokk_bifrost_analysis::analyzer::languages::language_support_for_hook;
+        use brokk_bifrost_jvm_analysis::analyzer::scala::ScalaAnalyzer;
+        let fixture = InlineTestProject::with_language(Language::Scala)
+            .file(
+                "Test.scala",
+                r#"
+package sample
+class Base {
+  private[this] def ancestorPrivate(): Unit = ()
+  def candidatePrivate(): Unit = ()
+  protected[this] def protectedMember(): Unit = ()
+  private[sample] def packageMember(): Unit = ()
+}
+class Sub extends Base {
+  def ancestorPrivate(x: Int): Unit = ()
+  private[this] def candidatePrivate(x: Int): Unit = ()
+  def protectedMember(x: Int): Unit = ()
+  def packageMember(x: Int): Unit = ()
+}
+"#,
+            )
+            .build();
+        let analyzer = ScalaAnalyzer::new(fixture.project_dyn());
+        let candidates: Vec<_> = analyzer
+            .declarations(&fixture.file("Test.scala"))
+            .into_iter()
+            .filter(|unit| unit.is_function() && unit.fq_name().starts_with("sample.Sub."))
+            .collect();
+        assert_eq!(candidates.len(), 4);
+        let coverage = language_support_for_hook(Language::Scala, "dead_code")
+            .unwrap()
+            .dead_code_coverage(&analyzer, &candidates)
+            .unwrap();
+        for candidate in &candidates {
+            let veto = coverage.vetoes.get(&candidate.declaration_id());
+            match candidate.terminal_name() {
+                "ancestorPrivate" | "candidatePrivate" => {
+                    assert!(veto.is_none(), "{}: {veto:?}", candidate.fq_name())
+                }
+                "protectedMember" | "packageMember" => assert!(
+                    veto.is_some_and(|reason| reason.contains("workspace supertype")),
+                    "{}: {veto:?}",
+                    candidate.fq_name()
+                ),
+                name => panic!("unexpected member {name}"),
+            }
+        }
+        let result = super::report_dead_code_and_unused_abstraction_smells(
+            &analyzer,
+            super::ReportDeadCodeAndUnusedAbstractionSmellsParams {
+                file_paths: vec!["Test.scala".to_string()],
+                fq_names: candidates.iter().map(|unit| unit.fq_name()).collect(),
+                min_score: 1,
+                ..Default::default()
+            },
+        );
+        for name in ["sample.Sub.ancestorPrivate", "sample.Sub.candidatePrivate"] {
+            assert!(
+                result
+                    .report
+                    .lines()
+                    .any(|line| line.contains(&format!("`{name}`"))
+                        && line.contains("no non-self usages found")),
+                "{}",
+                result.report
+            );
+        }
     }
 }
 

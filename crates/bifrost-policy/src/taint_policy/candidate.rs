@@ -58,10 +58,10 @@ use super::{
     BatchMerge, BoundEndpoint, BoundStoreEnd, CompiledTaintEndpoint, CompiledTaintPolicyPlan,
     EffectiveWitnessLimits, PreparedTaintPlan, ProductionTaintPolicyEvaluator, RefusalNotice,
     StoreCrossingProvenance, StoreReadSeed, TaintBatchError, TaintExecutionBudget,
-    TaintPolicyCompilation, TaintPolicyCompileError, TaintPolicyCompiler, compiled_payload,
-    composed_crossing_evidence, composed_crossing_matches, policy_sink_files,
-    prepared_failure_payload, project_composed_store_crossing_witness, record_exhausted_lane,
-    selector_endpoint_label, solve_and_project_batch, taint_witness_step_kind,
+    TaintPolicyCompilation, TaintPolicyCompileError, TaintPolicyCompiler, batch_failure_payload,
+    compiled_payload, composed_crossing_evidence, composed_crossing_matches, policy_sink_files,
+    project_composed_store_crossing_witness, record_exhausted_lane, selector_endpoint_label,
+    solve_and_project_batch, taint_witness_step_kind,
 };
 use crate::budget::PolicyBudget;
 use crate::explain::{
@@ -1305,11 +1305,12 @@ fn solve_candidate_regions(
                     format!("ICFG source attribution coverage stopped: {cause:?}"),
                 ));
             }
-            TaintBatchError::Internal(message)
-            | TaintBatchError::SemanticBudgetRefused(message) => {
+            TaintBatchError::Internal(ref message)
+            | TaintBatchError::SemanticBudgetRefused(ref message)
+            | TaintBatchError::SemanticOperational { ref message, .. } => {
                 merge.envelopes.remove(&policy_id);
-                *payload = prepared_failure_payload(&message, payload.work.clone());
-                boundaries.push(invalid_plan(message));
+                *payload = batch_failure_payload(&failure, payload.work.clone());
+                boundaries.push(invalid_plan(message.clone()));
             }
             TaintBatchError::UnitBudgetStop(_) => unreachable!(
                 "only OutputUnitSlice::prefix passes selected sinks to compose_batch, \

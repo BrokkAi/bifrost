@@ -1,123 +1,84 @@
 //! MCP `compute_cyclomatic_complexity` handler. Flags any function whose
 //! heuristic cyclomatic complexity (counts of `if`/`while`/`for`/`switch`/
 //! `case`/`catch` keywords plus `&&`/`||`/`?` operators, plus a base of 1)
-//! exceeds the supplied threshold. Output format mirrors brokk-core's
-//! `CodeQualityToolsMcp.computeCyclomaticComplexity` byte-for-byte.
+//! exceeds the supplied threshold. The Markdown report mirrors brokk-core's
+//! `CodeQualityToolsMcp.computeCyclomaticComplexity`; the structured rows and
+//! paging live in [`crate::code_quality::complexity_rows`].
 
-use crate::code_quality::MAX_REPORT_LINES;
-
-use crate::code_quality::ReportLines;
-
-use crate::code_quality::append_ambiguous_path_notes;
-
-use crate::code_quality::cyclomatic_complexities_for_file;
-
-use crate::code_quality::resolve_project_files;
-
-use crate::searchtools::summaries::SummaryIncompleteReason;
-
+use crate::code_quality::complexity_rows::{
+    ComplexityParams, ComplexityResult, ComplexityTool, FileInventory, FunctionComplexityRow,
+    ScoredUnit, complexity_report,
+};
+use crate::code_quality::cyclomatic_scores_for_file;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
-
-use brokk_bifrost_analysis::path_utils::AmbiguousPathInput;
-
-use brokk_bifrost_core::path_utils::rel_path_string;
-use serde::{Deserialize, Serialize};
+use brokk_bifrost_core::analyzer::model::ProjectFile;
 
 const DEFAULT_CYCLOMATIC_THRESHOLD: i32 = 10;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComputeCyclomaticComplexityParams {
-    pub file_paths: Vec<String>,
-    #[serde(default)]
-    pub threshold: i32,
-}
+pub type ComputeCyclomaticComplexityParams = ComplexityParams;
+pub type ComputeCyclomaticComplexityResult = ComplexityResult;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ComputeCyclomaticComplexityResult {
-    pub report: String,
-    /// `true` when input or output was clipped: either more than
-    /// `MAX_FILE_PATHS` paths were supplied, or the report hit
-    /// `MAX_REPORT_LINES` flagged functions.
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub ambiguous_paths: Vec<AmbiguousPathInput>,
-    /// Always serialized. `false` when any read behind the report failed or
-    /// was refused, so a declaration the walk could not see is not read as
-    /// one without a finding (#12929).
-    pub complete: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub incomplete_reason: Option<SummaryIncompleteReason>,
-}
-
-crate::code_quality::impl_read_completed_report!(ComputeCyclomaticComplexityResult);
-
+/// `Err` is an invalid argument (`limit: 0`).
 pub fn compute_cyclomatic_complexity(
     analyzer: &dyn IAnalyzer,
     params: ComputeCyclomaticComplexityParams,
-) -> ComputeCyclomaticComplexityResult {
-    crate::code_quality::with_read_completion(analyzer, || {
-        cyclomatic_complexity_report(analyzer, params)
-    })
+) -> Result<ComputeCyclomaticComplexityResult, String> {
+    compute_cyclomatic_complexity_with_cancellation(analyzer, params, None)
 }
 
-/// The report before its scope's read completion is folded in.
-fn cyclomatic_complexity_report(
+pub fn compute_cyclomatic_complexity_with_cancellation(
     analyzer: &dyn IAnalyzer,
     params: ComputeCyclomaticComplexityParams,
-) -> ComputeCyclomaticComplexityResult {
-    let limit = if params.threshold > 0 {
-        params.threshold
-    } else {
-        DEFAULT_CYCLOMATIC_THRESHOLD
-    };
-    let resolved = resolve_project_files(analyzer, params.file_paths);
-    let mut truncated = resolved.input_truncated;
-    let ambiguous_paths = resolved.ambiguous_paths.clone();
-
-    let mut lines = ReportLines::new();
-    lines.line(format!("Cyclomatic complexity (threshold: {limit}):"));
-    append_ambiguous_path_notes(&mut lines, &ambiguous_paths);
-    let mut found_any = false;
-    let mut report_full = false;
-
-    'outer: for file in &resolved.files {
-        for (cu, complexity) in cyclomatic_complexities_for_file(analyzer, file) {
-            let complexity = complexity as i32;
-            if complexity > limit {
-                // `lines` always carries the leading header, so the
-                // count of flagged functions equals `lines.len() - 1`.
-                if lines.len() > MAX_REPORT_LINES {
-                    truncated = true;
-                    report_full = true;
-                    break 'outer;
-                }
-                lines.line(format!(
-                    "- {fq}: {complexity} (in {src})",
-                    fq = cu.fq_name(),
-                    src = rel_path_string(cu.source()),
-                ));
-                found_any = true;
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<ComputeCyclomaticComplexityResult, String> {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        cancellation,
+        || {
+            complexity_report(
+                analyzer,
+                params.clone(),
+                &ComplexityTool {
+                    label: "Cyclomatic complexity",
+                    none_noun: "complexity",
+                    default_threshold: DEFAULT_CYCLOMATIC_THRESHOLD,
+                    score_file,
+                    report_line,
+                },
+                cancellation,
+            )
+        },
+        |outcome, _| {
+            if let Ok(result) = outcome {
+                crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                    result,
+                    crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+                );
             }
-        }
-    }
+        },
+    )
+}
 
-    let report = if found_any {
-        if report_full {
-            lines.line(format!(
-                "(report truncated at {MAX_REPORT_LINES} flagged functions)"
-            ));
-        }
-        lines.build()
-    } else {
-        format!("No methods exceeded the complexity threshold of {limit}.")
-    };
-    ComputeCyclomaticComplexityResult {
-        report,
-        truncated,
-        ambiguous_paths,
-        complete: true,
-        incomplete_reason: None,
-    }
+fn score_file(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    inventory: &FileInventory,
+) -> Vec<ScoredUnit> {
+    cyclomatic_scores_for_file(analyzer, file, inventory.projection.as_deref())
+        .into_iter()
+        .filter(|score| !score.unit.is_synthetic())
+        .map(|score| ScoredUnit {
+            unit: score.unit,
+            // A score that is not a faithful scan is no score: it is reported
+            // in `skipped_files`, not as a row.
+            score: score.issue.is_none().then_some(score.score),
+            issue: score.issue,
+        })
+        .collect()
+}
+
+fn report_line(row: &FunctionComplexityRow) -> String {
+    format!("- {}: {} (in {})", row.fqn, row.score, row.path)
 }
 
 #[cfg(test)]
@@ -129,6 +90,7 @@ mod tests {
 
     use crate::code_quality::cyclomatic_complexity_for_sources;
 
+    use crate::searchtools::summaries::SummaryIncompleteReason;
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
 
     #[test]
@@ -146,8 +108,10 @@ mod tests {
             ComputeCyclomaticComplexityParams {
                 file_paths: vec!["src/lib.rs".to_string()],
                 threshold: 2,
+                ..Default::default()
             },
-        );
+        )
+        .expect("valid complexity arguments");
         assert_eq!(
             flagged.report,
             "Cyclomatic complexity (threshold: 2):\n- outside: 4 (in src/lib.rs)"
@@ -167,12 +131,34 @@ mod tests {
             ComputeCyclomaticComplexityParams {
                 file_paths: vec![outside_path.to_string_lossy().into_owned()],
                 threshold: 2,
+                ..Default::default()
             },
-        );
+        )
+        .expect("valid complexity arguments");
+        // The outside path selected nothing, so the result says it is
+        // incomplete rather than that the workspace has no complex method.
+        assert!(!result.complete, "{result:?}");
         assert_eq!(
-            result.report,
-            "No methods exceeded the complexity threshold of 2."
+            result.incomplete_reason,
+            Some(SummaryIncompleteReason::SourceUnavailable),
+            "{result:?}"
         );
+        assert!(
+            result
+                .report
+                .contains("No methods exceeded the complexity threshold of 2."),
+            "{}",
+            result.report
+        );
+        assert!(result.report.contains("Incomplete"), "{}", result.report);
+        // The absolute spelling is read as a workspace-relative path, which
+        // names no workspace file: unmatched, and never read.
+        assert_eq!(
+            result.scope.unmatched_paths,
+            [outside_path.to_string_lossy().into_owned()]
+        );
+        assert!(result.scope.refused_paths.is_empty(), "{result:?}");
+        assert!(result.functions.is_empty(), "{result:?}");
     }
 
     #[test]

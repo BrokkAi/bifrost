@@ -122,10 +122,12 @@ pub(crate) fn resolve_parsed_selector(
                 && (policy_schema.origin != SchemaVersionOrigin::Explicit
                     || policy_schema.version < required_schema)
             {
+                let (code, feature) =
+                    super::super::source::selector_schema_feature(required_schema);
                 return Err(policy_source_error(
-                    "resolved-value-access-schema-version",
+                    code,
                     reference.range.clone(),
-                    format!("referenced resolved-value access requires an explicit policy schema pin; set :schema-version {required_schema} or newer"),
+                    format!("referenced {feature} requires an explicit policy schema pin; set :schema-version {required_schema} or newer"),
                 ).into());
             }
             let mut resolved_locators = Vec::new();
@@ -740,5 +742,42 @@ mod tests {
         };
         assert_eq!(diagnostic.code, "query-output-control-not-allowed");
         assert_eq!(diagnostic.range, 1..6);
+    }
+}
+
+#[cfg(test)]
+mod row_path_schema_tests {
+    use super::*;
+    use crate::loading::load_endpoint_closure;
+    use crate::source::parse_rqlp_source;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21011: referenced code row path requires schema six")]
+    fn referenced_code_row_path_checks_policy_pin() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("query.rql"),
+            r#"(filter :where ((path eq "app.py")) (language python (call)))"#,
+        )
+        .unwrap();
+        let root = WorkspaceRoot::open(temp.path()).unwrap();
+        for version in [5, 6] {
+            let text = format!(
+                r#"(endpoint :schema-version {version} :id "source-a" :name "A" :display-name "A" :role source :categories [test] :selector (rql-file :path "query.rql") :binding matched-value :supersedes [])"#
+            );
+            let parsed =
+                parse_rqlp_source(&text, PolicySourceIdentity::new("endpoint.rqlp")).unwrap();
+            let result = load_endpoint_closure(
+                Some(&root),
+                parsed,
+                text.as_bytes(),
+                LocatorResolution::Deferred,
+            );
+            if version == 5 {
+                assert!(result.unwrap_err().to_string().contains("code-row path"));
+            } else {
+                assert_eq!(result.unwrap().endpoint.schema_resolution().version, 6);
+            }
+        }
     }
 }

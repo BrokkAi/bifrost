@@ -45,12 +45,37 @@ pub(super) struct EventFacts {
     pub(super) detail: Option<EventDetail>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Refuse the retention of a summary's formals and gaps.
+    pub(super) static REFUSE_RETENTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Make the seed procedure's exact selection partial, as a partially
+    /// materialized procedure is.
+    pub(super) static FORCE_SELECTION_GAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The same for the one procedure of this name.
+    pub(super) static FORCE_SELECTION_GAP_OF: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) struct ProcedureSummary {
     pub(super) control_changed: bool,
     pub(super) reference: GuardedPathProcedureRef,
     pub(super) events: Vec<EventFacts>,
     /// Classification gaps of every event, selected or not.
     pub(super) classification: Vec<(GuardedPathOpenKind, String)>,
+    /// The receiver and formals, kept only for value transfers.
+    pub(super) inputs: Vec<super::payload::InputPort>,
+    /// What makes every value-transfer row of the procedure incomplete, in
+    /// one set the row finalizer applies: the selection gap, the live gaps that
+    /// hide something, the gap-cap overflows and a dropped gap table.
+    pub(super) procedure_open: Vec<ProcedureOpen>,
+}
+
+/// One frontier of the procedure-level incompleteness set.
+pub(super) struct ProcedureOpen {
+    pub(super) kind: GuardedPathOpenKind,
+    pub(super) detail: String,
+    pub(super) range: Option<CodeQueryRange>,
 }
 
 /// Which events of which procedure the walk needs.
@@ -64,6 +89,15 @@ pub(super) struct Needs<'n> {
     pub(super) caller_sites: &'n HashMap<usize, BTreeSet<CallSiteId>>,
     /// Preserve all producer points needed to distinguish exit payloads.
     pub(super) exit_payloads: bool,
+    /// Contract cases at a requested depth above zero: each loop's calls are
+    /// tabulated once, because a call in a loop the route enters is on the
+    /// route and its callee is not substituted.
+    pub(super) callee_substitution: bool,
+    /// The value-transfer port the query selects, for value transfers only:
+    /// it keeps the ordered transfers behind each operand's origin and shapes
+    /// what the port reads (the `write` port's events, the `input` port's
+    /// formals, the gaps that can hide a `write` or `argument` port).
+    pub(super) port: Option<ValueTransferPort>,
 }
 
 impl Needs<'_> {
@@ -111,6 +145,12 @@ pub(super) struct Summaries {
     pub(super) summaries: Vec<Option<ProcedureSummary>>,
     pub(super) states: usize,
     pub(super) truncation: Truncation,
+}
+
+/// The retained bytes of one open frontier whose detail and file path have the
+/// given lengths: the one measure the estimate and every reserve share.
+pub(super) fn frontier_bytes(detail_len: usize, file_len: Option<usize>) -> usize {
+    96 + detail_len + file_len.map_or(0, |len| len + 24)
 }
 
 fn text(value: &Option<String>) -> usize {
@@ -180,7 +220,12 @@ pub(super) fn estimate_witnesses(
         .sum();
     let open: usize = open
         .iter()
-        .map(|frontier| 96 + frontier.detail.len() + text(&frontier.file))
+        .map(|frontier| {
+            frontier_bytes(
+                frontier.detail.len(),
+                frontier.file.as_deref().map(str::len),
+            )
+        })
         .sum();
     256 + collapsed_branches
         .iter()
@@ -269,6 +314,10 @@ pub(super) fn estimate_bytes(parts: &PathParts) -> usize {
             .payload
             .as_ref()
             .map_or(0, super::payload::ExitPayload::retained_bytes)
+        + parts
+            .effects
+            .as_ref()
+            .map_or(0, super::state_effects::RouteEffects::retained_bytes)
 }
 
 /// The retained bytes of one queued call frame.
@@ -373,6 +422,59 @@ pub(super) fn summarize(
     seed: &SemanticProcedureValue,
     needs: &Needs<'_>,
 ) -> Option<Summaries> {
+    summarize_inner(
+        analyzer, token, account, provider, cancel, report, arena, seed, needs, None,
+    )
+}
+
+/// A seed-local projection performed before the builder's first route walk.
+pub(super) type LiveProjection<'a> = dyn FnMut(
+        &mut RowBuilder<'_, '_>,
+        &mut SemanticQueryContext<'_>,
+        &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
+    ) -> Truncation
+    + 'a;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn summarize_live(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    account: &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
+    provider: &crate::analyzer::semantic::WorkspaceIcfgProvider<'_>,
+    cancel: &CancellationToken,
+    report: &mut Report<'_>,
+    arena: &Arena,
+    seed: &SemanticProcedureValue,
+    needs: &Needs<'_>,
+    project: &mut LiveProjection<'_>,
+) -> Option<Summaries> {
+    summarize_inner(
+        analyzer,
+        token,
+        account,
+        provider,
+        cancel,
+        report,
+        arena,
+        seed,
+        needs,
+        Some(project),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summarize_inner(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    account: &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
+    provider: &crate::analyzer::semantic::WorkspaceIcfgProvider<'_>,
+    cancel: &CancellationToken,
+    report: &mut Report<'_>,
+    arena: &Arena,
+    seed: &SemanticProcedureValue,
+    needs: &Needs<'_>,
+    mut project: Option<&mut LiveProjection<'_>>,
+) -> Option<Summaries> {
     let mut semantic = account.semantic.borrow_mut();
     let mut order: Vec<usize> = (0..arena.procedures.len()).collect();
     // The seed's file window comes first so the seed is summarized whenever
@@ -437,6 +539,12 @@ pub(super) fn summarize(
             .exact_selection_incomplete_reason()
             .into_iter()
             .collect();
+        #[cfg(test)]
+        if FORCE_SELECTION_GAP.with(std::cell::Cell::get)
+            || FORCE_SELECTION_GAP_OF.with(|name| name.borrow().as_deref() == Some(&entry.name))
+        {
+            selection_incomplete.push("coverage: forced partial materialization".to_owned());
+        }
         let file_identities = if needs.exit_payloads {
             if semantic
                 .contract_case_identities_for(value.file())
@@ -585,6 +693,49 @@ pub(super) fn summarize(
                 continue;
             }
         };
+        // A value transfer's `write` port includes `let` initializers.
+        if needs.port == Some(ValueTransferPort::Write)
+            && super::events::shape_write_port_events(&mut analysis, cancel).is_err()
+        {
+            report.cancel();
+            return None;
+        }
+        // Every live gap that hides something makes a value transfer's answer
+        // incomplete, whatever its port.
+        let live_gaps = if needs.port.is_some() {
+            Some(super::events::live_gaps(&analysis))
+        } else {
+            None
+        };
+        // The listing cap is a fixed function of the procedure, not an
+        // execution budget: the rows stay open and the answer is content
+        // incomplete, named per procedure because the gap frontiers are not.
+        // The declaration's start line and column tell apart same-named
+        // methods of one file, as the row's procedure range does. A message
+        // that overflows keeps the typed counts in its summary, the bounded
+        // procedure id and coordinates in its context, and the file and name
+        // as whole detail records, each kept or counted as omitted.
+        if let Some(gaps) = live_gaps.as_ref().filter(|gaps| gaps.omitted > 0) {
+            let cap = super::events::GAP_FRONTIER_CAP;
+            let omitted = gaps.omitted;
+            let path = rel_path_string(&entry.file);
+            let start = analysis.procedure.public().range;
+            let (line, column) = (start.start_line, start.start_column);
+            report.partial(
+                brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
+                    format_args!(
+                        "value-transfers listed only the first {cap} live semantic gaps of {} at {path}:{line}:{column}: {omitted} more are not listed",
+                        entry.name
+                    ),
+                    &format!(
+                        "value-transfers listed only the first {cap} live semantic gaps of a procedure: {omitted} more are not listed"
+                    ),
+                    format_args!("{} {line}:{column}", entry.wire_id),
+                    [path.as_str(), entry.name.as_str()],
+                ),
+            );
+        }
+
         if let Some(gap) = &analysis.syntax_gap {
             selection_incomplete.push(gap.reason.clone());
             for diagnostic in &gap.diagnostics {
@@ -832,6 +983,9 @@ pub(super) fn summarize(
                 .saturating_mul(192)
                 .saturating_add(analysis.sem.points().len().saturating_mul(64))
                 .saturating_add(analysis.sem.values().len().saturating_mul(128))
+                // One slot per semantic gap covers the custom-dispatch point set,
+                // and the 64 bytes per point cover the per-loop call table, which
+                // holds one flag per loop region (at most one per point).
                 .saturating_add(analysis.sem.gaps().len().saturating_mul(32));
             let mut admitted = account.admit_using(&mut semantic, payload_bytes);
             if !admitted && conditional_index.is_some() {
@@ -867,12 +1021,17 @@ pub(super) fn summarize(
             analysis_bytes += payload_bytes;
         }
         states = states.saturating_add(analysis.conditional_index_work);
-        let mut builder = RowBuilder::with_held(&analysis, cancel, selected, held);
+        let mut builder = RowBuilder::with_held(&analysis, cancel, selected, held, None);
         builder.set_conditional_index(conditional_index, index_bytes);
         if needs.exit_payloads {
             let identities = file_identities.clone().unwrap_or_default();
-            let Some(context) = super::payload::PayloadContext::new(&analysis, identities, cancel)
-            else {
+            let Some(context) = super::payload::PayloadContext::new(
+                &analysis,
+                identities,
+                cancel,
+                needs.callee_substitution,
+                needs.port,
+            ) else {
                 report.cancel();
                 return None;
             };
@@ -915,13 +1074,43 @@ pub(super) fn summarize(
             );
         }
         builder.set_guard_identities(identities);
-        builder.set_selection_incomplete(selection_incomplete.clone());
+        // A value transfer's rows take these from the one procedure-level set
+        // the row finalizer applies, not from the path builder.
+        if needs.port.is_none() {
+            builder.set_selection_incomplete(selection_incomplete.clone());
+        }
+        if index == 0
+            && let Some(project) = project.as_deref_mut()
+        {
+            let stop = project(&mut builder, &mut semantic, account);
+            truncation = merge_truncation(truncation, stop);
+            match stop {
+                Truncation::None => {}
+                Truncation::Cancelled => report.cancel(),
+                Truncation::BudgetRefused => report.budget(
+                    CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
+                    budget_prose!("guarded-paths resident admission refused a live projection"),
+                    exhausted_root(
+                        rel_path_string(&entry.file),
+                        entry.wire_id.clone(),
+                        "guarded_paths/retained_bytes",
+                        0,
+                        0,
+                    ),
+                ),
+            }
+        }
         let sem = analysis.sem;
         let mut events = Vec::with_capacity(analysis.events.len());
         let mut classification: Vec<_> = selection_incomplete
             .iter()
             .map(|reason| (GuardedPathOpenKind::SemanticGap, reason.clone()))
             .collect();
+        classification.extend(live_gaps.iter().flat_map(|gaps| {
+            gaps.always
+                .iter()
+                .map(|(detail, _)| (GuardedPathOpenKind::SemanticGap, detail.clone()))
+        }));
         if let Some(payload) = &builder.payload {
             classification.extend(
                 payload
@@ -1044,14 +1233,15 @@ pub(super) fn summarize(
                 };
                 let mut found = match &reaches {
                     Some(reaches) => builder.visit_local_paths(
-                        event_index,
+                        traverse::WitnessTarget::Event(event_index),
                         reaches,
                         &mut states,
                         &mut semantic,
                         account,
-                        |part, bytes| {
+                        |_, part, bytes, _, _| {
                             path_bytes += bytes;
                             parts.push(std::rc::Rc::new(part));
+                            Ok(())
                         },
                     ),
                     None => Truncation::Cancelled,
@@ -1085,7 +1275,7 @@ pub(super) fn summarize(
                         )
                     })
                 {
-                    report.partial(brokk_bifrost_core::bounded_prose!("contract-cases: a path to the body end of {} has a proven non-unit return type; an unmodeled divergence may be present", entry.name));
+                    report.partial(brokk_bifrost_core::bounded_prose!("exit payloads: a path to the body end of {} has a proven non-unit return type; an unmodeled divergence may be present", entry.name));
                     account.release_using(&mut semantic, path_bytes);
                     parts.clear();
                 }
@@ -1110,11 +1300,73 @@ pub(super) fn summarize(
         }
         builder.release_family_memo(account, &mut semantic);
         account.release_using(&mut semantic, analysis_bytes);
+        let mut inputs = if needs.port == Some(ValueTransferPort::Input) && index == 0 {
+            super::payload::input_ports(&builder)
+        } else {
+            Vec::new()
+        };
+        let mut procedure_open: Vec<ProcedureOpen> = match &live_gaps {
+            Some(gaps) => selection_incomplete
+                .iter()
+                .map(|reason| ProcedureOpen {
+                    kind: GuardedPathOpenKind::SemanticGap,
+                    detail: reason.clone(),
+                    range: None,
+                })
+                .chain(gaps.always.iter().map(|(detail, span)| ProcedureOpen {
+                    kind: GuardedPathOpenKind::SemanticGap,
+                    detail: detail.clone(),
+                    range: span.as_ref().map(|span| builder.range_of(span)),
+                }))
+                .collect(),
+            None => Vec::new(),
+        };
+        // The formals and the gaps outlive the procedure with its summary, so
+        // they are charged like the events; a refusal is a reported budget stop.
+        let input_bytes = inputs.capacity() * std::mem::size_of::<super::payload::InputPort>()
+            + inputs
+                .iter()
+                .map(super::payload::InputPort::heap_bytes)
+                .sum::<usize>()
+            + procedure_open
+                .iter()
+                .map(|open| open.detail.capacity() + 64)
+                .sum::<usize>();
+        #[cfg(test)]
+        let refused = REFUSE_RETENTION.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let refused = false;
+        if input_bytes > 0 && (refused || !account.admit_using(&mut semantic, input_bytes)) {
+            inputs = Vec::new();
+            // The gap evidence is gone with them: every row of the procedure
+            // is open, with one small frontier that is never refused.
+            procedure_open = vec![ProcedureOpen {
+                kind: GuardedPathOpenKind::BudgetExceeded,
+                detail: "the live semantic gaps of this procedure could not be retained within the resident budget".to_owned(),
+                range: None,
+            }];
+            report.budget(
+                CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
+                budget_prose!(
+                    "guarded-paths could not retain the formals or gaps of {}",
+                    entry.name
+                ),
+                exhausted_root(
+                    rel_path_string(&entry.file),
+                    entry.wire_id.clone(),
+                    "guarded_paths/retained_bytes",
+                    0,
+                    0,
+                ),
+            );
+        }
         summaries[index] = Some(ProcedureSummary {
             control_changed: analysis.control.control_changed(),
             reference: builder.procedure_ref(),
             events,
             classification,
+            inputs,
+            procedure_open,
         });
     }
     // The memo drops with the summaries; its residency is released with it.

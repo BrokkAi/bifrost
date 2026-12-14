@@ -26,3 +26,4 @@
 
 # #15754: Scala infix tuple argument interpretation.
 15754-scala-infix-tuple-args
+20269-scala-program-point-ast-identity

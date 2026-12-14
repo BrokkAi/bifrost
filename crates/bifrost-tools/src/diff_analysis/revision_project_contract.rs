@@ -169,6 +169,14 @@ fn a_revision_symlink_entry_fails_the_rust_listing_certificate() {
             &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .expect("revision analyzer");
+        let token = CancellationToken::new();
+        assert!(matches!(
+            analyzer
+                .workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let rust = resolve_analyzer::<RustAnalyzer>(analyzer.analyzer())
             .expect("revision analyzer holds the Rust analyzer");
         let lib = ProjectFile::new(image.root().to_path_buf(), "src/lib.rs");
@@ -251,6 +259,7 @@ fn revision_view_stamp_tracks_omissions_alone() {
     let tree = snapshot_tree(&repo, Snapshot::Commit(commit)).unwrap();
     let visible = BTreeSet::from([PathBuf::from("A.java")]);
     let omissions = vec![WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::from("submodule"),
         reason: WorkspaceFileOmissionReason::Unknown,

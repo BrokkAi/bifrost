@@ -61,6 +61,7 @@ mod rust_departing_tests_tests {
         use brokk_bifrost_rust_analysis::analyzer::rust::selected_reverse::with_rust_selected_reverse_queries;
 
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 analyzer.analyzer(),
@@ -598,6 +599,7 @@ mod rust_departing_tests_tests {
             )
             .build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 analyzer.analyzer(),
@@ -647,6 +649,7 @@ mod rust_departing_tests_tests {
             ),
         ] {
             let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
             let file = fixture.file(caller);
             let start = source.rfind("::V").unwrap() + 2;
             let resolution = resolve_definition_batch_with_trace(
@@ -697,6 +700,7 @@ mod rust_departing_tests_tests {
     #[test]
     #[hardwon("62fb17236b23: reverse candidate discovery scanned unrelated same-name routes")]
     fn reverse_root_candidates_ignore_unrelated_same_named_references() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let mut measurements = Vec::new();
         for unrelated in [0, 1, 32, 128] {
             let mut builder = InlineTestProject::new().file(
@@ -723,6 +727,7 @@ mod rust_departing_tests_tests {
             }
             let fixture = builder.file("src/lib.rs", source).build();
             let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer.store().unwrap().as_ref(),
             );
@@ -771,6 +776,7 @@ mod rust_departing_tests_tests {
     #[test]
     #[hardwon("62fb17236b23: reverse root-name discovery fanned out over unrelated definitions")]
     fn reverse_root_name_work_ignores_unrelated_same_named_definitions() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let mut measurements = Vec::new();
         for unrelated in [0, 1, 32, 128] {
             let mut builder = InlineTestProject::new().file(
@@ -787,6 +793,7 @@ mod rust_departing_tests_tests {
             }
             let fixture = builder.file("src/lib.rs", source).build();
             let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer.store().unwrap().as_ref(),
             );
@@ -954,6 +961,7 @@ mod rust_departing_tests_tests {
         let source = "pub mod api { pub fn target() {} } pub fn caller() { crate::api::target(); } fn typed(_: external::Shared) {}";
         let fixture = InlineTestProject::new().file("src/lib.rs", source).build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -1072,6 +1080,7 @@ mod rust_departing_tests_tests {
 
     #[test]
     fn same_blob_type_export_readers_use_live_summary_rows() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let fixture = InlineTestProject::new()
             .file(
                 "Cargo.toml",
@@ -1088,6 +1097,7 @@ mod rust_departing_tests_tests {
             )
             .build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -1253,6 +1263,7 @@ mod rust_departing_tests_tests {
 
     #[test]
     fn reverse_rows_export_and_import_work_is_independent_of_unrelated_inventory() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let mut measurements = Vec::new();
         for unrelated in [0, 32] {
             let mut builder = InlineTestProject::new()
@@ -1274,6 +1285,7 @@ mod rust_departing_tests_tests {
             }
             let fixture = builder.file("api/src/lib.rs", api).build();
             let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer.store().unwrap().as_ref(),
             );

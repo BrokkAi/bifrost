@@ -20,6 +20,7 @@ mod rust_departing_tests_tests {
     use brokk_bifrost_store::analyzer::store::resolution_operation::imports::scope_routes;
     #[test]
     fn shared_import_rows_round_trip_and_seek_on_populated_store() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
             Language::Rust,
             &[(
@@ -27,6 +28,7 @@ mod rust_departing_tests_tests {
                 "use external::source as renamed; use unused::*; use core::option::{self as options}; use core::marker::Copy::{self as C}; fn f(_: renamed) {} mod empty { use unused_empty::*; }",
             )],
         );
+        super::super::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
         let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             fixture.analyzer.store().unwrap().as_ref(),
         )

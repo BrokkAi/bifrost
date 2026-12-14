@@ -83,6 +83,7 @@ mod shared { use crate::private_first::*; use crate::a::*; pub fn probe(_: T) { 
         let project = project.build();
         let analyzer = project
             .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+        crate::engine_tests::prepare_rust_resolution(&analyzer);
         let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         )

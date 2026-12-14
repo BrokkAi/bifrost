@@ -361,6 +361,7 @@ fn walk_revision_tree(
         for entry in tree.iter() {
             let Some(name) = entry.name() else {
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: parent.clone(),
                     reason: WorkspaceFileOmissionReason::NonUtf8GitPath,
@@ -371,6 +372,7 @@ fn walk_revision_tree(
             };
             let Ok(component) = safe_tree_entry_name(name) else {
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: parent.clone(),
                     reason: WorkspaceFileOmissionReason::WalkError,
@@ -387,6 +389,7 @@ fn walk_revision_tree(
             if entry.kind() == Some(ObjectType::Tree) {
                 if depth >= MAX_TREE_DEPTH {
                     omissions.push(WorkspaceFileOmission {
+                        directory_entries: None,
                         link_target: None,
                         path: path.clone(),
                         reason: WorkspaceFileOmissionReason::WalkError,
@@ -434,6 +437,7 @@ fn walk_revision_tree(
             } else {
                 excluded.push(slash);
                 let omission = WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path,
                     reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -445,6 +449,7 @@ fn walk_revision_tree(
                 continue;
             };
             let omission = WorkspaceFileOmission {
+                directory_entries: None,
                 link_target,
                 path,
                 reason,
@@ -2207,13 +2212,15 @@ impl RevisionImageProject {
     /// supplied-but-unselected known path that only other languages could read
     /// is outside the domain and the selection row covers it. Both scopes
     /// therefore certify their configuration listing.
+    /// This never certifies directory links: callers may pass filtered or synthetic
+    /// trees with omissions not represented in `capture_omissions` (#20757, #20826).
     pub fn from_tree(
         objects: Arc<RevisionObjectDatabase>,
         tree_oid: TreeOid,
         root: PathBuf,
         scope: TreeScope,
         host_external: HostExternalContext,
-        capture_omissions: Vec<WorkspaceFileOmission>,
+        mut capture_omissions: Vec<WorkspaceFileOmission>,
         explicit_persistence_root: Option<PathBuf>,
     ) -> std::io::Result<Self> {
         let (inventory, blobs, mut omissions, excluded) =
@@ -2233,9 +2240,13 @@ impl RevisionImageProject {
             }),
             "a tree image cannot capture a root selection marker: {capture_omissions:?}"
         );
+        for omission in &mut capture_omissions {
+            omission.directory_entries = None;
+        }
         omissions.extend(capture_omissions);
         if tree_selection_marker {
             omissions.push(WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::NotSelected,
@@ -2400,6 +2411,7 @@ impl RevisionImageProject {
             for path in omitted {
                 blobs.remove(&path);
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path,
                     reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -2850,6 +2862,7 @@ impl RevisionImageProject {
             o.path.as_os_str().is_empty() && o.reason == WorkspaceFileOmissionReason::NotSelected
         }) {
             omissions.push(WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::NotSelected,
@@ -3605,6 +3618,7 @@ mod tree_project_tests {
         let tree = db.write_object(ObjectType::Tree, &raw).unwrap();
         let root = tempfile::tempdir().unwrap();
         let omissions = vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("Generated"),
             reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -4495,6 +4509,7 @@ mod tree_project_tests {
             source: FileSetProject::new(root.path(), [PathBuf::from("other.rs")]),
         });
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -4719,6 +4734,7 @@ mod tree_project_tests {
             TreeScope::Whole,
             HostExternalContext::default(),
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: omitted_path,
                 reason: WorkspaceFileOmissionReason::NonUtf8GitPath,
@@ -4959,6 +4975,7 @@ mod tree_project_tests {
                 .omissions()
                 .as_slice(),
             [WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: Some(PathBuf::from("main.rs")),
                 path: PathBuf::from("link"),
                 reason: WorkspaceFileOmissionReason::Symlink,
@@ -4983,6 +5000,7 @@ mod tree_project_tests {
             TreeScope::Whole,
             HostExternalContext::default(),
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::from("lost"),
                 reason: WorkspaceFileOmissionReason::WalkError,
@@ -5557,6 +5575,7 @@ mod tree_project_tests {
                     scope,
                     HostExternalContext::default(),
                     vec![WorkspaceFileOmission {
+                        directory_entries: None,
                         link_target: None,
                         path: PathBuf::from("nested/omission.rs"),
                         reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -5649,6 +5668,7 @@ mod tree_project_tests {
             raw.extend(tree_entry("100644", b"Cargo.toml", manifest));
             let tree = db.write_object(ObjectType::Tree, &raw).unwrap();
             let mut omissions = vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -5659,6 +5679,7 @@ mod tree_project_tests {
             }];
             if omitted {
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: PathBuf::from(".cargo/config.toml"),
                     reason: WorkspaceFileOmissionReason::WalkError,
@@ -5721,6 +5742,7 @@ mod tree_project_tests {
                 root.path().to_path_buf(),
                 vec![(PathBuf::from("Cargo.toml"), manifest)],
                 vec![WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: PathBuf::new(),
                     reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -5764,6 +5786,7 @@ mod tree_project_tests {
             root.path().to_path_buf(),
             vec![(PathBuf::from("Cargo.toml"), manifest)],
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::Unknown,
@@ -5839,6 +5862,226 @@ mod tree_project_tests {
     }
     #[test]
     #[cfg(unix)]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: capture omissions must constrain directory-link certificates"
+    )]
+    fn certified_directory_link_capture_omissions_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        fs::write(root.join("data/a.rs"), "fn a() {}\n").unwrap();
+        fs::write(root.join("other/b.rs"), "fn b() {}\n").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let repo = Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        let tree = index.write_tree().unwrap();
+        let db = Arc::new(
+            RevisionObjectDatabase::new_ephemeral(&[repo.path().join("objects")]).unwrap(),
+        );
+        for (path, reason) in [
+            ("data/sub", WorkspaceFileOmissionReason::WalkError),
+            ("data", WorkspaceFileOmissionReason::WalkError),
+            ("other/x.rs", WorkspaceFileOmissionReason::Unknown),
+            ("other/x.rs", WorkspaceFileOmissionReason::WalkError),
+            ("forged", WorkspaceFileOmissionReason::SymlinkToDirectory),
+        ] {
+            let capture = WorkspaceFileOmission {
+                path: path.into(),
+                reason,
+                link_target: Some("data".into()),
+                bounded: None,
+                directory_entries: Some(Arc::from([PathBuf::from("forged.rs")])),
+            };
+            let image = RevisionImageProject::from_tree(
+                Arc::clone(&db),
+                tree.into(),
+                root.clone(),
+                TreeScope::Whole,
+                HostExternalContext::default(),
+                vec![capture],
+                None,
+            )
+            .unwrap();
+            let listing = image.all_files_with_omissions().unwrap();
+            let row = listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap();
+            assert!(row.directory_entries.is_none(), "{path}: {row:?}");
+            let captured = listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new(path))
+                .unwrap();
+            assert!(captured.directory_entries.is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: committed and live directory-link proofs must enumerate the same paths"
+    )]
+    fn certified_directory_link_tree_live_parity() {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        fs::write(root.join("data/file.py"), "pass\n").unwrap();
+        fs::write(root.join("app.py"), "pass\n").unwrap();
+        symlink("file.py", root.join("data/alias.py")).unwrap();
+        symlink("data", root.join("link")).unwrap();
+        let repo = Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        let tree = index.write_tree().unwrap();
+        index.write().unwrap();
+        let db = Arc::new(
+            RevisionObjectDatabase::new_ephemeral(&[repo.path().join("objects")]).unwrap(),
+        );
+        let image = |scope| {
+            RevisionImageProject::from_tree(
+                Arc::clone(&db),
+                tree.into(),
+                root.clone(),
+                scope,
+                HostExternalContext::default(),
+                vec![],
+                None,
+            )
+            .unwrap()
+        };
+        let whole = image(TreeScope::Whole);
+        let subset = image(TreeScope::Subset(Arc::new(BTreeSet::from([
+            PathBuf::from("app.py"),
+        ]))));
+        let conservative = RevisionImageProject::from_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            vec![],
+            None,
+        )
+        .unwrap();
+        let conservative_listing = conservative.all_files_with_omissions().unwrap();
+        assert!(
+            conservative_listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+                .is_none()
+        );
+        let revision = RevisionImageProject::from_revision_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root.clone(),
+            None,
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        let live = FilesystemProject::new(&root).unwrap();
+        for project in [&whole as &dyn Project, &subset, &revision] {
+            let listing = project.all_files_with_omissions().unwrap();
+            let row = listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap();
+            assert!(row.directory_entries.is_none());
+        }
+        let listing = live.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("link"))
+            .unwrap();
+        assert_eq!(
+            row.directory_entries.as_deref(),
+            Some([PathBuf::from("alias.py"), PathBuf::from("file.py")].as_slice())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: a gitlink below a directory link cannot certify its target closure"
+    )]
+    fn certified_directory_link_gitlink_is_uncertified() {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("data/submodule")).unwrap();
+        fs::write(root.join("data/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let repo = Repository::init(&root).unwrap();
+        let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = git2::Signature::now("Bifrost Test", "test@example.com").unwrap();
+        let commit = repo
+            .commit(None, &signature, &signature, "fixture", &tree, &[])
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: commit,
+                flags: 0,
+                flags_extended: 0,
+                path: b"data/submodule".to_vec(),
+            })
+            .unwrap();
+        let tree = index.write_tree().unwrap();
+        index.write().unwrap();
+        let db = Arc::new(
+            RevisionObjectDatabase::new_ephemeral(&[repo.path().join("objects")]).unwrap(),
+        );
+        let image = RevisionImageProject::from_tree(
+            db,
+            tree.into(),
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            vec![],
+            None,
+        )
+        .unwrap();
+        let live = FilesystemProject::new(&root).unwrap();
+        for project in [&image as &dyn Project, &live] {
+            let listing = project.all_files_with_omissions().unwrap();
+            let row = listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap();
+            assert!(row.directory_entries.is_none(), "{row:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn link_listing_neutrality_baseline() {
         use super::bounded_listing::{BoundedSets, GitTreeResolver};
         use brokk_bifrost_core::analyzer::project::{BoundedTreeOmission, FilesystemProject};
@@ -5909,6 +6152,7 @@ mod tree_project_tests {
             root.clone(),
             vec![],
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -6157,6 +6401,7 @@ mod tree_project_tests {
         )
         .unwrap();
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -6201,6 +6446,7 @@ mod tree_project_tests {
         )
         .unwrap();
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::BoundedTree,

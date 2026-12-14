@@ -9,6 +9,24 @@ use crate::analyzer::resolution::fact_source::ClosureBinderContext;
 use brokk_bifrost_core::analyzer::resolution_facts::*;
 use rusqlite::{Transaction, params};
 
+pub(crate) const BINDER_CONTEXTS_SQL: &str =
+    "SELECT json_extract(request.value,'$[0]'), json_extract(request.value,'$[2]'),
+                    member.slot, member.ordinal, transfer.target_slot,
+                    literal.parameter_count, argument.call_site
+             FROM json_each(?1) request
+             CROSS JOIN resolution_closure_members member INDEXED BY resolution_closure_members_slot
+               ON member.blob_id=json_extract(request.value,'$[2]')
+              AND member.slot=json_extract(request.value,'$[1]')
+              AND member.kind=?2 AND member.annotated=0
+             CROSS JOIN resolution_closure_literals literal
+               ON literal.blob_id=member.blob_id AND literal.value_slot=member.value_slot
+              AND literal.complete=1
+             CROSS JOIN resolution_type_transfers transfer
+               ON transfer.blob_id=member.blob_id AND transfer.source_slot=member.value_slot
+             CROSS JOIN resolution_call_arguments argument
+               ON argument.blob_id=transfer.blob_id
+              AND argument.value_semantic_key=transfer.target_slot";
+
 const BINDER: u8 = 0;
 const RETURN: u8 = 1;
 
@@ -106,24 +124,7 @@ pub fn binder_contexts(
         }
         let request = serde_json::json!(page).to_string();
         let members = conn
-            .prepare_cached(
-                "SELECT json_extract(request.value,'$[0]'), json_extract(request.value,'$[2]'),
-                    member.slot, member.ordinal, transfer.target_slot,
-                    literal.parameter_count, argument.call_site
-             FROM json_each(?1) request
-             JOIN resolution_closure_members member
-               ON member.blob_id=json_extract(request.value,'$[2]')
-              AND member.slot=json_extract(request.value,'$[1]')
-              AND member.kind=?2 AND member.annotated=0
-             JOIN resolution_closure_literals literal
-               ON literal.blob_id=member.blob_id AND literal.value_slot=member.value_slot
-              AND literal.complete=1
-             JOIN resolution_type_transfers transfer
-               ON transfer.blob_id=member.blob_id AND transfer.source_slot=member.value_slot
-             JOIN resolution_call_arguments argument
-               ON argument.blob_id=transfer.blob_id
-              AND argument.value_semantic_key=transfer.target_slot",
-            )?
+            .prepare_cached(BINDER_CONTEXTS_SQL)?
             .query_map(params![request, BINDER], |row| {
                 Ok((
                     row.get::<_, u32>(0)?,

@@ -89,9 +89,20 @@ pub fn resolve_kotlin_type_name(
     scope: &KotlinNameScope<'_>,
     mut exists: impl FnMut(&str) -> bool,
 ) -> KotlinTypeName {
+    resolve_kotlin_type_name_fallible(name, scope, |candidate| {
+        Ok::<_, std::convert::Infallible>(exists(candidate))
+    })
+    .unwrap_or_else(|never| match never {})
+}
+
+fn resolve_kotlin_type_name_fallible<E>(
+    name: &str,
+    scope: &KotlinNameScope<'_>,
+    mut exists: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<KotlinTypeName, E> {
     let name = name.trim();
     if name.is_empty() {
-        return KotlinTypeName::Unresolved;
+        return Ok(KotlinTypeName::Unresolved);
     }
 
     let (head, rest) = match name.split_once('.') {
@@ -99,15 +110,15 @@ pub fn resolve_kotlin_type_name(
         None => (name, None),
     };
 
-    match resolve_kotlin_head_segment(head, scope, &mut exists) {
-        KotlinTypeName::Ambiguous => return KotlinTypeName::Ambiguous,
+    match resolve_kotlin_head_segment(head, scope, &mut exists)? {
+        KotlinTypeName::Ambiguous => return Ok(KotlinTypeName::Ambiguous),
         KotlinTypeName::Resolved(head_fqn) => {
             let candidate = match rest {
                 Some(rest) => format!("{head_fqn}.{rest}"),
                 None => head_fqn,
             };
-            if exists(&candidate) {
-                return KotlinTypeName::Resolved(candidate);
+            if exists(&candidate)? {
+                return Ok(KotlinTypeName::Resolved(candidate));
             }
         }
         KotlinTypeName::Unresolved => {}
@@ -115,22 +126,22 @@ pub fn resolve_kotlin_type_name(
 
     // Nothing in scope claimed the leading segment, so the name can only be
     // absolute.
-    if exists(name) {
-        return KotlinTypeName::Resolved(name.to_string());
+    if exists(name)? {
+        return Ok(KotlinTypeName::Resolved(name.to_string()));
     }
-    KotlinTypeName::Unresolved
+    Ok(KotlinTypeName::Unresolved)
 }
 
 /// Resolve one unqualified segment through Kotlin's visibility tiers.
-fn resolve_kotlin_head_segment(
+fn resolve_kotlin_head_segment<E>(
     head: &str,
     scope: &KotlinNameScope<'_>,
-    exists: &mut impl FnMut(&str) -> bool,
-) -> KotlinTypeName {
+    exists: &mut impl FnMut(&str) -> Result<bool, E>,
+) -> Result<KotlinTypeName, E> {
     for owner in &scope.scope_owners {
         let candidate = format!("{owner}.{head}");
-        if exists(&candidate) {
-            return KotlinTypeName::Resolved(candidate);
+        if exists(&candidate)? {
+            return Ok(KotlinTypeName::Resolved(candidate));
         }
     }
 
@@ -147,16 +158,16 @@ fn resolve_kotlin_head_segment(
         // An explicit import binds the name whether or not the workspace can
         // see the target, so this tier is terminal: falling through to the
         // package tier would resolve a name the import has already claimed.
-        return if exists(&path) {
+        return Ok(if exists(&path)? {
             KotlinTypeName::Resolved(path)
         } else {
             KotlinTypeName::Unresolved
-        };
+        });
     }
 
     let same_package = qualify(scope.package_name, head);
-    if exists(&same_package) {
-        return KotlinTypeName::Resolved(same_package);
+    if exists(&same_package)? {
+        return Ok(KotlinTypeName::Resolved(same_package));
     }
 
     let mut star_match: Option<String> = None;
@@ -168,26 +179,26 @@ fn resolve_kotlin_head_segment(
             continue;
         };
         let candidate = qualify(&path, head);
-        if !exists(&candidate) {
+        if !exists(&candidate)? {
             continue;
         }
         match star_match.as_deref() {
-            Some(existing) if existing != candidate => return KotlinTypeName::Ambiguous,
+            Some(existing) if existing != candidate => return Ok(KotlinTypeName::Ambiguous),
             _ => star_match = Some(candidate),
         }
     }
     if let Some(candidate) = star_match {
-        return KotlinTypeName::Resolved(candidate);
+        return Ok(KotlinTypeName::Resolved(candidate));
     }
 
     for package in KOTLIN_DEFAULT_IMPORT_PACKAGES {
         let candidate = qualify(package.rendered, head);
-        if exists(&candidate) {
-            return KotlinTypeName::Resolved(candidate);
+        if exists(&candidate)? {
+            return Ok(KotlinTypeName::Resolved(candidate));
         }
     }
 
-    KotlinTypeName::Unresolved
+    Ok(KotlinTypeName::Unresolved)
 }
 
 fn qualify(package_name: &str, name: &str) -> String {
@@ -221,11 +232,13 @@ pub fn resolve_kotlin_type_name_in_file(
     token: QueryToken<'_>,
     file: &ProjectFile,
     raw_name: &str,
-) -> Option<CodeUnit> {
-    match resolve_kotlin_type_name_with_external(source, token, file, raw_name)? {
-        KotlinTypeResolution::Source(unit) => Some(unit),
-        KotlinTypeResolution::External => None,
-    }
+) -> Result<Option<CodeUnit>, crate::ExternalDataStop> {
+    Ok(
+        match resolve_kotlin_type_name_with_external(source, token, file, raw_name)? {
+            Some(KotlinTypeResolution::Source(unit)) => Some(unit),
+            _ => None,
+        },
+    )
 }
 
 /// Whether a spelled type name resolves to anything the analyzer knows: a
@@ -235,8 +248,8 @@ pub fn kotlin_type_name_is_known_in_file(
     token: QueryToken<'_>,
     file: &ProjectFile,
     raw_name: &str,
-) -> bool {
-    resolve_kotlin_type_name_with_external(source, token, file, raw_name).is_some()
+) -> Result<bool, crate::ExternalDataStop> {
+    Ok(resolve_kotlin_type_name_with_external(source, token, file, raw_name)?.is_some())
 }
 
 pub fn resolve_kotlin_type_name_with_external(
@@ -244,7 +257,7 @@ pub fn resolve_kotlin_type_name_with_external(
     token: QueryToken<'_>,
     file: &ProjectFile,
     raw_name: &str,
-) -> Option<KotlinTypeResolution> {
+) -> Result<Option<KotlinTypeResolution>, crate::ExternalDataStop> {
     resolve_kotlin_type_name_with_external_in_realm(source, token, file, raw_name, None)
 }
 
@@ -254,7 +267,7 @@ pub fn resolve_kotlin_type_name_with_external_in_realm(
     file: &ProjectFile,
     raw_name: &str,
     realm: Option<&JvmSourceRealm<'_>>,
-) -> Option<KotlinTypeResolution> {
+) -> Result<Option<KotlinTypeResolution>, crate::ExternalDataStop> {
     let package_name = source.package_name_of(file).unwrap_or_default();
     let imports = source.import_info_of(token, file);
     let scope = KotlinNameScope {
@@ -358,27 +371,29 @@ fn resolve_kotlin_type_name_in_scope(
     raw_name: &str,
     scope: &KotlinNameScope<'_>,
     realm: Option<&JvmSourceRealm<'_>>,
-) -> Option<KotlinTypeResolution> {
-    let external_is_empty = source.external_index_is_empty();
+) -> Result<Option<KotlinTypeResolution>, crate::ExternalDataStop> {
     let source_first = resolve_kotlin_type_name(raw_name, scope, |candidate| {
         kotlin_realm_type_exists(source, token, candidate, realm)
     });
     if let KotlinTypeName::Resolved(fqn) = source_first
         && let Some(unit) = kotlin_realm_type_by_fqn(source, token, &fqn, realm)
     {
-        return Some(KotlinTypeResolution::Source(unit));
+        return Ok(Some(KotlinTypeResolution::Source(unit)));
     }
 
-    if external_is_empty {
-        return None;
+    if source.external_index_is_empty()? {
+        return Ok(None);
     }
     let access_package = scope.package_name;
-    resolve_kotlin_type_name(raw_name, scope, |candidate| {
+    let resolution = resolve_kotlin_type_name_fallible(raw_name, scope, |candidate| {
         source.external_qualified_name_exists(candidate, access_package)
-    })
-    .resolved()
-    .filter(|fqn| source.external_qualified_name_exists(fqn, access_package))
-    .map(|_| KotlinTypeResolution::External)
+    })?;
+    let Some(fqn) = resolution.resolved() else {
+        return Ok(None);
+    };
+    Ok(source
+        .external_qualified_name_exists(&fqn, access_package)?
+        .then_some(KotlinTypeResolution::External))
 }
 
 pub fn kotlin_source_type_by_fqn<S: KotlinSource + ?Sized>(
@@ -549,4 +564,33 @@ pub fn kotlin_lexical_direct_ancestor_fqns<S: KotlinSource + ?Sized>(
             .resolved()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_type_ladder_stops_after_first_refusal() {
+        let scope = KotlinNameScope {
+            package_name: "example",
+            imports: &[],
+            scope_owners: Vec::new(),
+        };
+        let mut probes = Vec::new();
+        let result = resolve_kotlin_type_name_fallible("Missing", &scope, |candidate| {
+            probes.push(candidate.to_owned());
+            if probes.len() == 1 {
+                Ok(false)
+            } else {
+                Err(crate::ExternalDataStop::NotPrepared)
+            }
+        });
+        assert!(matches!(result, Err(crate::ExternalDataStop::NotPrepared)));
+        assert_eq!(
+            probes.len(),
+            2,
+            "later default imports must not be probed: {probes:?}"
+        );
+    }
 }

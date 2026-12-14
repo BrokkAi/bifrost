@@ -102,6 +102,7 @@ impl GraphStageAdapter for PythonGraphStageAdapter<'_> {
             &mut rules,
             files,
             maximum_batch_size.min(MAX_GRAPH_STAGE_READ_BATCH_SIZE),
+            None,
             cancellation,
             context_metrics,
             &mut NativeReferenceEdgeBatchProjector::new(self.analyzer),

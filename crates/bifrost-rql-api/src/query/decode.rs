@@ -2927,6 +2927,29 @@ fn decode_row_projection_columns(
     Ok(columns)
 }
 
+/// The `depth` of a traversal step: an integer from 0 through 8.
+fn decode_traversal_depth(
+    object: &Map<String, Value>,
+    entry_path: &str,
+    default: u8,
+    operator: &str,
+) -> Result<u8, QueryError> {
+    object
+        .get(QueryStepField::Depth.label())
+        .map_or(Ok(default), |value| {
+            value
+                .as_u64()
+                .filter(|depth| *depth <= u64::from(super::schema::MAX_GUARDED_PATH_DEPTH))
+                .map(|depth| depth as u8)
+                .ok_or_else(|| {
+                    QueryError::new(
+                        child_path(entry_path, "depth"),
+                        format!("{operator} depth must be an integer from 0 through 8"),
+                    )
+                })
+        })
+}
+
 fn decode_guarded_path_label<T: serde::de::DeserializeOwned>(
     object: &Map<String, Value>,
     path: &str,
@@ -3075,23 +3098,30 @@ fn decode_steps(value: &Value, path: &str) -> Result<Vec<QueryStep>, QueryError>
                     crate::structural::ContractCaseKindFilter::All,
                     crate::structural::ContractCaseKindFilter::LABELS,
                 )?;
-                let depth = object
-                    .get(QueryStepField::Depth.label())
-                    .map_or(Ok(1), |value| {
-                        value
-                            .as_u64()
-                            .filter(|depth| {
-                                *depth <= u64::from(super::schema::MAX_GUARDED_PATH_DEPTH)
-                            })
-                            .map(|depth| depth as u8)
-                            .ok_or_else(|| {
-                                QueryError::new(
-                                    child_path(&entry_path, "depth"),
-                                    "contract-cases depth must be an integer from 0 through 8",
-                                )
-                            })
-                    })?;
+                let depth = decode_traversal_depth(object, &entry_path, 1, "contract-cases")?;
                 QueryStep::ContractCases { kind, depth }
+            }
+            super::schema::QueryStepOp::ValueTransfers => {
+                let direction = decode_guarded_path_label(
+                    object,
+                    &entry_path,
+                    QueryStepField::ValueTransferDirection,
+                    crate::structural::ValueTransferDirection::Upstream,
+                    crate::structural::ValueTransferDirection::LABELS,
+                )?;
+                let port = decode_guarded_path_label(
+                    object,
+                    &entry_path,
+                    QueryStepField::ValueTransferPort,
+                    crate::structural::ValueTransferPort::Return,
+                    crate::structural::ValueTransferPort::LABELS,
+                )?;
+                let depth = decode_traversal_depth(object, &entry_path, 2, "value-transfers")?;
+                QueryStep::ValueTransfers {
+                    direction,
+                    port,
+                    depth,
+                }
             }
             super::schema::QueryStepOp::GuardedPaths => {
                 let direction = decode_guarded_path_label(
@@ -3108,22 +3138,7 @@ fn decode_steps(value: &Value, path: &str) -> Result<Vec<QueryStep>, QueryError>
                     crate::structural::GuardedPathEventFilter::All,
                     crate::structural::GuardedPathEventFilter::LABELS,
                 )?;
-                let depth = object
-                    .get(QueryStepField::Depth.label())
-                    .map_or(Ok(1), |value| {
-                        value
-                            .as_u64()
-                            .filter(|depth| {
-                                *depth <= u64::from(super::schema::MAX_GUARDED_PATH_DEPTH)
-                            })
-                            .map(|depth| depth as u8)
-                            .ok_or_else(|| {
-                                QueryError::new(
-                                    child_path(&entry_path, "depth"),
-                                    "guarded-paths depth must be an integer from 0 through 8",
-                                )
-                            })
-                    })?;
+                let depth = decode_traversal_depth(object, &entry_path, 1, "guarded-paths")?;
                 QueryStep::GuardedPaths {
                     direction,
                     event,
@@ -3146,6 +3161,7 @@ fn decode_steps(value: &Value, path: &str) -> Result<Vec<QueryStep>, QueryError>
         };
         let guarded_paths = matches!(step, QueryStep::GuardedPaths { .. });
         let contract_cases = matches!(step, QueryStep::ContractCases { .. });
+        let value_transfers = matches!(step, QueryStep::ValueTransfers { .. });
         let hierarchy = matches!(step, QueryStep::Supertypes(_) | QueryStep::Subtypes(_));
         let reference = matches!(
             step,
@@ -3209,6 +3225,9 @@ fn decode_steps(value: &Value, path: &str) -> Result<Vec<QueryStep>, QueryError>
             }
             let field = if contract_cases && key == QueryStepField::ContractCaseKind.json_label() {
                 Some(QueryStepField::ContractCaseKind)
+            } else if value_transfers && key == QueryStepField::ValueTransferDirection.json_label()
+            {
+                Some(QueryStepField::ValueTransferDirection)
             } else if cpp_facts && key == QueryStepField::CppFactKind.json_label() {
                 Some(QueryStepField::CppFactKind)
             } else if statement_facts && key == QueryStepField::StatementFactKind.json_label() {
@@ -3224,6 +3243,10 @@ fn decode_steps(value: &Value, path: &str) -> Result<Vec<QueryStep>, QueryError>
                     | QueryStepField::GuardedPathEvent,
                 ) if guarded_paths => {}
                 Some(QueryStepField::Depth) if contract_cases => {}
+                Some(QueryStepField::Depth | QueryStepField::ValueTransferPort)
+                    if value_transfers => {}
+                Some(QueryStepField::ValueTransferDirection)
+                    if value_transfers && key == "direction" => {}
                 Some(QueryStepField::ContractCaseKind) if contract_cases && key == "kind" => {}
                 Some(QueryStepField::Depth | QueryStepField::Transitive) if hierarchy => {}
                 Some(
@@ -3353,6 +3376,8 @@ fn decode_steps(value: &Value, path: &str) -> Result<Vec<QueryStep>, QueryError>
                     | QueryStepField::GuardedPathDirection
                     | QueryStepField::GuardedPathEvent
                     | QueryStepField::ContractCaseKind
+                    | QueryStepField::ValueTransferDirection
+                    | QueryStepField::ValueTransferPort
                     | QueryStepField::Transitive
                     | QueryStepField::ReferenceKinds
                     | QueryStepField::Enclosing

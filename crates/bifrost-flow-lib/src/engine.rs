@@ -202,10 +202,7 @@ pub trait FlowEngine: Send + Sync + 'static {
         semantic: SemanticWork,
     ) -> TypeFlowSummaryState;
     fn type_flow_field_slot_indexes(&self, state: &TypeFlowSummaryState) -> FieldSlotIndexCache;
-    fn active_semantic_model_pack_digest(
-        &self,
-        snapshot: Option<&ActiveSemanticModelSnapshot>,
-    ) -> StableDigest;
+    fn active_semantic_model_pack_digest(&self, input: &SemanticModelInput) -> StableDigest;
     fn field_slot_class_identity(&self, class: &ClassIdentity) -> StableDigest;
     fn sort_unknown_reasons(
         &self,
@@ -539,9 +536,7 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     ClassAtom, ClassIdentity, IcfgProviderBehaviorIdentity, SemanticBudgetExceeded,
     SemanticProviderError, SemanticWork, SourceSite, StableDigest, TypeFlowAdapter,
 };
-use brokk_bifrost_analysis::analyzer::semantic_model::{
-    ActiveSemanticModelSnapshot, SemanticModelInput,
-};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_flow_api::{
     dataflow::budget::SolverWork,
     type_flow::{

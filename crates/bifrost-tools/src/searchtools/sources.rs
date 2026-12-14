@@ -325,8 +325,15 @@ pub fn symbol_source_candidate_files(
     }
 
     for selector in result.ambiguous.iter().flat_map(|item| item.matches.iter()) {
+        let target = match split_workspace_definition_selector(analyzer, selector) {
+            DefinitionSelector::FileAnchored { anchor, .. } => {
+                analyzer_for_anchor(analyzer, &anchor)
+            }
+            DefinitionSelector::Name(_) => Some(analyzer),
+        };
+        let Some(target) = target else { continue };
         if let SelectableDefinitionResolution::Resolved(units) = resolve_selectable_definitions(
-            analyzer,
+            target,
             token,
             selector,
             exact_then_fuzzy_codeunit_resolution,
@@ -341,6 +348,9 @@ pub fn symbol_source_candidate_files(
         .map(|item| item.input.trim())
         .filter(|symbol| !symbol.is_empty())
     {
+        if symbol.starts_with("bifrost-model://") {
+            continue;
+        }
         let (mut anchor, mut lookup) =
             match split_definition_selector_with_workspace_files(&resolver, symbol) {
                 DefinitionSelector::Name(name) => (None, name),
@@ -371,8 +381,45 @@ pub fn symbol_source_candidate_files(
             lookup = path_lookup;
         }
 
-        let resolved = resolve_enclosing_codeunits(analyzer, lookup);
-        extend_candidate_unit_files(&mut files, resolved, anchor.as_deref());
+        if let Some(anchor) = anchor.as_deref() {
+            if let Some(target) = analyzer_for_anchor(analyzer, anchor) {
+                extend_candidate_unit_files(
+                    &mut files,
+                    resolve_enclosing_codeunits(target, lookup),
+                    Some(anchor),
+                );
+            }
+        } else if is_non_rust_selector_target(
+            analyzer,
+            symbol,
+            split_path_qualified_definition_selector(analyzer, symbol).as_ref(),
+        ) {
+            if let Some(multi) = (analyzer as &dyn std::any::Any)
+                .downcast_ref::<brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer>(
+            ) {
+                for (language, delegate) in multi.delegates() {
+                    if *language != Language::Rust {
+                        extend_candidate_unit_files(
+                            &mut files,
+                            resolve_enclosing_codeunits(delegate.analyzer(), lookup),
+                            None,
+                        );
+                    }
+                }
+            } else if !analyzer.languages().contains(&Language::Rust) {
+                extend_candidate_unit_files(
+                    &mut files,
+                    resolve_enclosing_codeunits(analyzer, lookup),
+                    None,
+                );
+            }
+        } else {
+            extend_candidate_unit_files(
+                &mut files,
+                resolve_enclosing_codeunits(analyzer, lookup),
+                None,
+            );
+        }
     }
 
     files
@@ -397,43 +444,58 @@ fn resolve_file_anchored_symbol_sources(
     anchor: String,
     lookup: &str,
     source_budget: &SourceByteBudget,
+    budget: FuzzyResolveBudget<'_>,
 ) -> SourceLookupOutcome {
     let code_units =
-        match anchor_scoped_codeunit_resolution(analyzer, &anchor, lookup) {
-            CodeUnitResolution::Resolved(code_units)
-            | CodeUnitResolution::Ambiguous(code_units) => code_units,
-            CodeUnitResolution::NotFound => {
-                // Nothing resolved in the anchor file. Check globally once for
-                // diagnostics: candidates elsewhere mean the symbol exists but
-                // not here (the anchor recovery note's case); nothing anywhere
-                // falls through to the generated/unsupported/generic not-found
-                // handling, as before.
-                let (_, bare_lookup) = split_kind_qualified_lookup(lookup);
-                let global_candidates =
-                    match exact_then_fuzzy_codeunit_resolution(analyzer, bare_lookup) {
+        match anchor_scoped_codeunit_resolution_bounded(analyzer, &anchor, lookup, budget) {
+            Err(stop) => return stopped_source_outcome(input, stop),
+            Ok(result) => match result {
+                CodeUnitResolution::Resolved(code_units)
+                | CodeUnitResolution::Ambiguous(code_units) => code_units,
+                CodeUnitResolution::NotFound => {
+                    // Nothing resolved in the anchor file. Check globally once for
+                    // diagnostics: candidates elsewhere mean the symbol exists but
+                    // not here (the anchor recovery note's case); nothing anywhere
+                    // falls through to the generated/unsupported/generic not-found
+                    // handling, as before.
+                    let (_, bare_lookup) = split_kind_qualified_lookup(lookup);
+                    let global = match analyzer_for_anchor(analyzer, &anchor) {
+                        Some(target) => match exact_then_fuzzy_codeunit_resolution_bounded(
+                            target,
+                            bare_lookup,
+                            budget,
+                        ) {
+                            Ok(result) => result,
+                            Err(stop) => return stopped_source_outcome(input, stop),
+                        },
+                        None => CodeUnitResolution::NotFound,
+                    };
+                    let global_candidates = match global {
                         CodeUnitResolution::Resolved(units)
                         | CodeUnitResolution::Ambiguous(units) => units,
                         CodeUnitResolution::NotFound => Vec::new(),
                     };
-                if !global_candidates.is_empty() {
-                    return SourceLookupOutcome::NotFound(anchor_not_found_input(
-                        input, &anchor, lookup,
-                    ));
+                    if !global_candidates.is_empty() {
+                        return SourceLookupOutcome::NotFound(anchor_not_found_input(
+                            input, &anchor, lookup,
+                        ));
+                    }
+                    if let Some(outcome) = semantic_model_source_outcome_with_anchor(
+                        analyzer,
+                        token,
+                        lookup,
+                        Some(&anchor),
+                        source_budget,
+                    ) {
+                        return outcome;
+                    }
+                    if let Some(item) = unsupported_selector_shape_not_found_input(analyzer, input)
+                    {
+                        return SourceLookupOutcome::NotFound(item);
+                    }
+                    return SourceLookupOutcome::NotFound(symbol_not_found_input(input));
                 }
-                if let Some(outcome) = semantic_model_source_outcome_with_anchor(
-                    analyzer,
-                    token,
-                    lookup,
-                    Some(&anchor),
-                    source_budget,
-                ) {
-                    return outcome;
-                }
-                if let Some(item) = unsupported_selector_shape_not_found_input(analyzer, input) {
-                    return SourceLookupOutcome::NotFound(item);
-                }
-                return SourceLookupOutcome::NotFound(symbol_not_found_input(input));
-            }
+            },
         };
     let narrowed: Vec<_> = code_units
         .into_iter()
@@ -500,6 +562,61 @@ pub fn get_symbol_sources_with_source_budget(
     )
 }
 
+fn file_pattern_source_outcome(
+    analyzer: &dyn IAnalyzer,
+    symbol: &str,
+    matches: ResolvedFilePatterns,
+    max_files: usize,
+    source_budget: &SourceByteBudget,
+    keep_going: &impl Fn() -> bool,
+) -> Option<SourceLookupOutcome> {
+    if let Some(item) = matches.ambiguous_paths.first() {
+        return Some(SourceLookupOutcome::AmbiguousPath(item.clone()));
+    }
+    if !keep_going() {
+        return Some(cancelled_source_outcome(symbol));
+    }
+    if let Some(fanout) = matches.glob_overflow {
+        return Some(SourceLookupOutcome::TooBroad(
+            fanout.too_broad_scope(symbol, max_files),
+        ));
+    }
+    if !matches.files.is_empty() {
+        if matches.files.len() > max_files {
+            return Some(SourceLookupOutcome::TooBroad(too_broad_scope(
+                symbol,
+                &matches.files,
+                max_files,
+            )));
+        }
+        let extracted =
+            match source_blocks_for_files_with_budget(analyzer, matches.files, source_budget) {
+                Ok(extracted) => extracted,
+                Err(_) => return Some(SourceLookupOutcome::BudgetExceeded),
+            };
+        if !keep_going() {
+            return Some(cancelled_source_outcome(symbol));
+        }
+        return Some(if !extracted.incomplete.is_empty() {
+            SourceLookupOutcome::Partial {
+                blocks: extracted.blocks,
+                incomplete: extracted.incomplete,
+            }
+        } else if extracted.blocks.is_empty() {
+            SourceLookupOutcome::NotFound(renderable_not_found_input(symbol.to_owned()))
+        } else {
+            SourceLookupOutcome::Found(extracted.blocks)
+        });
+    }
+    if looks_like_explicit_source_file_target(symbol) || is_non_rust_source_file_target(symbol) {
+        return Some(SourceLookupOutcome::NotFound(
+            unsupported_selector_shape_not_found_input(analyzer, symbol)
+                .unwrap_or_else(|| file_not_found_input(symbol.to_owned())),
+        ));
+    }
+    None
+}
+
 /// Two independent bounds apply here. `source_budget` caps the total bytes of
 /// source text one call may return, and exceeding it fails the whole call.
 /// `GET_SYMBOL_SOURCES_MAX_FILES_PER_TARGET` caps how many files ONE
@@ -509,6 +626,36 @@ pub fn get_symbol_sources_with_source_budget(
 /// while meaning nothing. The per-target cap is checked first: a too-broad
 /// target is a bad request, not an oversized answer.
 fn get_symbol_sources_with_budget(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    params: SymbolLookupParams,
+    source_budget: &SourceByteBudget,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<SymbolSourcesResult, SymbolSourcesBudgetExceeded> {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        cancellation,
+        || {
+            get_symbol_sources_once(
+                analyzer,
+                token,
+                params.clone(),
+                &SourceByteBudget::new(source_budget.max_source_bytes),
+                cancellation,
+            )
+        },
+        |answer, _| {
+            if let Ok(answer) = answer {
+                crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                    answer,
+                    crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+                );
+            }
+        },
+    )
+}
+
+fn get_symbol_sources_once(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
     params: SymbolLookupParams,
@@ -561,10 +708,31 @@ fn get_symbol_sources_with_budget(
                 cancelled_source_outcome(&symbol)
             };
         }
-        let file_anchored = matches!(
-            split_workspace_definition_selector(analyzer, &symbol),
-            DefinitionSelector::FileAnchored { .. }
-        );
+        let selector = split_workspace_definition_selector(analyzer, &symbol);
+        let path_selector = split_path_qualified_definition_selector(analyzer, &symbol);
+        let file_anchored = matches!(selector, DefinitionSelector::FileAnchored { .. });
+        let lookup_analyzer = match &selector {
+            DefinitionSelector::FileAnchored { anchor, lookup } => {
+                let Some(target) = analyzer_for_anchor(analyzer, anchor) else {
+                    if let Some(outcome) = semantic_model_source_outcome_with_anchor(
+                        analyzer,
+                        token,
+                        lookup,
+                        Some(anchor),
+                        source_budget,
+                    ) {
+                        return if keep_going() {
+                            outcome
+                        } else {
+                            cancelled_source_outcome(&symbol)
+                        };
+                    }
+                    return SourceLookupOutcome::NotFound(symbol_not_found_input(&symbol));
+                };
+                target
+            }
+            DefinitionSelector::Name(_) => analyzer,
+        };
         // Exact fully-qualified lookup wins before file patterns, so a
         // canonical symbol containing `/` (e.g. a Go import path) is never
         // misrouted as a filesystem path, and real namespace symbols like
@@ -572,7 +740,7 @@ fn get_symbol_sources_with_budget(
         let exact_scope =
             brokk_bifrost_core::profiling::scope(format!("get_symbol_sources.exact[{symbol}]"));
         let exact = resolve_selectable_definitions_bounded(
-            analyzer,
+            lookup_analyzer,
             token,
             &symbol,
             resolution_budget(&keep_going),
@@ -588,14 +756,14 @@ fn get_symbol_sources_with_budget(
             SelectableDefinitionResolution::Resolved(code_units) => {
                 let sources = if file_anchored {
                     source_blocks_for_resolved_units_with_budget(
-                        analyzer,
+                        lookup_analyzer,
                         token,
                         &code_units,
                         source_budget,
                     )
                 } else {
                     preferred_source_blocks_for_resolved_units_with_budget(
-                        analyzer,
+                        lookup_analyzer,
                         token,
                         &code_units,
                         source_budget,
@@ -645,7 +813,7 @@ fn get_symbol_sources_with_budget(
         let path_scope = brokk_bifrost_core::profiling::scope(format!(
             "get_symbol_sources.path_qualified[{symbol}]"
         ));
-        match split_path_qualified_definition_selector(analyzer, &symbol) {
+        match path_selector {
             Some(PathQualifiedSelector::Resolved { anchor, lookup }) => {
                 let outcome = resolve_file_anchored_symbol_sources(
                     analyzer,
@@ -654,6 +822,7 @@ fn get_symbol_sources_with_budget(
                     anchor,
                     lookup,
                     source_budget,
+                    resolution_budget(&keep_going),
                 );
                 return if !keep_going() {
                     cancelled_source_outcome(&symbol)
@@ -675,6 +844,7 @@ fn get_symbol_sources_with_budget(
                     anchor,
                     lookup,
                     source_budget,
+                    resolution_budget(&keep_going),
                 ) {
                     SourceLookupOutcome::NotFound(_) if keep_going() => {}
                     SourceLookupOutcome::NotFound(_) => {
@@ -741,63 +911,15 @@ fn get_symbol_sources_with_budget(
             std::slice::from_ref(&symbol),
             Some(max_files_per_target),
         );
-        if let Some(item) = file_matches.ambiguous_paths.first() {
-            return SourceLookupOutcome::AmbiguousPath(item.clone());
-        }
-        if !keep_going() {
-            return cancelled_source_outcome(&symbol);
-        }
-        // Over the fan-out cap: counted, not validated, not sourced (#1738).
-        if let Some(fanout) = file_matches.glob_overflow {
-            return SourceLookupOutcome::TooBroad(
-                fanout.too_broad_scope(&symbol, max_files_per_target),
-            );
-        }
-        if !file_matches.files.is_empty() {
-            if file_matches.files.len() > max_files_per_target {
-                return SourceLookupOutcome::TooBroad(too_broad_scope(
-                    &symbol,
-                    &file_matches.files,
-                    max_files_per_target,
-                ));
-            }
-            let extracted = match source_blocks_for_files_with_budget(
-                analyzer,
-                file_matches.files,
-                source_budget,
-            ) {
-                Ok(extracted) => extracted,
-                Err(_) => return SourceLookupOutcome::BudgetExceeded,
-            };
-            if !keep_going() {
-                return cancelled_source_outcome(&symbol);
-            }
-            return if !extracted.incomplete.is_empty() {
-                SourceLookupOutcome::Partial {
-                    blocks: extracted.blocks,
-                    incomplete: extracted.incomplete,
-                }
-            } else if extracted.blocks.is_empty() {
-                SourceLookupOutcome::NotFound(renderable_not_found_input(symbol))
-            } else {
-                SourceLookupOutcome::Found(extracted.blocks)
-            };
-        }
-
-        // Exact symbol lookup and literal/file-pattern resolution have
-        // already had precedence. An explicit source path that survived
-        // both cannot resolve, so do not send it through the workspace-wide
-        // fuzzy symbol fallback. Dotted symbol spellings such as
-        // `MetadataConfiguration.Properties` deliberately do not qualify;
-        // they still need fuzzy resolution (#1196).
-        if looks_like_explicit_source_file_target(&symbol) {
-            if !keep_going() {
-                return cancelled_source_outcome(&symbol);
-            }
-            if let Some(item) = unsupported_selector_shape_not_found_input(analyzer, &symbol) {
-                return SourceLookupOutcome::NotFound(item);
-            }
-            return SourceLookupOutcome::NotFound(file_not_found_input(symbol));
+        if let Some(outcome) = file_pattern_source_outcome(
+            analyzer,
+            &symbol,
+            file_matches,
+            max_files_per_target,
+            source_budget,
+            &keep_going,
+        ) {
+            return outcome;
         }
 
         // File *shape* only decides how an unresolvable target is
@@ -977,6 +1099,26 @@ fn semantic_model_source_outcome(
     semantic_model_source_outcome_with_anchor(analyzer, token, symbol, None, source_budget)
 }
 
+fn semantic_model_source_disposition(
+    matched: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayMatch<
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+    >,
+) -> brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition;
+    if matches!(
+        matched.disposition,
+        SemanticModelOverlayDisposition::Open(_)
+    ) {
+        matched.disposition
+    } else {
+        match matched.records.as_slice() {
+            [] => SemanticModelOverlayDisposition::Empty,
+            [record] if !record.provenance.ambiguous => SemanticModelOverlayDisposition::Unique,
+            _ => SemanticModelOverlayDisposition::Conflict,
+        }
+    }
+}
+
 fn semantic_model_source_outcome_with_anchor(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
@@ -989,18 +1131,7 @@ fn semantic_model_source_outcome_with_anchor(
         Some(path) => overlay.symbols_for_reference_in_file(symbol, path),
         None => overlay.symbols_for_reference(symbol),
     };
-    let disposition = if matches!(
-        matched.disposition,
-        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(_)
-    ) {
-        matched.disposition
-    } else {
-        match matched.records.len() {
-            0 => brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Empty,
-            1 if !matched.records[0].provenance.ambiguous => brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Unique,
-            _ => brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Conflict,
-        }
-    };
+    let disposition = semantic_model_source_disposition(&matched);
     let records = matched.records;
     match disposition {
         brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Unique => {
@@ -1014,8 +1145,8 @@ fn semantic_model_source_outcome_with_anchor(
                     }
                 }
                 brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelLocation::Authored(anchor) => {
-                    let units = analyzer
-                        .definitions(&anchor.symbol)
+                    let units = analyzer_for_anchor(analyzer, &anchor.path)
+                        .into_iter().flat_map(|target| target.definitions(&anchor.symbol))
                         .filter(|unit| {
                             unit.source()
                                 .rel_path()
@@ -1074,7 +1205,8 @@ struct SourceRenderCache {
     cpp_identity: CppIdentityRenderCache,
     unclosed_constructs: UnclosedConstructCache,
     line_starts: HashMap<ProjectFile, std::rc::Rc<Vec<usize>>>,
-    function_ranges_by_name: HashMap<String, HashMap<ProjectFile, Vec<SourceOccurrence>>>,
+    function_ranges_by_name:
+        HashMap<(String, Language), HashMap<ProjectFile, Vec<SourceOccurrence>>>,
 }
 
 #[derive(Clone)]
@@ -1114,7 +1246,11 @@ fn source_ranges_for_code_unit(
     }
 
     let fq_name = code_unit.fq_name();
-    if let Some(ranges_by_source) = render_cache.function_ranges_by_name.get(&fq_name) {
+    let cache_key = (
+        fq_name.clone(),
+        analyzer.file_dispatch_language(code_unit.source()),
+    );
+    if let Some(ranges_by_source) = render_cache.function_ranges_by_name.get(&cache_key) {
         extend_with_sibling_ranges(&mut ranges, ranges_by_source, code_unit.source());
         return ranges;
     }
@@ -1124,7 +1260,11 @@ fn source_ranges_for_code_unit(
     // again for every file is quadratic on generated amalgamations such as
     // Phalcon's PHP_METHOD declarations.
     let mut ranges_by_source: HashMap<ProjectFile, Vec<SourceOccurrence>> = HashMap::default();
-    for candidate in analyzer.definitions(&fq_name) {
+    // Only ranges in this file are consumed below, so querying another
+    // language's delegate cannot contribute to the result.
+    let anchor = rel_path_string(code_unit.source());
+    let target = analyzer_for_anchor(analyzer, &anchor).unwrap_or(analyzer);
+    for candidate in target.definitions(&fq_name) {
         ranges_by_source
             .entry(candidate.source().clone())
             .or_default()
@@ -1143,7 +1283,7 @@ fn source_ranges_for_code_unit(
     extend_with_sibling_ranges(&mut ranges, &ranges_by_source, code_unit.source());
     render_cache
         .function_ranges_by_name
-        .insert(fq_name, ranges_by_source);
+        .insert(cache_key, ranges_by_source);
     ranges
 }
 
@@ -1644,4 +1784,146 @@ pub(crate) fn expanded_comment_start(language: Language, source: &str, start_byt
     // what counts as a declaration's attached comment block (and inherit fixes
     // like the blank-line terminator that excludes file-level license headers).
     brokk_bifrost_core::analyzer::tree_walk::expanded_comment_start(language, source, start_byte)
+}
+
+#[cfg(test)]
+mod lazy_path_qualified_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::{
+        AnalyzerConfig, ResolutionEnsureOutcome, WorkspaceAnalyzer,
+    };
+    use brokk_bifrost_core::CancellationToken;
+
+    #[test]
+    fn python_member_with_js_extension_resolves_without_preparing_rust() {
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='source_mixed'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct RustMarker;\n")
+            .file(
+                "src/widget.py",
+                "class Widget:\n    def js(self):\n        return 42\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let snapshot = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        let stamp = store.publication_stamp();
+        for target in ["src/widget.py::Widget.js", "src/widget.py:Widget.js"] {
+            let answer = get_symbol_sources(
+                pinned.analyzer().analyzer(),
+                SymbolLookupParams {
+                    symbols: vec![target.into()],
+                },
+            );
+            assert!(
+                answer.complete && answer.not_found.is_empty(),
+                "{target}: {answer:?}"
+            );
+            assert!(
+                answer
+                    .sources
+                    .iter()
+                    .any(|source| source.path == "src/widget.py" && source.text.contains("def js")),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(store.publication_stamp(), stamp);
+        assert!(!store.rust_resolution_context_ready(&snapshot).unwrap());
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn jsx_with_typescript_only_delegate_leaves_rust_cold() {
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='jsx_mixed'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct RustMarker;\n")
+            .file("src/anchor.ts", "export class Anchor {}\n")
+            .file(
+                "src/view.jsx",
+                "export function View() { return <div/>; }\n",
+            )
+            .build();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            project.certified_project_dyn(),
+            AnalyzerConfig::default(),
+            &std::collections::BTreeSet::from([Language::Rust, Language::TypeScript]),
+        )
+        .unwrap();
+        assert!(
+            workspace
+                .analyzer()
+                .languages()
+                .contains(&Language::TypeScript)
+        );
+        assert!(
+            !workspace
+                .analyzer()
+                .languages()
+                .contains(&Language::JavaScript)
+        );
+        let token = CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::TypeScript], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let snapshot = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        let stamp = store.publication_stamp();
+        let answer = get_symbol_sources(
+            pinned.analyzer().analyzer(),
+            SymbolLookupParams {
+                symbols: vec!["src/view.jsx".into()],
+            },
+        );
+        assert!(answer.complete, "{answer:?}");
+        assert!(
+            !answer.sources.is_empty() || !answer.not_found.is_empty(),
+            "{answer:?}"
+        );
+        assert_eq!(store.publication_stamp(), stamp);
+        assert!(!store.rust_resolution_context_ready(&snapshot).unwrap());
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
 }

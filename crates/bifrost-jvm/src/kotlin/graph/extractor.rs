@@ -708,7 +708,8 @@ fn record_bare_reference(token: Node<'_>, ctx: &mut ScanCtx<'_>, arity: Option<u
 
 /// Record `::name`, a callable reference.
 fn record_callable_reference(reference: Node<'_>, ctx: &mut ScanCtx<'_>) {
-    let Some(name_node) = first_named_child_of_kind(reference, "simple_identifier") else {
+    let Some((_, name_node)) = crate::kotlin::syntax::kotlin_callable_reference_parts(reference)
+    else {
         return;
     };
     if node_text(name_node, ctx.source) != ctx.spec.member_name {

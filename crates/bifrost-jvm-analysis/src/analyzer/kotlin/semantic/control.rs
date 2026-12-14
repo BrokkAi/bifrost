@@ -11,6 +11,7 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
     prepared: &'tree PreparedSyntaxTree,
     spec: &ProcedureSpec<'tree>,
     procedure_targets: &'targets HashMap<usize, NestedProcedureTarget>,
+    structural_node_index: &'targets StructuralNodeIndex,
     constructible_types: &'targets HashSet<Box<str>>,
     value_classes: &'targets KotlinValueClassIndex<'tree>,
     properties: &'targets properties::PropertyIndex<'tree>,
@@ -46,6 +47,7 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
     )?;
     let mut context = LoweringContext {
         prepared,
+        structural_node_index,
         properties,
         session,
         expression_values: HashMap::default(),
@@ -633,12 +635,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     constant: value,
                 }
             } else {
-                let relation = match operator {
-                    "<" => IntegerComparison::LessThan,
-                    "<=" => IntegerComparison::LessThanOrEqual,
-                    ">" => IntegerComparison::GreaterThan,
-                    ">=" => IntegerComparison::GreaterThanOrEqual,
-                    _ => return Ok(None),
+                let Some(relation) = IntegerComparison::from_operator(operator) else {
+                    return Ok(None);
                 };
                 let relation = if reversed {
                     relation.reverse()
@@ -1032,6 +1030,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 &outcome,
                 ValueFlowKind::Local,
             )?;
+            if delegate.is_none() && binding.kind() == "variable_declaration" {
+                self.record_source_point(builder, node, terminal)?;
+            }
         }
         self.edge(builder, terminal, next)?;
         stack.push(Work::Expression {
@@ -1300,6 +1301,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         self.append_carried_assignment(
                             builder, terminal, target, value, &outcome, kind,
                         )?;
+                        if !compound_gap && !self.delegated_locals.contains(&target) {
+                            self.record_source_point(builder, node, terminal)?;
+                        }
                     } else {
                         let default_setter = text != "field"
                             && properties::implicit_receiver_class(name)
@@ -2468,8 +2472,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )
             }
             "return" | "return@" => {
+                // Reuse the same boundary decision for identity and the gap below.
+                let returns_from_this_lambda = !self.is_lambda
+                    || label.is_some_and(|label| self.boundary_label == Some(label));
                 let terminal = if let Some(operand) = jump_operand(node) {
                     let point = self.point(builder, node, Vec::new())?;
+                    if returns_from_this_lambda
+                        && builder
+                            .resolve_completion(
+                                scope,
+                                &CompletionRequest::new(CompletionKind::Return, None),
+                            )?
+                            .is_some_and(|route| route.segment.is_empty())
+                    {
+                        self.record_source_point(builder, node, point)?;
+                    }
                     let source =
                         self.expression_value(builder, operand, expression_value_kind(operand))?;
                     let outcome = self.written_adaptation(operand, self.declared_return_type);
@@ -2507,8 +2524,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 // Inside a lambda, only `return@label` naming this lambda's own
                 // boundary returns from it; every other form returns from an
                 // enclosing inline caller this adapter does not model.
-                let returns_from_this_lambda = !self.is_lambda
-                    || label.is_some_and(|label| self.boundary_label == Some(label));
                 if !returns_from_this_lambda {
                     self.add_gap(
                         builder,
@@ -2681,6 +2696,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.edge(builder, access, next)?;
             return Ok(access);
         }
+        self.record_source_point(builder, node, access)?;
         let fault = self.point(builder, node, Vec::new())?;
         self.implicit_abort_edge(builder, node, fault, scope, stack)?;
         self.edge(builder, fault, EdgeTarget::normal(access))?;
@@ -2800,6 +2816,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let receiver_node = callee_node
             .filter(|callee| callee.kind() == "navigation_expression")
             .and_then(kotlin_navigation_receiver);
+        // Only the navigation receiver is lowered, never an arbitrary callee
+        // expression, so attest just calls whose callee needs no evaluation
+        // beyond that: a name, a member navigation or a constructor type.
+        if node.kind() == "constructor_invocation"
+            || (node.kind() == "call_expression"
+                && callee_node.is_some_and(|callee| {
+                    matches!(callee.kind(), "simple_identifier" | "navigation_expression")
+                }))
+        {
+            self.record_source_point(builder, node, invoke)?;
+        }
         let receiver = receiver_node
             .map(|receiver_node| {
                 self.expression_value(builder, receiver_node, expression_value_kind(receiver_node))

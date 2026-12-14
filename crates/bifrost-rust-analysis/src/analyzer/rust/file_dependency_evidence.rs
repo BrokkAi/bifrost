@@ -153,6 +153,7 @@ fn acquire_cargo_rows_with_projection_limits(
         project,
         "Cargo",
         "rust",
+        |_| true,
         |path| {
             brokk_bifrost_analysis::analyzer::semantic_model::DependencyResolver::is_discovery_candidate(
                 &crate::analyzer::rust::dependency_packs::CargoDependencyResolver,

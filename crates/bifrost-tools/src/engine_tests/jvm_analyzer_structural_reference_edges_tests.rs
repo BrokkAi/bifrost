@@ -181,6 +181,7 @@ class Target {
         let row = |start_byte, end_byte, enclosing, target| ReferenceEdgeRow {
             dispatch_extensibility: None,
             site: EdgeSite {
+                site_kind: None,
                 file: file.clone(),
                 range: Range {
                     start_byte,

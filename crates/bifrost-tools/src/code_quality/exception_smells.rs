@@ -120,6 +120,23 @@ pub fn report_exception_handling_smells(
     analyzer: &dyn IAnalyzer,
     params: ReportExceptionHandlingSmellsParams,
 ) -> ReportExceptionHandlingSmellsResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || report_exception_handling_smells_once(analyzer, params.clone()),
+        |result, _| {
+            crate::searchtools::summaries::ReadCompleted::mark_read_incomplete(
+                result,
+                crate::searchtools::summaries::SummaryIncompleteReason::StructureUnavailable,
+            )
+        },
+    )
+}
+
+fn report_exception_handling_smells_once(
+    analyzer: &dyn IAnalyzer,
+    params: ReportExceptionHandlingSmellsParams,
+) -> ReportExceptionHandlingSmellsResult {
     crate::code_quality::with_read_completion(analyzer, || {
         exception_handling_smells_report(analyzer, params)
     })

@@ -288,14 +288,13 @@ pub(super) fn verify_dependencies_with_evidence(
         let mut omitted: Vec<_> = listed
             .as_ref()
             .map(|listing| {
-                let omissions = listing.omissions();
-                omissions
-                    .iter()
-                    .filter(|omission| {
-                        super::dependency_discovery::omission_could_hide_manifest(omission)
-                    })
-                    .map(|omission| omission.path.clone())
-                    .collect()
+                super::dependency_discovery::manifest_hiding_omissions(
+                    listing.files(),
+                    listing.omissions(),
+                )
+                .into_iter()
+                .map(|omission| omission.path.clone())
+                .collect()
             })
             .unwrap_or_default();
         if retained_manifests && let Ok(captured) = &captured {
@@ -413,6 +412,288 @@ pub(super) mod tests {
     use super::*;
     use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: directory link certificates and admitted file links must inform JVM discovery and selection"
+    )]
+    fn jvm_manifest_omissions_follow_certified_listing() {
+        use super::super::dependency_discovery::{
+            MavenPlatformOverride, discover_metadata, manifest_scope, maven_platform_override,
+        };
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use std::os::unix::fs::symlink;
+
+        for case in [
+            "docs",
+            "manifest_dir",
+            "mvn_manifest_dir",
+            "nested_mvn_config",
+            "not_selected",
+            "escaping",
+            "dangling_pom",
+            "dangling_notes",
+            "admitted_pom",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("workspace");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("build.sbt"), "scalaVersion := \"2.13.16\"").unwrap();
+            if matches!(
+                case,
+                "docs" | "manifest_dir" | "mvn_manifest_dir" | "nested_mvn_config" | "admitted_pom"
+            ) {
+                assert!(
+                    std::process::Command::new("git")
+                        .args(["init", "-q"])
+                        .current_dir(&root)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            match case {
+                "docs" | "manifest_dir" => {
+                    std::fs::create_dir(root.join("docs")).unwrap();
+                    std::fs::write(root.join("docs/README.md"), "docs").unwrap();
+                    if case == "manifest_dir" {
+                        std::fs::write(root.join("docs/build.gradle"), "").unwrap();
+                    }
+                    std::fs::create_dir(root.join(".codex")).unwrap();
+                    symlink("../docs", root.join(".codex/skills")).unwrap();
+                }
+                "mvn_manifest_dir" => {
+                    std::fs::create_dir(root.join("docs")).unwrap();
+                    std::fs::write(root.join("docs/pom.xml"), "<project></project>").unwrap();
+                    std::fs::create_dir(root.join("module")).unwrap();
+                    symlink("../docs", root.join("module/.mvn")).unwrap();
+                }
+                "nested_mvn_config" => {
+                    std::fs::create_dir(root.join("docs")).unwrap();
+                    std::fs::write(root.join("docs/maven.config"), "").unwrap();
+                    std::fs::create_dir_all(root.join("examples/.mvn/sample")).unwrap();
+                    symlink("../../../docs", root.join("examples/.mvn/sample/.mvn")).unwrap();
+                }
+                "not_selected" => {}
+                "escaping" => {
+                    std::fs::create_dir(temp.path().join("outside")).unwrap();
+                    symlink(temp.path().join("outside"), root.join("external")).unwrap();
+                }
+                "dangling_pom" => symlink(root.join("missing"), root.join("pom.xml")).unwrap(),
+                "dangling_notes" => symlink(root.join("missing"), root.join("notes.txt")).unwrap(),
+                "admitted_pom" => {
+                    std::fs::write(root.join("real-pom.xml"), "<project></project>").unwrap();
+                    symlink("real-pom.xml", root.join("pom.xml")).unwrap();
+                    assert!(
+                        std::process::Command::new("git")
+                            .args(["add", "-f", "build.sbt", "real-pom.xml", "pom.xml"])
+                            .current_dir(&root)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+                _ => unreachable!(),
+            }
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let project: Box<dyn Project> = if case == "not_selected" {
+                Box::new(FileSetProject::from_listing(
+                    &root,
+                    [std::path::PathBuf::from("build.sbt")],
+                    vec![WorkspaceFileOmission {
+                        path: std::path::PathBuf::new(),
+                        reason: WorkspaceFileOmissionReason::NotSelected,
+                        directory_entries: None,
+                        link_target: None,
+                        bounded: None,
+                    }],
+                ))
+            } else {
+                let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+                Box::new(FilesystemProject::with_cached_listing(&root, cache).unwrap())
+            };
+            let listing = project.all_files_with_omissions().unwrap();
+            if matches!(
+                case,
+                "docs" | "manifest_dir" | "mvn_manifest_dir" | "nested_mvn_config"
+            ) {
+                let link_path = match case {
+                    "mvn_manifest_dir" => "module/.mvn",
+                    "nested_mvn_config" => "examples/.mvn/sample/.mvn",
+                    _ => ".codex/skills",
+                };
+                let link = listing
+                    .omissions()
+                    .iter()
+                    .find(|o| o.path == std::path::Path::new(link_path))
+                    .unwrap();
+                assert_eq!(link.reason, WorkspaceFileOmissionReason::SymlinkToDirectory);
+                assert!(link.directory_entries.is_some(), "{case}: {link:?}");
+            }
+            if case == "admitted_pom" {
+                assert!(
+                    listing
+                        .files()
+                        .iter()
+                        .any(|f| f.rel_path() == std::path::Path::new("pom.xml"))
+                );
+                assert!(listing.omissions().iter().any(|o| {
+                    o.path == std::path::Path::new("pom.xml")
+                        && o.reason == WorkspaceFileOmissionReason::Symlink
+                }));
+            }
+            let repository = temp.path().join("repo");
+            let scala = repository.join("org/scala-lang/scala-library/2.13.16");
+            std::fs::create_dir_all(&scala).unwrap();
+            write_fixture_jar(&scala.join("scala-library-2.13.16.jar"), b"binary");
+            write_fixture_jar(&scala.join("scala-library-2.13.16-sources.jar"), b"sources");
+            let mut config = JvmAnalyzerConfig::default();
+            config.external_dependencies.repository_roots = vec![repository];
+            config.external_dependencies.gradle_cache_roots = vec![temp.path().join("gradle")];
+            let inputs = manifest_scope(project.as_ref(), &config);
+            let discovered = discover_metadata(&inputs);
+            let incomplete = matches!(
+                case,
+                "manifest_dir"
+                    | "mvn_manifest_dir"
+                    | "nested_mvn_config"
+                    | "not_selected"
+                    | "escaping"
+                    | "dangling_pom"
+            );
+            assert_eq!(discovered.sbt_scala_unknown, incomplete, "{case}");
+            assert_eq!(
+                matches!(
+                    maven_platform_override(&inputs),
+                    MavenPlatformOverride::Unknown
+                ),
+                incomplete,
+                "{case}"
+            );
+            let question = ExternalSelectionQuestion::for_jvm(&config).remove(0);
+            let answer = verify_dependencies_with(
+                &config,
+                project.as_ref(),
+                &question,
+                &SelectionRetry::default(),
+                || {},
+            )
+            .unwrap();
+            assert_eq!(answer.complete, !incomplete, "{case}: {answer:?}");
+            if matches!(
+                case,
+                "mvn_manifest_dir" | "nested_mvn_config" | "not_selected"
+            ) {
+                let selection = answer
+                    .records
+                    .downcast_ref::<Option<super::super::external::ExternalInventorySelection>>()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap();
+                assert!(
+                    selection
+                        .completeness
+                        .failures()
+                        .iter()
+                        .any(|failure| failure.name() == "listing_omitted"),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: retained directory-link certificates cannot prove live manifest absence"
+    )]
+    fn retained_directory_link_certificate_cannot_hide_new_manifest() {
+        use super::super::dependency_discovery::{
+            MavenPlatformOverride, discover_metadata, manifest_scope_from, maven_platform_override,
+        };
+        use super::super::external::ExternalInventorySelection;
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("build.sbt"), "scalaVersion := \"2.13.16\"").unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/README.md"), "docs").unwrap();
+        std::fs::create_dir(root.join(".codex")).unwrap();
+        symlink("../docs", root.join(".codex/skills")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, cache).unwrap();
+        let retained = project.all_files_with_omissions().unwrap();
+        let link = retained
+            .omissions()
+            .iter()
+            .find(|omission| omission.path == Path::new(".codex/skills"))
+            .unwrap();
+        assert!(link.directory_entries.is_some(), "{link:?}");
+
+        let repository = temp.path().join("repo");
+        let scala = repository.join("org/scala-lang/scala-library/2.13.16");
+        std::fs::create_dir_all(&scala).unwrap();
+        write_fixture_jar(&scala.join("scala-library-2.13.16.jar"), b"binary");
+        write_fixture_jar(&scala.join("scala-library-2.13.16-sources.jar"), b"sources");
+        let mut config = JvmAnalyzerConfig::default();
+        config.external_dependencies.repository_roots = vec![repository];
+        config.external_dependencies.gradle_cache_roots = vec![temp.path().join("gradle")];
+        let question = ExternalSelectionQuestion::for_jvm(&config).remove(0);
+        let walk = verify_dependencies_with_evidence(
+            &config,
+            &project,
+            &ListingSource::Walk,
+            &question,
+            &SelectionRetry::default(),
+            || {},
+        )
+        .unwrap();
+        assert!(walk.complete, "{walk:?}");
+
+        std::fs::write(root.join("docs/pom.xml"), "<project></project>").unwrap();
+        let listing = ListingSource::Retained(retained);
+        let inputs = manifest_scope_from(&project, &config, &listing);
+        assert!(discover_metadata(&inputs).sbt_scala_unknown);
+        assert!(matches!(
+            maven_platform_override(&inputs),
+            MavenPlatformOverride::Unknown
+        ));
+        let answer = verify_dependencies_with_evidence(
+            &config,
+            &project,
+            &listing,
+            &question,
+            &SelectionRetry::default(),
+            || {},
+        )
+        .unwrap();
+        assert!(!answer.complete, "{answer:?}");
+        let selection = answer
+            .records
+            .downcast_ref::<Option<ExternalInventorySelection>>()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert!(selection.completeness.failures().iter().any(|failure| {
+            matches!(failure, ExternalSelectionFailure::ListingOmitted { paths }
+                if paths.iter().any(|path| path == Path::new(".codex/skills")))
+        }));
+    }
 
     pub(in super::super) fn write_fixture_jar(path: &std::path::Path, identity: &[u8]) {
         brokk_bifrost_analysis::test_support::zip_helpers::write_zip_unwrap(
@@ -671,6 +952,7 @@ pub(super) mod tests {
         #[cfg(unix)]
         {
             std::fs::create_dir(root.join("hidden")).unwrap();
+            std::fs::write(root.join("hidden/build.gradle"), "").unwrap();
             std::os::unix::fs::symlink(root.join("hidden"), root.join("linked-build")).unwrap();
             let omitted = ask(&live, &OuterRequest::new());
             assert!(
@@ -1111,6 +1393,92 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#20912: retargeted directory links invalidate captured omission certificates"
+    )]
+    fn directory_link_retarget_during_validation_retries_selection() {
+        use brokk_bifrost_core::analyzer::project::collect_workspace_files_with_omissions;
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_dir).unwrap();
+        let root = workspace_dir.canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/readme.txt"), "docs").unwrap();
+        std::fs::create_dir(root.join("gradle-dir")).unwrap();
+        std::fs::write(root.join("gradle-dir/build.gradle"), "").unwrap();
+        symlink("docs", root.join("dir-link")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let before = collect_workspace_files_with_omissions(&root).unwrap();
+        let before_link = before
+            .omissions
+            .iter()
+            .find(|o| o.path == Path::new("dir-link"))
+            .unwrap();
+        assert!(before_link.directory_entries.is_some(), "{before_link:?}");
+        assert!(
+            super::super::dependency_discovery::manifest_hiding_omissions(
+                &before.files,
+                &before.omissions
+            )
+            .is_empty()
+        );
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, listing).unwrap();
+        let config = JvmAnalyzerConfig::default();
+        let question = ExternalSelectionQuestion::for_jvm(&config).remove(0);
+        let attempts = AtomicUsize::new(0);
+        let answer = verify_dependencies_with(
+            &config,
+            &project,
+            &question,
+            &SelectionRetry::default(),
+            || {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    symlink("gradle-dir", root.join("replacement-link")).unwrap();
+                    std::fs::rename(root.join("replacement-link"), root.join("dir-link")).unwrap();
+                    let after = collect_workspace_files_with_omissions(&root).unwrap();
+                    assert_eq!(before.files, after.files);
+                    let pairs = |rows: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission]| {
+                        let mut pairs = rows.iter().map(|o| (o.path.clone(), o.reason)).collect::<Vec<_>>();
+                        pairs.sort_unstable();
+                        pairs
+                    };
+                    assert_eq!(pairs(&before.omissions), pairs(&after.omissions));
+                    let after_link = after.omissions.iter().find(|o| o.path == Path::new("dir-link")).unwrap();
+                    assert_ne!(before_link.link_target, after_link.link_target);
+                    assert!(after_link.directory_entries.as_ref().is_some_and(|entries|
+                        entries.iter().any(|path| path == Path::new("build.gradle"))));
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!answer.complete, "{answer:?}");
+        let selection = answer
+            .records
+            .downcast_ref::<Option<super::super::external::ExternalInventorySelection>>()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert!(selection.completeness.failures().iter().any(|failure| {
+            matches!(failure, ExternalSelectionFailure::ListingOmitted { paths }
+                if paths.iter().any(|path| path == Path::new("dir-link")))
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#11607: under-basis replay must not certify an original selection with an omitted listing"
     )]
     fn an_omitted_original_listing_refuses_a_dependency_basis() {
@@ -1118,6 +1486,7 @@ pub(super) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/build.gradle"), "").unwrap();
         std::os::unix::fs::symlink(root.join("sub"), root.join("module")).unwrap();
         let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
         let project =
@@ -1892,6 +2261,7 @@ pub(super) mod tests {
                 let linked = root.join(name);
                 std::fs::create_dir_all(linked.join("sub")).unwrap();
                 std::fs::write(linked.join("target.txt"), b"t").unwrap();
+                std::fs::write(linked.join("sub/build.gradle"), "").unwrap();
                 for (link, target) in links {
                     std::os::unix::fs::symlink(linked.join(target), linked.join(link)).unwrap();
                 }

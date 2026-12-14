@@ -32,6 +32,8 @@ impl SelectedDemandState {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RootMemoKey {
     declaration_access: u64,
+    // None is distinct from any installed source identity.
+    access_policy: Option<SemanticId>,
     context: [u8; 32],
     // The environment is request-local; authority and context remain part of
     // this key and must describe the resources used to produce the answer.
@@ -57,6 +59,9 @@ impl RootMemoKey {
         let authority = session.lexical_source.selection_authority()?;
         Some(Self {
             declaration_access,
+            access_policy: session
+                .declaration_access_source
+                .map(|source| source.identity()),
             context,
             reference: root,
             fragment: seed.fragment(),
@@ -71,13 +76,17 @@ impl RootMemoKey {
     }
 
     fn matches_authority(&self, session: &FactReadSession<'_>) -> bool {
-        session
-            .lexical_source
-            .selection_authority()
-            .is_some_and(|authority| {
-                (self.request, self.epoch, self.scope)
-                    == (authority.request, authority.content_epoch, authority.scope)
-            })
+        self.access_policy
+            == session
+                .declaration_access_source
+                .map(|source| source.identity())
+            && session
+                .lexical_source
+                .selection_authority()
+                .is_some_and(|authority| {
+                    (self.request, self.epoch, self.scope)
+                        == (authority.request, authority.content_epoch, authority.scope)
+                })
     }
 }
 
@@ -96,6 +105,14 @@ impl SelectedDemandState {
             .lock()
             .expect("selected demand roots are not poisoned")
             .is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn completed_answer_count_for_test(&self) -> usize {
+        self.roots
+            .lock()
+            .expect("selected demand roots are not poisoned")
+            .len()
     }
 
     pub fn identity_digest(&self, number: u64) -> Option<[u8; 32]> {
@@ -434,6 +451,88 @@ mod tests {
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId;
 
     #[test]
+    fn completed_root_keys_partition_installed_access_sources() {
+        use crate::resolution::fact_source::{
+            FactPageVisitor, TypedFactReadOutcome, TypedFactRequest,
+        };
+        struct Policy(SemanticId);
+        impl SelectedDeclarationAccessSource for Policy {
+            fn identity(&self) -> SemanticId {
+                self.0
+            }
+            fn visit_access_pages(
+                &self,
+                _: &dyn SelectedTypedFactSource,
+                _: TypedFactRequest<DeclarationAccessRequest>,
+                _: &CancellationToken,
+                _: &mut FactPageVisitor<DeclarationAccessRow>,
+            ) -> StoreResult<TypedFactReadOutcome> {
+                panic!("key construction must not read the policy")
+            }
+        }
+        let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        let mut observed = ObservedBatchSource::new(&source);
+        observed.selection_authority = Some(PRELOADED_FIXTURE_AUTHORITY);
+        let cancellation = CancellationToken::new();
+        let reference = SemanticId::shared_name(crate::resolution::SharedNameId::interned(1));
+        let seed = ReferenceSeed::new_with_site_metadata(
+            BindingFragmentId::for_test(b"policy-key-fragment"),
+            ResolutionQuery::new(reference),
+            BindingNodeId::for_test(b"policy-key-node"),
+            Some(FactReferenceSiteMetadata::new(
+                ResolutionSiteId::new(0),
+                ResolutionNamespace::Value,
+                ResolutionSiteKind::ValueReference,
+                0,
+                0,
+                true,
+                None,
+                None,
+            )),
+            ResolutionCompletion::Complete,
+        );
+        let allowed = Policy(SemanticId::for_test(b"policy-key-allowed"));
+        let denied = Policy(SemanticId::for_test(b"policy-key-denied"));
+        let mut session = FactReadSession::from_split_sources(&observed, &source, &cancellation);
+        session.declaration_access_source = Some(&allowed);
+        let allowed_key = RootMemoKey::new(
+            &session,
+            DemandReferenceKey::caller(reference),
+            &seed,
+            0,
+            [3; 32],
+        )
+        .unwrap();
+        let memo = SelectedDemandState::default();
+        let answer = empty_fact_resolution_answer(ResolutionCompletion::Complete, &cancellation);
+        memo.retain(&allowed_key, &answer, &session);
+        assert!(memo.lookup(&allowed_key, &session).is_some());
+        session.declaration_access_source = Some(&denied);
+        let denied_key = RootMemoKey::new(
+            &session,
+            DemandReferenceKey::caller(reference),
+            &seed,
+            0,
+            [3; 32],
+        )
+        .unwrap();
+        assert_ne!(allowed_key, denied_key);
+        assert!(memo.lookup(&denied_key, &session).is_none());
+        session.declaration_access_source = None;
+        let no_source_key = RootMemoKey::new(
+            &session,
+            DemandReferenceKey::caller(reference),
+            &seed,
+            0,
+            [3; 32],
+        )
+        .unwrap();
+        assert_ne!(no_source_key, allowed_key);
+        assert_ne!(no_source_key, denied_key);
+        assert!(memo.lookup(&no_source_key, &session).is_none());
+    }
+
+    #[test]
     fn completed_roots_reject_execution_stops_in_nested_completions() {
         let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
         let observed = ObservedBatchSource::new(&source);
@@ -451,6 +550,7 @@ mod tests {
         let authority = PRELOADED_FIXTURE_AUTHORITY;
         let key = RootMemoKey {
             declaration_access: 0,
+            access_policy: None,
             context: [0; 32],
             reference: DemandReferenceKey::caller(reference),
             fragment: BindingFragmentId::for_test(b"completed-root-fragment"),

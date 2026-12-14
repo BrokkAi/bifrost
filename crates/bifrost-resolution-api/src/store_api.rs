@@ -48,6 +48,20 @@ pub struct PublicationCommitWitness {
     pub quiescent_stamp: Option<(u64, i64)>,
 }
 
+/// Ordered checks sharing one pinned Rust readiness snapshot.
+pub trait RustReadinessSnapshot {
+    fn head_ready(&mut self) -> Result<bool>;
+    fn distinct_from_head(&mut self) -> Result<Option<bool>>;
+    fn roster_unpublished(&mut self) -> Result<bool>;
+    fn damaged(&mut self) -> Result<bool>;
+    fn non_rs_probes_changed(
+        &mut self,
+        probe: brokk_bifrost_store_api::rust_crates::NonRsModuleProbe<'_>,
+        cancellation: &CancellationToken,
+    ) -> Result<bool>;
+    fn pending_paths_need_reconcile(&mut self, paths: &[String]) -> Result<bool>;
+}
+
 /// Engine-dependent store capabilities.
 pub trait AnalyzerStoreApi:
     StoreApi
@@ -103,6 +117,63 @@ pub trait AnalyzerStoreApi:
     /// linearizable against every publication change.
     #[doc(hidden)]
     fn publication_stamp(&self) -> Option<(u64, i64)>;
+
+    #[doc(hidden)]
+    fn with_rust_readiness_snapshot(
+        &self,
+        _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        _cancellation: &CancellationToken,
+        _action: &mut dyn FnMut(&mut dyn RustReadinessSnapshot) -> Result<bool>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[doc(hidden)]
+    fn rust_pending_paths_readiness(
+        &self,
+        _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        _paths: &[String],
+        _cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
+    #[doc(hidden)]
+    fn rust_pending_paths_force_reconcile(&self, _paths: &[String]) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn witness_data_version(&self) -> Option<(u64, i64)> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn wait_for_rust_resolution_idle(
+        &self,
+        _workspace: &brokk_bifrost_store_api::snapshot::WorkspaceId,
+        _cancellation: &CancellationToken,
+    ) -> Option<u64> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn rust_snapshot_is_non_head(
+        &self,
+        _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+    ) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn local_write_epoch(&self) -> u64;
+
+    fn wait_for_idle_writer(
+        &self,
+        workspace: &brokk_bifrost_store_api::snapshot::WorkspaceId,
+        expected: u64,
+        cancellation: &CancellationToken,
+    ) -> bool;
 
     #[doc(hidden)]
     fn publication_commit_witness(&self) -> Option<PublicationCommitWitness>;

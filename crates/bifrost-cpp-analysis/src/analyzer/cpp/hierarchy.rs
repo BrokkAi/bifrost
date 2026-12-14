@@ -31,11 +31,7 @@ fn budgeted_unit_read(
         std::mem::size_of::<brokk_bifrost_core::retention_budget::Accounted<Vec<CodeUnit>>>()
             + 2 * std::mem::size_of::<usize>(),
     )
-    .saturating_add(allocation_size(
-        units
-            .capacity()
-            .saturating_mul(std::mem::size_of::<CodeUnit>()),
-    ))
+    .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(&units))
     .saturating_add(units.iter().fold(0usize, |bytes, unit| {
         bytes.saturating_add(unit.allocated_bytes())
     }));

@@ -783,6 +783,116 @@ fn policy_registry(identity: &str, source: &str) -> PolicyRegistry {
     crate::test_support::registry_with_policy(identity, source, "valid policy")
 }
 
+#[test]
+#[hardwon("#21117: occurrence-target incompleteness must identify its source sites")]
+fn occurrence_target_gap_sites_reach_policy_report() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::AnalyzerConfig;
+
+    let source = r#"(policy :id "test.occurrence-target-sites" :name "Occurrence sites"
+      :message "Occurrence" :severity warning :analysis (analysis :type match
+        :selector (rql (occurrence-target (occurrences-in :class reference :role member_position
+          (language python (assignment :left (field_access :object (identifier (name "self"))))))))))"#;
+    let registry = policy_registry("test:occurrence-target-sites", source);
+    let policy = registry.policies().next().unwrap();
+    // #21178/#21307: nested writes are not admitted receiver writes, so the
+    // annotation-only fields stay runtime-unbound and occurrence targets stay
+    // undecided.
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("main.py", "class Box:\n    first: object\n    second: object\n    def __init__(self):\n        def assign():\n            self.first = None\n            self.second = None\n        assign()\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let context = PolicyEvaluationContext {
+        acceptance_hint: None,
+        analyzer: workspace.analyzer(),
+        workspace: Some(&workspace),
+        flow_state: &flow,
+        root_memo: None,
+        cancellation: None,
+        cvss_overlays: &[],
+        organizational_risk: &[],
+        incremental: None,
+        identifier_typos: None,
+    };
+    let run = DefaultPolicyEvaluator::new()
+        .evaluate(policy, &context, &mut PolicyBudget::default())
+        .unwrap();
+    assert!(
+        matches!(run.completion(), PolicyRunCompletion::Inconclusive { reasons, .. } if reasons.contains(&PolicyIncompleteReason::PartialDiscovery)),
+        "{run:#?}"
+    );
+    let diagnostic = run
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic
+                .message()
+                .contains("occurrence target resolution is")
+        })
+        .expect("occurrence diagnostic");
+    let primary = diagnostic.primary().expect("primary occurrence");
+    assert_eq!(primary.path(), "main.py");
+    assert_eq!(primary.region().unwrap().start_line(), 6);
+    assert!(diagnostic.related().is_empty());
+    assert_eq!(
+        diagnostic.omitted_related_locations_lower_bound(),
+        crate::RelatedLocationOmissions::Known(0)
+    );
+    assert!(diagnostic.message().contains("first"));
+    assert!(diagnostic.message().contains("2 observations"));
+    let completion = serde_json::to_value(run.completion()).unwrap();
+    let sites = completion["gap_sites"]["items"].as_array().unwrap();
+    assert_eq!(completion["gap_sites"]["omitted_count"], 0, "{completion}");
+    assert_eq!(sites.len(), 2, "{completion}");
+    for (line, name) in [(6, "first"), (7, "second")] {
+        assert!(
+            sites.iter().any(|site| site["file"] == "main.py"
+                && site["location"]["start_line"] == line
+                && site["occurrences"] == 1
+                && site["cause"]
+                    .as_str()
+                    .is_some_and(|cause| cause.contains(name))),
+            "{completion}"
+        );
+    }
+    let long_name = format!("field_{}", "x".repeat(5_000));
+    let long_source = format!(
+        "class Box:\n    {long_name}: object\n    def __init__(self):\n        def assign():\n            self.{long_name} = None\n        assign()\n"
+    );
+    let long_project = InlineTestProject::with_language(Language::Python)
+        .file("long.py", &long_source)
+        .build();
+    let long_workspace = long_project.workspace_analyzer(AnalyzerConfig::default());
+    let long_context = PolicyEvaluationContext {
+        analyzer: long_workspace.analyzer(),
+        workspace: Some(&long_workspace),
+        ..context
+    };
+    let long_run = DefaultPolicyEvaluator::new()
+        .evaluate(policy, &long_context, &mut PolicyBudget::default())
+        .unwrap();
+    assert!(
+        matches!(
+            long_run.completion(),
+            PolicyRunCompletion::Inconclusive { .. }
+        ),
+        "{long_run:#?}"
+    );
+    let long_diagnostic = long_run
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic
+                .message()
+                .contains("occurrence target resolution is")
+        })
+        .expect("long occurrence diagnostic");
+    assert!(long_diagnostic.primary().is_some());
+    assert!(long_diagnostic.related().is_empty());
+    assert!(long_diagnostic.message().len() <= 4096);
+}
+
 fn assembly_analyzer() -> (tempfile::TempDir, TypescriptAnalyzer) {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
@@ -2742,6 +2852,38 @@ fn cancellation_after_query_rows_retains_partial_match_candidates() {
         evaluated.work.retained_findings(),
         evaluated.candidates.len() as u64
     );
+}
+
+#[test]
+fn value_transfers_is_not_a_match_policy_terminal_domain() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical root");
+    let file = ProjectFile::new(root.clone(), "app.ts");
+    file.write("export function target(payload: string) { return payload; }\n")
+        .expect("write source");
+    let analyzer = TypescriptAnalyzer::from_project(TestProject::new(root, Language::TypeScript));
+    let query = CodeQuery::from_json(&json!({
+        "match": { "kind": "function", "name": "target" },
+        "steps": [{ "op": "procedure_of" }, { "op": "value_transfers" }]
+    }))
+    .expect("query");
+    let evaluated = evaluate_match_query_candidates(
+        &PolicyId::new("test.value-transfers").expect("policy id"),
+        false,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &analyzer,
+        None,
+        &query,
+        &PolicyBudget::default(),
+        None,
+    );
+    assert!(matches!(
+        evaluated.completion,
+        PolicyRunCompletion::Failed { ref reasons }
+            if reasons.contains(&PolicyFailureReason::InvalidExecutionPlan)
+    ));
+    assert!(evaluated.candidates.is_empty());
+    assert_eq!(evaluated.work.pipeline_rows(), 0);
 }
 
 #[test]
@@ -6526,5 +6668,239 @@ fn query_memory_budget_reports_its_own_reason() {
     assert_eq!(
         incomplete_reasons(&output.result.completion()),
         vec![PolicyIncompleteReason::PipelineRowBudget]
+    );
+}
+
+#[test]
+fn prepared_rust_pointer_policy_uses_shared_inert_drop_memo() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::inert_drop_query_proofs;
+    let registry = policy_registry(
+        "test:pointer-memo",
+        r#"(policy :id "test.pointer-memo" :name "Pointer memo" :message "Pointer access" :severity warning
+          :analysis (analysis :type match :selector (rql (rust-pointer-findings (procedure-of (language rust (function)))))))"#,
+    );
+    let policy = registry.policies().next().unwrap();
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "pub struct S; pub fn run() { S {}; }")
+        .build();
+    let workspace = project.workspace_analyzer(Default::default());
+    let token = brokk_bifrost_core::CancellationToken::new();
+    assert!(matches!(
+        workspace
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+    ));
+    let _request = AnalyzerQueryScope::with_read_ledger(
+        workspace.analyzer(),
+        Arc::new(brokk_bifrost_analysis::analyzer::ReadLedger::default()),
+    );
+    let evaluated = evaluate_match_policy_candidates(
+        policy,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        workspace.analyzer(),
+        Some(&workspace),
+        &PolicyBudget::default(),
+        None,
+    );
+    assert_eq!(
+        evaluated.completion,
+        PolicyRunCompletion::Complete,
+        "{evaluated:#?}"
+    );
+    assert!(
+        !inert_drop_query_proofs(&workspace).is_empty(),
+        "policy selector must retain an inert-drop proof"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21024: compressing dispatch reasons must preserve refusal identities and sites"
+)]
+fn aggregated_dispatch_reasons_preserve_refusal_identity_and_sites() {
+    let make = |offset: usize, compact: bool| {
+        let reason = if compact {
+            "candidate x2"
+        } else {
+            "candidate; candidate"
+        };
+        let label = format!("call-binding refusal: dispatch=[{reason}]");
+        let source = serde_json::json!({"path":"src/lib.rs", "start_byte":offset,"end_byte":offset+1,
+            "range":{"start_line":1,"end_line":1,"start_column":offset+1,"end_column":offset+2}});
+        serde_json::from_value::<CodeQueryDiagnostic>(serde_json::json!({
+            "code":"call_binding_dispatch_partial", "impact":"incomplete", "incompleteness":"content", "language":"rust",
+            "message":format!("call_bindings exact selector proof remains unavailable\n{label}"),
+            "source":source, "related":[{"source":source,"label":label}]
+        })).unwrap()
+    };
+    let original: Vec<_> = (0..3).map(|n| make(n, false)).collect();
+    let compact: Vec<_> = (0..3).map(|n| make(n, true)).collect();
+    for (left, right) in original.iter().zip(&compact) {
+        assert!(is_call_binding_refusal(left) && is_call_binding_refusal(right));
+        assert_eq!(refusal_identity(left), refusal_identity(right));
+        let locations = |d| {
+            refusal_subjects(d)
+                .into_iter()
+                .map(|s| s.source)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(locations(left), locations(right));
+    }
+    let original = adapt_query_diagnostics(&original, 10, 10);
+    let compact = adapt_query_diagnostics(&compact, 10, 10);
+    assert_eq!(original.diagnostics.len(), compact.diagnostics.len());
+    assert_eq!(original.diagnostics.len(), 1);
+    assert_eq!(
+        original.diagnostics[0].primary(),
+        compact.diagnostics[0].primary()
+    );
+    assert_eq!(
+        original.diagnostics[0].related().len(),
+        compact.diagnostics[0].related().len()
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21024: compact dispatch reasons must remain invariant across seed units"
+)]
+fn aggregated_call_binding_diagnostics_match_whole_and_sliced() {
+    use brokk_bifrost_rql_api::engine::wrappers::{execute_code_query_unit, merge_unit_rows};
+    use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
+    use std::hash::{Hash, Hasher};
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='coverage_slice'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file("src/lib.rs", "pub mod a; pub mod b; pub mod shared;\n")
+        .file("src/a.rs", "pub fn entry_a() { crate::shared::run(); }\n")
+        .file("src/b.rs", "pub fn entry_b() { crate::shared::run(); }\n")
+        .file(
+            "src/shared.rs",
+            r#"
+pub trait Runner { fn run(&mut self, flag: &str); }
+pub struct A; pub struct B; pub struct C;
+impl A { pub fn hidden(&self) {} }
+impl Runner for A { fn run(&mut self, _: &str) {} }
+impl Runner for B { fn run(&mut self, _: &str) {} }
+impl Runner for C { fn run(&mut self, _: &str) {} }
+pub fn run() { let mut a = A; Runner::run(&mut a, "x"); let pointer: *const A = &a; pointer.hidden(); }
+"#,
+        )
+        .build();
+    let workspace = fixture.certified_workspace_analyzer(Default::default());
+    let analyzer = workspace.analyzer();
+    let files = analyzer.analyzed_files();
+    let query = CodeQuery::from_sexp(r#"(call-bindings (call-shape (call-sites-from (callees :depth 2 (enclosing-decl (language rust (function :name/regex "^entry_")))))))"#).unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let run = |scope| {
+        execute_code_query_unit(
+            analyzer,
+            &flow,
+            Some(&workspace),
+            &query,
+            Default::default(),
+            None,
+            scope,
+        )
+    };
+    let whole = merge_unit_rows(&query, [run(CodeQueryExecutionScope::whole_workspace())]);
+    let units = files
+        .iter()
+        .map(|file| {
+            run(CodeQueryExecutionScope::for_seed_files(
+                std::slice::from_ref(file),
+                &files,
+            ))
+        })
+        .collect::<Vec<_>>();
+    for (file, unit) in files.iter().zip(&units) {
+        if file.rel_path().ends_with("a.rs") || file.rel_path().ends_with("b.rs") {
+            assert!(
+                unit.diagnostics.iter().any(|d| d.code
+                    == CodeQueryDiagnosticCode::CallBindingDispatchPartial
+                    && d.message.contains(" x3")),
+                "{file:?}: {:?}",
+                unit.diagnostics
+            );
+        }
+    }
+    let sliced = merge_unit_rows(&query, units);
+    let identities = |diagnostics: &[CodeQueryDiagnostic]| {
+        let mut values = diagnostics
+            .iter()
+            .map(|d| {
+                let mut identity = if is_call_binding_refusal(d) {
+                    refusal_identity(d)
+                } else {
+                    d.clone()
+                };
+                identity.step_index = None;
+                identity.step_op = None;
+                identity.no_rows_reason = None;
+                identity.cause_codes.clear();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                identity.hash(&mut hasher);
+                hasher.finish()
+            })
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        values.dedup();
+        values
+    };
+    assert!(
+        whole.diagnostics.iter().any(|d| d.code
+            == CodeQueryDiagnosticCode::CallBindingDispatchPartial
+            && d.message.contains(" x3")),
+        "{:?}",
+        whole.diagnostics
+    );
+    assert!(
+        whole
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("retained an incomplete callee lookup")),
+        "{:?}",
+        whole.diagnostics
+    );
+    assert_eq!(
+        identities(&whole.diagnostics),
+        identities(&sliced.diagnostics)
+    );
+    let full = adapt_query_diagnostics(&whole.diagnostics, 100, 100);
+    let parts = adapt_query_diagnostics(&sliced.diagnostics, 100, 100);
+    let refusal_entries = |diagnostics: &PolicyDiagnostics| {
+        diagnostics
+            .iter()
+            .filter(|d| d.message().contains("\ncall-binding refusal:"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        refusal_entries(&full.diagnostics),
+        refusal_entries(&parts.diagnostics)
+    );
+    assert!(!refusal_entries(&full.diagnostics).is_empty());
+    // Non-refusal duplicates reached from multiple units count once per unit
+    // at the base, independently of dispatch reason aggregation.
+    let without_counts = |diagnostics: &PolicyDiagnostics| {
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let mut value = serde_json::to_value(diagnostic).unwrap();
+                let object = value.as_object_mut().unwrap();
+                object.remove("family_count");
+                object.remove("rendered_family_count");
+                value
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_counts(&full.diagnostics),
+        without_counts(&parts.diagnostics)
     );
 }

@@ -272,6 +272,12 @@ target_self_scopes(host,blob_id,start_byte,end_byte) AS (
    AND context.owner_declaration_id=bridge.declaration_id
   WHERE mount.mount_ordinal=?1
 ),
+macro_wildcard_hosts(host,blob_id,has_non_self) AS (
+  SELECT host.host,host.blob_id,MAX(CASE WHEN names.name<>'Self' THEN 1 ELSE 0 END)
+  FROM target_hosts AS host
+  JOIN target_name_closure AS names ON names.host=host.host
+  GROUP BY host.host,host.blob_id
+),
 candidate_sites_unfiltered(host,blob_id,site) AS (
   -- The name-keyed branches use CROSS JOIN so the name closure drives the loop
   -- and each name seeks the candidate name index. A plain JOIN let the planner
@@ -443,45 +449,33 @@ candidate_sites_unfiltered(host,blob_id,site) AS (
   -- index has no target occurrence; ordinary nameless gaps stay name-scoped.
   -- As above, seek the wildcard by selected host rather than scanning the
   -- store-wide wildcard bucket for every request.
-  SELECT names.host,candidate.blob_id,candidate.site
-  FROM target_name_closure AS names
-  CROSS JOIN target_hosts AS host ON host.host=names.host
+  SELECT host.host,candidate.blob_id,candidate.site
+  FROM macro_wildcard_hosts AS host
+  CROSS JOIN main.source_rust_macro_inputs AS input
+    ON input.blob_id=host.blob_id
+   AND input.native_gap_site IS NOT NULL
   CROSS JOIN main.resolution_rust_reverse_gap_candidates AS candidate
     INDEXED BY resolution_rust_reverse_gap_candidates_name
-    ON candidate.blob_id=host.blob_id
-   AND candidate.candidate_name='*' AND candidate.namespace='*'
-  JOIN main.resolution_gap_reasons AS reason
+    ON candidate.candidate_name='*' AND candidate.namespace='*'
+   AND candidate.blob_id=input.blob_id AND candidate.site=input.native_gap_site
+  CROSS JOIN main.resolution_gap_reasons AS reason
     INDEXED BY resolution_gap_reasons_site
-    ON reason.blob_id=candidate.blob_id
-   AND reason.site=candidate.site
-  -- The wildcard exception is for an explicit macro invocation whose input
-  -- may synthesize a target identifier. Broader binder/scope gaps, such as an
-  -- attribute macro on another item, stay scoped by the candidate names above.
-  JOIN main.source_rust_macro_inputs AS input
-    ON input.blob_id=candidate.blob_id
-   AND input.native_gap_site=candidate.site
+    ON reason.blob_id=candidate.blob_id AND reason.site=candidate.site
   WHERE reason.origin IN (?8,?9,?10,?11,?12)
-    AND (names.name<>'Self' OR EXISTS (
+    AND (host.has_non_self=1 OR EXISTS (
       SELECT 1
       FROM target_self_scopes AS scope
-      WHERE scope.host=names.host
+      WHERE scope.host=host.host
         AND scope.blob_id=candidate.blob_id
         AND (
-          EXISTS (
+          (input.start_byte>=scope.start_byte AND input.start_byte<scope.end_byte)
+          OR EXISTS (
             SELECT 1
             FROM main.resolution_sites AS span
             WHERE span.blob_id=candidate.blob_id
               AND span.site=candidate.site
               AND span.start_byte>=scope.start_byte
               AND span.start_byte<scope.end_byte
-          )
-          OR EXISTS (
-            SELECT 1
-            FROM main.source_rust_macro_inputs AS input
-            WHERE input.blob_id=candidate.blob_id
-              AND input.native_gap_site=candidate.site
-              AND input.start_byte>=scope.start_byte
-              AND input.start_byte<scope.end_byte
           )
         )
     ))

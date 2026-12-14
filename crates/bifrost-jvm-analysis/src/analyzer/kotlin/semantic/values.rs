@@ -617,6 +617,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.constructible_types.contains(name)
     }
 
+    pub(in crate::analyzer::kotlin::semantic) fn record_source_point(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        point: ProgramPointId,
+    ) -> Result<(), KotlinLoweringError> {
+        brokk_bifrost_analysis::analyzer::semantic::structural_identity::record_source_point(
+            &mut self.session,
+            builder,
+            node,
+            point,
+            Some(self.structural_node_index),
+        )
+    }
+
     pub(in crate::analyzer::kotlin::semantic) fn point(
         &mut self,
         builder: &mut ProcedureCfgBuilder,

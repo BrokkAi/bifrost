@@ -5,6 +5,7 @@ use super::super::python_unit_summaries::{
 };
 use super::reverse_candidates::{
     REVERSE_LOOKUP_IDENTITY_ARM_SQL, ReverseCandidateKey, ReverseContextWitness,
+    reverse_mount_inventory_completions,
 };
 use super::reverse_nomination::{
     ReverseExposure, ReverseExposureSeeds, ReverseExposureStep, ReverseLookupSource,
@@ -269,6 +270,89 @@ impl PythonReverseView {
             let (completion, label) = super::python_demand::import_route_obligation(&operation.ready, summary, &caller, site, &state)?;
             obligations.push(PythonReverseObligation { completion, label, caller:Some(caller), coverage:PythonReverseCoverage::CandidatesAndEnumeration });
         }
+        // The source-owned reference inventory is the certainty boundary for every
+        // selected Python caller. A per-file enumeration gap (for example an
+        // unmodeled annotation binder) must refuse that caller's answer instead
+        // of letting an empty candidate set certify absence. The obligation is
+        // attached to the caller path, but the reverse proof requires every
+        // selected caller context for every target, so a gap in any selected
+        // Python file refuses every target answer.
+        //
+        // Most workspaces have no surviving enumeration gaps. Gate the
+        // per-fragment inventory read on one indexed existence check so a usage
+        // query does not read O(Python files) when every file is complete.
+        let has_enumeration_gaps: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1
+                   FROM temp.selected_resolution_mounts mount
+                   JOIN main.resolution_gaps gap
+                     ON gap.blob_id=mount.blob_id AND gap.covers IN (0,1)
+                   WHERE mount.storage_language='python'
+                   UNION ALL
+                   SELECT 1
+                   FROM temp.selected_resolution_mounts mount
+                   JOIN temp.selected_resolution_stage_gaps gap
+                     ON gap.host_ordinal=mount.mount_ordinal AND gap.covers IN (0,1)
+                   WHERE mount.storage_language='python'
+                 )",
+            )?
+            .query_row([], |row| row.get(0))?;
+        if has_enumeration_gaps {
+            let inventory_mounts = conn
+                .prepare_cached(
+                    "SELECT mount_ordinal,persisted_relative_path
+                     FROM temp.selected_resolution_mounts
+                     WHERE storage_language='python'
+                     ORDER BY mount_ordinal",
+                )?
+                .query_map([], |row| {
+                    Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let fragments = inventory_mounts
+                .iter()
+                .map(|&(ordinal, _)| {
+                    Ok(operation
+                        .ready
+                        .inventory
+                        .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?
+                        .fragment_id())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let lexical = operation.ready.lexical_source();
+            match reverse_mount_inventory_completions(&lexical, &fragments, cancellation)? {
+                Some(completions) => {
+                    for ((_, path), completion) in inventory_mounts.into_iter().zip(completions) {
+                        if completion != ResolutionCompletion::Complete {
+                            obligations.push(PythonReverseObligation {
+                                completion,
+                                label: format!("python_reference_enumeration_incomplete:{path}"),
+                                caller: Some(path),
+                                coverage: PythonReverseCoverage::CandidatesAndEnumeration,
+                            });
+                        }
+                    }
+                }
+                // The shared reader returns None only when cancellation
+                // interrupts the inventory read. Keep the existing typed
+                // cancellation semantics by refusing every selected caller
+                // rather than constructing a view that could certify a complete
+                // answer.
+                None => {
+                    for (_, path) in inventory_mounts {
+                        obligations.push(PythonReverseObligation {
+                            completion: ResolutionCompletion::incomplete([
+                                ResolutionIncompleteReason::Cancelled,
+                            ]),
+                            label: format!("python_reference_enumeration_incomplete:{path}"),
+                            caller: Some(path),
+                            coverage: PythonReverseCoverage::CandidatesAndEnumeration,
+                        });
+                    }
+                }
+            }
+        }
         let view = Self {
             summary,
             unit,
@@ -482,6 +566,12 @@ impl PythonReverseHooks<'_, '_, '_> {
             .selected_definition_semantics_for_mount(mount.ordinal(), cancellation)?
         {
             SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows.into_vec(),
+            SelectedDefinitionSemanticReadOutcome::Unavailable => {
+                self.operation.ready.refuse_selected_read_reuse();
+                return Err(StoreError::stale_resolution(
+                    "selected Python definition interior unavailable",
+                ));
+            }
             SelectedDefinitionSemanticReadOutcome::Cancelled => return Ok(Vec::new()),
         };
         // The crosswalk is injective on CodeUnit. Unclaimed authored
@@ -713,11 +803,13 @@ impl ReverseNominationHooks for PythonReverseHooks<'_, '_, '_> {
         _: &SelectedResolutionOperationMount,
         _target: &CodeUnit,
         _cancel: &CancellationToken,
-    ) -> Result<Option<(i64, i64)>> {
+    ) -> Result<super::reverse_nomination::PersistedTargetOutcome> {
         // Current selected publication, including replacement content. Never
         // recover the masked base blob just because it has the same path.
         let (_, blob, site) = self.coordinate();
-        Ok(Some((blob, site)))
+        Ok(super::reverse_nomination::PersistedTargetOutcome::Ready(
+            Some((blob, site)),
+        ))
     }
     fn overlay_routes(
         &self,
@@ -2031,9 +2123,20 @@ pub(super) struct PythonFieldIdentity<'a, 'store, 'input> {
     pub session: &'a ResolutionSession,
 }
 
+/// Whether a keyword label names the queried field on a possible callee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelOwnerMatch {
+    Matches,
+    Open,
+    Excluded,
+}
+
 impl PythonReverseLifecycle<'_, '_, '_> {
-    // A keyword can remain open only for an attribute of a possible callee class.
-    fn open_label_matches_owner<P: crate::analyzer::resolution::DemandRootProvider + ?Sized>(
+    // A keyword label is a member usage when it names an attribute of a
+    // possible callee class. This is the graph-usage contract, independent of
+    // constructor applicability: a plain class with no accepting `__init__`
+    // still references its declared attributes (#20327).
+    fn label_owner_match<P: crate::analyzer::resolution::DemandRootProvider + ?Sized>(
         &self,
         operation: &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
         provider: &mut P,
@@ -2041,14 +2144,14 @@ impl PythonReverseLifecycle<'_, '_, '_> {
         label: &str,
         possible_classes: &[SemanticId],
         callee_complete: bool,
-    ) -> Result<bool> {
+    ) -> Result<LabelOwnerMatch> {
         if !self.target_is_field || label != self.target_name {
-            return Ok(false);
+            return Ok(LabelOwnerMatch::Excluded);
         }
         if !callee_complete {
-            return Ok(true);
+            return Ok(LabelOwnerMatch::Open);
         }
-        let candidates = super::python_members::class_attribute_candidates(
+        let Some(candidates) = super::python_members::class_attribute_candidates(
             &self.operation.ready,
             operation,
             provider,
@@ -2056,12 +2159,18 @@ impl PythonReverseLifecycle<'_, '_, '_> {
             possible_classes,
             label,
             self.cancellation,
-        )?;
-        Ok(candidates.is_none_or(|candidates| {
-            candidates
-                .iter()
-                .any(|target| self.targets.contains(target))
-        }))
+        )?
+        else {
+            return Ok(LabelOwnerMatch::Open);
+        };
+        if candidates
+            .iter()
+            .any(|target| self.targets.contains(target))
+        {
+            Ok(LabelOwnerMatch::Matches)
+        } else {
+            Ok(LabelOwnerMatch::Excluded)
+        }
     }
 
     fn field_identity(
@@ -2624,23 +2733,41 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                         &self.operation.ready, operation, provider, semantic,
                                         self.summary, self.cancellation, self.session, mutations,
                                     )?;
-                                    let label_open = if matches!(named_argument, Some(super::native_units::SelectedNativeNamedArgument::Incomplete(_))) {
-                                        match operation.named_argument_label_for_reference(semantic)? {
-                                            crate::analyzer::resolution::NamedArgumentLabelRead::Found(label) => {
-                                                self.open_label_matches_owner(operation, provider, semantic, &label.spelling, &possible_classes, callee_complete)?
+                                    // An `Absent` constructor parameter is not a
+                                    // complete exclusion for a field: the keyword
+                                    // label may still name a class attribute
+                                    // independent of the constructor signature.
+                                    let label_owner = match &named_argument {
+                                        Some(super::native_units::SelectedNativeNamedArgument::Absent(_))
+                                        | Some(super::native_units::SelectedNativeNamedArgument::Incomplete(_)) => {
+                                            match operation.named_argument_label_for_reference(semantic)? {
+                                                crate::analyzer::resolution::NamedArgumentLabelRead::Found(label) => Some(
+                                                    self.label_owner_match(operation, provider, semantic, &label.spelling, &possible_classes, callee_complete)?,
+                                                ),
+                                                _ => None,
                                             }
-                                            _ => false,
                                         }
-                                    } else { false };
-                                    let field_identity = match named_argument {
+                                        _ => None,
+                                    };
+                                    let (label_open, field_identity) = match named_argument {
                                         Some(super::native_units::SelectedNativeNamedArgument::Resolved(parameter, _)) => {
-                                            Some(self.targets.contains(&parameter))
+                                            (false, Some(self.targets.contains(&parameter)))
                                         }
-                                        Some(super::native_units::SelectedNativeNamedArgument::Absent(_)) => Some(false),
+                                        Some(super::native_units::SelectedNativeNamedArgument::Absent(_)) => {
+                                            match label_owner {
+                                                Some(LabelOwnerMatch::Matches) => (false, Some(true)),
+                                                Some(LabelOwnerMatch::Open) => (true, None),
+                                                Some(LabelOwnerMatch::Excluded) | None => (false, Some(false)),
+                                            }
+                                        }
                                         Some(super::native_units::SelectedNativeNamedArgument::Incomplete(_)) => {
-                                            (!label_open).then_some(false)
+                                            let open = matches!(
+                                                label_owner,
+                                                Some(LabelOwnerMatch::Matches | LabelOwnerMatch::Open)
+                                            );
+                                            (open, (!open).then_some(false))
                                         }
-                                        None => self.field_identity(locator, &answer)?,
+                                        None => (false, self.field_identity(locator, &answer)?),
                                     };
                                     let completion = answer.call_target_completion();
                                     let external = super::python_demand::selected_external_imports(external_imports, semantic);

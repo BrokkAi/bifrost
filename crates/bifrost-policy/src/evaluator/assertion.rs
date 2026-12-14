@@ -1626,6 +1626,7 @@ impl AssertionRunRefusal {
                     IncompleteRunCause {
                         reasons,
                         diagnostic_code: None,
+                        incompleteness: None,
                     },
                     "assertion evaluation could not observe a complete row set",
                     work,
@@ -2909,7 +2910,7 @@ fn prepare_relational_binding_queries(
         )
     }) {
         prove_prepared_relational_source_keys(&mut ir, named_queries());
-        if ir.is_presence_only_monotone_single_binding() {
+        if ir.is_presence_only_monotone() {
             RelationalResidentMode::PresenceOnlyOptionIii
         } else {
             RelationalResidentMode::Unsupported
@@ -2942,7 +2943,7 @@ fn prepare_selected_roots_relational_binding_queries(
             &mut prepared.ir,
             plan.bindings.iter().zip(&prepared.queries).map(|(binding, query)| (binding.name.as_str(), query)),
         );
-        if prepared.ir.is_presence_only_monotone_single_binding() {
+        if prepared.ir.is_presence_only_monotone() {
             prepared.mode = RelationalResidentMode::PresenceOnlyOptionIii;
         }
     }
@@ -3642,6 +3643,8 @@ fn relational_run_with_owner_proof(
     };
     let file_partitioned_mode = mode == RelationalResidentMode::StrictlyValueLocal;
     let presence_only = mode == RelationalResidentMode::PresenceOnlyOptionIii;
+    let unknown_verdict = policy.definition().on_unknown.verdict;
+    let may_evidence = crate::relational::MayEvidencePolicy::from_verdict(unknown_verdict);
     let owner_proof = owner_prepared.map(|(_, proof)| proof);
     let evaluated = if file_partitioned_mode || presence_only || owner_proof.is_some() {
         let file_inputs = plan
@@ -3681,6 +3684,7 @@ fn relational_run_with_owner_proof(
                 &inputs,
                 cancellation,
                 memory_budget,
+                may_evidence,
             )
         } else if let (Some((ir, _)), Some(proof)) = (owner_prepared, owner_proof) {
             evaluate_plan_ir_with_owner_inputs(
@@ -3690,6 +3694,7 @@ fn relational_run_with_owner_proof(
                 memory_budget,
                 Some(&file_inputs),
                 Some(proof),
+                may_evidence,
             )
         } else {
             lower_relational_assertion_plan(plan)
@@ -3703,13 +3708,20 @@ fn relational_run_with_owner_proof(
                         memory_budget,
                         Some(&file_inputs),
                         owner_proof,
+                        may_evidence,
                     )
                 })
         }
     } else {
-        evaluate_relational_assertion_rows_with_budget(plan, &inputs, cancellation, memory_budget)
+        evaluate_relational_assertion_rows_with_budget(
+            plan,
+            &inputs,
+            cancellation,
+            memory_budget,
+            may_evidence,
+        )
     };
-    let evaluation = match evaluated {
+    let mut evaluation = match evaluated {
         Ok(evaluation) => evaluation,
         Err(error) => {
             return failed_policy_run_with_reason(
@@ -3822,9 +3834,30 @@ fn relational_run_with_owner_proof(
     }
     run_incomplete.sort();
     run_incomplete.dedup();
+    assert!(
+        evaluation.unmet_obligations.is_empty() || !run_incomplete.is_empty(),
+        "unmet relational obligations must carry at least one incomplete reason"
+    );
+    assert!(
+        !evaluation.obligations_truncated || !run_incomplete.is_empty(),
+        "truncated relational obligations must preserve at least one incomplete reason"
+    );
     let mut completion = if run_incomplete.is_empty() {
         PolicyRunCompletion::Complete
     } else {
+        let only_withheld_may = !evaluation.unmet_obligations.is_empty()
+            && evaluation.exhaustive
+            && evaluation.incomplete_reasons.is_empty()
+            && !evaluation.obligations_truncated
+            && evaluation
+                .unmet_obligations
+                .iter()
+                .all(|obligation| obligation.withheld_may_evidence);
+        let summary_message = if only_withheld_may {
+            "relational assertion evaluation withheld verdicts backed only by may evidence under the policy's on-unknown verdict"
+        } else {
+            "relational assertion evaluation could not observe a complete row set"
+        };
         retain_incomplete_summary_diagnostic(
             &mut diagnostics,
             &mut diagnostics_truncated,
@@ -3835,7 +3868,7 @@ fn relational_run_with_owner_proof(
                 PolicyDiagnosticCode::EvaluationFailure,
                 PolicyDiagnosticSeverity::Warning,
                 PolicyDiagnosticImpact::RunIncomplete,
-                "relational assertion evaluation could not observe a complete row set",
+                summary_message,
             ),
         );
         // One diagnostic per blocked verdict, so a reader sees which
@@ -3848,6 +3881,7 @@ fn relational_run_with_owner_proof(
             &mut diagnostics_truncated,
             budget.max_diagnostics(),
             &evaluation,
+            unknown_verdict,
         );
         super::completion_with_query_sites(run_incomplete, scope, query_gap_sites)
     };
@@ -3948,7 +3982,10 @@ fn relational_run_with_owner_proof(
         );
     };
     let mut findings = Vec::new();
-    for (violation, subject) in evaluation.violations.iter().zip(&subjects) {
+    for (violation, subject) in std::mem::take(&mut evaluation.violations)
+        .into_iter()
+        .zip(&subjects)
+    {
         let assertion = plan
             .assertions
             .iter()
@@ -4169,10 +4206,17 @@ fn relational_run_with_owner_proof(
             assertion.cardinality.label(),
             assertion.cardinality.count()
         );
-        let observed = format!(
-            "aggregate `{}.{}` over group key `{key_text}` = {}",
-            assertion.group, assertion.aggregate, violation.actual
-        );
+        let observed = if violation.is_lower_bound {
+            format!(
+                "aggregate `{}.{}` over group key `{key_text}` >= {} (definite lower bound; additional may rows withheld)",
+                assertion.group, assertion.aggregate, violation.actual
+            )
+        } else {
+            format!(
+                "aggregate `{}.{}` over group key `{key_text}` = {}",
+                assertion.group, assertion.aggregate, violation.actual
+            )
+        };
         let Ok(evidence) = super::super::finding::AssertionFindingEvidence::try_new(
             anchor,
             "relational",
@@ -4200,13 +4244,13 @@ fn relational_run_with_owner_proof(
             );
         };
 
-        let certainty = if policy.definition().on_unknown.verdict
-            == super::super::definition::UnknownVerdict::TreatMayAsFinding
-        {
-            violation.certainty.clone()
-        } else {
-            FindingCertainty::Definite
-        };
+        let certainty = violation.certainty;
+        assert!(
+            unknown_verdict == super::super::definition::UnknownVerdict::TreatMayAsFinding
+                || certainty == FindingCertainty::Definite,
+            "relational assertion projected non-definite violation under (on-unknown :verdict {})",
+            unknown_verdict.label()
+        );
         let mut incomplete = Vec::new();
         if related_truncated {
             incomplete.push(FindingIncompleteReason::RelatedLocationsTruncated);
@@ -4522,6 +4566,7 @@ fn retain_relational_obligation_diagnostics(
     diagnostics_truncated: &mut bool,
     max_diagnostics: usize,
     evaluation: &super::super::assertion_policy::RelationalAssertionEvaluation,
+    unknown_verdict: super::super::definition::UnknownVerdict,
 ) {
     if evaluation.obligations_truncated {
         // The run summary already recorded the complete evaluator cause inventory.
@@ -4550,19 +4595,38 @@ fn retain_relational_obligation_diagnostics(
         // The partition is what makes an analysis-backed obligation actionable:
         // the reasons say a solve did not finish, and this says which one.
         let partition = render_coverage_partition(&obligation.partition);
-        let message = brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-            format_args!(
-                "relational assertion `{}` published no verdict for {scope}{partition}: {} ({reasons})",
-                obligation.assertion,
-                obligation.kind.label()
-            ),
-            format_args!(
-                "relational assertion `{}` published no verdict for {scope}{partition}: {}",
-                obligation.assertion,
-                obligation.kind.label()
-            ),
-            obligation.reasons.iter(),
-        ).into_string();
+        let message = if obligation.withheld_may_evidence {
+            let verdict = unknown_verdict.label();
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "relational assertion `{}` withheld its verdict for {scope}{partition} because the evidence is only may under (on-unknown :verdict {verdict}): {} ({reasons})",
+                    obligation.assertion,
+                    obligation.kind.label()
+                ),
+                format_args!(
+                    "relational assertion `{}` withheld its verdict for {scope}{partition} because the evidence is only may under (on-unknown :verdict {verdict}): {}",
+                    obligation.assertion,
+                    obligation.kind.label()
+                ),
+                obligation.reasons.iter(),
+            )
+            .into_string()
+        } else {
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "relational assertion `{}` published no verdict for {scope}{partition}: {} ({reasons})",
+                    obligation.assertion,
+                    obligation.kind.label()
+                ),
+                format_args!(
+                    "relational assertion `{}` published no verdict for {scope}{partition}: {}",
+                    obligation.assertion,
+                    obligation.kind.label()
+                ),
+                obligation.reasons.iter(),
+            )
+            .into_string()
+        };
         let diagnostic = PolicyDiagnostic::try_new_in_family(
             PolicyDiagnosticCode::EvaluationFailure,
             PolicyDiagnosticSeverity::Warning,
@@ -8264,6 +8328,7 @@ mod relational_subject_tests {
                 group: RowGroupName::new("by-use").unwrap(),
                 key: vec![Some(RowScalar::StableId(row.id.to_owned()))],
                 actual: 1,
+                is_lower_bound: false,
                 certainty: FindingCertainty::Definite,
                 representatives: vec![vec![RelationalViolationRow {
                     binding: binding.clone(),
@@ -8331,6 +8396,7 @@ mod relational_subject_tests {
                     .map(|id| Some(RowScalar::StableId(id.to_owned())))
                     .collect(),
                 actual: 1,
+                is_lower_bound: false,
                 certainty: FindingCertainty::Definite,
                 representatives: vec![
                     rows.iter()

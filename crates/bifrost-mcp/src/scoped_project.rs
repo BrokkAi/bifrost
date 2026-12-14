@@ -192,6 +192,7 @@ pub fn create_scoped_service_with_options(
                     "[bifrost] skipping binary-bearing scoped source `{display}` at `{revision}`: {error}"
                 );
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: rel_path,
                     reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -493,6 +494,7 @@ pub fn create_cli_tool_service_with_options(
                 .map_err(|error| format!("failed to read selected source `{display}`: {error}"))?;
             if bytes.len() > MAX_CLI_OVERLAY_CAPTURE_BYTES {
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: rel_path,
                     reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -651,6 +653,7 @@ fn selection_omissions(
         }
     }
     omissions.push(WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::NotSelected,
@@ -2305,6 +2308,7 @@ mod host_activation_tests {
         )
         .unwrap();
         let snapshot = scoped.analyzer_snapshot().unwrap();
+        crate::searchtools_service::prepare_rust_resolution_for_test(&snapshot);
         let analyzer = snapshot.analyzer();
         let project = analyzer.project();
         let packed_file = ProjectFile::new(root.clone(), "packed.php");
@@ -2363,6 +2367,7 @@ mod host_activation_tests {
         )
         .unwrap();
         let snapshot = scoped.analyzer_snapshot().unwrap();
+        crate::searchtools_service::prepare_rust_resolution_for_test(&snapshot);
         let analyzer = snapshot.analyzer();
         let file = ProjectFile::new(root.clone(), "src/hidden.rs");
         let project = analyzer.project();
@@ -2435,6 +2440,7 @@ mod host_activation_tests {
         // Warm the persistent store with the live working tree first.
         let live_service = SearchToolsService::new_one_shot(root.clone()).unwrap();
         let live_snapshot = live_service.analyzer_snapshot().unwrap();
+        crate::searchtools_service::prepare_rust_resolution_for_test(&live_snapshot);
         let live_names: BTreeSet<String> = live_snapshot
             .analyzer()
             .get_all_declarations()
@@ -2452,6 +2458,7 @@ mod host_activation_tests {
             create_scoped_service(root.clone(), &["src/lib.rs".to_string()], Some(&first_rev))
                 .unwrap();
         let snapshot = scoped.analyzer_snapshot().unwrap();
+        crate::searchtools_service::prepare_rust_resolution_for_test(&snapshot);
         let project = snapshot.analyzer().project();
         let file = ProjectFile::new(&root, "src/lib.rs");
         assert_eq!(
@@ -2511,6 +2518,7 @@ mod host_activation_tests {
         )
         .expect("oversized selected source must be omitted rather than exhausting memory");
         let snapshot = service.analyzer_snapshot().unwrap();
+        crate::searchtools_service::prepare_rust_resolution_for_test(&snapshot);
         let names: BTreeSet<String> = snapshot
             .analyzer()
             .get_all_declarations()

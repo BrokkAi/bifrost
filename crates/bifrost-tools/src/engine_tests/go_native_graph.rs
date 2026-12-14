@@ -750,6 +750,7 @@ func Build() Stack[int] { return Stack[int]{} }
             .build();
         let go = GoAnalyzer::new(fixture.project_dyn());
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&rust);
         brokk_bifrost_go_analysis::analyzer::go::persist_live_go_sources_for_test(&go);
 
         let rust_file = fixture.file("src/lib.rs");

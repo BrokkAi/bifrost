@@ -323,8 +323,40 @@ SELECT ?1,?2,key,value->>0,unhex(value->>1) FROM json_each(?3)
 "#,
             )?
             .execute(params![host.get(), producer, self.variables])?;
+        if cfg!(debug_assertions) {
+            assert_local_authorities_agree(connection, producer)?;
+        }
         Ok(())
     }
+}
+
+/// The allocation lookup reads only the lowest and highest authority of an
+/// identity, which is sound because every producer that stages a (host, digest)
+/// holds the key the lookup returned for it (allocation.rs `lookup`). Assert it
+/// for one producer's rows against all owners'. Shared names are excluded: their
+/// stored ids may differ by request aliasing and the lookup compares them decoded.
+/// Read-only, so it is safe inside the debug-only call site.
+fn assert_local_authorities_agree(connection: &Connection, producer: i64) -> Result<()> {
+    for (table, own_class, other_class) in [
+        ("semantic", "mine.shared_id IS NULL", "o.shared_id IS NULL"),
+        ("node", "1", "1"),
+        ("path", "1", "1"),
+    ] {
+        let coordinates = format!("temp.selected_resolution_stage_{table}_coordinates");
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {coordinates} mine WHERE mine.producer_id=?1 AND {own_class} \
+             AND (mine.runtime_key<>(SELECT min(o.runtime_key) FROM {coordinates} o WHERE o.host_ordinal=mine.host_ordinal AND o.identity_digest=mine.identity_digest AND {other_class}) \
+               OR mine.runtime_key<>(SELECT max(o.runtime_key) FROM {coordinates} o WHERE o.host_ordinal=mine.host_ordinal AND o.identity_digest=mine.identity_digest AND {other_class})))"
+        );
+        let split: bool = connection
+            .prepare_cached(&sql)?
+            .query_row([producer], |row| row.get(0))?;
+        assert!(
+            !split,
+            "stage {table} coordinates of producer {producer} disagree with another owner of the same host identity"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

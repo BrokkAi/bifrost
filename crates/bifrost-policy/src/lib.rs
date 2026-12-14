@@ -112,7 +112,7 @@ mod unit_execution;
 mod units;
 mod witness_projection;
 
-pub use render::is_bidi_control;
+pub use render::{escape_single_line, is_bidi_control, push_terminal_safe_char};
 
 /// Whether a serialized boolean is at its default, for the `skip_serializing_if`
 /// of every optional flag in this crate's report model.

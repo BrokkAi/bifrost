@@ -361,7 +361,7 @@ WITH publication AS MATERIALIZED (
     SELECT source.crate_key,context.crate_name,source.container_path,source.summary_id,
            CASE WHEN source.source_kind='include' THEN 1
                 WHEN source.placement='path_attribute' THEN 2 ELSE 0 END AS mount_kind,
-           root_member.rel_path AS root_rel_path,
+           root_member.rel_path AS root_rel_path, context.target_kind,
            json(root_naming.package_components) AS root_package_json,
            json(root_naming.root_components) AS root_crate_root_json,
            json(source_naming.package_components) AS source_package_json,
@@ -418,7 +418,8 @@ SELECT crate_key,crate_name,container_path,mount_kind,summary_id,
          WHERE probe.probe_key=?3 AND gap.gap_kind='unplaced_module' AND gap.detail ->> 'path'=?1
            AND ", selected_summary_verified_sql!(), "
        ) AS placement_gap,
-       root_rel_path,root_package_json,root_crate_root_json,source_package_json,source_crate_root_json
+       root_rel_path,root_package_json,root_crate_root_json,source_package_json,source_crate_root_json,
+       target_kind
 FROM publication LEFT JOIN placements ON true
 ORDER BY crate_key,container_path,mount_kind");
 
@@ -562,6 +563,9 @@ pub(in crate::analyzer::store) fn placements_for_file_with_overlay(
     file: &Path,
     overlay: Option<&RustOverlayPlacementDelta>,
 ) -> Result<Option<RustFilePlacementRead>> {
+    if !super::super::rust_placement_summaries_known(conn)? {
+        return Ok(None);
+    }
     let path = stable_path(file);
     if overlay.is_some_and(|delta| delta.has_invalidated_file(&path)) {
         return Ok(Some(RustFilePlacementRead::Gap));
@@ -629,7 +633,7 @@ pub(in crate::analyzer::store) fn placements_for_file_with_overlay(
                         shared_target_submodule,
                     )
                 }
-                _ => {
+                _ if row.get::<_, String>(11)? == "detached" => {
                     let fallback = std::slice::from_ref(&crate_name);
                     rust_container_placement_prefixes(
                         Path::new(""),
@@ -639,6 +643,7 @@ pub(in crate::analyzer::store) fn placements_for_file_with_overlay(
                         mount_kind == 0,
                     )
                 }
+                _ => return Ok(Some(RustFilePlacementRead::Gap)),
             };
         let placement = RustDeclarationPlacement {
             crate_key: crate_key_from_row(crate_key)?,
@@ -653,20 +658,16 @@ pub(in crate::analyzer::store) fn placements_for_file_with_overlay(
         row = next;
     }
     placements.dedup();
-    // Unpublished, explicit path gaps, missing eligible summaries and overlay
-    // invalidation yield Gap; otherwise return Complete, even empty. Complete([])
+    // Explicit path gaps and overlay invalidation yield Gap; otherwise return
+    // Complete, even empty. Complete([])
     // does not prove an unmounted file: ownership/absence checks use
     // rust_placement_inputs_known and broad_complete in rust_crates.rs
     // (rust_resolution_unit_summary_contexts).
-    let known = super::super::rust_placement_summaries_known(conn)?;
     if let Some(delta) = overlay {
         let topologies: Vec<i64> = placements.iter().map(|p| p.topology).collect();
         if delta.invalidates_placement_for_topologies(&path, &topologies) {
             return Ok(Some(RustFilePlacementRead::Gap));
         }
-    }
-    if !known {
-        return Ok(Some(RustFilePlacementRead::Gap));
     }
     Ok(Some(RustFilePlacementRead::Complete(Arc::new(placements))))
 }
@@ -771,7 +772,7 @@ pub(in crate::analyzer::store) fn selected_topology_roots(
     let Some(snapshot) = super::super::selected_rust_snapshot(conn)? else {
         return Ok(None);
     };
-    if super::super::rust_roster_receipt_state(conn, &snapshot)?
+    if super::super::rust_roster_state(conn, &snapshot)?
         == super::super::RustRosterState::Unpublished
     {
         return Ok(None);
@@ -1010,6 +1011,9 @@ impl AnalyzerStore {
             return Ok(None);
         }
         let conn = self.read_conn_for_workspace(snapshots)?;
+        if !super::super::rust_placement_summaries_known(&conn)? {
+            return Err(StoreError::stale_resolution("rust_placement_unpublished"));
+        }
         overlay::build_rust_overlay_delta(&conn, sources)
     }
 

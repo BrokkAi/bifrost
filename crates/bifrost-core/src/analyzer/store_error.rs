@@ -328,6 +328,13 @@ impl StoreError {
     }
 }
 
+impl StoreError {
+    /// The error text, borrowed so a bounded renderer can escape it in place.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

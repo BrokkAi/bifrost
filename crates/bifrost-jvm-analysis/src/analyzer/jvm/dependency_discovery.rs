@@ -38,6 +38,7 @@ pub(crate) trait DiscoveryInputs {
             self.files()?,
             Arc::new(vec![
                 brokk_bifrost_core::analyzer::project::WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: None,
                     path: PathBuf::new(),
                     reason:
@@ -194,6 +195,24 @@ impl DiscoveryInputs for LiveDiscoveryInputs<'_> {
             // re-asks the head's authority at replay and compares the answer
             // digest, which folds every selected coordinate and omission; a
             // selection that cannot be replayed is pinned to this request.
+            use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+            if retained.omissions().iter().any(|omission| {
+                omission.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+                    && omission.directory_entries.is_some()
+            }) {
+                // Retained listings cannot revalidate directory-link certificates after disk edits.
+                let mut omissions = retained.omissions().as_ref().clone();
+                for omission in &mut omissions {
+                    if omission.reason == WorkspaceFileOmissionReason::SymlinkToDirectory {
+                        omission.directory_entries = None;
+                    }
+                }
+                return Ok(SharedWorkspaceFileListing::from_parts(
+                    Arc::clone(retained.files()),
+                    Arc::new(omissions),
+                    Arc::clone(retained.aliases()),
+                ));
+            }
             return Ok(retained.clone());
         }
         self.capture_boundary(|| match self.full {
@@ -426,7 +445,8 @@ pub(crate) fn discover_metadata(inputs: &dyn DiscoveryInputs) -> DiscoveredJvmDe
             discover_gradle_lockfile(inputs, file, &mut discovered);
         }
     }
-    if !versioned_sbt_files.is_empty() && omissions.iter().any(omission_could_hide_manifest) {
+    if !versioned_sbt_files.is_empty() && !manifest_hiding_omissions(&files, &omissions).is_empty()
+    {
         discovered.sbt_scala_unknown = true;
         for file in versioned_sbt_files {
             if !discovered.partial_manifests.contains(&file) {
@@ -515,7 +535,7 @@ pub(crate) fn maven_platform_override(inputs: &dyn DiscoveryInputs) -> MavenPlat
     });
     if visible {
         MavenPlatformOverride::Visible
-    } else if unread || omissions.iter().any(omission_could_hide_manifest) {
+    } else if unread || !manifest_hiding_omissions(&files, &omissions).is_empty() {
         MavenPlatformOverride::Unknown
     } else {
         MavenPlatformOverride::NotVisible
@@ -729,36 +749,47 @@ fn discover_build_tools_with_executor(
     discovered
 }
 
-/// Whether a path the workspace listing omitted could hide a file that JVM
-/// dependency discovery reads (#9559). One symlink to a source file must not
-/// make every answer incomplete, so only an omission that can hold a manifest
-/// counts.
-///
-/// A file-like omission counts when its name is a dependency input by
-/// [`is_jvm_dependency_input_path`], the one predicate discovery, the
-/// authority and the analyzers share. A directory-like omission counts always:
-/// the files below a symlinked directory are not listed, and an unreadable or
-/// unknown kind may be a directory. A path that is not UTF-8 in a git listing
-/// has no name to check, so it counts conservatively.
+/// Whether one omission could hide a JVM dependency input. Callers with a
+/// complete listing should use `manifest_hiding_omissions` instead.
 pub(crate) fn omission_could_hide_manifest(
     omission: &brokk_bifrost_core::analyzer::project::WorkspaceFileOmission,
 ) -> bool {
-    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
-    match omission.reason {
-        Reason::SymlinkToDirectory
-        | Reason::WalkError
-        | Reason::UnreadableSymlink
-        | Reason::Unknown
-        | Reason::NotSelected
-        | Reason::BoundedTree
-        | Reason::NonUtf8GitPath
-        | Reason::NonUtf8Directory => true,
-        Reason::Symlink
-        | Reason::DanglingSymlink
-        | Reason::NonRegular
-        | Reason::NotSupplied
-        | Reason::NonUtf8Name => is_jvm_dependency_input_path(&omission.path),
+    use brokk_bifrost_core::analyzer::project::{
+        ListingOmissionMatcher, WorkspaceFileOmissionReason,
+    };
+    // JVM build discovery requires the whole workspace inventory, including unselected paths.
+    omission.reason == WorkspaceFileOmissionReason::NotSelected
+        || ListingOmissionMatcher::new(std::slice::from_ref(omission)).omission_may_hide(
+            omission,
+            |_| true,
+            is_jvm_dependency_input_path,
+        )
+}
+
+/// Classify omissions together so nested directory-link certificates are visible.
+pub(crate) fn manifest_hiding_omissions<'a>(
+    files: &BTreeSet<ProjectFile>,
+    omissions: &'a [brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
+) -> Vec<&'a brokk_bifrost_core::analyzer::project::WorkspaceFileOmission> {
+    use brokk_bifrost_core::analyzer::project::{
+        ListingOmissionMatcher, WorkspaceFileOmissionReason,
+    };
+    let mut matcher = ListingOmissionMatcher::new(omissions);
+    let mut rows: Vec<_> = omissions.iter().collect();
+    if matcher.has_directory_links() {
+        rows.sort_unstable();
     }
+    rows.retain(|omission| {
+        let admitted = omission.reason == WorkspaceFileOmissionReason::Symlink
+            && files
+                .first()
+                .is_some_and(|file| files.contains(&file.with_rel_path(omission.path.clone())));
+        // JVM build discovery requires the whole workspace inventory, including unselected paths.
+        !admitted
+            && (omission.reason == WorkspaceFileOmissionReason::NotSelected
+                || matcher.omission_may_hide(omission, |_| true, is_jvm_dependency_input_path))
+    });
+    rows
 }
 
 /// Basenames watched and retained as JVM dependency inputs. Metadata
@@ -789,16 +820,16 @@ pub(crate) fn is_jvm_dependency_input_path(path: &Path) -> bool {
             .any(|component| matches!(component, Component::Normal(name) if name == "project"));
     }
     // Forward-looking configuration keys: discovery does not read .mvn content yet.
-    if let Some(index) = path.components().position(|c| c.as_os_str() == ".mvn") {
-        let suffix: std::path::PathBuf = path.components().skip(index + 1).collect();
-        return [
-            "maven.config",
-            "jvm.config",
-            "extensions.xml",
-            "wrapper/maven-wrapper.properties",
-        ]
-        .iter()
-        .any(|candidate| suffix == Path::new(candidate));
+    if [
+        ".mvn/maven.config",
+        ".mvn/jvm.config",
+        ".mvn/extensions.xml",
+        ".mvn/wrapper/maven-wrapper.properties",
+    ]
+    .iter()
+    .any(|candidate| path.ends_with(candidate))
+    {
+        return true;
     }
     let file_name = path
         .file_name()
@@ -1270,6 +1301,47 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: JVM discovery must include unselected inventory and manifests below .mvn"
+    )]
+    fn omission_and_mvn_paths_cover_whole_build_inventory() {
+        use brokk_bifrost_core::analyzer::project::{
+            WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        for path in [
+            "module/.mvn/pom.xml",
+            "module/.mvn/gradle.lockfile",
+            "module/.mvn/build.gradle",
+            ".mvn/jvm.config",
+            ".mvn/maven.config",
+            "examples/.mvn/sample/.mvn/maven.config",
+            "examples/.mvn/sample/.mvn/wrapper/maven-wrapper.properties",
+        ] {
+            assert!(is_jvm_dependency_input_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "module/.mvn/unrelated.txt",
+            "examples/.mvn/sample/maven.config",
+            "module/.mvn/sub/maven.config",
+            "foo.mvn/maven.config",
+        ] {
+            assert!(!is_jvm_dependency_input_path(Path::new(path)), "{path}");
+        }
+        let omission = WorkspaceFileOmission {
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::NotSelected,
+            directory_entries: None,
+            link_target: None,
+            bounded: None,
+        };
+        assert!(omission_could_hide_manifest(&omission));
+        assert_eq!(
+            manifest_hiding_omissions(&BTreeSet::new(), std::slice::from_ref(&omission)),
+            vec![&omission]
+        );
+    }
+
+    #[test]
     fn sbt_version_is_not_inferred_when_listing_could_hide_a_manifest() {
         use brokk_bifrost_core::analyzer::project::{
             WorkspaceFileOmission, WorkspaceFileOmissionReason,
@@ -1306,6 +1378,7 @@ mod tests {
         let scope = manifest_scope(&project, &config);
         let check = |path: Option<&str>, reason| {
             let omission = path.map(|path| WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: path.into(),
                 reason,

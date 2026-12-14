@@ -38,9 +38,11 @@ macro_rules! budget_prose {
 
 mod analysis;
 mod calls;
+mod consumers;
 pub(super) mod contract_cases;
 mod control;
 mod events;
+mod exit_run;
 mod expand;
 mod guard_identity;
 mod held;
@@ -48,10 +50,15 @@ pub(super) mod identities;
 mod interproc;
 mod irrelevance;
 mod payload;
+mod state_effects;
 mod summary;
 #[cfg(test)]
 mod tests;
 mod traverse;
+pub(super) mod value_transfers;
+mod value_transfers_downstream;
+mod value_transfers_downstream_interproc;
+mod value_transfers_interproc;
 
 #[cfg(test)]
 thread_local! {
@@ -331,13 +338,16 @@ fn exhausted_root(
 }
 
 trait BudgetTailRow {
-    fn opens(&self) -> &[GuardedPathOpenFrontier];
+    /// The opens the shared tail reports as content diagnostics. A row whose
+    /// open has its own typed diagnostic leaves that open out; an operational
+    /// budget frontier is never one.
+    fn opens(&self) -> impl Iterator<Item = &GuardedPathOpenFrontier>;
     fn complete(&self) -> bool;
 }
 
 impl BudgetTailRow for RowDraft {
-    fn opens(&self) -> &[GuardedPathOpenFrontier] {
-        &self.row.open
+    fn opens(&self) -> impl Iterator<Item = &GuardedPathOpenFrontier> {
+        self.row.open.iter()
     }
     fn complete(&self) -> bool {
         self.row.complete
@@ -360,11 +370,17 @@ fn finish_budget_tail<T: BudgetTailRow>(
     sink: &mut DiagnosticSink,
 ) {
     for row in rows.iter() {
-        let opens = row.opens();
-        if row.complete() && opens.is_empty() {
+        let mut opens = row.opens().peekable();
+        if row.complete() && opens.peek().is_none() {
             continue;
         }
         for open in opens {
+            // A budget stop is operational (#12410): its own diagnostic reports
+            // it, and the frontier stays on the row, so it is never also a
+            // content gap.
+            if open.kind == GuardedPathOpenKind::BudgetExceeded {
+                continue;
+            }
             classification
                 .entry(format!("{:?}", open.kind))
                 .or_default()
@@ -656,6 +672,8 @@ pub(super) fn execute_guarded_paths<'a>(
         pinned: target.call_sites.as_deref(),
         caller_sites: &caller_sites,
         exit_payloads: false,
+        callee_substitution: false,
+        port: None,
     };
     let account = super::semantic::GuardedPathsResidentAccount::new(semantic);
     let Some(summarized) = summary::summarize(

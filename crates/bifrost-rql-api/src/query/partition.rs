@@ -54,6 +54,317 @@ pub fn plan_covered_language_families(
     Some(families)
 }
 
+#[derive(Clone, Copy)]
+pub struct SelectedRootsPresenceStepRule {
+    pub required_prev: Option<fn(&CodeQueryPlan, usize) -> bool>,
+    pub allows_batched: bool,
+    pub audited_families: &'static [DiagnosticLanguageFamily],
+}
+
+fn control_relation_has_procedure_input(plan: &CodeQueryPlan, index: usize) -> bool {
+    if let Some(prev) = index.checked_sub(1) {
+        return matches!(plan.steps[prev], QueryStep::ProcedureOf);
+    }
+    let mut pending = vec![plan];
+    while let Some(node) = pending.pop() {
+        if !node.steps.is_empty() && !std::ptr::eq(node, plan) {
+            if !matches!(node.steps.last(), Some(QueryStep::ProcedureOf)) {
+                return false;
+            }
+            continue;
+        }
+        match &node.source {
+            CodeQueryPlanSource::Set {
+                op: SetOperator::Union | SetOperator::Intersect,
+                branches,
+            } if !branches.is_empty() => pending.extend(branches),
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn selected_roots_presence_step_rule(
+    step: &QueryStep,
+) -> Option<SelectedRootsPresenceStepRule> {
+    type StepRuleParts = (
+        Option<fn(&CodeQueryPlan, usize) -> bool>,
+        bool,
+        &'static [DiagnosticLanguageFamily],
+    );
+    let (required_prev, allows_batched, audited_families): StepRuleParts = match step {
+        QueryStep::StatementReachability => (None, false, &[DiagnosticLanguageFamily::Rust]),
+        QueryStep::CallResultObligations => (
+            Some(|plan, index| {
+                index
+                    .checked_sub(1)
+                    .is_some_and(|i| matches!(plan.steps[i], QueryStep::CallShape))
+            }),
+            true,
+            &[DiagnosticLanguageFamily::Rust],
+        ),
+        QueryStep::NilnessOperations => (
+            Some(|plan, index| {
+                index
+                    .checked_sub(1)
+                    .is_some_and(|i| matches!(plan.steps[i], QueryStep::ProcedureOf))
+            }),
+            false,
+            &[DiagnosticLanguageFamily::Go],
+        ),
+        QueryStep::ResultContractCalls => (
+            Some(|plan, index| {
+                index
+                    .checked_sub(1)
+                    .is_some_and(|i| matches!(plan.steps[i], QueryStep::CallShape))
+            }),
+            true,
+            &[DiagnosticLanguageFamily::Go],
+        ),
+        QueryStep::CallResultContracts => (
+            Some(|plan, index| {
+                index
+                    .checked_sub(1)
+                    .is_some_and(|i| matches!(plan.steps[i], QueryStep::ResultContractCalls))
+            }),
+            true,
+            &[DiagnosticLanguageFamily::Go],
+        ),
+        QueryStep::ResultContractFailureUses(_) => (
+            Some(|plan, index| {
+                index
+                    .checked_sub(1)
+                    .is_some_and(|i| matches!(plan.steps[i], QueryStep::CallResultContracts))
+            }),
+            true,
+            &[DiagnosticLanguageFamily::Go],
+        ),
+        QueryStep::ControlRelations(_) => (
+            Some(control_relation_has_procedure_input),
+            false,
+            &[DiagnosticLanguageFamily::JsTs],
+        ),
+        QueryStep::IdenticalCaptures { .. }
+        | QueryStep::ContractCases { .. }
+        | QueryStep::ValueTransfers { .. }
+        | QueryStep::GuardedPaths { .. }
+        | QueryStep::ProgramPointById { .. }
+        | QueryStep::SiblingArgument { .. }
+        | QueryStep::Filter(_)
+        | QueryStep::Project(_)
+        | QueryStep::LeftOf
+        | QueryStep::RightOf
+        | QueryStep::CaptureAnchor(_)
+        | QueryStep::ConfigurationAbsence(_)
+        | QueryStep::StatementFacts(_)
+        | QueryStep::CppFacts(_)
+        | QueryStep::EnclosingDecl
+        | QueryStep::ProcedureOf
+        | QueryStep::ProgramPointOf
+        | QueryStep::CfgEntry
+        | QueryStep::CfgExits
+        | QueryStep::CfgSuccessorEdges
+        | QueryStep::CfgPredecessorEdges
+        | QueryStep::CfgEdgeSource
+        | QueryStep::CfgEdgeTarget
+        | QueryStep::Typestate(_)
+        | QueryStep::ValueFlow(_)
+        | QueryStep::ClassSet
+        | QueryStep::AbsentMember(_)
+        | QueryStep::Taint(_)
+        | QueryStep::Witness(_)
+        | QueryStep::FileOf
+        | QueryStep::ImportsOf
+        | QueryStep::ImportersOf
+        | QueryStep::PythonImportSite
+        | QueryStep::PythonImportCycles
+        | QueryStep::PythonCommentedOutCode
+        | QueryStep::Supertypes(_)
+        | QueryStep::Subtypes(_)
+        | QueryStep::ClassHierarchy
+        | QueryStep::ClassBases
+        | QueryStep::ClassMro
+        | QueryStep::MroMembers
+        | QueryStep::PythonOverrides
+        | QueryStep::PythonCallRelations
+        | QueryStep::PythonOverrideSignatures
+        | QueryStep::Members
+        | QueryStep::Owner
+        | QueryStep::ReferencesOf(_)
+        | QueryStep::UsedBy(_)
+        | QueryStep::Uses(_)
+        | QueryStep::Callers(_)
+        | QueryStep::Callees(_)
+        | QueryStep::CallSitesTo(_)
+        | QueryStep::CallSitesFrom(_)
+        | QueryStep::CallInput(_)
+        | QueryStep::JsxAttributeValue(_)
+        | QueryStep::ReceiverTargets(_)
+        | QueryStep::PointsTo(_)
+        | QueryStep::MemberTargets(_)
+        | QueryStep::KeyedReadValue(_)
+        | QueryStep::FieldWriteValue(_)
+        | QueryStep::ReceiverOutcome
+        | QueryStep::ReceiverEvidence
+        | QueryStep::PointsToCandidates
+        | QueryStep::CallShape
+        | QueryStep::ExactExternalCallee(_)
+        | QueryStep::CallResults
+        | QueryStep::ResultSubjectUses
+        | QueryStep::CallArgumentGroups
+        | QueryStep::CallArguments
+        | QueryStep::CallBindings
+        | QueryStep::ResolvedCall(_)
+        | QueryStep::ResolvedValue(_)
+        | QueryStep::CallArgument(_)
+        | QueryStep::CppBadStrncpySize
+        | QueryStep::CppNetworkToHostFunctionAsArrayBound
+        | QueryStep::CppNonConstantFormat
+        | QueryStep::CppWrongNumberFormatArguments
+        | QueryStep::CppTooManyFormatArguments
+        | QueryStep::CppWrongTypeFormatArgument
+        | QueryStep::CppNonPortablePrintf
+        | QueryStep::CppOverflowingSnprintf
+        | QueryStep::CallEffects
+        | QueryStep::ProcedureReturnProfile
+        | QueryStep::PythonIteratorReturnProtocol
+        | QueryStep::PythonBuiltinIdentity
+        | QueryStep::PythonUninitializedVariable
+        | QueryStep::PythonRaiseNotImplemented
+        | QueryStep::PythonUnsafeCyclicImport
+        | QueryStep::PythonDocumentation
+        | QueryStep::PythonUselessClass
+        | QueryStep::PythonAttributeShadowsMethod
+        | QueryStep::PythonModificationOfDefaultValue
+        | QueryStep::PythonOverlyComplexDelete
+        | QueryStep::CallResultUse
+        | QueryStep::PythonAssertionContext
+        | QueryStep::TupleReturnAssignment
+        | QueryStep::PythonImplicitStringConcatenation
+        | QueryStep::TupleReturnGroups
+        | QueryStep::LambdaForwarding
+        | QueryStep::PythonFormatIssues
+        | QueryStep::PythonUrlConstruction
+        | QueryStep::PythonRaiseLegality
+        | QueryStep::PythonSpecialMethodRaise
+        | QueryStep::ResultContractUses
+        | QueryStep::ResultContractOperationUses
+        | QueryStep::SwitchCoverage
+        | QueryStep::AssignmentRelations(_)
+        | QueryStep::DetachedTaskTransfers
+        | QueryStep::ProcedureEffects
+        | QueryStep::CallableSignature
+        | QueryStep::LiteralOccurrences
+        | QueryStep::CallableMetrics
+        | QueryStep::SignatureParameters
+        | QueryStep::DecoratorBindings(_)
+        | QueryStep::CallableApplicability
+        | QueryStep::OverloadSelection
+        | QueryStep::MemberSelection
+        | QueryStep::DispatchOutcome
+        | QueryStep::DispatchTargets
+        | QueryStep::MemberFamily
+        | QueryStep::FamilyEdges
+        | QueryStep::OccurrencesOf(_)
+        | QueryStep::OccurrencesIn(_)
+        | QueryStep::OccurrenceTarget
+        | QueryStep::ScopeOf
+        | QueryStep::ScopeAncestors
+        | QueryStep::BindingsIn(_)
+        | QueryStep::BindingOf(_)
+        | QueryStep::PythonComparisonConstants
+        | QueryStep::PythonComparisonUsingIs
+        | QueryStep::PythonComparisonUsingIsNonPortable
+        | QueryStep::BindingOccurrence
+        | QueryStep::BindingUses
+        | QueryStep::PythonVariableOf
+        | QueryStep::PythonVariableDefinitions
+        | QueryStep::PythonVariableUses
+        | QueryStep::PythonVariablePeers
+        | QueryStep::PythonVariableNestedLoops
+        | QueryStep::IdenticalOperands
+        | QueryStep::PythonMissingSelf
+        | QueryStep::CandidatesOf(_)
+        | QueryStep::CandidateHierarchy
+        | QueryStep::CandidateTarget
+        | QueryStep::EdgesOf(_)
+        | QueryStep::EdgesFrom(_)
+        | QueryStep::EdgeTarget
+        | QueryStep::StateEventsOf(_)
+        | QueryStep::BindingInitializerCallsOf
+        | QueryStep::SelectedPropertyRelationsOf
+        | QueryStep::FieldWritesOf
+        | QueryStep::FieldReadsOf
+        | QueryStep::FlowRelationsOf(_)
+        | QueryStep::FlowSource
+        | QueryStep::FlowTarget
+        | QueryStep::BranchRelations(_)
+        | QueryStep::DirectivesOf
+        | QueryStep::CppExpressions
+        | QueryStep::CppInconsistentLoopDirection
+        | QueryStep::CppUnsafeArrayForDaysOfTheYear
+        | QueryStep::CppProvenance(_)
+        | QueryStep::LoopRelations
+        | QueryStep::FailureHandlerState
+        | QueryStep::PendingCleanupFlows
+        | QueryStep::RustMarkerImplsOf
+        | QueryStep::RustPointerFindings
+        | QueryStep::GuardsOf
+        | QueryStep::LocksHeldAt
+        | QueryStep::TargetOf
+        | QueryStep::SourceSetOf
+        | QueryStep::TopologyEdgesOf
+        | QueryStep::BuildConfigurationOf
+        | QueryStep::RewritePathsOf(_)
+        | QueryStep::SegmentsOf(_)
+        | QueryStep::SegmentTarget
+        | QueryStep::Generates
+        | QueryStep::GeneratedBy
+        | QueryStep::DeclarationStateOf(_)
+        | QueryStep::ImplementationOf
+        | QueryStep::StubsOf
+        | QueryStep::ExportTarget => return None,
+    };
+    Some(SelectedRootsPresenceStepRule {
+        required_prev,
+        allows_batched,
+        audited_families,
+    })
+}
+
+pub fn strict_plan_code_language_families(
+    plan: &CodeQueryPlan,
+) -> Option<BTreeSet<DiagnosticLanguageFamily>> {
+    let mut families = BTreeSet::new();
+    let mut pending = vec![plan];
+    while let Some(node) = pending.pop() {
+        let languages = match &node.source {
+            CodeQueryPlanSource::Seed(seed) => &seed.languages,
+            CodeQueryPlanSource::Occurrences(seed) => &seed.languages,
+            CodeQueryPlanSource::Scopes(seed) => &seed.languages,
+            CodeQueryPlanSource::Bindings(seed) => &seed.languages,
+            CodeQueryPlanSource::Paths(seed) => &seed.languages,
+            CodeQueryPlanSource::GenerationSites(seed) => &seed.languages,
+            CodeQueryPlanSource::Exports(seed) => &seed.languages,
+            source => {
+                let children = source.child_plans();
+                if children.is_empty() {
+                    return None;
+                }
+                pending.extend(children);
+                continue;
+            }
+        };
+        if languages.is_empty() {
+            return None;
+        }
+        for &language in languages {
+            families.insert(DiagnosticLanguageFamily::of_language(language)?);
+        }
+    }
+    (!families.is_empty()).then_some(families)
+}
+
 fn supports_lexical_bindings(language: Language) -> bool {
     structural_spec_for(language).is_some_and(|spec| {
         let support = spec.lexical_environment_support();
@@ -877,23 +1188,25 @@ impl PlanPartitioning {
     /// Plan-wide invalid-plan guards are excluded at admission using the same
     /// loaded identity state as execution.
     pub fn is_presence_only_row_local_binding(plan: &CodeQueryPlan) -> bool {
-        Self::presence_only_row_local_binding_with(plan, |_, _| false)
+        Self::presence_only_row_local_binding_with(plan, |_, _| false, |_| false)
     }
 
     /// Selected roots retain the whole workspace for dependency reads.
     pub fn is_selected_roots_presence_only_row_local_binding(plan: &CodeQueryPlan) -> bool {
-        Self::presence_only_row_local_binding_with(plan, |steps, index| {
-            matches!(steps[index], QueryStep::StatementReachability)
-                || (matches!(steps[index], QueryStep::CallResultObligations)
-                    && index
-                        .checked_sub(1)
-                        .is_some_and(|prev| matches!(steps[prev], QueryStep::CallShape)))
-        })
+        Self::presence_only_row_local_binding_with(
+            plan,
+            |node, index| {
+                selected_roots_presence_step_rule(&node.steps[index])
+                    .is_some_and(|rule| rule.required_prev.is_none_or(|check| check(node, index)))
+            },
+            |op| matches!(op, SetOperator::Intersect),
+        )
     }
 
     fn presence_only_row_local_binding_with(
         plan: &CodeQueryPlan,
-        additional_step: impl Fn(&[QueryStep], usize) -> bool,
+        additional_step: impl Fn(&CodeQueryPlan, usize) -> bool,
+        additional_set: impl Fn(&SetOperator) -> bool,
     ) -> bool {
         use crate::structural::search::{seed_is_value_local, step_is_value_local};
 
@@ -911,18 +1224,21 @@ impl PlanPartitioning {
                             .iter()
                             .copied()
                             .all(supports_lexical_bindings) => {}
-                CodeQueryPlanSource::Set {
-                    op: SetOperator::Union,
-                    branches,
-                } if !branches.is_empty() => pending.extend(branches),
+                CodeQueryPlanSource::Set { op, branches }
+                    if !branches.is_empty()
+                        && (*op == SetOperator::Union || additional_set(op)) =>
+                {
+                    pending.extend(branches)
+                }
                 _ => return false,
             }
 
             if !node.steps.iter().enumerate().all(|(index, step)| {
                 let op = step.op();
-                let selected_obligation = matches!(step, QueryStep::CallResultObligations)
-                    && additional_step(&node.steps, index);
-                (op.shape() == QueryStepShape::RowLocal || selected_obligation)
+                let selected_batched = selected_roots_presence_step_rule(step)
+                    .is_some_and(|rule| rule.allows_batched)
+                    && additional_step(node, index);
+                (op.shape() == QueryStepShape::RowLocal || selected_batched)
                     && !op.rows_may_leave_seed_file()
                     && !op.is_registration_dependent()
                     && !matches!(
@@ -944,7 +1260,7 @@ impl PlanPartitioning {
                                 CallArgumentSelector::FormalName(_)
                                     | CallArgumentSelector::FormalIndex(_)
                             )
-                    ) || additional_step(&node.steps, index) || step_is_value_local(step, || plan_code_languages(node)))
+                    ) || additional_step(node, index) || step_is_value_local(step, || plan_code_languages(node)))
             }) || !exclusion_steps_have_adapter_support(node)
             {
                 return false;
@@ -1835,6 +2151,92 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn selected_roots_effect_predecessors_and_strict_families() {
+        let nil = selected_roots_presence_step_rule(&QueryStep::NilnessOperations).unwrap();
+        let accepts = nil.required_prev.unwrap();
+        let mut before =
+            crate::query::CodeQuery::from_sexp("(procedure-of (language go (callable)))")
+                .unwrap()
+                .plan;
+        assert!(accepts(&before, 1));
+        before.steps[0] = QueryStep::CallShape;
+        assert!(!accepts(&before, 1));
+        let failure = selected_roots_presence_step_rule(&QueryStep::ResultContractFailureUses(
+            Default::default(),
+        ))
+        .unwrap();
+        let accepts = failure.required_prev.unwrap();
+        before.steps[0] = QueryStep::CallResultContracts;
+        assert!(accepts(&before, 1));
+        before.steps[0] = QueryStep::CallShape;
+        assert!(!accepts(&before, 1));
+        let mut malformed = crate::query::CodeQuery::from_sexp(
+            "(nilness-operations (procedure-of (language go (callable))))",
+        )
+        .unwrap();
+        assert!(
+            PlanPartitioning::is_selected_roots_presence_only_row_local_binding(&malformed.plan)
+        );
+        malformed.plan.steps.remove(0);
+        assert!(
+            !PlanPartitioning::is_selected_roots_presence_only_row_local_binding(&malformed.plan)
+        );
+        assert!(!PlanPartitioning::is_presence_only_row_local_binding(
+            &malformed.plan
+        ));
+        let go = crate::query::CodeQuery::from_sexp("(language go (callable))").unwrap();
+        assert_eq!(
+            strict_plan_code_language_families(&go.plan),
+            Some([DiagnosticLanguageFamily::Go].into_iter().collect())
+        );
+        let mut unscoped = go.clone();
+        let CodeQueryPlanSource::Seed(seed) = &mut unscoped.plan.source else {
+            panic!("seed");
+        };
+        seed.languages.clear();
+        assert!(strict_plan_code_language_families(&unscoped.plan).is_none());
+        let CodeQueryPlanSource::Seed(seed) = &mut unscoped.plan.source else {
+            unreachable!()
+        };
+        seed.languages.push(Language::None);
+        assert!(strict_plan_code_language_families(&unscoped.plan).is_none());
+    }
+
+    #[test]
+    fn selected_control_relation_requires_procedure_on_every_set_branch() {
+        let query = |op: &str, second: &str| {
+            CodeQuery::from_sexp(&format!(
+                "(control-relations ({} (procedure-of (language javascript (call))) {}))",
+                op, second
+            ))
+            .unwrap()
+            .plan
+        };
+        let proc = "(procedure-of (language javascript (call)))";
+        for op in ["union", "intersect"] {
+            let plan = query(op, proc);
+            assert!(PlanPartitioning::is_selected_roots_presence_only_row_local_binding(&plan));
+            assert!(!PlanPartitioning::is_presence_only_row_local_binding(&plan));
+            let mut mixed = plan.clone();
+            let CodeQueryPlanSource::Set { branches, .. } = &mut mixed.source else {
+                panic!("set");
+            };
+            branches[1].steps.clear();
+            assert!(!control_relation_has_procedure_input(&mixed, 0));
+        }
+        assert!(!control_relation_has_procedure_input(
+            &query("except", proc),
+            0
+        ));
+        let mut empty = query("intersect", proc);
+        let CodeQueryPlanSource::Set { branches, .. } = &mut empty.source else {
+            panic!("set");
+        };
+        branches.clear();
+        assert!(!control_relation_has_procedure_input(&empty, 0));
     }
 
     #[test]

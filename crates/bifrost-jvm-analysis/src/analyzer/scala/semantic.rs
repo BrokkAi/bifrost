@@ -52,6 +52,9 @@ use brokk_bifrost_semantic::analyzer::semantic::service::ProgramSemanticsLowerer
 
 use brokk_bifrost_semantic::analyzer::semantic::service::SemanticAdapterIdentity;
 
+use brokk_bifrost_analysis::analyzer::semantic::structural_identity::{
+    StructuralNodeIndex, index_for_lowering, record_source_point,
+};
 use brokk_bifrost_analysis::analyzer::semantic::*;
 
 use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiCollectionFlowBoundaryRoot;
@@ -283,7 +286,7 @@ impl ProgramSemanticsLowerer for ScalaSemanticLowerer {
         cancellation: &CancellationToken,
         _memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError> {
-        let (specs, initial_work) =
+        let (specs, mut initial_work) =
             match enumerate_procedures(file, prepared, budget, cancellation)?.into_lowering_input()
             {
                 ProcedureLoweringInput::Complete {
@@ -293,6 +296,21 @@ impl ProgramSemanticsLowerer for ScalaSemanticLowerer {
                 ProcedureLoweringInput::Stopped(outcome) => return Ok(outcome),
             };
 
+        let remaining = budget
+            .limits()
+            .nested_entries
+            .saturating_sub(initial_work.nested_entries);
+        let structural_node_index = match index_for_lowering(
+            &brokk_bifrost_jvm::scala::structural::SCALA_STRUCTURAL_SPEC,
+            prepared,
+            remaining,
+            budget,
+            cancellation,
+            &mut initial_work,
+        )? {
+            Ok(index) => index,
+            Err(outcome) => return Ok(outcome),
+        };
         let semantic_model_overlay = self.semantic_model_overlay.clone();
         let procedure_targets = specs
             .iter()
@@ -316,6 +334,7 @@ impl ProgramSemanticsLowerer for ScalaSemanticLowerer {
                     cancellation,
                     semantic_model_overlay.clone(),
                     &adaptations,
+                    &structural_node_index,
                 )
             },
         )
@@ -729,6 +748,7 @@ struct CleanupRegion<'tree> {
 
 struct LoweringContext<'tree, 'targets, 'catalog> {
     prepared: &'tree PreparedSyntaxTree,
+    structural_node_index: &'catalog StructuralNodeIndex,
     session: ProcedureLoweringSession<'targets>,
     semantic_model_overlay: Option<Arc<SemanticModelOverlay>>,
     adaptations: &'catalog ScalaAdaptationCatalog<'tree>,
@@ -969,6 +989,7 @@ fn lower_procedure<'tree>(
     cancellation: &CancellationToken,
     semantic_model_overlay: Option<Arc<SemanticModelOverlay>>,
     adaptations: &ScalaAdaptationCatalog<'tree>,
+    structural_node_index: &StructuralNodeIndex,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), ScalaLoweringError> {
     let mut parts = ProcedureSemanticsParts::new(
         spec.id,
@@ -990,6 +1011,7 @@ fn lower_procedure<'tree>(
     } = ProcedureLoweringSession::start(parts, budget, cancellation)?;
     let mut context = LoweringContext {
         prepared,
+        structural_node_index,
         session,
         semantic_model_overlay,
         adaptations,
@@ -1862,7 +1884,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                         self.session.add_target_edge(builder, decision, when_true)?;
                         self.session
                             .add_target_edge(builder, decision, when_false)?;
-                        self.record_guard(
+                        self.session.add_guard_for_targets(
                             builder,
                             decision,
                             GuardPredicate::Truthy { value },
@@ -1881,7 +1903,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 self.session
                     .add_target_edge(builder, decision, when_false)?;
                 if let Some((predicate, subject)) = self.normalize_condition(builder, node)? {
-                    self.record_guard(
+                    self.session.add_guard_for_targets(
                         builder,
                         decision,
                         predicate,
@@ -1971,13 +1993,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         }
         let constant = self.expression_value(builder, constant, expression_value_kind(constant))?;
         let subject = self.expression_value(builder, subject, expression_value_kind(subject))?;
-        let relation = match operator {
-            "<" => Some(IntegerComparison::LessThan),
-            "<=" => Some(IntegerComparison::LessThanOrEqual),
-            ">" => Some(IntegerComparison::GreaterThan),
-            ">=" => Some(IntegerComparison::GreaterThanOrEqual),
-            _ => None,
-        };
+        let relation = IntegerComparison::from_operator(operator);
         if let Some(relation) = relation {
             if !numeric(subject_type) || !numeric(constant_type) {
                 return Ok(None);
@@ -2103,21 +2119,6 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             false_arm,
         )?;
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_guard(
-        &mut self,
-        builder: &mut ProcedureCfgBuilder,
-        point: ProgramPointId,
-        predicate: GuardPredicate,
-        subject: Option<ValueId>,
-        when_true: Option<EdgeTarget>,
-        when_false: Option<EdgeTarget>,
-    ) -> Result<(), ScalaLoweringError> {
-        self.session
-            .add_guard_for_targets(builder, point, predicate, subject, when_true, when_false)
-            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3123,6 +3124,13 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 .map(|(adapted, continuation)| (adapted, continuation.unwrap_or(terminal)))
             };
             if let Some((stored, store_point)) = stored {
+                record_source_point(
+                    &mut self.session,
+                    builder,
+                    node,
+                    store_point,
+                    Some(self.structural_node_index),
+                )?;
                 self.append_effect(
                     builder,
                     store_point,
@@ -3319,6 +3327,15 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 .map(|(adapted, continuation)| (adapted, continuation.unwrap_or(terminal)))
             };
             if let Some((stored, store_point)) = stored {
+                if scala_assignment_has_plain_operator(node) {
+                    record_source_point(
+                        &mut self.session,
+                        builder,
+                        node,
+                        store_point,
+                        Some(self.structural_node_index),
+                    )?;
+                }
                 self.append_effect(
                     builder,
                     store_point,
@@ -3671,6 +3688,13 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 "the null-receiver abort edge of a field read is not lowered",
             )?;
         }
+        record_source_point(
+            &mut self.session,
+            builder,
+            node,
+            access,
+            Some(self.structural_node_index),
+        )?;
         self.append_effect(
             builder,
             access,
@@ -4245,6 +4269,21 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 self.expression_value(builder, argument, expression_value_kind(argument))?;
             let value = self.value(builder, terminal, SemanticValueKind::Return)?;
             if self.callable_result_has_identity_conversion(argument) {
+                if builder
+                    .resolve_completion(
+                        scope,
+                        &CompletionRequest::new(CompletionKind::Return, None),
+                    )?
+                    .is_some_and(|route| route.segment.is_empty())
+                {
+                    record_source_point(
+                        &mut self.session,
+                        builder,
+                        node,
+                        terminal,
+                        Some(self.structural_node_index),
+                    )?;
+                }
                 self.append_effect(
                     builder,
                     terminal,
@@ -4270,6 +4309,21 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 declared_result_type_identity(self.callable, self.prepared.source()).as_deref(),
             )? {
                 let return_point = continuation.unwrap_or(terminal);
+                if builder
+                    .resolve_completion(
+                        scope,
+                        &CompletionRequest::new(CompletionKind::Return, None),
+                    )?
+                    .is_some_and(|route| route.segment.is_empty())
+                {
+                    record_source_point(
+                        &mut self.session,
+                        builder,
+                        node,
+                        return_point,
+                        Some(self.structural_node_index),
+                    )?;
+                }
                 self.append_effect(
                     builder,
                     return_point,
@@ -4303,6 +4357,18 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 self.abrupt(builder, terminal, scope, CompletionKind::Return, stack)?;
             }
         } else {
+            if builder
+                .resolve_completion(scope, &CompletionRequest::new(CompletionKind::Return, None))?
+                .is_some_and(|route| route.segment.is_empty())
+            {
+                record_source_point(
+                    &mut self.session,
+                    builder,
+                    node,
+                    terminal,
+                    Some(self.structural_node_index),
+                )?;
+            }
             self.append_effect(
                 builder,
                 terminal,
@@ -5118,6 +5184,17 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             let payload =
                 self.expression_value(builder, payload_node, expression_value_kind(payload_node))?;
             let result = self.expression_value(builder, node, expression_value_kind(node))?;
+            if argument_lists.len() == 1
+                && (constructor_application || callable.kind() == "identifier")
+            {
+                record_source_point(
+                    &mut self.session,
+                    builder,
+                    node,
+                    invoke,
+                    Some(self.structural_node_index),
+                )?;
+            }
             self.emit_value_class_wrap(
                 builder,
                 invoke,
@@ -5151,6 +5228,22 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             .any(|arguments| contains_token(*arguments, "using"));
         let frame = ScalaCallFrame::prepare(self, builder, node, callable)?;
         let invoke = frame.invoke;
+        // Explicit type arguments (`generic_function`) unwrap to the same
+        // callee; parenthesized and curried callees stay unattested.
+        if !curried
+            && (constructor_application
+                || callable.kind() == "identifier"
+                || (callable.kind() == "field_expression"
+                    && scala_bound_receiver(callable).is_some()))
+        {
+            record_source_point(
+                &mut self.session,
+                builder,
+                node,
+                invoke,
+                Some(self.structural_node_index),
+            )?;
+        }
         let normal = frame.normal;
         let result = frame.result;
         let receiver_node = (!constructor_application)
@@ -5354,6 +5447,13 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
             let payload =
                 self.expression_value(builder, payload_node, expression_value_kind(payload_node))?;
             let result = self.expression_value(builder, node, expression_value_kind(node))?;
+            record_source_point(
+                &mut self.session,
+                builder,
+                node,
+                invoke,
+                Some(self.structural_node_index),
+            )?;
             self.emit_value_class_wrap(
                 builder,
                 invoke,
@@ -5718,6 +5818,17 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
     ) -> Result<(), ScalaLoweringError> {
         let frame = ScalaCallFrame::prepare(self, builder, source_node, function)?;
         let invoke = frame.invoke;
+        if source_node.kind() == "instance_expression"
+            && callable_kind == CallableReferenceKind::Constructor
+        {
+            record_source_point(
+                &mut self.session,
+                builder,
+                source_node,
+                invoke,
+                Some(self.structural_node_index),
+            )?;
+        }
         let normal = frame.normal;
         let result = frame.result;
         let receiver_node = (callable_kind == CallableReferenceKind::BoundMethod)

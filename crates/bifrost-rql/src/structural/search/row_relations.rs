@@ -2134,6 +2134,7 @@ pub(super) fn control_relation_expansions(
         analyzer,
         &procedure.wire_id(),
         language,
+        super::DiagnosticOriginPaths::single_file(procedure.file()),
         &relations,
         diagnostics,
     );
@@ -2650,6 +2651,7 @@ mod owner_relation_tests {
                 "helper",
             ),
             site: EdgeSite {
+                site_kind: None,
                 file,
                 range: Range {
                     start_byte: 0,

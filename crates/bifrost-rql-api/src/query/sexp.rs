@@ -2269,7 +2269,7 @@ fn wrapper_query_to_json(expr: &Expr) -> LowerResult<Option<Value>> {
             step.insert("op".to_string(), Value::String(op.label().to_string()));
             append_step(expr, &items[1], step)
         }
-        RqlForm::GuardedPaths | RqlForm::ContractCases => {
+        RqlForm::GuardedPaths | RqlForm::ContractCases | RqlForm::ValueTransfers => {
             if items.len() < 2 || !(items.len() - 2).is_multiple_of(2) {
                 return Err(lower_error(
                     expr,
@@ -3653,6 +3653,7 @@ fn pattern_to_json(expr: &Expr) -> LowerResult<Value> {
         | RqlForm::CppProvenance
         | RqlForm::GuardedPaths
         | RqlForm::ContractCases
+        | RqlForm::ValueTransfers
         | RqlForm::LoopRelations
         | RqlForm::StatementReachability
         | RqlForm::BranchRelations

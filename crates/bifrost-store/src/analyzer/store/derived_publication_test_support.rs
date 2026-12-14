@@ -379,7 +379,6 @@ pub fn audit_selected_publication(
                     prepared,
                     CancellationToken::default(),
                 )
-                .map(|(outcome, _)| outcome)
             },
         )
         .unwrap();

@@ -1342,13 +1342,14 @@ impl SignatureMetadata {
     /// Allocator-accurate retained size (inline + owned heap buffers).
     pub fn estimated_retained_bytes(&self) -> usize {
         use crate::allocation_size::allocation_size;
+        use crate::hash::allocated_vec_slot_bytes;
         let opt_str = |value: &Option<String>| {
             value
                 .as_ref()
                 .map_or(0, |text| allocation_size(text.capacity()))
         };
-        let str_vec = |values: &[String], capacity: usize| {
-            allocation_size(capacity.saturating_mul(std::mem::size_of::<String>())).saturating_add(
+        let str_vec = |values: &Vec<String>| {
+            allocated_vec_slot_bytes(values).saturating_add(
                 values
                     .iter()
                     .map(|text| allocation_size(text.capacity()))
@@ -1362,11 +1363,7 @@ impl SignatureMetadata {
         };
         std::mem::size_of::<Self>()
             .saturating_add(allocation_size(self.label.capacity()))
-            .saturating_add(allocation_size(
-                self.parameters
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<ParameterMetadata>()),
-            ))
+            .saturating_add(allocated_vec_slot_bytes(&self.parameters))
             .saturating_add(
                 self.parameters
                     .iter()
@@ -1379,22 +1376,14 @@ impl SignatureMetadata {
             )
             .saturating_add(opt_str(&self.return_type_text))
             .saturating_add(opt_type_id(&self.return_type_identity))
-            .saturating_add(allocation_size(
-                self.result_type_identities
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<StructuredTypeIdentity>()),
-            ))
+            .saturating_add(allocated_vec_slot_bytes(&self.result_type_identities))
             .saturating_add(
                 self.result_type_identities
                     .iter()
                     .map(StructuredTypeIdentity::estimated_retained_bytes)
                     .fold(0usize, usize::saturating_add),
             )
-            .saturating_add(allocation_size(
-                self.parameter_type_identities
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Option<StructuredTypeIdentity>>()),
-            ))
+            .saturating_add(allocated_vec_slot_bytes(&self.parameter_type_identities))
             .saturating_add(
                 self.parameter_type_identities
                     .iter()
@@ -1402,18 +1391,11 @@ impl SignatureMetadata {
                     .fold(0usize, usize::saturating_add),
             )
             .saturating_add(opt_type_id(&self.underlying_type_identity))
-            .saturating_add(str_vec(
-                &self.type_parameters,
-                self.type_parameters.capacity(),
-            ))
+            .saturating_add(str_vec(&self.type_parameters))
             .saturating_add(opt_str(&self.bare_return_type_parameter))
             .saturating_add(opt_str(&self.extension_receiver_type))
             .saturating_add(opt_type_id(&self.extension_receiver_type_identity))
-            .saturating_add(
-                self.callable_parameter_types
-                    .as_ref()
-                    .map_or(0, |types| str_vec(types, types.capacity())),
-            )
+            .saturating_add(self.callable_parameter_types.as_ref().map_or(0, str_vec))
     }
 }
 
@@ -1795,16 +1777,16 @@ impl StructuredTypeName {
 
     pub fn estimated_retained_bytes(&self) -> usize {
         use crate::allocation_size::allocation_size;
-        let vec_str = |values: &[String], cap: usize| {
-            allocation_size(cap.saturating_mul(std::mem::size_of::<String>())).saturating_add(
+        use crate::hash::allocated_vec_slot_bytes;
+        let vec_str = |values: &Vec<String>| {
+            allocated_vec_slot_bytes(values).saturating_add(
                 values
                     .iter()
                     .map(|text| allocation_size(text.capacity()))
                     .fold(0usize, usize::saturating_add),
             )
         };
-        vec_str(&self.path, self.path.capacity())
-            .saturating_add(vec_str(&self.lexical_scope, self.lexical_scope.capacity()))
+        vec_str(&self.path).saturating_add(vec_str(&self.lexical_scope))
     }
 
     fn is_valid(&self) -> bool {
@@ -2375,22 +2357,15 @@ impl StructuredTypeIdentity {
 
     /// Heap storage owned by the flat type arena, excluding this value itself.
     pub fn estimated_retained_bytes(&self) -> usize {
-        use crate::allocation_size::allocation_size;
-        allocation_size(
-            self.nodes
-                .capacity()
-                .saturating_mul(std::mem::size_of::<StructuredTypeNode>()),
-        )
-        .saturating_add(
+        use crate::hash::allocated_vec_slot_bytes;
+        allocated_vec_slot_bytes(&self.nodes).saturating_add(
             self.nodes
                 .iter()
                 .map(|node| match node {
                     StructuredTypeNode::Named(name) => name.estimated_retained_bytes(),
-                    StructuredTypeNode::Generic { arguments, .. } => allocation_size(
-                        arguments
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<StructuredTypeNodeId>()),
-                    ),
+                    StructuredTypeNode::Generic { arguments, .. } => {
+                        allocated_vec_slot_bytes(arguments)
+                    }
                     _ => 0,
                 })
                 .fold(0usize, usize::saturating_add),

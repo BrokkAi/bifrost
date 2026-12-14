@@ -38,8 +38,7 @@ use brokk_bifrost_core::analyzer::carried_context::CarriedContext;
 use brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock;
 
 use super::backfill_flight::{
-    PENDING_PREPARED_BYTES_LIMIT, PipelineItem, ReservationTracker, estimate_prepared_bytes,
-    run_bounded_pipeline,
+    PipelineItem, ReservationTracker, estimate_prepared_bytes, run_bounded_pipeline,
 };
 use crate::CancellationToken;
 use crate::analyzer::i_analyzer::ReadAttribution;
@@ -1570,7 +1569,7 @@ fn run_ensure_language_inner(
                 files: files.clone(),
                 estimated_bytes: estimate_prepared_bytes(
                     source_bytes.or_else(|| witness.source_bytes()),
-                    PENDING_PREPARED_BYTES_LIMIT,
+                    PersistBatchTargets::PRODUCTION.max_payload_bytes,
                 ),
                 key,
                 witness: witness.clone(),

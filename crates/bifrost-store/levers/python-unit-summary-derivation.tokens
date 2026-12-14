@@ -7,3 +7,4 @@
 #
 # Replaced the literal: inline Python derivation version 3.
 11570-slice2b-derivation-identity
+21178-pep526-instance-fields

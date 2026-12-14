@@ -105,6 +105,7 @@ mod rust_departing_tests_tests {
     #[test]
     fn relational_workspace_batch_merges_language_projections() {
         let (_temp, analyzer) = two_language_analyzer();
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let root = analyzer.project().root().to_path_buf();
         let java_file = ProjectFile::new(root.clone(), "src/App.java");
         let rust_file = ProjectFile::new(root, "src/lib.rs");

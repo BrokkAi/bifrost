@@ -29,10 +29,11 @@ mod tests {
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
     use brokk_bifrost_core::analyzer::rust_facts::{RUST_OCCURRENCE_CODE, RustCfgCondition};
     use brokk_bifrost_core::hash::HashSet;
+    use brokk_bifrost_rust::declaration_rows::RustUsageQueries;
     use brokk_bifrost_rust::graph_support::{RustCargoRouteError, RustFactSource};
     use brokk_bifrost_rust::imports::rust_module_extents;
-    use brokk_bifrost_rust::usage::{Domain, ModuleKey, RustSymbolNamespace};
-    use brokk_bifrost_rust::usage_queries::{RustUsageQueries, compose_module};
+    use brokk_bifrost_rust::rust_paths::compose_module;
+    use brokk_bifrost_rust::rust_paths::{Domain, ModuleKey, RustSymbolNamespace};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
     fn included_declaration_fixture() -> (BuiltInlineTestProject, RustAnalyzer, ProjectFile) {
@@ -48,6 +49,7 @@ mod tests {
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/generated.rs");
         (fixture, analyzer, file)
     }
@@ -132,6 +134,7 @@ mod tests {
             .write("pub mod twig {\n    pub fn tip() {}\n}\n")
             .expect("write leaf.rs");
         let analyzer = RustAnalyzer::from_project(TestProject::new(root, Language::Rust));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         // Force the analysis pass that persists the fact rows.
         let _ = analyzer.get_analyzed_files();
         (temp, analyzer, lib, worker)
@@ -154,6 +157,7 @@ mod tests {
             )
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_eq!(analyzer.get_analyzed_files().len(), 1);
         let file = fixture.file("src/lib.rs");
         (fixture, analyzer, file)
@@ -193,6 +197,7 @@ pub mod nested {
             .file("src/shared.rs", "pub struct Helper;\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_eq!(analyzer.get_analyzed_files().len(), 4);
         let first = fixture.file("src/one.rs");
         let second = fixture.file("src/two.rs");
@@ -614,6 +619,7 @@ pub mod nested {
             .write("pub struct Holder;\nimpl Holder {\n    pub fn compute(&self) {}\n}\n")
             .expect("write holder.rs");
         let analyzer = RustAnalyzer::from_project(TestProject::new(root, Language::Rust));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let _ = analyzer.get_analyzed_files();
         let queries = RustUsageQueries::new(&analyzer);
 
@@ -750,6 +756,9 @@ pub mod nested {
                 .unwrap(),
             vec![file.clone()]
         );
+
+        analyzer.warm_usage_facts();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
 
         let queries = RustUsageQueries::new(&analyzer);
         let declaration_facts = queries
@@ -898,6 +907,7 @@ pub mod nested {
             None,
         )
         .expect("Rust analyzer");
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_eq!(analyzer.get_analyzed_files().len(), 2);
         assert!(
             analyzer
@@ -922,6 +932,7 @@ pub mod nested {
             None,
         )
         .expect("reopened Rust analyzer");
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&reopened);
         assert_eq!(reopened.get_analyzed_files().len(), 2);
         let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
         let snapshots = reopened.inner.selected_workspace_snapshots();
@@ -1068,13 +1079,14 @@ mod issue_3080_phase_two {
 
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_rust::declaration_rows::RustUsageQueries;
     use brokk_bifrost_rust::graph_support::RustCargoRouteError;
     use brokk_bifrost_rust::lexical_scope::RustCfgCondition;
+    use brokk_bifrost_rust::rust_paths::{RustImportEdgeKind, RustSymbolNamespace};
     use brokk_bifrost_rust::usage::{
-        RustImportEdgeKind, RustSymbolNamespace, usage_binding_local_names, usage_binding_names,
-        usage_binding_seeds_while, usage_candidate_files_from_binding_seeds_while,
+        usage_binding_local_names, usage_binding_names, usage_binding_seeds_while,
+        usage_candidate_files_from_binding_seeds_while,
     };
-    use brokk_bifrost_rust::usage_queries::RustUsageQueries;
     use brokk_bifrost_rust::usage_walks::RustUsageWalks;
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1215,7 +1227,7 @@ mod issue_3080_phase_two {
                 let public_expected = namespace == RustSymbolNamespace::Type
                     || matches!(guard, RustCfgCondition::Atom(_));
                 assert_eq!(
-                    *domain == brokk_bifrost_rust::usage::Domain::Public,
+                    *domain == brokk_bifrost_rust::rust_paths::Domain::Public,
                     public_expected,
                     "visibility must remain paired with its occurrence guard: {occurrences:?}"
                 );
@@ -1257,6 +1269,7 @@ items! {
             )
             .build();
         let analyzer = RustAnalyzer::from_project(project.project().clone());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let queries = RustUsageQueries::new(&analyzer);
         let facts = queries
             .declaration_facts_of(&project.file("src/lib.rs"))

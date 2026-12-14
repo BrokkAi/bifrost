@@ -54,7 +54,9 @@ use brokk_bifrost_analysis::analyzer::semantic::{
 };
 use brokk_bifrost_semantic::analyzer::semantic::type_flow::node_at_span;
 
-use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
+    SemanticModelMemberStep, SemanticModelOverlay, SemanticModelOverlayDisposition,
+};
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol;
 
@@ -412,9 +414,7 @@ pub(crate) fn modeled_static_factory_return(
     workspace_defines_class: &mut dyn FnMut(&str) -> bool,
     step: &mut dyn FnMut() -> bool,
 ) -> Option<ClassIdentity> {
-    use brokk_bifrost_analysis::analyzer::semantic_model::{
-        TypeRef, overlay::SemanticModelOverlayDisposition,
-    };
+    use brokk_bifrost_analysis::analyzer::semantic_model::TypeRef;
     let owners = overlay.symbols_with_id_for(symbol_id, "php");
     if !matches!(owners.disposition, SemanticModelOverlayDisposition::Unique) {
         return None;
@@ -836,8 +836,12 @@ fn external_member_lookup(
     kind: MemberAccessKind,
     member: &str,
 ) -> MemberLookup {
-    let owners = overlay.symbols_with_id_for(owner_id, "php").records;
-    let [owner] = owners.as_slice() else {
+    let owners = overlay.symbols_with_id_for(owner_id, "php");
+    // An open owner read can prove neither a member nor its absence.
+    if matches!(owners.disposition, SemanticModelOverlayDisposition::Open(_)) {
+        return MemberLookup::Unknown(UnknownReason::PackIncomplete);
+    }
+    let [owner] = owners.records.as_slice() else {
         return MemberLookup::Unknown(UnknownReason::PackIncomplete);
     };
     if owner.language != "php"
@@ -852,11 +856,33 @@ fn external_member_lookup(
             .gapped_member_surface(&candidate_owner.qualified_name, member)
             .is_some()
     });
+    let magic: &[&str] = match kind {
+        MemberAccessKind::Call => &["__call", "__callStatic"],
+        MemberAccessKind::Load => &["__get", "__set"],
+    };
     let mut incompatible = false;
+    let mut has_magic = false;
     for candidate_owner in &surface.closure {
-        let records = overlay
-            .members_of_in_family(&candidate_owner.id, "php")
-            .records
+        // PHP method names fold ASCII case, so the whole family inventory is
+        // read rather than one exact name. An open read stops the walk instead
+        // of reaching a same-named member of a base (#16866).
+        let SemanticModelMemberStep::Records(members) = SemanticModelOverlay::closed_member_step(
+            overlay.members_of_in_family(&candidate_owner.id, "php"),
+            |_| true,
+        ) else {
+            return MemberLookup::Unknown(UnknownReason::PackIncomplete);
+        };
+        // Magic methods decide an absent member only after every owner is
+        // read, so they come from the same closed reads as the members.
+        has_magic |= members.iter().any(|symbol| {
+            symbol.language == "php"
+                && symbol.kind == SemanticModelSymbolKind::Method
+                && !symbol.is_static
+                && magic
+                    .iter()
+                    .any(|name| symbol.name.eq_ignore_ascii_case(name))
+        });
+        let records = members
             .into_iter()
             .filter(|symbol| member_name_matches(kind, &symbol.name, member))
             .collect::<Vec<_>>();
@@ -902,24 +928,6 @@ fn external_member_lookup(
     if incompatible {
         return MemberLookup::Unknown(UnknownReason::PackIncomplete);
     }
-    let magic: &[&str] = match kind {
-        MemberAccessKind::Call => &["__call", "__callStatic"],
-        MemberAccessKind::Load => &["__get", "__set"],
-    };
-    let has_magic = surface.closure.iter().any(|candidate_owner| {
-        overlay
-            .members_of_for(&candidate_owner.id, "php")
-            .records
-            .iter()
-            .any(|symbol| {
-                symbol.language == "php"
-                    && symbol.kind == SemanticModelSymbolKind::Method
-                    && !symbol.is_static
-                    && magic
-                        .iter()
-                        .any(|name| symbol.name.eq_ignore_ascii_case(name))
-            })
-    });
     if has_magic {
         MemberLookup::Unknown(UnknownReason::DynamicAttributes)
     } else if surface.gaps.is_empty() && !member_surface_is_gapped {
@@ -1102,7 +1110,7 @@ impl TypeFlowAdapter for PhpTypeFlowAdapter {
     fn semantics_version(&self) -> AdapterSemanticsVersion {
         AdapterSemanticsVersion::hash_bytes(
             "php-type-flow",
-            b"php-type-flow-same-name-external-class-records-trivia-covered-reference-sites-v3-modeled-static-factory-returns",
+            b"php-type-flow-same-name-external-class-records-trivia-covered-reference-sites-v3-modeled-static-factory-returns-16866-open-member-disposition",
         )
         .expect("adapter name is non-empty")
     }
@@ -1348,26 +1356,38 @@ impl TypeFlowAdapter for PhpTypeFlowAdapter {
                 let ClassIdentity::External { symbol_id, .. } = external else {
                     unreachable!("external ancestors retain external identities")
                 };
-                let owners = overlay.symbols_with_id_in_family(symbol_id, "php").records;
-                let [owner] = owners.as_slice() else {
+                let owners = overlay.symbols_with_id_in_family(symbol_id, "php");
+                // An open owner read leaves the base unresolved.
+                if matches!(owners.disposition, SemanticModelOverlayDisposition::Open(_)) {
+                    unresolved_base = true;
+                    continue;
+                }
+                let [owner] = owners.records.as_slice() else {
                     unresolved_base = true;
                     continue;
                 };
                 let surface = overlay.owner_surface(owner);
                 unresolved_base |= !surface.gaps.is_empty();
-                dynamic_attributes |= surface.closure.iter().any(|candidate_owner| {
-                    overlay
-                        .members_of_for(&candidate_owner.id, "php")
-                        .records
-                        .iter()
-                        .any(|symbol| {
-                            symbol.language == "php"
-                                && symbol.kind == SemanticModelSymbolKind::Method
-                                && ["__call", "__callStatic", "__get", "__set"]
-                                    .iter()
-                                    .any(|name| symbol.name.eq_ignore_ascii_case(name))
-                        })
-                });
+                for candidate_owner in &surface.closure {
+                    // An open member read cannot prove that no magic method
+                    // makes the base's attributes dynamic.
+                    let SemanticModelMemberStep::Records(members) =
+                        SemanticModelOverlay::closed_member_step(
+                            overlay.members_of_for(&candidate_owner.id, "php"),
+                            |_| true,
+                        )
+                    else {
+                        unresolved_base = true;
+                        continue;
+                    };
+                    dynamic_attributes |= members.iter().any(|symbol| {
+                        symbol.language == "php"
+                            && symbol.kind == SemanticModelSymbolKind::Method
+                            && ["__call", "__callStatic", "__get", "__set"]
+                                .iter()
+                                .any(|name| symbol.name.eq_ignore_ascii_case(name))
+                    });
+                }
             }
         }
         let descendants = if workspace_class_is_final(php, unit) {
@@ -1388,6 +1408,79 @@ impl TypeFlowAdapter for PhpTypeFlowAdapter {
             unresolved_base,
             dynamic_attributes,
         }
+    }
+}
+
+#[cfg(test)]
+mod external_member_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+        class, extends, method, overlay, with_open_member_owners,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// A derived owner's open member read stops the walk: before #16866 the
+    /// PHP walk ignored the read's disposition and reached the base's
+    /// same-named method.
+    #[test]
+    #[hardwon(
+        "#16866: the PHP external member walk read past an owner's open member read to a same-named base member"
+    )]
+    fn open_derived_member_read_does_not_fall_through_to_the_base() {
+        let base = class("Vendor.Base", "php");
+        let derived = class("Vendor.Derived", "php");
+        let run = method(&base, "base.run", "run", None);
+        let edge = extends(&derived, &base.qualified_name);
+        let closed = overlay(
+            vec![base.clone(), derived.clone(), run.clone()],
+            vec![edge.clone()],
+        );
+        let lookup = external_member_lookup(&closed, &derived.id, MemberAccessKind::Call, "run");
+        let MemberLookup::Present(hit) = lookup else {
+            panic!("the inherited method must be present, got {lookup:?}");
+        };
+        assert!(
+            format!("{hit:?}").contains("base.run"),
+            "the hit names the base method: {hit:?}"
+        );
+        let open = with_open_member_owners(
+            overlay(vec![base, derived.clone(), run], vec![edge]),
+            [derived.id.clone()],
+        );
+        assert_eq!(
+            external_member_lookup(&open, &derived.id, MemberAccessKind::Call, "run"),
+            MemberLookup::Unknown(UnknownReason::PackIncomplete),
+            "an open derived member read must not reach the base"
+        );
+    }
+
+    /// The magic-method fallback reads the same closed member inventories as
+    /// the member walk, so a base's `__call`/`__get` still turns an absent
+    /// member dynamic, and only after every owner has been read.
+    #[test]
+    fn base_magic_method_keeps_an_absent_external_member_dynamic() {
+        let base = class("Vendor.Base", "php");
+        let owner = class("Vendor.Owner", "php");
+        let edge = extends(&owner, &base.qualified_name);
+        let call = method(&base, "base.__call", "__call", None);
+        let get = method(&base, "base.__get", "__get", None);
+        let model = overlay(
+            vec![base.clone(), owner.clone(), call, get],
+            vec![edge.clone()],
+        );
+        for kind in [MemberAccessKind::Call, MemberAccessKind::Load] {
+            assert_eq!(
+                external_member_lookup(&model, &owner.id, kind, "missing"),
+                MemberLookup::Unknown(UnknownReason::DynamicAttributes),
+                "{kind:?}"
+            );
+        }
+        let plain = overlay(vec![base, owner.clone()], vec![edge]);
+        assert_ne!(
+            external_member_lookup(&plain, &owner.id, MemberAccessKind::Call, "missing"),
+            MemberLookup::Unknown(UnknownReason::DynamicAttributes),
+            "without a magic method the absent member is not dynamic"
+        );
     }
 }
 

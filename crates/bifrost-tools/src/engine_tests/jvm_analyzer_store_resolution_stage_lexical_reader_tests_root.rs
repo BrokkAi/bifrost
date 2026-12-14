@@ -834,7 +834,7 @@ mod jvm_extraction_tests {
     .unwrap();
         assert_eq!(
             rows.iter()
-                .map(|(semantic, node, _)| (*semantic, *node))
+                .map(|(semantic, node, _, _)| (*semantic, *node))
                 .collect::<Vec<_>>(),
             vec![(first, first_node), (second, second_node)]
         );

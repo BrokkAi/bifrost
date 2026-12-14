@@ -3705,10 +3705,14 @@ reach:
 | `treat-may-as-finding` | Explicit assertion may evidence is published as possible; coverage obligations remain inconclusive | As `abstain` if inconclusive; otherwise the findings determine the exit |
 
 `treat-may-as-finding` publishes explicit may evidence from assertion rows as
-findings with `certainty: possible`, retaining the reasons. Flow and taint
-already publish possible findings under every verdict; this spelling does not
-change their publication or hide findings under the other verdicts. A row is
-explicit may evidence when it models a `may` or `possible` relation, or when a
+findings with `certainty: possible`, retaining the reasons. Under `abstain`,
+`warn-unreliable`, and `fail-closed`, relational assertion verdicts backed only
+by explicit may evidence are withheld as unmet obligations rather than promoted
+to definite findings, making the run `inconclusive` with `capability_incomplete`
+(the diagnostic explains that the verdict was withheld because the evidence is
+only `may` under the policy's `on-unknown` verdict). Flow and taint already
+publish possible findings under every verdict; this spelling does not change
+their publication or hide findings under the other verdicts. A row is explicit may evidence when it models a `may` or `possible` relation, or when a
 binding's `filter` names an undecided label of a field with `eq` or `in` and the
 row holds that label. For example, `(filter :where ((verdict in [proven open])) ...)`
 over `branch-relations` keeps proven rows as definite findings and publishes
@@ -4360,7 +4364,7 @@ to non-negative integer milliseconds. Parallel batches start unknown policies
 first, then hinted policies from longest to shortest; hints never change the report.
 
 `--policy-deadlines-ms <path>` reads a JSON object mapping non-empty policy IDs
-to integer milliseconds of at least 1, at most 256 entries; a relative path is
+to integer milliseconds of at least 1, at most 1,024 entries; a relative path is
 read from the current directory. Each listed policy
 stops when the run has spent that long on it, counting the time to prepare
 the policy and to evaluate it but not the time it waits for a worker: it ends

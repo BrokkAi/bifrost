@@ -6,12 +6,13 @@
 
 use crate::bindings::python_direct_scope_bindings_bounded;
 use crate::declarations::{parse_python_tree, py_node_text};
-use crate::graph_support::{
+#[cfg(test)]
+use crate::runtime_values::enclosing_execution_context;
+use crate::source_support::{
     PythonImportRoots, PythonSource, UncachedImportRoots, import_binder_from_imports_with_roots,
     resolve_module_code_unit, resolve_module_code_unit_with_roots,
     resolve_module_code_units_batch_with_roots,
 };
-use crate::runtime_values::enclosing_execution_context;
 use crate::syntax::python_static_attribute_path;
 use brokk_bifrost_core::analyzer::common::node_source_text;
 use brokk_bifrost_core::analyzer::model::{
@@ -38,6 +39,7 @@ pub struct PythonModuleReplacement {
 /// that the receiver of `import_module` is an in-scope namespace binding for
 /// Python's `importlib` module; this helper only interprets the syntax and
 /// statement order.
+#[cfg(test)]
 pub(crate) fn imported_module_assignment_at(
     reference: Node<'_>,
     local: &str,
@@ -321,6 +323,7 @@ pub fn python_assignment_chain<'tree>(
     }
 }
 
+#[cfg(test)]
 fn enclosing_execution_suite(node: Node<'_>) -> Option<Node<'_>> {
     if let Some(function) = enclosing_execution_context(node) {
         return function.child_by_field_name("body");
@@ -339,6 +342,7 @@ fn enclosing_execution_suite(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+#[cfg(test)]
 fn importlib_call_module(
     call: Node<'_>,
     source: &str,
@@ -389,45 +393,6 @@ fn importlib_call_module(
     let content = content?;
     let module = node_source_text(content, source);
     (!module.is_empty() && !module.starts_with('.')).then(|| module.to_string())
-}
-
-/// Collect absolute module names from structurally exact
-/// `local = importlib.import_module("...")` assignments. This is a conservative
-/// candidate-file index: dominance and local shadowing are checked later at the
-/// reference site by [`imported_module_assignment_at`].
-pub(crate) fn literal_importlib_modules(
-    source: &str,
-    bindings: &HashMap<String, ImportBinding>,
-) -> HashSet<String> {
-    let Some(tree) = parse_python_tree(source) else {
-        return HashSet::default();
-    };
-    let mut modules = HashSet::default();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "assignment"
-            && node
-                .child_by_field_name("left")
-                .is_some_and(|left| left.kind() == "identifier")
-            && let Some(module) = node.child_by_field_name("right").and_then(|right| {
-                importlib_call_module(right, source, &mut |local| {
-                    bindings.get(local).is_some_and(|binding| {
-                        binding.kind == ImportKind::Namespace
-                            && binding
-                                .namespace_imported_module
-                                .as_deref()
-                                .unwrap_or(&binding.module_specifier)
-                                == "importlib"
-                    })
-                })
-            })
-        {
-            modules.insert(module);
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    modules
 }
 
 /// Recognize the compatibility-shim idiom that replaces the current module

@@ -72,6 +72,7 @@ mod cancelled_inventory {
         };
         let fixture = walk_fixture("pub use kernel::*;", TOP, &format!("{MACRO} unknown!();"));
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -106,7 +107,8 @@ mod cancelled_inventory {
             .unwrap();
         let top = fixture.file("src/lib.rs");
         top.write(TOP.replace("known", "newly_generated")).unwrap();
-        let _updated = workspace.update(&BTreeSet::from([kernel, top]));
+        let updated = workspace.update(&BTreeSet::from([kernel, top]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let after = capture();
         assert_ne!(before, after);
         let mut configuration = ["Cargo.toml", "mid/Cargo.toml", "kernel/Cargo.toml"].map(|path| {
@@ -271,6 +273,7 @@ mod cancelled_inventory {
             .unwrap()
             .expect("explicit retry must produce a typed Incomplete answer without another build");
         let fresh = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             retry_outputs,
             outputs(&fresh),
@@ -477,6 +480,7 @@ mod cancelled_inventory {
             .file("src/lib.rs", SOURCE)
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -584,6 +588,7 @@ mod cancelled_inventory {
                 .file("src/lib.rs", "pub fn exported() {}\n")
                 .build();
             let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let original = workspace
                 .analyzer()
                 .selected_workspace_snapshots_for_reads()
@@ -724,6 +729,7 @@ mod cancelled_inventory {
             .file("detached_b.rs", "pub fn beta() -> i32 { 2 }\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -756,7 +762,8 @@ mod cancelled_inventory {
         a.write("pub fn alpha() -> i32 { 10 }\n").unwrap();
         let b = fixture.file("detached_b.rs");
         b.write("pub fn beta() -> i32 { 20 }\n").unwrap();
-        let _updated = workspace.update(&BTreeSet::from([a, b]));
+        let updated = workspace.update(&BTreeSet::from([a, b]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let after = capture();
         let publish = |files: &[WorkspaceFileRow]| {
             store
@@ -837,6 +844,7 @@ mod cancelled_inventory {
             .file("crate_b/src/lib.rs", "pub fn beta() -> i32 { 2 }\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -869,7 +877,8 @@ mod cancelled_inventory {
         a_file.write("pub fn alpha() -> i32 { 10 }\n").unwrap();
         let b_file = fixture.file("crate_b/src/lib.rs");
         b_file.write("pub fn beta() -> i32 { 20 }\n").unwrap();
-        let _updated = workspace.update(&BTreeSet::from([a_file, b_file]));
+        let updated = workspace.update(&BTreeSet::from([a_file, b_file]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let after = capture();
         assert_ne!(before, after);
         let configuration =
@@ -994,6 +1003,7 @@ mod cancelled_inventory {
             )
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -1026,7 +1036,8 @@ mod cancelled_inventory {
         a_file
             .write("pub fn alpha() -> i32 { 1 }\npub fn gamma() -> i32 { 2 }\n")
             .unwrap();
-        let _updated = workspace.update(&BTreeSet::from([a_file]));
+        let updated = workspace.update(&BTreeSet::from([a_file]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let after = capture();
         assert_ne!(before, after);
         let configuration =
@@ -1065,41 +1076,58 @@ mod cancelled_inventory {
         store.reconcile_rust_crates(&baseline).unwrap();
         let changed = publish(&after);
 
-        // Sweep cancellation boundaries across the incremental pass so frontier
-        // reload/verification inside publish_ready_carried and publish_unit
-        // returns Ok(report) with cancelled=true instead of Err(Cancelled).
-        let mut saw_completed = false;
-        let mut cancelled_points = 0usize;
+        // Sweep every check within retained frontier verification.
+        // Cancelled passes do not publish, so each iteration sees the same
+        // inputs. The first pass that completes proves the preceding checks
+        // covered the verifier's entire executed path.
+        use std::sync::{Arc, Mutex};
+        const OUTER: &str = "test: reconciliation";
+        const VERIFY: &str = "test: rust retained frontier verification";
+        let mut completed = false;
         for checks in 1..=65_536 {
-            let cancellation = CancellationToken::cancel_after_checks_for_test(checks);
+            let cancellation = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+            let observed = cancellation.clone();
+            let count = Arc::new(Mutex::new((false, 0usize)));
+            let recorded = Arc::clone(&count);
+            let cancellation = cancellation.with_phase_sink(move |phase| {
+                let mut state = recorded.lock().unwrap();
+                if phase == VERIFY {
+                    assert!(!state.0, "nested frontier verification");
+                    observed.set_cancel_after_checks_for_test(checks - state.1);
+                    state.0 = true;
+                } else if phase == OUTER && state.0 {
+                    let remaining = observed.cancel_after_checks_remaining_for_test().unwrap();
+                    state.1 = checks - remaining;
+                    state.0 = false;
+                    if !observed.cancel_after_checks_tripped_for_test() {
+                        observed.set_cancel_after_checks_for_test(usize::MAX);
+                    }
+                }
+            });
+            let outer = cancellation.enter_phase(OUTER);
             let report = store
                 .reconcile_unit_summaries(&changed, RustUnitSummaries, &cancellation)
                 .unwrap_or_else(|error| {
                     panic!("checks={checks} leaked error instead of Ok(report): {error:?}")
                 });
+            drop(outer);
+            let (active, observed_checks) = *count.lock().unwrap();
+            assert!(!active, "frontier verification did not exit");
             if cancellation.cancel_after_checks_tripped_for_test() {
+                assert_eq!(observed_checks, checks, "cancellation missed verification");
                 assert!(report.cancelled, "checks={checks}: {report:?}");
                 assert!(report.failed.is_empty(), "checks={checks}: {report:?}");
-                assert_eq!(
-                    report.closed_versions, 0,
-                    "checks={checks}: cancelled pass retired versions: {report:?}"
-                );
-                cancelled_points += 1;
+                assert_eq!(report.closed_versions, 0, "checks={checks}: {report:?}");
             } else {
+                assert_eq!(observed_checks, checks - 1, "verifier check count changed");
+                assert!(observed_checks >= 2, "expected multiple verifier cancellation points: {observed_checks}");
                 assert!(!report.cancelled, "checks={checks}: {report:?}");
                 assert!(report.failed.is_empty(), "checks={checks}: {report:?}");
-                saw_completed = true;
+                completed = true;
                 break;
             }
         }
-        assert!(
-            cancelled_points >= 2,
-            "expected multiple cancellation boundaries, saw {cancelled_points}"
-        );
-        assert!(
-            saw_completed,
-            "expected reconciliation to complete within 65536 cancellation checks"
-        );
+        assert!(completed, "verification did not complete within 65536 checks");
     }
 
     #[test]
@@ -1125,32 +1153,35 @@ mod cancelled_inventory {
     fn cancellation_stops_carried_settlement_between_layers() {
         use brokk_bifrost_store::analyzer::store::rust_unit_summaries::RUST_CARRIED_SETTLEMENT_PHASE;
         let replay = KernelCommentReplay::chain();
-        // From the first check after settlement begins, stop each run one check
-        // later until a run completes. The chain settles b, c and top in three
+        // The chain settles b, c and top in three
         // layers of one settlement entry. Some three consecutive checks must all
         // run inside settlement with strictly more settled summaries each time:
         // the middle run returned cancelled after one layer settled and before a
         // later layer, which the next run settles, could settle. A check only
         // before and after the loop yields at most two such checks per entry.
-        // Warm one full replay so staged-writer setup and planner state are
-        // steady before sweeping single-check increments through settlement.
+        // Record the check count at each settlement entry in one full replay,
+        // then probe only the three checks that could span its three layers.
         let warmup = replay.run(usize::MAX, RUST_CARRIED_SETTLEMENT_PHASE);
         assert!(!warmup.timed_out && warmup.unchanged == 3, "{warmup:#?}");
         let mut observed = Vec::new();
-        for checks in replay.first_check_after(RUST_CARRIED_SETTLEMENT_PHASE).. {
-            let run = replay.run(checks, RUST_CARRIED_SETTLEMENT_PHASE);
-            let done = !run.timed_out;
-            observed.push((checks, run));
-            if done {
+        let inside =
+            |run: &PhaseCheck| run.recorded.as_deref() == Some(RUST_CARRIED_SETTLEMENT_PHASE);
+        for first in warmup.phase_checks {
+            for checks in first..first + 3 {
+                observed.push((checks, replay.run(checks, RUST_CARRIED_SETTLEMENT_PHASE)));
+            }
+            let runs = &observed[observed.len() - 3..];
+            if runs.iter().all(|(_, run)| inside(run))
+                && runs[0].1.unchanged < runs[1].1.unchanged
+                && runs[1].1.unchanged < runs[2].1.unchanged
+            {
                 break;
             }
         }
-        let inside =
-            |run: &PhaseCheck| run.recorded.as_deref() == Some(RUST_CARRIED_SETTLEMENT_PHASE);
-        assert!(inside(&observed[0].1), "{observed:#?}");
+        assert!(observed.first().is_some_and(|(_, run)| inside(run)), "first check after settlement entry ran outside it: {observed:#?}");
         assert!(
             observed
-                .windows(3)
+                .as_chunks::<3>().0.iter()
                 .any(|runs| runs.iter().all(|(_, run)| inside(run))
                     && runs[0].1.unchanged < runs[1].1.unchanged
                     && runs[1].1.unchanged < runs[2].1.unchanged),
@@ -1164,6 +1195,7 @@ mod cancelled_inventory {
         timed_out: bool,
         recorded: Option<String>,
         unchanged: usize,
+        phase_checks: Vec<usize>,
     }
 
     /// A comment-only kernel edit, replayed as an incremental update: a full
@@ -1244,6 +1276,7 @@ mod cancelled_inventory {
                 WorkspaceConfigurationInput, WorkspaceFileRow,
             };
             let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let original = workspace
                 .analyzer()
                 .selected_workspace_snapshots_for_reads()
@@ -1276,7 +1309,8 @@ mod cancelled_inventory {
             let before = capture(&workspace);
             let file = fixture.file(edited);
             file.write(edit).unwrap();
-            let _updated = workspace.update(&BTreeSet::from([file]));
+            let updated = workspace.update(&BTreeSet::from([file]));
+            crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
             let after = capture(&workspace);
             assert_ne!(before, after);
             let mut configuration = manifests
@@ -1361,7 +1395,7 @@ mod cancelled_inventory {
         /// Replay the edit, stopping at the `checks`th cancellation check, and
         /// report whether `phase` was entered and the phase that check ran in.
         fn run(&self, checks: usize, phase: &'static str) -> PhaseCheck {
-            use std::sync::Arc;
+            use std::sync::{Arc, Mutex};
             use std::sync::atomic::{AtomicBool, Ordering};
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 self.workspace.store().unwrap().as_ref(),
@@ -1374,12 +1408,19 @@ mod cancelled_inventory {
                 .unwrap();
             let entered = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&entered);
+            let counter = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+            let counting = counter.clone();
+            let phase_checks = Arc::new(Mutex::new(Vec::new()));
+            let phase_counts = Arc::clone(&phase_checks);
             let cancellation = CancellationToken::timeout_after_checks_for_test(checks)
                 .with_phase_sink(move |entered_phase| {
                     if entered_phase == phase {
                         seen.store(true, Ordering::SeqCst);
+                        let remaining = counting.cancel_after_checks_remaining_for_test().unwrap();
+                        phase_counts.lock().unwrap().push(usize::MAX - remaining + 1);
                     }
-                });
+                })
+                .combined_with_observing_self(&counter);
             let report = store
                 .reconcile_rust_crates_scoped_cancellable_for_test(&changed, scope, &cancellation)
                 .unwrap_or_else(|error| {
@@ -1388,11 +1429,13 @@ mod cancelled_inventory {
             assert!(report.failed.is_empty(), "checks={checks}: {report:?}");
             let timed_out = cancellation.is_timed_out();
             assert_eq!(report.cancelled, timed_out, "checks={checks}: {report:?}");
+            let phase_checks = phase_checks.lock().unwrap().clone();
             PhaseCheck {
                 entered: entered.load(Ordering::SeqCst),
                 timed_out,
                 recorded: cancellation.deadline_phase(),
                 unchanged: report.unchanged,
+                phase_checks,
             }
         }
 

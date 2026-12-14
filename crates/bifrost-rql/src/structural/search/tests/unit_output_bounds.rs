@@ -288,6 +288,7 @@ fn budget_telemetry_offsets_each_in_file_batch_target() {
         .file("src/caller.rs", "pub fn caller() { crate::a(); crate::a(); crate::a(); crate::a(); crate::a(); crate::b(); crate::b(); crate::b(); crate::b(); crate::b(); crate::b(); }\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let scope = AnalyzerQueryScope::new(analyzer);
     let mut targets = analyzer

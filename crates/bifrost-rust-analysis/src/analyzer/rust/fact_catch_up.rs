@@ -151,26 +151,6 @@ impl RustAnalyzer {
             )));
             return Err(RustCargoRouteError::Unavailable);
         }
-        // The requested source is repaired, but the summary reconciliation
-        // below covers the workspace. Its input contract requires every live
-        // Rust source to have facts, not just the file this read requested.
-        // Probe only on this repair path; ordinary declaration reads do not
-        // need a workspace-wide readiness check.
-        let remaining = self.rust_files_without_facts().map_err(|error| {
-            self.inner.record_store_error(
-                error.context("verifying Rust workspace facts before summary repair"),
-            );
-            RustCargoRouteError::Unavailable
-        })?;
-        if !remaining.is_empty() {
-            self.inner.record_store_error(
-                brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
-                    "Rust summary repair requires published facts for all live files: {remaining:?}"
-                )),
-            );
-            return Err(RustCargoRouteError::Unavailable);
-        }
-        self.inner.rederive_rust_summaries_after_live_repair();
         Ok(())
     }
 
@@ -187,8 +167,8 @@ impl RustAnalyzer {
         self.report_rust_fact_catch_up_failure();
     }
 
-    /// [`Self::ensure_rust_facts_caught_up`], but the repair and the summary
-    /// rederivation it causes have committed when this returns, however many
+    /// [`Self::ensure_rust_facts_caught_up`], but the repair has committed when
+    /// this returns, however many
     /// files are missing: nothing it starts outlives the call. The hosted
     /// resident server runs it before it installs a snapshot, so no repair
     /// publishes while a later read runs (#15007).
@@ -360,11 +340,6 @@ impl RustAnalyzer {
     fn verify_rust_fact_catch_up(&self) {
         let error = match self.rust_files_without_facts() {
             Ok(stale) if stale.is_empty() => {
-                // Every live file has published facts, so every unit member can
-                // publish the surface coordinates the summary writer needs.
-                // Derive the summaries the repair withdrew before reporting the
-                // generation ready.
-                self.inner.rederive_rust_summaries_after_live_repair();
                 self.set_rust_fact_readiness(RustFactReadiness::Ready);
                 return;
             }
@@ -549,6 +524,7 @@ mod tests {
     }
 
     fn importers(analyzer: &RustAnalyzer) -> brokk_bifrost_core::hash::HashSet<ProjectFile> {
+        crate::analyzer::rust::test_support::prepare_rust_for_test(analyzer);
         let lib = ProjectFile::new(analyzer.project().root().to_path_buf(), "src/lib.rs");
         let target = analyzer
             .declarations(&lib)
@@ -746,6 +722,7 @@ mod tests {
         assert!(importers(&analyzer).contains(&part));
 
         let updated = analyzer.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let _ = updated.get_analyzed_files();
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.analyzer_store().as_ref(),
@@ -784,6 +761,7 @@ mod tests {
         assert!(importers(&analyzer).contains(&part));
 
         let updated = analyzer.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let _ = updated.get_analyzed_files();
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.analyzer_store().as_ref(),

@@ -43,6 +43,7 @@ mod rust_departing_tests_tests {
         let analyzer = brokk_bifrost_rust_analysis::RustAnalyzer::from_project(
             brokk_bifrost_core::analyzer::project::TestProject::new(root.clone(), Language::Rust),
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let target = analyzer
             .declarations(&ProjectFile::new(root.clone(), "src/target.rs"))
             .into_iter()

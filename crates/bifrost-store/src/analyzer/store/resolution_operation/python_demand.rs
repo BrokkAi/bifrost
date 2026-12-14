@@ -6527,7 +6527,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for PythonRoute<'_, '_, '_> 
                         let mount = self.half.rules.ready.inventory.mount_record_by_ordinal(
                             SelectedResolutionMountOrdinal::new(self.half.fragment.ordinal()),
                         )?;
-                        brokk_bifrost_python::graph_support::retain_nearest_owning_root(
+                        brokk_bifrost_python::source_support::retain_nearest_owning_root(
                             std::path::Path::new(mount.persisted_relative_path()),
                             &mut candidates,
                             |candidate| candidate.1.clone(),
@@ -6639,7 +6639,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for PythonRoute<'_, '_, '_> 
                     SelectedResolutionMountOrdinal::new(self.half.fragment.ordinal()),
                 )?;
                 let mut candidates = conn.prepare_cached("SELECT target_container,source_root,admitted FROM python_unit_summary_spellings WHERE summary_id=?1 AND module_name=?2")?.query_map(rusqlite::params![unit,module], |row| Ok((row.get::<_,String>(0)?,std::path::PathBuf::from(row.get::<_,String>(1)?),row.get::<_,bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                brokk_bifrost_python::graph_support::retain_nearest_owning_root(
+                brokk_bifrost_python::source_support::retain_nearest_owning_root(
                     std::path::Path::new(mount.persisted_relative_path()),
                     &mut candidates,
                     |candidate| candidate.1.clone(),

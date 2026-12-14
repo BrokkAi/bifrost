@@ -182,6 +182,8 @@ pub(crate) enum TypestatePolicyCompileError {
     QueryIncomplete {
         completion: CodeQueryCompletion,
         detail: String,
+        /// The selector's own structured cause, when it reported one (#20280).
+        incompleteness: Option<brokk_bifrost_rql_api::structural::results::Incompleteness>,
     },
     SemanticProvider(SemanticProviderError),
     SemanticUnavailable(String),
@@ -5478,18 +5480,22 @@ fn compile_failure(failure: TypestatePolicyCompileFailure) -> TypestateCompilati
         ) => TypestateCompilationFailure::binding_plan_budget(message, work),
         TypestatePolicyCompileError::QueryIncomplete {
             completion: CodeQueryCompletion::Cancelled,
+            incompleteness,
             ..
         } => TypestateCompilationFailure::incomplete_many_with_work(
             vec![PolicyIncompleteReason::Cancelled],
             message,
             work,
-        ),
+        )
+        .with_incompleteness(incompleteness),
         TypestatePolicyCompileError::QueryIncomplete {
             completion: completion @ CodeQueryCompletion::Incomplete { .. },
+            incompleteness,
             ..
         }
         | TypestatePolicyCompileError::QueryIncomplete {
             completion: completion @ CodeQueryCompletion::ProvenSubset { .. },
+            incompleteness,
             ..
         } => {
             let mut reasons = super::evaluator::incomplete_reasons(&completion);
@@ -5497,6 +5503,7 @@ fn compile_failure(failure: TypestatePolicyCompileFailure) -> TypestateCompilati
                 reasons.push(PolicyIncompleteReason::PartialDiscovery);
             }
             TypestateCompilationFailure::incomplete_many_with_work(reasons, message, work)
+                .with_incompleteness(incompleteness)
         }
         TypestatePolicyCompileError::SemanticUnavailable(_)
         | TypestatePolicyCompileError::AmbiguousSemanticSite(_) => {
@@ -5556,6 +5563,7 @@ fn query_budget_error(
     TypestatePolicyCompileError::QueryIncomplete {
         completion: super::selector_compiler::incomplete_code_query_completion(code),
         detail: detail.into(),
+        incompleteness: None,
     }
 }
 
@@ -5567,14 +5575,18 @@ fn typestate_selector_error(
             completion,
             detail,
             reuse,
-            ..
+            incompleteness,
         } => {
             if let Some(evaluation) =
                 brokk_bifrost_core::analyzer::carried_context::current_evaluation()
             {
                 evaluation.join(reuse);
             }
-            TypestatePolicyCompileError::QueryIncomplete { completion, detail }
+            TypestatePolicyCompileError::QueryIncomplete {
+                completion,
+                detail,
+                incompleteness,
+            }
         }
         super::selector_compiler::PolicySelectorSessionError::Unavailable(detail) => {
             TypestatePolicyCompileError::SemanticUnavailable(detail)
@@ -5595,7 +5607,11 @@ fn require_uninterrupted_semantic_outcome<T>(
     super::selector_compiler::semantic_outcome_failure(outcome, operation).map_or(
         Ok(()),
         |(completion, detail)| {
-            Err(TypestatePolicyCompileError::QueryIncomplete { completion, detail })
+            Err(TypestatePolicyCompileError::QueryIncomplete {
+                completion,
+                detail,
+                incompleteness: None,
+            })
         },
     )
 }
@@ -5761,6 +5777,7 @@ fn cfg_algorithm_error(
         CfgAlgorithmError::Cancelled { .. } => TypestatePolicyCompileError::QueryIncomplete {
             completion: CodeQueryCompletion::Cancelled,
             detail: format!("{operation} was cancelled"),
+            incompleteness: None,
         },
         CfgAlgorithmError::ExceededBudget(exceeded) => query_budget_error(
             CodeQueryDiagnosticCode::SemanticBudgetExhausted,
@@ -7490,6 +7507,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
                 return Err(TypestatePolicyCompileError::QueryIncomplete {
                     completion: CodeQueryCompletion::Cancelled,
                     detail: "enclosing-procedure lookup was cancelled".to_owned(),
+                    incompleteness: None,
                 });
             }
             ProcedureRangeLookupStatus::BudgetExhausted => {
@@ -8549,6 +8567,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
             return Err(TypestatePolicyCompileError::QueryIncomplete {
                 completion: CodeQueryCompletion::Cancelled,
                 detail: "formal-parameter layout resolution was cancelled".to_owned(),
+                incompleteness: None,
             });
         }
         if !self.selectors.execution_budget().charge_traversal(1) {
@@ -11623,6 +11642,125 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Fails compilation with a selector stop that carries a structured cause,
+    /// through the same conversions the production compile uses.
+    /// A selector stop carrying `cause`, as an incomplete or a cancelled query.
+    struct SelectorStopAdapter {
+        cancelled: bool,
+        cause: brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause,
+    }
+
+    impl crate::projection::sealed::TypestateAdapter for SelectorStopAdapter {}
+
+    impl TypestatePolicyEvaluator for SelectorStopAdapter {
+        fn compilation_hashes(
+            &self,
+            _policy: &LoadedPolicy,
+            _spec: &ResolvedTypestatePolicySpec,
+            _context: &PolicyEvaluationContext<'_>,
+            _subject_scope: CodeQueryExecutionScope<'_>,
+            _budget: &PolicyBudget,
+        ) -> Result<TypestateCompilationHashes, TypestateCompilationFailure> {
+            let error = typestate_selector_error(
+                super::super::selector_compiler::PolicySelectorSessionError::Incomplete {
+                    completion: if self.cancelled {
+                        CodeQueryCompletion::Cancelled
+                    } else {
+                        super::super::selector_compiler::incomplete_code_query_completion(
+                            CodeQueryDiagnosticCode::SemanticProviderFailed,
+                        )
+                    },
+                    detail: "selector stopped".to_owned(),
+                    incompleteness: Some(
+                        brokk_bifrost_rql_api::structural::results::Incompleteness::Operational(
+                            self.cause,
+                        ),
+                    ),
+                    reuse: ReuseVerdict::Content,
+                },
+            );
+            Err(compile_failure(TypestatePolicyCompileFailure {
+                error,
+                work: PolicyWorkReport::default(),
+            }))
+        }
+
+        fn evaluate_typestate(
+            &self,
+            _authority: &TypestateProjectionAuthority,
+            _policy: &LoadedPolicy,
+            _spec: &ResolvedTypestatePolicySpec,
+            _context: &PolicyEvaluationContext<'_>,
+            _budget: &PolicyBudget,
+        ) -> TypestateProjectionPayload {
+            unreachable!("a failed compile stops before evaluation")
+        }
+    }
+
+    #[test]
+    #[hardwon("#20280: typestate_selector_error dropped the selector's structured incompleteness")]
+    fn selector_stop_reports_its_structured_execution_cause() {
+        use crate::evaluator::{DefaultPolicyEvaluator, PolicyEvaluator};
+
+        let source = crate::test_support::typestate_policy_source("test.selector-stop", "Stop");
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/main.rs", "fn run() {}\n")
+            .file("policy.rqlp", &source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let catalogs = Arc::new(crate::catalog::TaintCatalogRegistry::new_without_workspace(
+            Default::default(),
+        ));
+        let mut registry = PolicyRegistry::new_for_workspace(
+            project.root().to_path_buf(),
+            catalogs,
+            Default::default(),
+        )
+        .unwrap();
+        let policy = registry
+            .load_policy_path_with_analyzer(
+                std::path::Path::new("policy.rqlp"),
+                workspace.analyzer(),
+            )
+            .unwrap();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let context = PolicyEvaluationContext {
+            acceptance_hint: None,
+            analyzer: workspace.analyzer(),
+            workspace: Some(&workspace),
+            flow_state: &flow,
+            root_memo: None,
+            cancellation: None,
+            cvss_overlays: &[],
+            organizational_risk: &[],
+            incremental: None,
+            identifier_typos: None,
+        };
+        use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause;
+        // Both the incomplete and the cancelled selector branches must keep it.
+        for (cancelled, cause, expected) in [
+            (false, DiagnosticExecutionCause::Provider, "provider"),
+            (true, DiagnosticExecutionCause::Cancelled, "cancelled"),
+        ] {
+            let adapter = SelectorStopAdapter { cancelled, cause };
+            let run = DefaultPolicyEvaluator::new()
+                .with_typestate(&adapter)
+                .evaluate(policy, &context, &mut PolicyBudget::default())
+                .unwrap();
+            assert!(
+                matches!(run.completion(), PolicyRunCompletion::Inconclusive { .. }),
+                "{run:#?}"
+            );
+            let causes = serde_json::to_value(run.diagnostic_causes()).unwrap();
+            assert!(
+                causes.as_array().unwrap().iter().any(|cause| {
+                    cause["code"] == "evaluation_failure" && cause["execution_cause"] == expected
+                }),
+                "cancelled={cancelled}: the selector's {expected} cause must reach the report: {causes}"
+            );
+        }
     }
 
     #[test]

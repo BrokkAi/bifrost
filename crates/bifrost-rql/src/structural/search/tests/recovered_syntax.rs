@@ -307,6 +307,7 @@ fn excluded_rust_method_rows_preserve_incomplete_file_facts() {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let file = project.file("src/lib.rs");
     let facts = workspace
         .analyzer()

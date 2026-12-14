@@ -1849,6 +1849,51 @@ fn all_policy_metadata_reservations_preserve_the_emergency_allowance() {
 }
 
 #[test]
+fn max_batch_policy_metadata_reservations_preserve_the_emergency_allowance() {
+    let maximum = PolicyBatchBudget::default().max_policies();
+    let policies = (0..maximum).map(retention_policy).collect::<Vec<_>>();
+    let per_policy = crate::budget::PolicyBudget::builder()
+        .with_max_findings(0)
+        .unwrap()
+        .build()
+        .unwrap();
+    let budget = PolicyBatchBudget::builder()
+        .with_per_policy(per_policy)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut builder = PolicyReportBuilder::new(budget, maximum).unwrap();
+    let dimensions = [
+        "policy/evaluator_retention",
+        "policy/findings",
+        "policy/retained_report_bytes",
+        "batch/retained_report_bytes",
+    ];
+    for policy in &policies {
+        let mut run = report_run(
+            policy,
+            PolicyAnalysisType::Match,
+            PolicyRunCompletion::Complete,
+        );
+        for dimension in dimensions {
+            run.work_mut()
+                .add_retention_omitted_findings_for_dimension(dimension, 1);
+        }
+        builder
+            .register_policy(PolicyRuleDescriptor::from_loaded(policy), run)
+            .unwrap();
+    }
+    let before = builder.emergency_allowance;
+    let candidates = policies.iter().map(|p| vec![report_finding(p)]).collect();
+    assert_eq!(
+        builder.retain_policy_findings(candidates).unwrap().len(),
+        maximum
+    );
+    assert_eq!(builder.emergency_allowance, before);
+    builder.finish().unwrap();
+}
+
+#[test]
 fn simultaneous_byte_refusals_count_a_dropped_finding_once() {
     let policy = loaded_match_policy();
     let finding = report_finding(&policy);

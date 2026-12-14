@@ -14,8 +14,9 @@ pub use brokk_bifrost_resolution::operation::rust::{
     SelectedRustCallerReferenceOutcome, SelectedRustDefinitionSemanticOutcome,
     SelectedRustFileContextOutcome, SelectedRustGapFrontier, SelectedRustGapFrontierKind,
     SelectedRustMacroAnchor, SelectedRustMacroExpansionGap, SelectedRustMemberAttribution,
-    SelectedRustMemberReach, SelectedRustReferenceAnswer, SelectedRustSourceDefinition,
-    SelectedRustSourceDefinitionProjection, SelectedRustTypeProjection,
+    SelectedRustMemberReach, SelectedRustReferenceAnswer, SelectedRustRowBindingCandidatesOutcome,
+    SelectedRustSourceDefinition, SelectedRustSourceDefinitionProjection,
+    SelectedRustTypeProjection,
 };
 use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
 use brokk_bifrost_store_api::selection::run_selected_resolution_legacy;
@@ -81,6 +82,9 @@ mod java_qualified_super;
 #[doc(hidden)]
 pub mod jvm_demand;
 pub mod jvm_direct_supertypes;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod jvm_gap_reader;
 mod jvm_hierarchy_order;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -3912,6 +3916,7 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
         let mut shared = BTreeSet::new();
         let mut local = BTreeSet::new();
         let mut callable_boundaries = callable_import_boundaries;
+        let mut go_unindexed_imports = HashMap::<_, BTreeSet<_>>::default();
         if !callable_boundaries.is_empty() {
             let mut content = callable_boundaries
                 .iter()
@@ -4014,6 +4019,7 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
                     let Some((candidate, path)) = bridge.compile(&identities, &self.lexical_source(), cancellation, session)? else {
                         return Ok(false);
                     };
+                    go_unindexed_imports.entry(bridge.import().definition).or_default().insert(bridge.unindexed_provider().cloned());
                     if let Some(previous) = go_import_derivations.insert(candidate, bridge)
                         && previous != bridge {
                             return Err(StoreError::new(format!(
@@ -4067,6 +4073,7 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
                 ),
                 contextual_reverse_inventory_completion: completion,
                 callable_static_import_boundaries: callable_boundaries.into_iter().collect(),
+                go_unindexed_imports: Arc::new(go_unindexed_imports),
                 go_package_inventory_complete,
                 go_package_inventory_fragments,
                 declaration_access_source,
@@ -4416,6 +4423,7 @@ enum JvmModelServices<'a> {
 struct SelectedExternalProviderState {
     families: std::collections::HashMap<String, super::resolution_typed::ExternalProviderFamily>,
     jvm_inventory_refusal: Option<crate::analyzer::semantic_model::FamilyOpen>,
+    provider_stop: Option<brokk_bifrost_resolution::operation::services::ExternalInventoryStop>,
 }
 
 pub struct ReadySelectedResolution<'store: 'input, 'input> {
@@ -5622,6 +5630,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             JvmModelServices::NotJvmOperation => SelectedExternalProviderState {
                 families: std::collections::HashMap::new(),
                 jvm_inventory_refusal: None,
+                provider_stop: None,
             },
             JvmModelServices::IntrinsicOnly => SelectedExternalProviderState {
                 families: std::collections::HashMap::from([(
@@ -5629,6 +5638,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                     ExternalProviderFamily::Jvm,
                 )]),
                 jvm_inventory_refusal: None,
+                provider_stop: None,
             },
             JvmModelServices::Available { analyzer, models } => {
                 let clock = match models.as_deref() {
@@ -5649,7 +5659,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                                 ExternalProviderFamily::Jvm,
                             );
                             for provider in nominal_rules::jvm_external_owner_relations()
-                                .providers(Some(analyzer), models)
+                                .providers(Some(analyzer), models)?
                             {
                                 insert_external_provider_family(
                                     &mut families,
@@ -5678,15 +5688,20 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                                 .map(String::as_str)
                                 .collect::<std::collections::HashSet<_>>();
                             families.retain(|id, _| kept.contains(id.as_str()));
-                            families
-                                .into_iter()
-                                .filter_map(|(id, family)| family.map(|family| (id, family)))
-                                .collect()
+                            Ok::<_, brokk_bifrost_resolution::operation::services::ExternalInventoryStop>(
+                                families.into_iter()
+                                    .filter_map(|(id, family)| family.map(|family| (id, family)))
+                                    .collect()
+                            )
                         },
                     );
-                SelectedExternalProviderState {
-                    families,
-                    jvm_inventory_refusal: None,
+                match families {
+                    Ok(families) => SelectedExternalProviderState { families, jvm_inventory_refusal: None, provider_stop: None },
+                    Err(brokk_bifrost_resolution::operation::services::ExternalInventoryStop::NotPrepared) => {
+                        let open = crate::analyzer::semantic_model::FamilyOpen::jvm("external inventory providers are not prepared");
+                        analyzer.record_model_family_open(open);
+                        SelectedExternalProviderState { families: Default::default(), jvm_inventory_refusal: Some(open), provider_stop: Some(brokk_bifrost_resolution::operation::services::ExternalInventoryStop::NotPrepared) }
+                    }
                 }
             }
             JvmModelServices::MissingAnalyzerServices { models } => {
@@ -5694,6 +5709,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                     return SelectedExternalProviderState {
                         families: std::collections::HashMap::new(),
                         jvm_inventory_refusal: Some(self.refuse_missing_jvm_analyzer_services()),
+                        provider_stop: None,
                     };
                 }
                 let mut families = std::collections::HashMap::new();
@@ -5714,6 +5730,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                         .filter_map(|(id, family)| family.map(|family| (id, family)))
                         .collect(),
                     jvm_inventory_refusal: None,
+                    provider_stop: None,
                 }
             }
         }
@@ -5747,8 +5764,18 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             .generation())
     }
 
-    fn selected_jvm_external_providers(&self) -> Result<Vec<String>> {
+    fn selected_jvm_external_providers(
+        &self,
+    ) -> Result<
+        std::result::Result<
+            Vec<String>,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        >,
+    > {
         let state = self.selected_external_provider_state();
+        if let Some(stop) = state.provider_stop {
+            return Ok(Err(stop));
+        }
         if let Some(open) = state.jvm_inventory_refusal {
             return Err(StoreError::new(open.reason));
         }
@@ -5763,7 +5790,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             .collect::<Vec<_>>();
         providers.sort_unstable();
         providers.dedup();
-        Ok(providers)
+        Ok(Ok(providers))
     }
 
     /// Re-observe a retained typed source question without resolving members or slots.
@@ -5919,6 +5946,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
         let SelectedExternalProviderState {
             families,
             jvm_inventory_refusal,
+            provider_stop: _,
         } = self.selected_external_provider_state();
         let mut providers = families
             .iter()
@@ -6791,6 +6819,9 @@ pub struct SelectedResolutionOperation<'store: 'input, 'input> {
     >,
     jvm_package_presence_memo: RefCell<jvm_context::JvmPackagePresenceMemo>,
     jvm_model_selection: std::cell::OnceCell<Option<(String, [u8; 32], bool)>>,
+    jvm_acquisition_memo: RefCell<jvm_context::JvmAcquisitionMemo>,
+    jvm_acquisition_obligations:
+        RefCell<HashMap<SemanticId, crate::analyzer::resolution::QueryObligation>>,
     jvm_declared_type_memo: RefCell<jvm_context::JvmDeclaredTypeMemo>,
     jvm_declared_owner_memo: RefCell<jvm_context::JvmDeclaredOwnerMemo>,
     jvm_declaration_package_memo: RefCell<jvm_context::JvmDeclarationPackageMemo>,
@@ -6800,7 +6831,7 @@ pub struct SelectedResolutionOperation<'store: 'input, 'input> {
             super::jvm_external_publication::JvmInventoryMemoValue<bool>,
         >,
     >,
-    jvm_external_provider_ids: std::cell::OnceCell<std::result::Result<Vec<String>, String>>,
+    jvm_external_provider_ids: std::cell::OnceCell<Vec<String>>,
     jvm_on_demand_type_ranks: RefCell<ExactReadMemo<SemanticId, jvm_demand::JvmBindingPrecedence>>,
     /// Complete node/visibility reads for distinct selected JVM inputs.
     jvm_endpoint_memo: RefCell<jvm_context::JvmEndpointMemo>,
@@ -6813,15 +6844,29 @@ pub struct SelectedResolutionOperation<'store: 'input, 'input> {
 
 impl SelectedResolutionOperation<'_, '_> {
     pub(super) fn jvm_external_provider_ids(&self) -> Result<&[String]> {
-        let cached = self.jvm_external_provider_ids.get_or_init(|| {
-            self.ready
-                .selected_jvm_external_providers()
-                .map_err(|error| error.to_string())
-        });
-        match cached {
-            Ok(providers) => Ok(providers.as_slice()),
-            Err(reason) => Err(StoreError::new(reason.clone())),
+        self.try_jvm_external_provider_ids()?
+            .map_err(|_| StoreError::new("external inventory providers are not prepared"))
+    }
+
+    pub(super) fn try_jvm_external_provider_ids(
+        &self,
+    ) -> Result<
+        std::result::Result<
+            &[String],
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        >,
+    > {
+        if let Some(cached) = self.jvm_external_provider_ids.get() {
+            return Ok(Ok(cached.as_slice()));
         }
+        let providers = match self.ready.selected_jvm_external_providers()? {
+            Ok(providers) => providers,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        Ok(Ok(self
+            .jvm_external_provider_ids
+            .get_or_init(|| providers)
+            .as_slice()))
     }
 }
 
@@ -6894,6 +6939,17 @@ thread_local! {
     static NESTED_RUST_SELECTED_OPERATION_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    static RUST_SELECTED_OPERATION_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Read and reset every Rust selected-operation opening on this thread,
+/// nested or not.
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_rust_selected_operation_opens_for_test() -> usize {
+    RUST_SELECTED_OPERATION_OPENS.with(|count| count.replace(0))
+}
+
 /// Read and reset nested Rust selected-operation openings on this thread.
 #[cfg(all(debug_assertions, any(test, feature = "test-support")))]
 pub fn take_nested_rust_selected_operation_opens_for_test() -> usize {
@@ -6911,6 +6967,7 @@ struct RustSelectedNestingGuard {
 impl RustSelectedNestingGuard {
     fn new(rust: bool) -> Self {
         if rust {
+            RUST_SELECTED_OPERATION_OPENS.with(|count| count.set(count.get() + 1));
             OPEN_RUST_SELECTED_OPERATIONS.with(|open| {
                 let depth = open.get();
                 // #9213: restore the global assertion after the remaining shared
@@ -7953,6 +8010,7 @@ pub fn unprojected_rows_reason(
 #[doc(hidden)]
 pub enum SelectedRustDefinitionSemanticMapOutcome {
     Ready(HashMap<CodeUnit, SemanticId>),
+    Unavailable,
     Cancelled,
 }
 
@@ -8181,6 +8239,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             .selected_definition_semantics_for_mount(mount_ordinal, cancellation)?
         {
             SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows,
+            SelectedDefinitionSemanticReadOutcome::Unavailable => {
+                self.ready.refuse_selected_read_reuse();
+                return Ok(SelectedRustDefinitionSemanticMapOutcome::Unavailable);
+            }
             SelectedDefinitionSemanticReadOutcome::Cancelled => {
                 return Ok(SelectedRustDefinitionSemanticMapOutcome::Cancelled);
             }
@@ -8242,6 +8304,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             .selected_definition_semantics_for_mount(mount_ordinal, cancellation)?
         {
             SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows,
+            SelectedDefinitionSemanticReadOutcome::Unavailable => {
+                self.ready.refuse_selected_read_reuse();
+                return Ok(SelectedRustDefinitionSemanticOutcome::Unavailable);
+            }
             SelectedDefinitionSemanticReadOutcome::Cancelled => {
                 return Ok(SelectedRustDefinitionSemanticOutcome::Cancelled);
             }
@@ -8279,11 +8345,16 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             by_mount.entry(mount).or_default().push(unit);
         }
         for (mount, units) in by_mount {
-            let SelectedRustDefinitionSemanticMapOutcome::Ready(definitions) =
-                self.selected_rust_definition_semantics_for_mount(mount, cancellation)?
-            else {
-                return Ok(false);
-            };
+            let definitions =
+                match self.selected_rust_definition_semantics_for_mount(mount, cancellation)? {
+                    SelectedRustDefinitionSemanticMapOutcome::Ready(definitions) => definitions,
+                    SelectedRustDefinitionSemanticMapOutcome::Cancelled => return Ok(false),
+                    SelectedRustDefinitionSemanticMapOutcome::Unavailable => {
+                        return Err(StoreError::stale_resolution(
+                            "selected Rust definition inventory unavailable",
+                        ));
+                    }
+                };
             if !units
                 .iter()
                 .all(|unit| definitions.contains_key(unit.physical_unit()))
@@ -8304,6 +8375,9 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             SelectedRustDefinitionSemanticOutcome::Found(semantic) => semantic,
             SelectedRustDefinitionSemanticOutcome::Missing => {
                 return Ok(SelectedRustBindingDefinitionOutcome::Missing);
+            }
+            SelectedRustDefinitionSemanticOutcome::Unavailable => {
+                return Ok(SelectedRustBindingDefinitionOutcome::Unavailable);
             }
             SelectedRustDefinitionSemanticOutcome::Cancelled => {
                 return Ok(SelectedRustBindingDefinitionOutcome::Cancelled);
@@ -8326,6 +8400,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<SelectedRustBindingDefinitionUnitsOutcome> {
+        if cancellation.is_cancelled() {
+            return Ok(SelectedRustBindingDefinitionUnitsOutcome::Cancelled);
+        }
+        let _snapshot = self.ready.inventory.source_fact_read_lease()?;
         let admitted_definitions = self
             .ready
             .inventory
@@ -8346,6 +8424,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 .selected_definition_semantics_for_mount(mount.ordinal(), cancellation)?
             {
                 SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows,
+                SelectedDefinitionSemanticReadOutcome::Unavailable => {
+                    self.ready.refuse_selected_read_reuse();
+                    return Ok(SelectedRustBindingDefinitionUnitsOutcome::Unavailable);
+                }
                 SelectedDefinitionSemanticReadOutcome::Cancelled => {
                     return Ok(SelectedRustBindingDefinitionUnitsOutcome::Cancelled);
                 }
@@ -13468,7 +13550,6 @@ type BoundaryImportProjection = (
 
 /// Structured `(owner_segments, imported_name)` pairs and dotted import paths
 /// proved by the selected external-boundary binding rows.
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 fn boundary_import_witnesses(
     ready: &ReadySelectedResolution<'_, '_>,
     completion: &ResolutionCompletion,
@@ -13491,24 +13572,21 @@ fn boundary_import_witnesses(
             all_coordinates_witnessed = false;
             continue;
         };
-        let mut statement = ready
-            .inventory
-            .connection()
-            .prepare_cached(rust_crate_context::BOUNDARY_IMPORT_NAMES)?;
+        use super::selected_read::queries::rust::{
+            BoundaryImportKey, BoundaryImportNames, BoundaryImportUnits,
+        };
+        let read = ready.recorded_read();
+        let content = read.mount_content_by_ordinal(ordinal)?;
+        let units = read.selection::<BoundaryImportUnits>(&content)?;
+        let rows = read.selection::<BoundaryImportNames>(&BoundaryImportKey {
+            content,
+            mount_ordinal: ordinal,
+            semantic_key: key,
+            units,
+        })?;
         let mut reason_has_witness = false;
         let mut reason_coordinates = Vec::new();
-        for row in statement.query_map(rusqlite::params![ordinal, key], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, u32>(4)?,
-                row.get::<_, Option<u32>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })? {
+        for row in rows {
             let (
                 segments,
                 name,
@@ -13518,7 +13596,7 @@ fn boundary_import_witnesses(
                 native_scope,
                 module_path,
                 bound_name,
-            ) = row?;
+            ) = row;
             use super::selected_read::queries::rust::{BoundaryBinderSpan, BoundaryBinderSpanKey};
             let read = ready.recorded_read();
             let spans = read.selection::<BoundaryBinderSpan>(&BoundaryBinderSpanKey {
@@ -13676,7 +13754,7 @@ fn obligation_source_site_details(
     site: &SelectedDiagnosticSiteRange,
     source: native_units::SelectedCallDiagnosticSource<'_>,
     (line, column): (usize, usize),
-) -> Result<Option<serde_json::Value>> {
+) -> Result<Option<brokk_bifrost_core::analyzer::query_read_incomplete::NativeReasonSite>> {
     if source.blob_oid != site.blob_oid {
         return Ok(None);
     }
@@ -13691,14 +13769,15 @@ fn obligation_source_site_details(
     let retained_spelling = (spelling.len()
         <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES)
         .then_some(spelling);
-    let mut detail = serde_json::json!({
-        "path": crate::path_utils::workspace_relative_slash_path(site.file.rel_path()),
-        "line": line, "column": column, "spelling": retained_spelling,
-    });
-    if retained_spelling.is_none() {
-        detail["spelling_omitted_bytes"] = serde_json::json!(spelling.len());
-    }
-    Ok(Some(detail))
+    Ok(Some(
+        brokk_bifrost_core::analyzer::query_read_incomplete::NativeReasonSite {
+            path: crate::path_utils::workspace_relative_slash_path(site.file.rel_path()).into(),
+            line,
+            column,
+            spelling: retained_spelling.map(Into::into),
+            spelling_omitted_bytes: retained_spelling.is_none().then_some(spelling.len()),
+        },
+    ))
 }
 
 /// Source text supplies spelling and coordinates only, never source structure.
@@ -13712,7 +13791,9 @@ fn obligation_site_details_batch(
     sites: &[(u32, i64)],
     sources: &dyn native_units::SelectedCallDiagnosticSources,
     cancellation: &CancellationToken,
-) -> Result<Option<Vec<Option<serde_json::Value>>>> {
+) -> Result<
+    Option<Vec<Option<brokk_bifrost_core::analyzer::query_read_incomplete::NativeReasonSite>>>,
+> {
     let Some(ranges) = super::resolution::read_resolution_statement(
         ready.inventory.connection(),
         cancellation,
@@ -13731,9 +13812,11 @@ fn diagnostic_source_details_by_file(
     mut render_file: impl FnMut(
         &ProjectFile,
         Vec<(usize, SelectedDiagnosticSiteRange)>,
-        &mut [Option<serde_json::Value>],
+        &mut [Option<brokk_bifrost_core::analyzer::query_read_incomplete::NativeReasonSite>],
     ) -> Result<()>,
-) -> Result<Option<Vec<Option<serde_json::Value>>>> {
+) -> Result<
+    Option<Vec<Option<brokk_bifrost_core::analyzer::query_read_incomplete::NativeReasonSite>>>,
+> {
     let count = ranges.len();
     let mut files = BTreeMap::<ProjectFile, Vec<(usize, SelectedDiagnosticSiteRange)>>::new();
     for (index, site) in ranges.into_iter().enumerate() {
@@ -13765,7 +13848,7 @@ fn diagnostic_source_details_by_file(
 fn render_diagnostic_source_file(
     mut locations: Vec<(usize, SelectedDiagnosticSiteRange)>,
     source: native_units::SelectedCallDiagnosticSource<'_>,
-    details: &mut [Option<serde_json::Value>],
+    details: &mut [Option<brokk_bifrost_core::analyzer::query_read_incomplete::NativeReasonSite>],
     cancellation: &CancellationToken,
 ) -> Result<()> {
     if !locations
@@ -13793,7 +13876,9 @@ fn diagnostic_source_details_batch(
     ranges: Vec<Option<SelectedDiagnosticSiteRange>>,
     sources: &dyn native_units::SelectedCallDiagnosticSources,
     cancellation: &CancellationToken,
-) -> Result<Option<Vec<Option<serde_json::Value>>>> {
+) -> Result<
+    Option<Vec<Option<brokk_bifrost_core::analyzer::query_read_incomplete::NativeReasonSite>>>,
+> {
     diagnostic_source_details_by_file(ranges, cancellation, |file, locations, details| {
         let source = sources.source(file);
         if cancellation.is_cancelled() {
@@ -14060,7 +14145,13 @@ fn standalone_diagnostic_source_details_batch(
         })?;
     // Decoration is provisional. The enclosing point request observes this
     // same token before selected publication and reports cancellation.
-    Ok(details.unwrap_or_else(|| vec![None; count]))
+    Ok(details
+        .unwrap_or_else(|| vec![None; count])
+        .into_iter()
+        .map(|site| {
+            site.map(|site| serde_json::to_value(site).expect("diagnostic site serializes"))
+        })
+        .collect())
 }
 
 /// Legacy obligation diagnostics read through Project and reuse snapshots in
@@ -14191,7 +14282,8 @@ fn obligation_site_details(
     )?;
     Ok(details
         .pop()
-        .expect("one source site has one rendered slot"))
+        .expect("one source site has one rendered slot")
+        .map(|site| serde_json::to_value(site).expect("diagnostic site serializes")))
 }
 
 struct PendingObligationDiagnostic {
@@ -14954,6 +15046,11 @@ fn public_rust_call_evidence(
             return Ok(None);
         };
         details
+            .into_iter()
+            .map(|site| {
+                site.map(|site| serde_json::to_value(site).expect("diagnostic site serializes"))
+            })
+            .collect()
     };
 
     let mut details = inputs.into_iter().zip(details);
@@ -16924,6 +17021,8 @@ impl AnalyzerStore {
                             jvm_package_uncertainty_memo: RefCell::default(),
                             jvm_package_presence_memo: RefCell::default(),
                             jvm_model_selection: std::cell::OnceCell::new(),
+                            jvm_acquisition_memo: RefCell::default(),
+                            jvm_acquisition_obligations: RefCell::default(),
                             jvm_declared_type_memo: RefCell::default(),
                             jvm_declared_owner_memo: RefCell::default(),
                             jvm_declaration_package_memo: RefCell::default(),
@@ -19263,7 +19362,8 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let definition = match self.locate_rust_definition(target, cancellation)? {
             SelectedRustDefinitionSemanticOutcome::Found(definition) => definition,
-            SelectedRustDefinitionSemanticOutcome::Missing => {
+            SelectedRustDefinitionSemanticOutcome::Missing
+            | SelectedRustDefinitionSemanticOutcome::Unavailable => {
                 return Ok(SelectedResolutionOperationOutcome::Unavailable(
                     SelectedResolutionUnavailable::MissingDefinitionUnit {
             reason: crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,

@@ -1005,7 +1005,7 @@ pub(crate) fn selected_external_route(
                     // A sysroot crate (`extern crate alloc;`) is in every
                     // extern prelude without a Cargo dependency, so the
                     // dependency inventory neither selects nor rejects it.
-                    if brokk_bifrost_rust::usage_walks::rust_sysroot_extern_prelude_name(name) {
+                    if brokk_bifrost_rust::owner_proof::rust_sysroot_extern_prelude_name(name) {
                         return ExternalRoute::Selected(claim_route(name));
                     }
                     let Ok(routes) = rust.file_routes(file, Some(&|| !cancellation.is_cancelled()))
@@ -1081,7 +1081,7 @@ pub(crate) fn selected_external_route(
 
 /// Whether something other than a cfg-unknown import of `root_name` could bind
 /// it: a crate-root `extern crate X as <root_name>;`, `--extern` flags, an extern-prelude
-/// crate (`RustUsageWalks::is_in_extern_prelude`: sysroot, dependency, own library), a name the language prelude injects, or a declared
+/// crate (`RustOwnerProof::is_in_extern_prelude`: sysroot, dependency, own library), a name the language prelude injects, or a declared
 /// dependency (unless `bare_crate` names that same crate, where both alternatives
 /// agree). `Err` is the route to return when the answer cannot be read.
 fn extern_or_prelude_may_bind(
@@ -1096,16 +1096,17 @@ fn extern_or_prelude_may_bind(
     use brokk_bifrost_rust::prelude::{RustPreludeNamespace, rust_prelude_candidate};
     let query_scope = AnalyzerQueryScope::new(rust);
     let keep_going = || !cancellation.is_cancelled();
-    let walks = brokk_bifrost_rust::usage_walks::RustUsageWalks::new_certified_while(
+    let proof = brokk_bifrost_rust::owner_proof::RustOwnerProof::new_while(
         rust,
         query_scope.token(),
         &keep_going,
+        true,
     )
     .map_err(|_| ExternalRoute::Unavailable)?;
     // A crate-root `extern crate X as <root>;` puts the alias in the extern
     // prelude of every module. Unreadable roots fail closed. `--extern` flags
     // may bind any name the manifests do not declare.
-    if walks
+    if proof
         .crate_root_has_extern_crate_alias_for(file, root_name)
         .unwrap_or(true)
         || extern_prelude_open
@@ -1125,7 +1126,7 @@ fn extern_or_prelude_may_bind(
     // The extern prelude: the sysroot crates, a declared dependency, and the
     // package's own library under its crate name (visible to bin, test, bench
     // and example targets). An unreadable dependency answer is open too.
-    Ok(walks.is_in_extern_prelude(file, root_name)
+    Ok(proof.is_in_extern_prelude(file, root_name)
         || rust_prelude_candidate(root_name, RustPreludeNamespace::Type)
         || rust_prelude_candidate(root_name, RustPreludeNamespace::Value)
         || routes.has_available_declared_dependency(file, root_name) != Some(false))
@@ -1201,6 +1202,62 @@ fn reference_selects_owner(
 mod tests {
     use super::*;
     use brokk_bifrost_core::analyzer::{Range, usages::reference_site::ResolvedReferenceSite};
+
+    #[test]
+    fn extern_prelude_refuses_open_route() {
+        let (_fixture, analyzer) = super::super::super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='route_open'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='../../../unavailable.rs'\n",
+            ),
+            ("src/lib.rs", "pub fn f() {}"),
+        ]);
+        let file = super::super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let result = brokk_bifrost_rust::graph_support::with_usage_read_frame(&analyzer, || {
+            extern_or_prelude_may_bind(
+                &analyzer,
+                &file,
+                &Default::default(),
+                "outside",
+                None,
+                false,
+            )
+        });
+        assert!(matches!(result, Ok(true) | Err(ExternalRoute::Unavailable)));
+        assert!(
+            !scope.captured_read_incompleteness().is_empty(),
+            "route path must record its open evidence"
+        );
+    }
+
+    #[test]
+    fn extern_prelude_owner_proof_keeps_open_routes_open() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, QueryScope};
+        let (_fixture, analyzer) = super::super::super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='route_open'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='../../../unavailable.rs'\n",
+            ),
+            ("src/lib.rs", "pub fn f() {}"),
+        ]);
+        let file = super::super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        brokk_bifrost_rust::graph_support::with_usage_read_frame(&analyzer, || {
+            let proof = brokk_bifrost_rust::owner_proof::RustOwnerProof::new_while(
+                &analyzer,
+                scope.token(),
+                &|| true,
+                true,
+            )
+            .unwrap();
+            assert!(!proof.is_in_extern_prelude(&file, "outside"));
+            assert!(
+                !proof.routes_are_complete(),
+                "the extern prelude route read must stay open"
+            );
+        });
+    }
 
     #[test]
     fn enclosing_external_reference_requires_exact_owner_and_focus() {

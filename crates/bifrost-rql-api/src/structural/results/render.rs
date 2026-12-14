@@ -88,6 +88,7 @@ impl CodeQueryResult {
                 | CodeQueryResultValue::CppExpression { .. }
                 | CodeQueryResultValue::GuardedPath { .. }
                 | CodeQueryResultValue::ContractCase { .. }
+                | CodeQueryResultValue::ValueTransfer { .. }
                 | CodeQueryResultValue::LoopRelation { .. }
                 | CodeQueryResultValue::FailureHandlerState { .. }
                 | CodeQueryResultValue::StatementReachability { .. }
@@ -136,6 +137,77 @@ impl CodeQueryResult {
         &self,
         diagnostics: impl IntoIterator<Item = super::DiagnosticRef<'a>>,
     ) -> String {
+        let mut out = self.render_rows_text();
+        for diagnostic in diagnostics {
+            out.push_str(&diagnostic_line(diagnostic));
+        }
+        out
+    }
+
+    /// Render rows plus diagnostics whose shared prefix and suffix blocks are
+    /// factored once per cluster. Host views that page diagnostics use it so a
+    /// page of near-identical diagnostics states its shared evidence once;
+    /// `render_text` keeps one line per diagnostic for every other consumer.
+    pub fn render_text_with_compacted_diagnostics<'a>(
+        &self,
+        diagnostics: impl IntoIterator<Item = super::DiagnosticRef<'a>>,
+    ) -> String {
+        let mut out = self.render_rows_text();
+        out.push_str(&Self::render_compacted_diagnostics(diagnostics));
+        out
+    }
+
+    /// Diagnostic blocks with each cluster's shared prefix and suffix stated
+    /// once. Every diagnostic of a factored cluster keeps its own framed
+    /// block, so `shared prefix + block text + shared suffix` reproduces the
+    /// whole message of every member of that cluster byte for byte. A
+    /// diagnostic outside a factored cluster renders as one plain line.
+    ///
+    /// Clusters cover exactly the diagnostics passed in, in this order, so a
+    /// host that pages passes only the diagnostics it renders and no block
+    /// depends on a diagnostic this text does not show. A diagnostic with no
+    /// cluster partner renders as one plain line.
+    pub fn render_compacted_diagnostics<'a>(
+        diagnostics: impl IntoIterator<Item = super::DiagnosticRef<'a>>,
+    ) -> String {
+        let diagnostics: Vec<super::DiagnosticRef<'a>> = diagnostics.into_iter().collect();
+        let clusters = diagnostic_clusters(&diagnostics);
+        // Record index to its cluster, so a record renders in list order
+        // without searching the clusters.
+        let mut cluster_of = vec![usize::MAX; diagnostics.len()];
+        for (position, cluster) in clusters.iter().enumerate() {
+            for member in &cluster.members {
+                cluster_of[*member] = position;
+            }
+        }
+        debug_assert!(
+            cluster_of.iter().all(|position| *position != usize::MAX),
+            "every record belongs to a cluster"
+        );
+        let mut out = String::new();
+        for (index, diagnostic) in diagnostics.iter().enumerate() {
+            let cluster = &clusters[cluster_of[index]];
+            if cluster.first() != index {
+                // Already rendered with the cluster it joined.
+                continue;
+            }
+            if cluster.members.len() < 2 {
+                out.push_str(&diagnostic_line(*diagnostic));
+                continue;
+            }
+            let shared = cluster.shared_bounds(&diagnostics);
+            // A record joins a cluster only while the cluster's own bounds
+            // stay above the gate, so this cannot fall below it.
+            debug_assert!(
+                shared.prefix + shared.suffix >= DIAGNOSTIC_CLUSTER_MIN_SHARED_BYTES,
+                "a factored cluster keeps its shared text above the gate"
+            );
+            out.push_str(&render_diagnostic_cluster(cluster, shared, &diagnostics));
+        }
+        out
+    }
+
+    fn render_rows_text(&self) -> String {
         let mut out = String::new();
         if self.results.is_empty() {
             out.push_str("No query results.\n");
@@ -1343,6 +1415,44 @@ impl CodeQueryResult {
                             },
                             value.feasibility.label()
                         ));
+                        // The lines carry source text (a written value), so each is
+                        // kept to one line the way the REPL keeps it.
+                        for line in value.state_lines() {
+                            out.push_str(&format!(
+                                "  {}\n",
+                                crate::structural::terminal_text::escape_single_line(&line)
+                            ));
+                        }
+                    }
+                    CodeQueryResultValue::ValueTransfer { value } => {
+                        out.push_str(&format!(
+                            "{} [value_transfer; {}; {}; {}; {}]\n",
+                            value
+                                .selected_port
+                                .site
+                                .as_ref()
+                                .and_then(|site| site.range.map(|range| format!(
+                                    "{}:{}:{}",
+                                    site.file, range.start_line, range.start_column
+                                )))
+                                .unwrap_or_else(|| "<unknown location>".to_owned()),
+                            value.direction.label(),
+                            value.port.label(),
+                            value.proof.label(),
+                            if value.complete {
+                                "complete"
+                            } else {
+                                "partial"
+                            },
+                        ));
+                        // The lines carry source text, so each is kept to one line
+                        // the way the REPL keeps it.
+                        for line in value.text_lines() {
+                            out.push_str(&format!(
+                                "  {}\n",
+                                crate::structural::terminal_text::escape_single_line(&line)
+                            ));
+                        }
                     }
                     CodeQueryResultValue::GuardedPath { value } => {
                         out.push_str(&format!(
@@ -1693,16 +1803,251 @@ impl CodeQueryResult {
             out.push_str(status.answer_text());
             out.push('\n');
         }
-
-        for diagnostic in diagnostics {
-            out.push_str(&format!(
-                "{}: {}\n",
-                diagnostic.presentation_label(),
-                diagnostic.message()
-            ));
-        }
         out
     }
+}
+
+/// Smallest shared prefix-plus-suffix size, in bytes, that makes a cluster of
+/// near-identical diagnostics worth factoring. It is a size gate on whole
+/// messages, never a parse of their contents.
+const DIAGNOSTIC_CLUSTER_MIN_SHARED_BYTES: usize = 512;
+
+fn diagnostic_line(diagnostic: super::DiagnosticRef<'_>) -> String {
+    format!(
+        "{}: {}\n",
+        diagnostic.presentation_label(),
+        diagnostic.message()
+    )
+}
+
+/// Indices of diagnostics of one typed group, in the order they were passed
+/// in, that share a byte-level prefix and/or suffix, with the lengths every
+/// member shares kept current as members join.
+struct DiagnosticCluster {
+    members: Vec<usize>,
+    /// Bytes every member shares with the first member's leading and trailing
+    /// text, once a second member has joined. A single-member cluster
+    /// constrains nothing yet, and the suffix never reaches into the prefix.
+    bounds: Option<(usize, usize)>,
+}
+
+impl DiagnosticCluster {
+    fn first(&self) -> usize {
+        self.members[0]
+    }
+
+    fn new(index: usize) -> Self {
+        Self {
+            members: vec![index],
+            bounds: None,
+        }
+    }
+
+    /// The bounds this cluster would have with `message` added, when the
+    /// factored text would still reach the gate. Measuring against the whole
+    /// cluster rather than its first member alone keeps a later member from
+    /// joining on a block earlier members do not share.
+    fn bounds_with(&self, first: &str, message: &str) -> Option<(usize, usize)> {
+        let (known_prefix, known_suffix) = self.bounds.unwrap_or((first.len(), first.len()));
+        let prefix = known_prefix.min(common_prefix_len(first, message));
+        let first_rest = &first[prefix..];
+        let suffix = known_suffix.min(common_suffix_len(first_rest, &message[prefix..]));
+        (prefix + suffix >= DIAGNOSTIC_CLUSTER_MIN_SHARED_BYTES).then_some((prefix, suffix))
+    }
+
+    fn join(&mut self, index: usize, bounds: (usize, usize)) {
+        self.members.push(index);
+        self.bounds = Some(bounds);
+    }
+
+    /// The shared prefix and suffix to print: the cluster's own bounds, with
+    /// both cuts moved to the nearest ASCII whitespace or newline so a middle
+    /// is a whole token or path rather than half of one, and only while the
+    /// factored text stays above the gate. The suffix cut moves only where
+    /// every member has that whitespace, so no member's block splits a token.
+    fn shared_bounds(&self, diagnostics: &[super::DiagnosticRef<'_>]) -> SharedBounds {
+        let messages: Vec<&str> = self
+            .members
+            .iter()
+            .map(|member| diagnostics[*member].message())
+            .collect();
+        let first = messages[0];
+        let (prefix, suffix) = self
+            .bounds
+            .expect("a cluster with members to factor has measured bounds");
+
+        // The prefix is shared byte for byte, so the first member's whitespace
+        // is every member's; the suffix cut sits outside the shared block and
+        // has to hold in each member's own text.
+        let readable_prefix = if prefix > 0 && first.as_bytes()[prefix - 1].is_ascii_whitespace() {
+            prefix
+        } else {
+            first[..prefix]
+                .rfind(|character: char| character.is_ascii_whitespace())
+                .map_or(prefix, |at| at + 1)
+        };
+        let suffix_start = first.len() - suffix;
+        let readable_suffix_start = if every_member_ends_a_token_before(&messages, suffix_start) {
+            suffix_start
+        } else {
+            first[suffix_start..]
+                .find(|character: char| character.is_ascii_whitespace())
+                .map_or(suffix_start, |at| suffix_start + at + 1)
+        };
+        if readable_prefix + (first.len() - readable_suffix_start)
+            >= DIAGNOSTIC_CLUSTER_MIN_SHARED_BYTES
+        {
+            SharedBounds {
+                prefix: readable_prefix,
+                suffix: first.len() - readable_suffix_start,
+            }
+        } else {
+            SharedBounds { prefix, suffix }
+        }
+    }
+}
+
+/// Whether a suffix cut `start` bytes into the first message leaves every
+/// member's own text ending on a token boundary: the byte just before the
+/// shared suffix is ASCII whitespace in every member, at that member's own
+/// suffix offset.
+fn every_member_ends_a_token_before(messages: &[&str], start: usize) -> bool {
+    let suffix = messages[0].len() - start;
+    messages.iter().all(|message| {
+        let at = message.len() - suffix;
+        at > 0 && message.as_bytes()[at - 1].is_ascii_whitespace()
+    })
+}
+
+struct SharedBounds {
+    prefix: usize,
+    suffix: usize,
+}
+
+/// Clusters of one group a new record is compared against, newest first.
+/// Bounding the candidates keeps clustering at O(records x candidates x
+/// message bytes) instead of scanning every earlier cluster of the group.
+const DIAGNOSTIC_CLUSTER_CANDIDATES: usize = 4;
+
+fn diagnostic_clusters(diagnostics: &[super::DiagnosticRef<'_>]) -> Vec<DiagnosticCluster> {
+    let mut clusters: Vec<DiagnosticCluster> = Vec::new();
+    // Group key to that group's cluster indices in creation order. The map is
+    // only ever looked up, never iterated, so cluster order stays the order
+    // records first appeared in.
+    let mut by_group: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, diagnostic) in diagnostics.iter().enumerate() {
+        // Two diagnostics cluster only inside one typed presentation group,
+        // keyed the way the diagnostic summary keys it.
+        let (group, _) = super::diagnostic_presentation_key(*diagnostic);
+        let key = serde_json::to_string(&group).expect("a diagnostic group serializes");
+        let message = diagnostic.message();
+        let recent = by_group.entry(key).or_default();
+        let target = recent
+            .iter()
+            .rev()
+            .take(DIAGNOSTIC_CLUSTER_CANDIDATES)
+            .find_map(|position| {
+                let cluster = &clusters[*position];
+                cluster
+                    .bounds_with(diagnostics[cluster.first()].message(), message)
+                    .map(|bounds| (*position, bounds))
+            });
+        match target {
+            Some((position, bounds)) => clusters[position].join(index, bounds),
+            None => {
+                clusters.push(DiagnosticCluster::new(index));
+                recent.push(clusters.len() - 1);
+            }
+        }
+    }
+    clusters
+}
+
+fn render_diagnostic_cluster(
+    cluster: &DiagnosticCluster,
+    shared: SharedBounds,
+    diagnostics: &[super::DiagnosticRef<'_>],
+) -> String {
+    let first = diagnostics[cluster.first()].message();
+    let prefix = &first[..shared.prefix];
+    let suffix = &first[first.len() - shared.suffix..];
+    let labels: Vec<_> = cluster
+        .members
+        .iter()
+        .map(|member| diagnostics[*member].presentation_label())
+        .collect();
+    let shared_label = labels
+        .first()
+        .filter(|label| labels.iter().all(|other| other == *label))
+        .map(|label| format!(" ({label})"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "{} diagnostics{shared_label} share a {}-byte prefix and a {}-byte suffix; one block per diagnostic follows, and each block is that prefix, then that diagnostic's own text, then that suffix.\n",
+        cluster.members.len(),
+        shared.prefix,
+        shared.suffix,
+    );
+    if shared.prefix > 0 {
+        out.push_str(&format!(
+            "shared prefix ({} bytes): {prefix}\n",
+            shared.prefix
+        ));
+    }
+    if shared.suffix > 0 {
+        out.push_str(&format!(
+            "shared suffix ({} bytes): {suffix}\n",
+            shared.suffix
+        ));
+    }
+    for member in &cluster.members {
+        let diagnostic = diagnostics[*member];
+        let message = diagnostic.message();
+        let middle = &message[shared.prefix..message.len() - shared.suffix];
+        debug_assert!(
+            message.len() == prefix.len() + middle.len() + suffix.len()
+                && message.starts_with(prefix)
+                && message.ends_with(suffix),
+            "a compacted diagnostic must reconstruct its own message"
+        );
+        // A middle can hold newlines, so a reader takes the block by its
+        // declared byte count instead of by looking for the next label.
+        out.push_str(&format!(
+            "{} ({} bytes): {middle}\n",
+            diagnostic.presentation_label(),
+            middle.len()
+        ));
+    }
+    out
+}
+
+/// Bytes both strings start with, shortened to a UTF-8 character boundary.
+fn common_prefix_len(left: &str, right: &str) -> usize {
+    let mut len = left
+        .bytes()
+        .zip(right.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    while !left.is_char_boundary(len) {
+        len -= 1;
+    }
+    len
+}
+
+/// Bytes both strings end with, at most `left.len()` and `right.len()` and
+/// shortened to a UTF-8 character boundary.
+fn common_suffix_len(left: &str, right: &str) -> usize {
+    let mut len = 0;
+    let limit = left.len().min(right.len());
+    while len < limit
+        && left.as_bytes()[left.len() - 1 - len] == right.as_bytes()[right.len() - 1 - len]
+    {
+        len += 1;
+    }
+    while !left.is_char_boundary(left.len() - len) {
+        len -= 1;
+    }
+    len
 }
 
 impl CodeQueryOccurrenceTarget {
@@ -1762,5 +2107,336 @@ fn arity_label(value: &CodeQueryCallableSignature) -> String {
         format!("{range}+")
     } else {
         range
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::structural::results::{
+        CodeQueryDiagnostic, CodeQueryDiagnosticCode, Incompleteness, incomplete_diagnostic,
+    };
+
+    const LABEL: &str = "incomplete [semantic_analysis_partial]";
+
+    fn diagnostic(message: String) -> CodeQueryDiagnostic {
+        incomplete_diagnostic(
+            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            Incompleteness::Content,
+            "workspace",
+            brokk_bifrost_core::bounded_prose!("{message}"),
+            vec![],
+        )
+    }
+
+    fn render(diagnostics: &[CodeQueryDiagnostic]) -> String {
+        CodeQueryResult::render_compacted_diagnostics(
+            diagnostics
+                .iter()
+                .map(super::super::DiagnosticRef::Semantic),
+        )
+    }
+
+    /// A rendered cluster parsed the way a reader has to parse it: from the
+    /// header, then each block by the byte count it declares, including the
+    /// separator newline. Looking for the next label would misread a middle
+    /// that holds a line shaped like another member.
+    struct ParsedCluster {
+        prefix: String,
+        suffix: String,
+        middles: Vec<String>,
+    }
+
+    fn parse_cluster(text: &str) -> ParsedCluster {
+        let header_at = text.find("share a ").expect("a cluster header");
+        let start = text[..header_at].rfind('\n').map_or(0, |at| at + 1);
+        let mut rest = &text[start..];
+        rest = &rest[rest.find('\n').expect("a header line") + 1..];
+        let mut cluster = ParsedCluster {
+            prefix: String::new(),
+            suffix: String::new(),
+            middles: Vec::new(),
+        };
+        while let Some((kind, body)) = take_block(&mut rest) {
+            match kind.as_str() {
+                "shared prefix" => cluster.prefix = body,
+                "shared suffix" => cluster.suffix = body,
+                _ => cluster.middles.push(body),
+            }
+        }
+        cluster
+    }
+
+    /// Consume one framed block: "<kind> (<n> bytes): " then exactly n bytes
+    /// and the separator newline. A block whose first line declares no byte
+    /// count is not part of a cluster.
+    fn take_block(rest: &mut &str) -> Option<(String, String)> {
+        let line_end = rest.find('\n')?;
+        let head = &rest[..line_end];
+        let count_at = head.find(" bytes): ")?;
+        let open = head[..count_at].rfind(" (")?;
+        let kind = head[..open].to_owned();
+        let count: usize = head[open + 2..count_at].parse().expect("a byte count");
+        let body_start = count_at + " bytes): ".len();
+        let body_end = body_start + count;
+        assert_eq!(
+            rest.as_bytes()[body_end],
+            b'\n',
+            "a block ends with its separator newline"
+        );
+        let body = rest[body_start..body_end].to_owned();
+        *rest = &rest[body_end + 1..];
+        Some((kind, body))
+    }
+
+    /// The message a member of a factored cluster states: shared prefix, the
+    /// member's own block text, then shared suffix.
+    fn rebuild(cluster: &ParsedCluster, member: usize) -> String {
+        format!(
+            "{}{}{}",
+            cluster.prefix, cluster.middles[member], cluster.suffix
+        )
+    }
+
+    #[test]
+    fn shared_blocks_stop_at_utf8_character_boundaries() {
+        let head = "a".repeat(600);
+        let tail = "z".repeat(600);
+        // The messages differ inside a two-byte character, so their byte-level
+        // common prefix ends in the middle of one.
+        let first = format!("{head}\u{e9}{tail}");
+        let second = format!("{head}\u{e8}{tail}");
+        assert_eq!(common_prefix_len(&first, &second), head.len());
+        let diagnostics = [diagnostic(first.clone()), diagnostic(second.clone())];
+        let text = render(&diagnostics);
+        let cluster = parse_cluster(&text);
+        assert_eq!(cluster.prefix, head);
+        assert_eq!(cluster.suffix, tail);
+        assert_eq!(
+            cluster.middles,
+            vec!["\u{e9}".to_owned(), "\u{e8}".to_owned()]
+        );
+        assert_eq!(rebuild(&cluster, 0), first);
+        assert_eq!(rebuild(&cluster, 1), second);
+    }
+
+    #[test]
+    fn shared_suffix_stops_at_a_utf8_character_boundary() {
+        let head = "a".repeat(600);
+        // The messages end in two characters that share their last byte and
+        // differ in their first, so their byte-level common suffix ends in
+        // the middle of a character.
+        let first = format!("{head}\u{100}");
+        let second = format!("{head}\u{140}");
+        assert_eq!(common_suffix_len(&first, &second), 0);
+        let text = render(&[diagnostic(first.clone()), diagnostic(second.clone())]);
+        let cluster = parse_cluster(&text);
+        assert_eq!(cluster.prefix, head);
+        assert_eq!(cluster.suffix, "");
+        assert_eq!(
+            cluster.middles,
+            vec!["\u{100}".to_owned(), "\u{140}".to_owned()]
+        );
+        assert_eq!(rebuild(&cluster, 0), first);
+        assert_eq!(rebuild(&cluster, 1), second);
+    }
+
+    #[test]
+    fn cuts_keep_whole_tokens_when_the_shared_text_stays_above_the_gate() {
+        let head = "incomplete_binding: ".repeat(40);
+        let tail = " exhausted roots;".repeat(40);
+        // The raw shared blocks stop inside two paths, so the cuts move to the
+        // nearest whitespace and each middle stays a whole path.
+        let first = format!("{head}src/foo/bar.rs{tail}");
+        let second = format!("{head}src/foo/baz.rs{tail}");
+        let text = render(&[diagnostic(first.clone()), diagnostic(second.clone())]);
+        let cluster = parse_cluster(&text);
+        // Both cuts sit just after whitespace, so no middle is half a path.
+        assert!(cluster.prefix.ends_with(' '), "{}", cluster.prefix);
+        assert!(
+            cluster.suffix.starts_with("exhausted roots;"),
+            "{}",
+            cluster.suffix
+        );
+        assert_eq!(cluster.middles, vec!["src/foo/bar.rs ", "src/foo/baz.rs "]);
+        assert_eq!(rebuild(&cluster, 0), first);
+        assert_eq!(rebuild(&cluster, 1), second);
+    }
+
+    #[test]
+    fn a_cut_moves_only_where_every_member_has_whitespace() {
+        // The two messages differ only in the space inside "foo bar", so the
+        // shared suffix reaches back over "bar". The first member has
+        // whitespace right before that suffix and the second does not, so
+        // taking the first member's boundary would leave the second member's
+        // line as "foo" with its token cut in half.
+        let evidence = " exhausted roots;".repeat(60);
+        let head = "evidence ".repeat(20);
+        let first = format!("{head}foo bar{evidence}");
+        let second = format!("{head}foobar{evidence}");
+        let text = render(&[diagnostic(first.clone()), diagnostic(second.clone())]);
+        let cluster = parse_cluster(&text);
+        // Both middles end on whitespace, so no block splits a token: the
+        // suffix cut moved past "bar" into the shared evidence.
+        assert_eq!(cluster.middles, vec!["foo bar ", "foobar "]);
+        assert!(cluster.prefix.ends_with(' '), "{}", cluster.prefix);
+        assert!(
+            cluster.suffix.starts_with("exhausted roots;"),
+            "{}",
+            cluster.suffix
+        );
+        assert_eq!(rebuild(&cluster, 0), first);
+        assert_eq!(rebuild(&cluster, 1), second);
+    }
+
+    #[test]
+    fn a_member_block_is_read_by_its_declared_byte_count() {
+        // A middle can be multibyte, hold a line shaped like another member's
+        // header, and end with a newline. Only the declared byte count frames
+        // it, so the reader still rebuilds the exact message.
+        let head = "evidence ".repeat(80);
+        let fake_header = format!("\n{LABEL}: not a member\n");
+        let first_middle =
+            format!("\u{e9}\u{4e2d}\u{1f600}{fake_header}more \u{00fc}\nending one\n");
+        let second_middle = "two\nending two\n".to_owned();
+        let first = format!("{head}{first_middle}");
+        let second = format!("{head}{second_middle}");
+        let text = render(&[diagnostic(first.clone()), diagnostic(second.clone())]);
+        let cluster = parse_cluster(&text);
+        assert_eq!(cluster.middles, vec![first_middle, second_middle]);
+        assert_eq!(rebuild(&cluster, 0), first);
+        assert_eq!(rebuild(&cluster, 1), second);
+        // The fake header is plain text inside the first block, and the
+        // declared count counts UTF-8 bytes rather than characters.
+        assert!(cluster.middles[0].contains(&fake_header));
+        assert!(cluster.middles[0].ends_with('\n'));
+        let declared = cluster.middles[0].len();
+        assert!(declared > cluster.middles[0].chars().count(), "{declared}");
+    }
+
+    #[test]
+    fn a_record_matches_only_the_recent_clusters_of_its_group() {
+        // Six messages of one group that share nothing with each other, so each
+        // starts a cluster, then a seventh that shares its evidence with the
+        // first one only.
+        let messages: Vec<String> = (0..6)
+            .map(|site| {
+                format!(
+                    "{} site {site}",
+                    ((b'a' + site as u8) as char).to_string().repeat(700)
+                )
+            })
+            .collect();
+        let first_like = format!("{} site 6", "a".repeat(700));
+        let mut all = messages.clone();
+        all.push(first_like.clone());
+        let diagnostics: Vec<_> = all.iter().cloned().map(diagnostic).collect();
+        let refs: Vec<_> = diagnostics
+            .iter()
+            .map(super::super::DiagnosticRef::Semantic)
+            .collect();
+
+        let clusters = diagnostic_clusters(&refs);
+        assert_eq!(clusters.len(), 7);
+        // The seventh record is past the candidate bound, so it starts its own
+        // cluster instead of joining the first one.
+        assert_eq!(clusters[0].members, vec![0]);
+        assert_eq!(clusters[6].members, vec![6]);
+        let text = render(&diagnostics);
+        assert!(text.contains(&format!("{LABEL}: {first_like}\n")), "{text}");
+    }
+
+    #[test]
+    fn a_record_joins_only_while_the_whole_cluster_stays_above_the_gate() {
+        // A and B share a long leading block and nothing at the end; A and C
+        // share a long trailing block and nothing at the start. Measuring C
+        // against A alone would admit it and drop the cluster's shared text
+        // under the gate, costing A and B their compaction.
+        let head = "head ".repeat(120);
+        let tail = " tail".repeat(120);
+        let other_tail = " rest".repeat(120);
+        let a = format!("{head}first middle{tail}");
+        let b = format!("{head}second middle{other_tail}");
+        let c = format!("{}third middle{tail}", "else ".repeat(120));
+        let diagnostics = [
+            diagnostic(a.clone()),
+            diagnostic(b.clone()),
+            diagnostic(c.clone()),
+        ];
+        let refs: Vec<_> = diagnostics
+            .iter()
+            .map(super::super::DiagnosticRef::Semantic)
+            .collect();
+        let clusters = diagnostic_clusters(&refs);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].members, vec![0, 1]);
+        assert_eq!(clusters[1].members, vec![2]);
+
+        let text = render(&diagnostics);
+        // A and B are factored together and C renders in full.
+        assert!(text.contains("2 diagnostics"), "{text}");
+        let cluster = parse_cluster(&text);
+        assert_eq!(cluster.middles.len(), 2);
+        assert_eq!(rebuild(&cluster, 0), a);
+        assert_eq!(rebuild(&cluster, 1), b);
+        assert!(text.contains(&format!("{LABEL}: {c}\n")), "{text}");
+    }
+
+    #[test]
+    fn a_message_that_is_a_prefix_of_another_shares_the_whole_prefix() {
+        let shared = "x".repeat(600);
+        let short = shared.clone();
+        let long = format!("{shared}{}", "y".repeat(40));
+        let text = render(&[diagnostic(short.clone()), diagnostic(long.clone())]);
+        let cluster = parse_cluster(&text);
+        assert_eq!(cluster.prefix, shared);
+        assert_eq!(cluster.suffix, "");
+        assert_eq!(cluster.middles, vec![String::new(), "y".repeat(40)]);
+        assert_eq!(rebuild(&cluster, 0), short);
+        assert_eq!(rebuild(&cluster, 1), long);
+    }
+
+    #[test]
+    fn the_size_gate_decides_between_plain_and_shared_rendering() {
+        for (shared, expect_shared) in [(511, false), (512, true)] {
+            let head = "h".repeat(shared);
+            let diagnostics = [
+                diagnostic(format!("{head}first")),
+                diagnostic(format!("{head}second")),
+            ];
+            let text = render(&diagnostics);
+            assert_eq!(text.contains("share a "), expect_shared, "{text}");
+            let plain = format!("{LABEL}: {head}first\n{LABEL}: {head}second\n");
+            if !expect_shared {
+                assert_eq!(text, plain);
+            } else {
+                assert!(text.len() < plain.len());
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_of_different_typed_groups_never_cluster() {
+        let message = format!("{}site", "m".repeat(600));
+        let mut other = diagnostic(message.clone());
+        other.code = CodeQueryDiagnosticCode::BroadQuery;
+        let text = render(&[diagnostic(message.clone()), other]);
+        assert_eq!(
+            text,
+            format!("{LABEL}: {message}\nincomplete [broad_query]: {message}\n")
+        );
+    }
+
+    #[test]
+    fn plain_rendering_is_unchanged_for_unshared_diagnostics() {
+        let diagnostics = [
+            diagnostic("one".to_owned()),
+            diagnostic("two".to_owned()),
+            diagnostic("three".to_owned()),
+        ];
+        assert_eq!(
+            render(&diagnostics),
+            format!("{LABEL}: one\n{LABEL}: two\n{LABEL}: three\n")
+        );
     }
 }

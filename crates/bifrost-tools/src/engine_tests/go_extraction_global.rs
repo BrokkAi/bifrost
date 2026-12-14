@@ -1830,6 +1830,61 @@ mod go_extraction_tests_global {
         }
 
         #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#20478: Go local aliases and anonymous interface methods blocked all routes in their file"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+        )]
+        fn go_unresolved_route_real_local_declarations() {
+            use brokk_bifrost_analysis::analyzer::resolution::SelectedResolutionMountOrdinal;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::native_units::GoUnresolvedRoute;
+
+            for source in [
+                "package consumer; type Original struct{}; func Helper() { type Local = Original }",
+                "package consumer; func Helper(x any) { _ = x.(interface{ Method() }) }",
+            ] {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    source,
+                    "package provider; func Other() {}",
+                    "package provider",
+                ]);
+                publish_go_root_fixture_context(&fixture, "example.test/root/consumer");
+                anchor_consumer(&fixture);
+                let (state, _) =
+                    parsed_go_state(fixture._project_root.path(), GO_ROOT_CONSUMER_PATH, source);
+                let target = selected_consumer_unit(
+                    state
+                        .declarations
+                        .iter()
+                        .find(|unit| unit.identifier() == "Helper")
+                        .unwrap(),
+                );
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let ordinal: u32 = operation.ready.inventory.connection().query_row(
+                    "SELECT mount_ordinal FROM temp.selected_resolution_mounts WHERE persisted_relative_path=?1",
+                    [GO_ROOT_CONSUMER_PATH], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(
+                    operation
+                        .ready
+                        .go_unresolved_route_check_for_test(
+                            SelectedResolutionMountOrdinal::new(ordinal),
+                            &target,
+                            &cancellation,
+                            &ResolutionSession::unbounded(),
+                        )
+                        .unwrap(),
+                    GoUnresolvedRoute::Clear,
+                    "{source}"
+                );
+            }
+        }
+
+        #[test]
         #[expect(
             clippy::disallowed_methods,
             reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
@@ -2968,7 +3023,7 @@ mod go_extraction_tests_global {
             let cases = [
                 (
                     "go_unprojected_interface_method",
-                    vec![Value::Integer(blob), name.clone()],
+                    vec![Value::Integer(blob), name.clone(), Value::Null],
                 ),
                 (
                     "go_method_interface_owners",
@@ -3463,7 +3518,7 @@ mod go_extraction_tests_global {
                     .unwrap()
             };
             let t = parents("T");
-            for name in ["J", "I", "K", "E"] {
+            for name in ["J", "I", "K"] {
                 assert!(
                     t.parents
                         .iter()
@@ -3471,7 +3526,8 @@ mod go_extraction_tests_global {
                     "{name}: {t:?}"
                 );
             }
-            for name in ["Cut", "EU", "Io"] {
+            // `interface{}` is satisfied by every type but is nobody's ancestor (#7509).
+            for name in ["Cut", "EU", "Io", "E"] {
                 assert!(
                     !t.parents
                         .iter()
@@ -3484,7 +3540,7 @@ mod go_extraction_tests_global {
                 t.forward_open_reasons
                     .iter()
                     .any(|reason| reason.contains("target closure")),
-                "target closure gap must coexist with J, I, K and E: {t:?}"
+                "target closure gap must coexist with J, I and K: {t:?}"
             );
             let j2 = parents("J2");
             assert!(
@@ -3905,15 +3961,23 @@ mod go_extraction_tests_global {
                     &ResolutionSession::unbounded(),
                 )
                 .unwrap();
+            // Empty interfaces, however spelled, are never ancestors (#7509).
             for name in ["E", "EC", "F"] {
                 assert!(
-                    answer
+                    !answer
                         .parents
                         .iter()
                         .any(|parent| parent.targets == vec![declaration(name)]),
                     "{name}: {answer:?}"
                 );
             }
+            assert!(
+                answer
+                    .parents
+                    .iter()
+                    .any(|parent| parent.targets == vec![declaration("I")]),
+                "{answer:?}"
+            );
             assert!(
                 !answer
                     .parents
@@ -3978,7 +4042,7 @@ mod go_extraction_tests_global {
                 .unwrap();
             assert!(r.forward_satisfaction_enumerated, "{r:?}");
             assert!(
-                r.parents
+                !r.parents
                     .iter()
                     .any(|parent| parent.targets == vec![declaration("E")]),
                 "{r:?}"
@@ -4224,14 +4288,9 @@ mod go_extraction_tests_global {
                     &ResolutionSession::unbounded(),
                 )
                 .unwrap();
-            assert!(!unenumerable.is_complete(), "{unenumerable:?}");
-            assert!(
-                unenumerable
-                    .open_reasons
-                    .iter()
-                    .any(|reason| reason.contains("unenumerable")),
-                "{unenumerable:?}"
-            );
+            // Every type satisfies `interface{}`; it is supported but never expanded (#7509).
+            assert!(unenumerable.is_complete(), "{unenumerable:?}");
+            assert!(unenumerable.edges.is_empty(), "{unenumerable:?}");
             let tiny = ResolutionSession::bounded_with_total_work(
                 brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget::default(),
                 1,
@@ -4415,6 +4474,11 @@ mod go_extraction_tests_global {
                     "Y",
                 ),
                 (
+                    "field_pair",
+                    "package provider; type T struct{}; func (T) Y(){}; type W struct{ f interface{ Y() }; g interface{ Y() } }",
+                    "Y",
+                ),
+                (
                     "deep_alias",
                     &format!(
                         "package provider; type T struct{{}}; func (T) M(){{}}; type E = {}interface{{ M() }}{}",
@@ -4459,7 +4523,7 @@ mod go_extraction_tests_global {
                     params![GO_ROOT_PROVIDER_PATH, name], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).optional().unwrap();
                 eprintln!("{case}: selected interface method = {method:?}");
-                if case == "field" || case == "named" {
+                if case == "field" || case == "field_pair" || case == "named" {
                     assert!(method.is_some(), "{case}: missing selected method");
                 }
                 if let Some((mount, key)) = method {
@@ -4481,7 +4545,19 @@ mod go_extraction_tests_global {
                                 .contains(&"interface method has no declaring interface identity"),
                             "{family:?}"
                         );
+                        // The queried literal method is never its own competitor.
                         assert!(family.implements.open_reasons.is_empty(), "{family:?}");
+                    }
+                    if case == "field_pair" {
+                        // A distinct same-name literal method is a real
+                        // competitor without a declaring identity.
+                        assert!(
+                            family
+                                .implements
+                                .open_reasons
+                                .contains(&"interface method has no declaring interface identity"),
+                            "{family:?}"
+                        );
                     }
                     if case == "named" {
                         let (receiver_mount, receiver_key): (u32, u32) = conn.query_row(
@@ -6586,10 +6662,15 @@ type aliasPointerMixed struct { *MixedAlias }
 
         #[test]
         fn go_inline_interface_neighbor_must_not_poison_worker() {
+            // The inline interface declares a different method name, so it is
+            // an unrelated neighbor and must not open Worker.Run's family. An
+            // inline interface that does declare Run is a real candidate that
+            // has no declaring identity yet (#9370), and that family must stay
+            // open: forward_family_with_inline_interface_fields_is_incomplete.
             unsafe { std::env::set_var("BIFROST_TRIAL_NATIVE_GO_HIERARCHY", "1") };
             let project = InlineTestProject::with_language(Language::Go)
                 .file("go.mod", "module example.com/app\n\ngo 1.24\n")
-                .file("service.go", "package app\ntype Outer struct { A, B interface { Run() error } }\ntype Worker struct{}\nfunc (Worker) Run() error { return nil }\n")
+                .file("service.go", "package app\ntype Outer struct { A, B interface { Stop() error } }\ntype Worker struct{}\nfunc (Worker) Run() error { return nil }\n")
                 .build();
             let go = GoAnalyzer::new(project.project_dyn());
             persist_live_go_sources_for_test(&go);

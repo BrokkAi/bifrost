@@ -15,6 +15,7 @@ fn multiple_procedures_share_one_declaration_scan_and_stop_closed() {
         .file("src/lib.rs", "fn first() {}\nfn second() {}\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::test_support::ensure_test_semantic_ir(&workspace);
     let file = project.file("src/lib.rs");
     let cancellation = CancellationToken::default();
     let mut semantic = SemanticBudget::default();

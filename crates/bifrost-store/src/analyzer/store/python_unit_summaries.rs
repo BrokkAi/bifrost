@@ -1611,7 +1611,7 @@ fn add_spelling_routes(conn: &Connection, cancellation: &CancellationToken) -> R
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        brokk_bifrost_python::graph_support::retain_nearest_owning_root(
+        brokk_bifrost_python::source_support::retain_nearest_owning_root(
             Path::new(&path),
             &mut candidates,
             |candidate| candidate.1.clone(),
@@ -1712,7 +1712,7 @@ fn narrow_workspace_routes(conn: &Connection, cancellation: &CancellationToken) 
      -> Result<()> {
         check_cancelled(cancellation)?;
         let original = candidates.clone();
-        brokk_bifrost_python::graph_support::retain_nearest_owning_root(
+        brokk_bifrost_python::source_support::retain_nearest_owning_root(
             Path::new(&key.0),
             candidates,
             |candidate| candidate.1.clone(),

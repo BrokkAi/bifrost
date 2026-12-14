@@ -897,7 +897,102 @@ fn prepare_resolution_for_state<A: StoreLanguageAdapter + ?Sized>(
     )
 }
 
-pub(super) type PreparedResolutionPayload = (PreparedResolutionBundle, Arc<FileState>);
+pub(super) struct PreparedUnitIdentity<'a> {
+    pub key: i64,
+    pub kind: i64,
+    pub short_name: &'a str,
+    pub identifier: &'a str,
+    pub content_qualifier: &'a str,
+    pub signature: Option<&'a str>,
+    pub synthetic: i64,
+    pub exact_fqn: Option<&'a str>,
+    pub anchor_kind: Option<&'a str>,
+    pub anchor_pop: Option<i64>,
+    pub package_tail_segments: Option<i64>,
+    pub in_declarations: i64,
+    pub segment_count: i64,
+}
+
+pub(super) struct PreparedUnitIdentityHasher(sha2::Sha256);
+
+impl PreparedUnitIdentityHasher {
+    pub fn new() -> Self {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"bifrost:prepared-unit-identities:v1\0");
+        Self(hasher)
+    }
+
+    pub fn push(&mut self, unit: PreparedUnitIdentity<'_>) {
+        use sha2::Digest;
+        fn text(hasher: &mut sha2::Sha256, value: &str) {
+            hasher.update(
+                u64::try_from(value.len())
+                    .expect("string length fits u64")
+                    .to_le_bytes(),
+            );
+            hasher.update(value.as_bytes());
+        }
+        self.0.update(unit.key.to_le_bytes());
+        self.0.update(unit.kind.to_le_bytes());
+        text(&mut self.0, unit.short_name);
+        text(&mut self.0, unit.identifier);
+        text(&mut self.0, unit.content_qualifier);
+        match unit.signature {
+            Some(signature) => {
+                self.0.update([1]);
+                text(&mut self.0, signature);
+            }
+            None => self.0.update([0]),
+        }
+        self.0.update(unit.synthetic.to_le_bytes());
+        for value in [unit.exact_fqn, unit.anchor_kind] {
+            match value {
+                Some(value) => {
+                    self.0.update([1]);
+                    text(&mut self.0, value);
+                }
+                None => self.0.update([0]),
+            }
+        }
+        match unit.anchor_pop {
+            Some(value) => {
+                self.0.update([1]);
+                self.0.update(value.to_le_bytes());
+            }
+            None => self.0.update([0]),
+        }
+        match unit.package_tail_segments {
+            Some(value) => {
+                self.0.update([1]);
+                self.0.update(value.to_le_bytes());
+            }
+            None => self.0.update([0]),
+        }
+        self.0.update(unit.in_declarations.to_le_bytes());
+        self.0.update(unit.segment_count.to_le_bytes());
+    }
+
+    pub fn segment(&mut self, ordinal: i64, kind: &str, value: &str) {
+        use sha2::Digest;
+        self.0.update(ordinal.to_le_bytes());
+        for text in [kind, value] {
+            self.0.update(
+                u64::try_from(text.len())
+                    .expect("string length fits u64")
+                    .to_le_bytes(),
+            );
+            self.0.update(text.as_bytes());
+        }
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        use sha2::Digest;
+        self.0.finalize().into()
+    }
+}
+
+pub(super) type PreparedResolutionPayload = (PreparedResolutionBundle, Arc<FileState>, [u8; 32]);
 
 impl AnalyzerStore {
     #[doc(hidden)]
@@ -938,7 +1033,49 @@ impl AnalyzerStore {
         };
         let logical_rows = bundle.logical_rows();
         let payload_bytes = bundle.payload_bytes();
-        let payload: PreparedResolutionPayload = (bundle, state);
+        // collect_stored_units assigns keys in its sorted iteration order.
+        let mut hasher = PreparedUnitIdentityHasher::new();
+        for (index, stored) in units.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            debug_assert_eq!(
+                stored.key,
+                i64::try_from(index).expect("unit index fits i64")
+            );
+            let qualifier =
+                adapter.storage_content_qualifier(&stored.unit, &state.content_qualifier);
+            let prepared_fq = prepare_unit_fq(adapter, &stored.unit, &qualifier)?;
+            let exact_fqn = adapter
+                .persist_content_stable_lookup_keys()
+                .then(|| stored.unit.fq_name());
+            hasher.push(PreparedUnitIdentity {
+                key: stored.key,
+                kind: code_unit_kind_to_i64(stored.unit.kind()),
+                short_name: stored.unit.short_name(),
+                identifier: stored.unit.identifier(),
+                content_qualifier: &qualifier,
+                signature: stored.unit.signature(),
+                synthetic: bool_to_i64(stored.unit.is_synthetic()),
+                exact_fqn: exact_fqn.as_deref(),
+                anchor_kind: prepared_fq.as_ref().and_then(|fq| fq.anchor_kind),
+                anchor_pop: prepared_fq.as_ref().and_then(|fq| fq.anchor_pop),
+                package_tail_segments: prepared_fq.as_ref().map(|fq| fq.package_tail_segments),
+                in_declarations: bool_to_i64(stored.in_declarations),
+                segment_count: prepared_fq
+                    .as_ref()
+                    .map_or(Ok(0), |fq| usize_to_i64(fq.segments.len()))?,
+            });
+            if let Some(fq) = prepared_fq {
+                for (ordinal, kind, segment) in &fq.segments {
+                    hasher.segment(*ordinal, kind, segment);
+                }
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let payload: PreparedResolutionPayload = (bundle, state, hasher.finish());
         Ok(Some(
             brokk_bifrost_resolution::store_api::PreparedResolutionRows::new(
                 key.clone(),

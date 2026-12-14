@@ -235,6 +235,22 @@ fn module_kind_and_module_role_keep_separate_help_and_validation() {
 }
 
 #[test]
+fn module_decorator_constraints_validate_cleanly() {
+    for source in [
+        r#"(module :decorators [(decorator)])"#,
+        r#"(language rust (module :decorators [(decorator (text/regex "^cfg\\(\\s*test\\s*\\)$"))]))"#,
+    ] {
+        CodeQuery::from_source(source)
+            .unwrap_or_else(|error| panic!("{source:?} should parse: {error}"));
+        assert!(
+            validate_query_source(source).is_empty(),
+            "{source:?}: {:#?}",
+            validate_query_source(source)
+        );
+    }
+}
+
+#[test]
 fn comparison_and_assertion_vocabulary_has_validation_and_hover_help() {
     let comparison =
         r#"(comparison :left (identifier) :right (null_literal) :operator (text/regex "^==$"))"#;

@@ -5517,6 +5517,7 @@ where
         // a content certificate cannot erase an operational dependency.
         // A refused demand remains incomplete even when another path reaches
         // the sink: silently dropping a sibling demand is no proof (#12846).
+        // An exclusive constructor witness proves a listed sibling absent.
         let mut causes = vec![self.provider.certify_model_content_refusal(request)];
         if let Completeness::Incomplete { cause, .. } = &model.completeness
             && !causes.contains(cause)

@@ -48,6 +48,7 @@ mod tests {
             .file("src/shared.rs", "use crate::exports::*;")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -143,6 +144,7 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::*;
         let project = cfg_glob_project();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         check_cfg_definitions(
             &project,
             &workspace,
@@ -185,6 +187,7 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::*;
         let project = cfg_glob_project();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         check_cfg_definitions(
             &project,
             &workspace,
@@ -202,26 +205,29 @@ mod tests {
         use brokk_bifrost_store::analyzer::store::sealed_families::Fixture;
         let project = cfg_glob_project();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
-        let changed = store
-            .conn
-            .execute(|conn| {
-                let _fixture = Fixture::new(conn);
-                conn.execute(
-                    "UPDATE rust_resolution_unit_summary_gaps
-                 SET detail=jsonb_remove(detail,'$.evidence[0]')
-                 WHERE gap_kind='conditional_binding' AND subject='crate::one::maybe'",
-                    [],
-                )
-            })
-            .unwrap();
-        assert_eq!(changed, 1);
-        check_cfg_definitions(
+        check_cfg_definitions_after_prepare(
             &project,
             &workspace,
             &[("one", "maybe", DefinitionLookupStatus::Incomplete)],
+            |_| {
+                let changed = store
+                    .conn
+                    .execute(|conn| {
+                        let _fixture = Fixture::new(conn);
+                        conn.execute(
+                            "UPDATE rust_resolution_unit_summary_gaps
+                     SET detail=jsonb_remove(detail,'$.evidence[0]')
+                     WHERE gap_kind='conditional_binding' AND subject='crate::one::maybe'",
+                            [],
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(changed, 1);
+            },
         );
         let remaining: u32 = store
             .conn
@@ -258,6 +264,7 @@ mod tests {
         ",
         );
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         check_cfg_definitions(
             &project,
             &workspace,
@@ -320,6 +327,19 @@ mod tests {
             brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus,
         )],
     ) {
+        check_cfg_definitions_after_prepare(project, workspace, cases, |_| {});
+    }
+
+    fn check_cfg_definitions_after_prepare(
+        project: &BuiltInlineTestProject,
+        workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+        cases: &[(
+            &str,
+            &str,
+            brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus,
+        )],
+        after_prepare: impl FnOnce(&brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer),
+    ) {
         use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
         use brokk_bifrost_analysis::analyzer::usages::get_definition::{
             DefinitionLookupRequest, DefinitionLookupStatus,
@@ -345,6 +365,8 @@ mod tests {
         source.push('}');
         file.write(&source).unwrap();
         let analyzer = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
+        after_prepare(&analyzer);
         let results = resolve_definition_batch_with_trace(
             analyzer.analyzer(),
             requests,
@@ -464,6 +486,7 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let _ = check_cfg_paths(
             &project,
             &workspace,
@@ -529,6 +552,7 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         // Verify exact conditional_binding access_domain rows before any same-crate probe.
         {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -886,6 +910,7 @@ mod tests {
         provider_file.write(&sibling_src).unwrap();
         let workspace =
             workspace.update(&std::collections::BTreeSet::from([provider_file.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         check_cfg_spans(
             &workspace,
             provider_file,
@@ -917,22 +942,28 @@ mod tests {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
             );
-            let changed = store
-                .conn
-                .execute(move |conn| {
-                    let _fixture = Fixture::new(conn);
-                    conn.execute(
-                        &format!(
-                            "UPDATE rust_resolution_unit_summary_gaps
+            check_cfg_definitions_after_prepare(
+                &project,
+                &workspace,
+                &[("one", "maybe", Incomplete)],
+                |_| {
+                    let changed = store
+                        .conn
+                        .execute(move |conn| {
+                            let _fixture = Fixture::new(conn);
+                            conn.execute(
+                                &format!(
+                                    "UPDATE rust_resolution_unit_summary_gaps
                              SET detail=jsonb_set(detail,'$.evidence[0].access_domain',{sql_expr})
                              WHERE gap_kind='conditional_binding' AND subject='crate::one::maybe'"
-                        ),
-                        [],
-                    )
-                })
-                .unwrap();
-            assert_eq!(changed, 1, "{label}");
-            check_cfg_definitions(&project, &workspace, &[("one", "maybe", Incomplete)]);
+                                ),
+                                [],
+                            )
+                        })
+                        .unwrap();
+                    assert_eq!(changed, 1, "{label}");
+                },
+            );
         }
         // Removed access_domain key must also fail closed.
         let project = cfg_glob_project();
@@ -940,20 +971,26 @@ mod tests {
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
-        let changed = store
-            .conn
-            .execute(|conn| {
-                let _fixture = Fixture::new(conn);
-                conn.execute(
-                    "UPDATE rust_resolution_unit_summary_gaps
+        check_cfg_definitions_after_prepare(
+            &project,
+            &workspace,
+            &[("one", "maybe", Incomplete)],
+            |_| {
+                let changed = store
+                    .conn
+                    .execute(|conn| {
+                        let _fixture = Fixture::new(conn);
+                        conn.execute(
+                            "UPDATE rust_resolution_unit_summary_gaps
                      SET detail=jsonb_remove(detail,'$.evidence[0].access_domain')
                      WHERE gap_kind='conditional_binding' AND subject='crate::one::maybe'",
-                    [],
-                )
-            })
-            .unwrap();
-        assert_eq!(changed, 1, "removed access_domain");
-        check_cfg_definitions(&project, &workspace, &[("one", "maybe", Incomplete)]);
+                            [],
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(changed, 1, "removed access_domain");
+            },
+        );
     }
 
     #[test]
@@ -1026,6 +1063,7 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -1173,6 +1211,7 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}")
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -1377,6 +1416,7 @@ mod tests {
 
         let project = make_project(private_v1);
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let check_all = |ws: brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
                          proj: &BuiltInlineTestProject,
                          expected|
@@ -1424,6 +1464,7 @@ mod tests {
         provider_file.write(private_body_edit).unwrap();
         let workspace =
             workspace.update(&std::collections::BTreeSet::from([provider_file.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let (_, provider_iface_2) = live_summary_id(&workspace, "provider");
         let (facade_id_2, _) = live_summary_id(&workspace, "facade");
         let (reexport_id_2, _) = live_summary_id(&workspace, "reexport");
@@ -1445,6 +1486,7 @@ mod tests {
         provider_file.write(public_fn).unwrap();
         let workspace =
             workspace.update(&std::collections::BTreeSet::from([provider_file.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let workspace = check_all(workspace, &project, Incomplete);
         let fresh_pub = make_project(public_fn);
         let _ = check_all(
@@ -1460,6 +1502,7 @@ mod tests {
         provider_file.write(public_fn_body_edit).unwrap();
         let workspace =
             workspace.update(&std::collections::BTreeSet::from([provider_file.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let (_, provider_iface_pub2) = live_summary_id(&workspace, "provider");
         let (facade_id_pub2, _) = live_summary_id(&workspace, "facade");
         let (reexport_id_pub2, _) = live_summary_id(&workspace, "reexport");
@@ -1481,6 +1524,7 @@ mod tests {
         provider_file.write(public_type).unwrap();
         let workspace =
             workspace.update(&std::collections::BTreeSet::from([provider_file.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let workspace = check_all(workspace, &project, NoDefinition);
         let fresh_type = make_project(public_type);
         let _ = check_all(
@@ -1492,6 +1536,7 @@ mod tests {
         // pub -> pub(crate): external crates see complete NoDefinition.
         provider_file.write(crate_vis).unwrap();
         let workspace = workspace.update(&std::collections::BTreeSet::from([provider_file]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let _ = check_all(workspace, &project, NoDefinition);
     }
 
@@ -1517,6 +1562,7 @@ mod tests {
         source.push('}');
         file.write(&source).unwrap();
         let analyzer = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         check_cfg_spans(&analyzer, file, source, &spans);
         analyzer
     }
@@ -1881,6 +1927,7 @@ mod tests {
             .file("src/undecided.rs", "pub fn missing() {}")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let file = project.file("src/lib.rs");
         let start = source.find("missing()").unwrap();
         let result = resolve_definition_batch_with_trace(
@@ -1909,6 +1956,7 @@ mod tests {
 
     #[test]
     fn residual_import_routes_seek_one_module_of_a_large_crate() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let mut source = String::from(
             "macro_rules! allowed { ($($item:item)*) => { $( #[allow(dead_code)] $item )* }; }\nallowed! { pub mod undecided; }\nmod definitions {\n",
         );
@@ -1936,6 +1984,7 @@ mod tests {
             .file("src/edited.rs", source.replace("Alias", "Renamed"))
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -2143,6 +2192,7 @@ mod tests {
         "#5658: P3's published readers dropped #[macro_use] extern crate macros; the 41-state differential had no macro_use extern crate"
     )]
     fn published_macro_use_prelude_preserves_provider_completion_and_cfg_exclusion() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::{
             PUBLISHED_EXPORT, PUBLISHED_MACRO_PRELUDE, PUBLISHED_OPEN_INVENTORY,
         };
@@ -2155,6 +2205,7 @@ mod tests {
         );
         let project = builder.build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -2424,8 +2475,10 @@ mod tests {
         "#11173: M3 family 2 moved the published binding readers; a scan of selected units or of a unit's alternatives must not return"
     )]
     fn published_binding_readers_seek_one_units_mirror_rows_among_many_units() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let project = macro_use_prelude_workspace(12).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -2653,6 +2706,7 @@ mod tests {
     fn published_binding_readers_follow_the_summary_mirrors_and_the_selected_set() {
         let project = macro_use_prelude_workspace(0).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -2856,6 +2910,7 @@ mod tests {
             .file("src/b.rs", "pub fn item() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -2907,6 +2962,7 @@ mod tests {
             .file("app/src/nested.rs", "pub fn run() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -2975,6 +3031,7 @@ mod tests {
     fn published_readers_answer_the_macro_use_prelude_grid() {
         let project = macro_use_prelude_workspace(0).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -3096,6 +3153,7 @@ mod tests {
             .file("app/src/other.rs", "pub fn run() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -3239,6 +3297,7 @@ mod tests {
             .file("app/src/lib.rs", "pub fn probe() {}")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer.store().unwrap().as_ref(),
@@ -3271,6 +3330,7 @@ mod tests {
         let file = project.file("app/src/lib.rs");
         file.write(SOURCE).unwrap();
         let analyzer = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let start = SOURCE.find("maybe").unwrap();
         let result = resolve_definition_batch_with_trace(
             analyzer.analyzer(),
@@ -3324,6 +3384,7 @@ mod tests {
             context,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3453,6 +3514,7 @@ mod tests {
             context,
         )
         .unwrap();
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         assert!(poison.count() > 0, "foreign gap poisoning path must run");
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -3609,6 +3671,7 @@ mod tests {
             .file("src/a.rs", "pub fn local() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -3785,6 +3848,7 @@ mod tests {
             )
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer.store().unwrap().as_ref(),
@@ -4405,12 +4469,14 @@ mod tests {
         };
         use brokk_bifrost_analysis::analyzer::{WorkspaceAnalyzer, tree_sitter_analyzer};
         let build = |context| {
-            WorkspaceAnalyzer::build_with_store_context_for_test(
+            let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
                 project.project_dyn(),
                 AnalyzerConfig::default(),
                 context,
             )
-            .unwrap()
+            .unwrap();
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+            workspace
         };
         let context =
             tree_sitter_analyzer::ephemeral_store_context(project.project_dyn().as_ref()).unwrap();
@@ -4439,6 +4505,7 @@ mod tests {
         app.write("pub fn probe() { provider::opened::new_missing(); }\n")
             .unwrap();
         let updated = workspace.update(&std::collections::BTreeSet::from([app]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_eq!(snapshot(&updated), (original, rows.clone()));
         let context =
             tree_sitter_analyzer::ephemeral_store_context(project.project_dyn().as_ref()).unwrap();
@@ -4564,6 +4631,7 @@ mod tests {
             )
             .build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -4873,12 +4941,14 @@ mod tests {
         let build_persistent = || {
             let project = project.project_dyn();
             let context = persistent_store_context_without_automatic_gc(project.as_ref()).unwrap();
-            WorkspaceAnalyzer::build_with_store_context_for_test(
+            let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
                 project,
                 AnalyzerConfig::default(),
                 context,
             )
-            .unwrap()
+            .unwrap();
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+            workspace
         };
         let snapshot = |workspace: &WorkspaceAnalyzer| {
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -4942,11 +5012,13 @@ mod tests {
         let probe = project.file("src/probe.rs");
         probe.write("pub fn probe() -> usize { 2 }").unwrap();
         let updated = workspace.update(&std::collections::BTreeSet::from([probe]));
+        super::super::ensure_test_analyzer_resolution(updated.analyzer());
         assert_eq!(snapshot(&updated), before);
         drop(updated);
         drop(workspace);
         assert_eq!(snapshot(&build_persistent()), before);
         let fresh = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(snapshot(&fresh), before);
     }
 
@@ -4974,6 +5046,7 @@ mod tests {
             .file("user/src/nested.rs", "pub fn run() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -5033,6 +5106,7 @@ mod tests {
             )
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer
                 .store()
@@ -5169,6 +5243,7 @@ mod tests {
             )
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -5258,6 +5333,7 @@ mod tests {
             .file("extra/orphan.rs", ORPHAN)
             .build();
         let analyzer = RustAnalyzer::from_project(project.project().clone());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
 
         let file = project.file("extra/orphan.rs");
         let start = ORPHAN.find("helper()").expect("call site");
@@ -5319,6 +5395,7 @@ mod tests {
             .file("src/helpers.rs", "pub fn helper() {}")
             .build();
         let mounted_analyzer = RustAnalyzer::from_project(mounted.project().clone());
+        super::super::ensure_test_analyzer_resolution(&mounted_analyzer);
         let mounted_files = mounted_analyzer
             .source_file_inventory()
             .rows
@@ -5339,6 +5416,74 @@ mod tests {
                 RustNativeWorkspaceGraphOutcome::Complete(_)
             ),
             "the crate this workspace does declare still projects completely"
+        );
+    }
+
+    /// An impl method whose trait header is not proved keeps the fallback
+    /// implicit-caller endpoint, but the projection cannot call itself the
+    /// whole answer.
+    #[test]
+    fn a_graph_with_an_unproved_impl_header_is_incomplete() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
+        use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
+        use brokk_bifrost_rust_analysis::analyzer::rust::native_graph::{
+            RustNativeWorkspaceGraphOutcome, build_rust_native_workspace_graph_for_files,
+        };
+        let project = |attribute: &str| {
+            let project = InlineTestProject::new()
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[features]\none=[]\n",
+                )
+                .file(
+                    "src/lib.rs",
+                    format!(
+                        "pub trait Run {{ fn run(&self); }}\n\
+                         pub struct S;\n\
+                         {attribute}impl Run for S {{ fn run(&self) {{}} }}\n\
+                         pub fn go(s: &S) {{ s.run(); }}\n"
+                    ),
+                )
+                .build();
+            let analyzer = RustAnalyzer::from_project(project.project().clone());
+            let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+            let outcome = analyzer.ensure_resolution_for_tool(&token, &token).unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+                ),
+                "{outcome:?}"
+            );
+            let files = analyzer
+                .source_file_inventory()
+                .rows
+                .into_iter()
+                .filter(|file| {
+                    brokk_bifrost_core::analyzer::common::language_for_file(file)
+                        == brokk_bifrost_core::analyzer::model::Language::Rust
+                })
+                .collect::<Vec<_>>();
+            let outcome = build_rust_native_workspace_graph_for_files(
+                &analyzer,
+                &files,
+                8,
+                &brokk_bifrost_core::cancellation::CancellationToken::new(),
+            )
+            .expect("projection");
+            drop(project);
+            outcome
+        };
+        assert!(
+            matches!(project(""), RustNativeWorkspaceGraphOutcome::Complete(_)),
+            "control: a plain trait impl projects completely"
+        );
+        assert!(
+            matches!(
+                project("#[cfg(feature = \"one\")] "),
+                RustNativeWorkspaceGraphOutcome::Incomplete(_)
+            ),
+            "a cfg-conditional impl header is open, so the projection is incomplete"
         );
     }
 
@@ -5368,6 +5513,7 @@ mod tests {
             .file("extra/orphan.rs", ORPHAN)
             .build();
         let analyzer = RustAnalyzer::from_project(project.project().clone());
+        super::super::ensure_test_analyzer_resolution(&analyzer);
 
         let file = project.file("extra/orphan.rs");
         let start = ORPHAN.find("item();").expect("call site");
@@ -5413,6 +5559,7 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::usages::get_definition::trace::resolve_definition_batch_with_trace;
 
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let file = project.file("src/lib.rs");
         let start = source.find(needle).expect("needle") + offset;
         let outcome = resolve_definition_batch_with_trace(
@@ -5543,6 +5690,7 @@ mod tests {
             .file("other/src/lib.rs", "pub struct Bar;\n")
             .build();
         let self_root_analyzer = self_root_project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(self_root_analyzer.analyzer());
         let equiv = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             self_root_analyzer
                 .store()
@@ -5594,6 +5742,7 @@ mod tests {
             .file("my_dep/src/lib.rs", "pub struct Foo;\n")
             .build();
         let extern_analyzer = extern_project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(extern_analyzer.analyzer());
         let outcome = lookup(extern_analyzer.analyzer(), &extern_project, EXTERN_ALIAS);
         let names: Vec<String> = outcome[0]
             .0
@@ -5631,6 +5780,7 @@ mod tests {
             .build();
         let self_module_analyzer =
             self_module_project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(self_module_analyzer.analyzer());
         let equiv = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             self_module_analyzer
                 .store()
@@ -5865,6 +6015,7 @@ mod tests {
         }
         let project = project.build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         let source = files
             .iter()
             .find(|(name, _)| *name == caret_file)
@@ -5919,6 +6070,7 @@ mod tests {
             source.push_str("\nfn bar() {\n    Foo::frobnicate();\n}\n");
             let project = InlineTestProject::new().file("t.rs", &source).build();
             let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer
                     .store()
@@ -6202,6 +6354,7 @@ mod tests {
         };
         let project = InlineTestProject::new().file("t.rs", source).build();
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         scan_usages_by_location(
             workspace.analyzer(),
             ScanUsagesByLocationParams {
@@ -6356,6 +6509,7 @@ mod tests {
             .file("dep/src/lib.rs", "pub fn target() {}")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -6430,6 +6584,7 @@ mod tests {
     #[test]
     #[hardwon("53b66d27a224: macro ancestry reads were repeated for each reference")]
     fn macro_walk_ancestry_reads_every_parent_in_one_statement() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let lib = "macro_rules! shout { () => {} }\npub mod inner;\n";
         let inner = "pub mod deep;\npub mod host { include!(\"table.rs\"); }\n";
         let project = InlineTestProject::new()
@@ -6443,6 +6598,7 @@ mod tests {
             .file("src/table.rs", "pub fn t() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -6585,6 +6741,7 @@ mod tests {
 
     #[test]
     fn point_target_walk_closes_long_cycles_without_revisiting_each_depth() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         // Each module re-exports the next. All 70 are reachable, including
         // those beyond the former depth cap; the last closes the cycle.
         let source = (0..70)
@@ -6603,6 +6760,7 @@ mod tests {
             .file("src/lib.rs", &source)
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -6663,6 +6821,7 @@ mod tests {
 
     #[test]
     fn rust_crate_point_queries_have_populated_plan_pins() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let project = InlineTestProject::new()
             .file("Cargo.toml", "[package]\nname='point'\nversion='0.1.0'\nedition='2021'\n")
             .file("src/main.rs", "fn main() {}")
@@ -6671,6 +6830,7 @@ mod tests {
             .file("src/edited.rs", "mod inner; use inner::Other as Renamed; use inner::*; pub fn make() -> Renamed { Renamed }")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -7853,10 +8013,12 @@ mod tests {
                                 || step.contains("reached")
                                 || step.contains("helper")
                                 || step.contains("derive")
-                                || step
-                                    .split_ascii_whitespace()
-                                    .nth(1)
-                                    .is_some_and(|alias| alias == "selected")),
+                                || matches!(
+                                    step.split_ascii_whitespace().nth(1),
+                                    Some(
+                                        "selected" | "candidate" | "cfg_candidates" | "cfg_mounts"
+                                    )
+                                )),
                             "{state:?} derive-helper read scans a table: {plan:?}"
                         );
                     }
@@ -7894,6 +8056,7 @@ mod tests {
     #[test]
     #[hardwon("#16383: imported macro point lookup must seek populated source and binding rows")]
     fn rust_imported_macro_definition_has_populated_plan_before_and_after_analyze() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
 
         let mut source = String::from(
@@ -7918,6 +8081,7 @@ mod tests {
         }
         let project = project.build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -8122,6 +8286,7 @@ mod tests {
             .file("src/lib.rs", "mod a { macro_rules! foo { () => { 1 } } pub(crate) use foo; }\nmod selected { use super::a::*; #[cfg(any())] use super::a::foo; pub fn probe() -> i32 { foo!() } }\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -8166,6 +8331,7 @@ mod tests {
 
     #[test]
     fn rust_unit_membership_and_graph_queries_have_indexed_plans() {
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
         let project = InlineTestProject::new()
             .file(
                 "Cargo.toml",
@@ -8174,6 +8340,7 @@ mod tests {
             .file("src/lib.rs", "pub fn item() {}\n")
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );
@@ -8796,6 +8963,7 @@ mod tests {
 
         let project = InlineTestProject::new().file("t.rs", source).build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );

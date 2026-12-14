@@ -2554,6 +2554,7 @@ pub mod rust_departing_root_tests {
             }
             let project = builder.build();
             let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let file = project.file(path);
             let source = String::from_utf8(
                 brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()).unwrap(),
@@ -4801,9 +4802,13 @@ pub mod rust_departing_root_tests {
             // #19304 retains a parallel copy of each busy resolution
             // selection; every copy revalidates its own freshness, so the
             // point's finish path now carries one group per retained copy.
+            // #21098 marks the per-crate `RustImplicitPreludeInputs` read
+            // selection-stable. This fixture answers ten prelude keys per
+            // point search, and each selection-stable execution reads one
+            // freshness triple before its memo lookup, adding ten groups.
             assert_eq!(
                 point_read_freshness_groups(search),
-                22,
+                32,
                 "selected crate-context read groups changed"
             );
             // The rows-era tables that no writer produces any more. This list is
@@ -5133,10 +5138,13 @@ pub mod rust_departing_root_tests {
             // -4 decoded rows on the per-search readonly schema-lease scan of
             // `temp.sqlite_schema` introduced with #19304 (69d60be2e9f: 570 -> 566,
             // 261 -> 257 rows).
+            // #21098's selection-stable prelude read adds its freshness triple
+            // to each of the ten per-search executions: +30 statements and
+            // +30 decoded rows (each PRAGMA decodes one version row).
             if cfg!(debug_assertions) {
-                (331, 274, 429, 566)
+                (331, 274, 459, 596)
             } else {
-                (328, 271, 429, 566)
+                (328, 271, 459, 596)
             },
             "production Rust cold point SQL changed; the crate-key open and row-backed point search have exact statement and decoded-row counts"
         );
@@ -5211,7 +5219,9 @@ pub mod rust_departing_root_tests {
             // in the cold search.
             // P3 removes the same four obsolete `temp.sqlite_schema` topology
             // selection objects from the readonly schema-lease scan (568 -> 564).
-            (6, 5, 427, 564),
+            // #21098's selection-stable prelude freshness triple adds the same
+            // +30 statements and +30 decoded rows as the cold search.
+            (6, 5, 457, 594),
             "production Rust warm point SQL changed; exact relational selection verification and requested opening metadata keep the open at six statements while the row-backed search has exact statement and decoded-row counts"
         );
         assert_eq!(
@@ -5255,7 +5265,9 @@ pub mod rust_departing_root_tests {
             // warm search.
             // P3 removes the same four obsolete `temp.sqlite_schema` topology
             // selection objects from the readonly schema-lease scan (568 -> 564).
-            (6, 5, 427, 564),
+            // #21098's selection-stable prelude freshness triple adds the same
+            // +30 statements and +30 decoded rows as the cold search.
+            (6, 5, 457, 594),
             "repeated production Rust warm point SQL changed; the repeated retained selection and row-backed search have identical measured counts"
         );
         assert_eq!(cold.2, first_warm.2);
@@ -6322,8 +6334,8 @@ pub mod rust_departing_root_tests {
             "a sibling module must not resolve the private inherent method"
         );
         assert!(
-            persisted[2].complete,
-            "the denied sibling binding must be exhaustively empty"
+            !persisted[2].complete,
+            "a denied sibling binding is incomplete, not exhaustively empty"
         );
     }
 
@@ -6800,6 +6812,428 @@ pub mod rust_departing_root_tests {
             ResolutionCompletion::Complete,
             "an edited macro host reopens its module for the request"
         );
+    }
+
+    #[test]
+    fn unavailable_definition_inventory_is_not_cancellation() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+            SelectedRustBindingDefinitionOutcome, SelectedRustBindingDefinitionUnitsOutcome,
+            SelectedRustDefinitionSemanticMapOutcome, SelectedRustDefinitionSemanticOutcome,
+        };
+        use brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Refusals(AtomicUsize);
+        impl ReadReuseRefusal for Refusals {
+            fn refuse_read_reuse(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for stale in [false, true] {
+            let fixture = RustRootResolutionOperationFixture::new();
+            let site = site_for_identifier(
+                &fixture.provider_facts,
+                "target",
+                ResolutionIdentifierRole::Declaration,
+                ResolutionNamespace::Value,
+            );
+            let target = fixture
+                .provider_facts
+                .definition_units
+                .iter()
+                .find(|item| item.declaration == site)
+                .unwrap()
+                .unit
+                .clone();
+            let token = CancellationToken::new();
+            let refusals = Refusals(AtomicUsize::new(0));
+            let operation = open_ready_operation(
+                &fixture.store,
+                selected_operation_input(
+                    &fixture.project,
+                    &fixture.workspace_id,
+                    &fixture.snapshots,
+                    &fixture.languages,
+                    &[],
+                    Vec::new(),
+                )
+                .with_read_reuse(&refusals),
+                &token,
+            );
+            let mount = operation
+                .rust_definition_mount_for_target(&target)
+                .unwrap()
+                .unwrap();
+            let oid =
+                Oid::hash_object(ObjectType::Blob, RUST_ROOT_PROVIDER_SOURCE.as_bytes()).unwrap();
+            fixture.store.conn.execute_fixture(move |conn| {
+                let sql = if stale { "UPDATE resolution_fragment_interiors SET producer_epoch='stale' WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')" } else { "UPDATE resolution_fragment_interiors SET publication_state='building' WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')" };
+                assert_eq!(conn.execute(sql, [oid.to_string()])?, 1); Ok::<_, rusqlite::Error>(())
+            }).unwrap();
+            assert!(matches!(
+                operation.locate_rust_definition(&target, &token).unwrap(),
+                SelectedRustDefinitionSemanticOutcome::Unavailable
+            ));
+            assert!(matches!(
+                operation
+                    .selected_rust_definition_semantics_for_mount(mount, &token)
+                    .unwrap(),
+                SelectedRustDefinitionSemanticMapOutcome::Unavailable
+            ));
+            assert!(matches!(
+                operation
+                    .locate_rust_binding_definition(&target, &token)
+                    .unwrap(),
+                SelectedRustBindingDefinitionOutcome::Unavailable
+            ));
+            assert!(matches!(
+                operation.rust_binding_definition_units(&token).unwrap(),
+                SelectedRustBindingDefinitionUnitsOutcome::Unavailable
+            ));
+            assert!(matches!(operation.rust_reverse_candidate_reason_for_test(&target, &token).unwrap(), Some(Err(brokk_bifrost_store::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition))));
+            assert!(refusals.0.load(Ordering::SeqCst) >= 4);
+            assert!(!token.is_cancelled());
+            token.cancel();
+            assert!(matches!(
+                operation.locate_rust_definition(&target, &token).unwrap(),
+                SelectedRustDefinitionSemanticOutcome::Cancelled
+            ));
+            assert!(matches!(
+                operation
+                    .selected_rust_definition_semantics_for_mount(mount, &token)
+                    .unwrap(),
+                SelectedRustDefinitionSemanticMapOutcome::Cancelled
+            ));
+            assert!(matches!(
+                operation
+                    .locate_rust_binding_definition(&target, &token)
+                    .unwrap(),
+                SelectedRustBindingDefinitionOutcome::Cancelled
+            ));
+            assert!(matches!(
+                operation.rust_binding_definition_units(&token).unwrap(),
+                SelectedRustBindingDefinitionUnitsOutcome::Cancelled
+            ));
+        }
+    }
+
+    #[test]
+    fn masked_base_requires_current_complete_interior_for_reverse_candidates() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingDefinitionOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::MissingDefinitionReason;
+        for stale in [false, true] {
+            let fixture = RustRootResolutionOperationFixture::new();
+            let source = "pub fn target() -> usize { 2 }\npub fn unrelated() -> usize { 2 }\n";
+            let (state, facts) = parsed_operation_source_state(
+                fixture._project_root.path(),
+                RUST_ROOT_PROVIDER_PATH,
+                source,
+                &RustAdapter::for_tests(),
+            );
+            let target_site = site_for_identifier(
+                &facts,
+                "target",
+                ResolutionIdentifierRole::Declaration,
+                ResolutionNamespace::Value,
+            );
+            let target = facts
+                .definition_units
+                .iter()
+                .find(|row| row.declaration == target_site)
+                .unwrap()
+                .unit
+                .clone();
+            let cancellation = CancellationToken::new();
+            let replacement = fixture.publish_counterfactual_content(
+                RUST_ROOT_PROVIDER_PATH,
+                source,
+                &state,
+                &cancellation,
+            );
+            // Exercise cancellation while an overlay target is matched against its
+            // persisted base inventory, before making that inventory unavailable.
+            let masks = [SelectedResolutionOverlayMask::replacement(
+                "rust",
+                RUST_ROOT_PROVIDER_PATH,
+            )];
+            let operation =
+                fixture.open_content_selected(&masks, vec![replacement.clone()], &cancellation);
+            let SelectedRustBindingDefinitionOutcome::Found(binding) = operation
+                .locate_rust_binding_definition(&target, &cancellation)
+                .unwrap()
+            else {
+                panic!("overlay definition must be found")
+            };
+            let token = CancellationToken::new();
+            let cancel = token.clone();
+            brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::before_masked_inventory_for_test(move || cancel.cancel());
+            assert!(matches!(operation.rust_row_binding_candidates(&binding, &[], &[], &token).unwrap(), brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustRowBindingCandidatesOutcome::Cancelled));
+            drop(operation);
+            let operation =
+                fixture.open_content_selected(&masks, vec![replacement.clone()], &cancellation);
+            let reverse_token = CancellationToken::new();
+            let cancel = reverse_token.clone();
+            brokk_bifrost_store::analyzer::store::resolution_operation::rust_reverse_rows::before_masked_inventory_for_test(move || cancel.cancel());
+            let outcome = operation
+                .with_rust_row_reverse_queries(
+                    None,
+                    None,
+                    &reverse_token,
+                    |_, _, _| panic!("cancelled nomination must not confirm"),
+                    |_| Ok(()),
+                    |queries| {
+                        assert!(
+                            queries
+                                .candidate_sets(std::slice::from_ref(&target))?
+                                .is_none()
+                        );
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(matches!(outcome, brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Cancelled(_)));
+            let old_oid =
+                Oid::hash_object(ObjectType::Blob, RUST_ROOT_PROVIDER_SOURCE.as_bytes()).unwrap();
+            fixture.store.conn.execute_fixture(move |conn| {
+                let sql = if stale { "UPDATE resolution_fragment_interiors SET producer_epoch='stale' WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')" } else { "UPDATE resolution_fragment_interiors SET publication_state='building' WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust')" };
+                assert_eq!(conn.execute(sql, [old_oid.to_string()])?, 1);
+                Ok::<_, rusqlite::Error>(())
+            }).unwrap();
+            let masks = [SelectedResolutionOverlayMask::replacement(
+                "rust",
+                RUST_ROOT_PROVIDER_PATH,
+            )];
+            let operation = fixture.open_content_selected(&masks, vec![replacement], &cancellation);
+            let SelectedRustBindingDefinitionOutcome::Found(binding) = operation
+                .locate_rust_binding_definition(&target, &cancellation)
+                .unwrap()
+            else {
+                panic!("overlay definition must be found")
+            };
+            let result = operation
+                .rust_row_binding_candidates(&binding, &[], &[], &cancellation)
+                .unwrap();
+            assert!(
+                matches!(
+                    result,
+                    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustRowBindingCandidatesOutcome::Unavailable(
+                        MissingDefinitionReason::UnplacedDefinition
+                    )
+                ),
+                "stale={stale}"
+            );
+            assert!(
+                matches!(
+                    operation
+                        .rust_reverse_candidate_reason_for_test(&target, &cancellation)
+                        .unwrap(),
+                    Some(Err(MissingDefinitionReason::UncertifiedDefinition))
+                ),
+                "stale={stale}"
+            );
+        }
+    }
+
+    #[test]
+    fn definition_semantics_mount_lookup_keeps_availability_and_crosswalk_on_one_snapshot() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustBindingDefinitionOutcome;
+
+        let fixture = RustRootResolutionOperationFixture::new();
+        let db_path = PathBuf::from(
+            fixture
+                .store
+                .conn
+                .execute_fixture(|conn| {
+                    conn.query_row(
+                        "SELECT file FROM pragma_database_list WHERE name='main'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                })
+                .unwrap(),
+        );
+        assert!(
+            !db_path.as_os_str().is_empty(),
+            "ephemeral fixture uses a WAL file"
+        );
+        let site = site_for_identifier(
+            &fixture.provider_facts,
+            "target",
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Value,
+        );
+        let target = fixture
+            .provider_facts
+            .definition_units
+            .iter()
+            .find(|item| item.declaration == site)
+            .unwrap()
+            .unit
+            .clone();
+        let token = CancellationToken::new();
+        let operation = fixture.open_ready(&token);
+        brokk_bifrost_store::analyzer::store::selected_definition::after_definition_availability_for_test(
+            move || {
+                let writer = rusqlite::Connection::open(&db_path).unwrap();
+                writer
+                    .busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                assert_eq!(
+                    writer
+                        .execute(
+                            "UPDATE resolution_producer_epochs SET producer_epoch='rotated' WHERE lang='rust'",
+                            [],
+                        )
+                        .unwrap(),
+                    1
+                );
+            },
+        );
+        assert!(matches!(
+            operation
+                .locate_rust_binding_definition(&target, &token)
+                .unwrap(),
+            SelectedRustBindingDefinitionOutcome::Found(_)
+        ));
+        assert!(matches!(
+            operation
+                .locate_rust_binding_definition(&target, &token)
+                .unwrap(),
+            SelectedRustBindingDefinitionOutcome::Unavailable
+        ));
+    }
+
+    #[test]
+    fn reverse_target_activation_keeps_masked_definition_and_site_on_one_snapshot() {
+        let fixture = RustRootResolutionOperationFixture::new();
+        let db_path = PathBuf::from(
+            fixture
+                .store
+                .conn
+                .execute_fixture(|conn| {
+                    conn.query_row(
+                        "SELECT file FROM pragma_database_list WHERE name='main'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                })
+                .unwrap(),
+        );
+        assert!(
+            !db_path.as_os_str().is_empty(),
+            "ephemeral fixture uses a WAL file"
+        );
+        let source = "pub fn target() -> usize { 2 }\npub fn unrelated() -> usize { 2 }\n";
+        let (state, facts) = parsed_operation_source_state(
+            fixture._project_root.path(),
+            RUST_ROOT_PROVIDER_PATH,
+            source,
+            &RustAdapter::for_tests(),
+        );
+        let target_site = site_for_identifier(
+            &facts,
+            "target",
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Value,
+        );
+        let target = facts
+            .definition_units
+            .iter()
+            .find(|row| row.declaration == target_site)
+            .unwrap()
+            .unit
+            .clone();
+        let token = CancellationToken::new();
+        let replacement =
+            fixture.publish_counterfactual_content(RUST_ROOT_PROVIDER_PATH, source, &state, &token);
+        let masks = [SelectedResolutionOverlayMask::replacement(
+            "rust",
+            RUST_ROOT_PROVIDER_PATH,
+        )];
+        let old_oid =
+            Oid::hash_object(ObjectType::Blob, RUST_ROOT_PROVIDER_SOURCE.as_bytes()).unwrap();
+        let old_blob: i64 = fixture
+            .store
+            .conn
+            .execute_fixture(move |conn| {
+                conn.query_row(
+                    "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+                    [old_oid.to_string()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let operation = fixture.open_content_selected(&masks, vec![replacement], &token);
+        let hook_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired_check = std::sync::Arc::clone(&hook_fired);
+        let confirm_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirm_reached_check = std::sync::Arc::clone(&confirm_reached);
+        let outcome = operation.with_rust_row_reverse_queries(
+            None,
+            None,
+            &token,
+            |confirming, root, locators| {
+                confirm_reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                rust_reverse_rows::confirm_rust_reverse_references(
+                    confirming,
+                    root,
+                    locators,
+                    &token,
+                )
+            },
+            |_| Ok(()),
+            |queries| {
+                let candidates = queries
+                    .candidate_sets(std::slice::from_ref(&target))?
+                    .expect("overlay target has candidate set");
+                let rotate_path = db_path.clone();
+                let fired = std::sync::Arc::clone(&hook_fired);
+                brokk_bifrost_store::analyzer::store::selected_definition::after_definition_availability_for_blob_for_test(
+                    old_blob,
+                    move || {
+                        let writer = rusqlite::Connection::open(&rotate_path).unwrap();
+                        writer
+                            .busy_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        assert_eq!(
+                            writer
+                                .execute(
+                                    "UPDATE resolution_producer_epochs SET producer_epoch='rotated' WHERE lang='rust'",
+                                    [],
+                                )
+                                .unwrap(),
+                            1
+                        );
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                    },
+                );
+                let _batch = queries.references_to(
+                    std::slice::from_ref(&target),
+                    &candidates,
+                    RustReverseRequest::References,
+                )?;
+                Ok(())
+            },
+        );
+        assert!(
+            hook_fired_check.load(std::sync::atomic::Ordering::SeqCst),
+            "epoch-rotation hook must fire inside persisted_reverse_target on the masked base blob"
+        );
+        assert!(
+            confirm_reached_check.load(std::sync::atomic::Ordering::SeqCst),
+            "reverse_target_activation must finish on one snapshot and reach confirmation: {outcome:?}"
+        );
+        match outcome {
+            Ok(
+                SelectedResolutionOperationOutcome::Native(())
+                | SelectedResolutionOperationOutcome::Stale(_)
+                | SelectedResolutionOperationOutcome::Unavailable(_),
+            ) => {}
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("reverse confirmation stale: ProducerEpoch") => {}
+            other => panic!("unexpected reverse outcome after activation snapshot: {other:?}"),
+        }
     }
 
     #[test]
@@ -7698,7 +8132,12 @@ pub mod rust_departing_root_tests {
                 // #12370's selected resolution facts adds six deterministic
                 // scope charges; rounds, answer and bounded/unbounded agreement
                 // are unchanged (263 -> 269).
-                scope_nodes: 269,
+                // #21003 (de6128774f1, #20928) caches only request-local keyed
+                // fact evidence. A warm request now charges its own evidence box
+                // instead of the whole installing read's aggregate, removing five
+                // deterministic scope charges; rounds, answer and bounded/unbounded
+                // agreement are unchanged (269 -> 264).
+                scope_nodes: 264,
                 resolution_rounds: 10,
                 hierarchy_order_steps: 0,
             },
@@ -10678,6 +11117,62 @@ pub fn caller(t: &Tensor) {
             session.finish(()).work().scope_nodes,
             duplicate_session.finish(()).work().scope_nodes
         );
+    }
+
+    // TEMPORARY G1 prototype: delete in G3.
+    #[test]
+    fn g1_impl_header_trait_locator_prototype() {
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind;
+        let source = "pub trait G1Contract {} pub struct G1Item; impl G1Contract for G1Item {}";
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        fixture.replace_persisted_consumer_source(source);
+        let facts = &fixture.consumer_facts;
+        let site = site_for_identifier(
+            facts,
+            "G1Contract",
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Type,
+        );
+        let site = &facts.sites[site.index()];
+        assert_eq!(site.kind, ResolutionSiteKind::TypeReference);
+        let locator = SelectedSemanticLocator::for_reference_range_in_namespace(
+            "rust",
+            RUST_ROOT_CONSUMER_PATH,
+            site.start_byte,
+            site.end_byte,
+            ResolutionNamespace::Type,
+        );
+        let cancellation = CancellationToken::new();
+        let mut operation = fixture.open_ready(&cancellation);
+        let answers = operation
+            .resolve_rust_references_for_caller_bounded_per_locator(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &[&locator],
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+            )
+            .unwrap();
+        let [
+            BoundedResolution::Complete {
+                value:
+                    SelectedRustCallerReferenceOutcome::Operation(
+                        SelectedResolutionOperationOutcome::Native(
+                            SelectedResolutionLocated::Found(answers),
+                        ),
+                    ),
+                ..
+            },
+        ] = <[_; 1]>::try_from(answers).unwrap_or_else(|_| panic!("expected one answer"))
+        else {
+            panic!("impl header must resolve")
+        };
+        let answer = only_rust_point_answer(answers);
+        assert_eq!(
+            answer.resolution.completion(),
+            &ResolutionCompletion::Complete
+        );
+        assert_eq!(answer.definitions.len(), 1);
+        assert_eq!(answer.definitions[0].identifier(), "G1Contract");
     }
 
     #[test]

@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use brokk_bifrost_analysis::analyzer::usages::call_relations::{
-    CallRelationCanonicalTarget, CallRelationCompletion, CallRelationCompletionReasonKind,
-    CallRelationDiagnosticCode, CallRelationDiagnosticPayload, CallRelationFailure,
-    CallRelationInventoryReason, CallRelationMissingDefinition, CallRelationReceiverDisposition,
-    CallRelationReceiverGap, CallRelationScanLimit, CallRelationSelectionReason,
+    CallRelationCanonicalTarget, CallRelationCompletion, CallRelationDiagnosticCode,
+    CallRelationDiagnosticPayload, CallRelationFailure, CallRelationInventoryReason,
+    CallRelationReceiverDisposition, completion_kind_label, receiver_gap_label, scan_limit_label,
+    selection_reason_label,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -48,52 +48,10 @@ fn canonical_scope(target: &CallRelationCanonicalTarget) -> Option<String> {
     }
 }
 
-fn scan_limit_label(limit: CallRelationScanLimit) -> &'static str {
-    match limit {
-        CallRelationScanLimit::Files => "files",
-        CallRelationScanLimit::SourceBytes => "source_bytes",
-    }
-}
-
-fn selection_reason_label(reason: &CallRelationSelectionReason) -> &'static str {
-    use CallRelationSelectionReason as Reason;
-    match reason {
-        Reason::NestedRustOperation => "nested_rust_operation",
-        Reason::CatalogInputUnavailable => "catalog_input_unavailable",
-        Reason::NativeDemandUnavailable { .. } => "native_demand_unavailable",
-        Reason::JvmContextUnavailable { .. } => "jvm_context_unavailable",
-        Reason::GoContextUnavailable { .. } => "go_context_unavailable",
-        Reason::MissingWorkspaceSnapshot { .. } => "missing_workspace_snapshot",
-        Reason::MissingProducerEpoch { .. } => "missing_producer_epoch",
-        Reason::MissingBlob { .. } => "missing_blob",
-        Reason::BlobGenerationMismatch { .. } => "blob_generation_mismatch",
-        Reason::IncompleteParsedBlob { .. } => "incomplete_parsed_blob",
-        Reason::MissingInterior { .. } => "missing_interior",
-        Reason::IncompleteInterior { .. } => "incomplete_interior",
-        Reason::InteriorOwnershipMismatch { .. } => "interior_ownership_mismatch",
-        Reason::MissingTransientReplacement { .. } => "missing_transient_replacement",
-        Reason::MissingTransientOverlayInput { .. } => "missing_transient_overlay_input",
-        Reason::MissingDefinitionUnit { reason, .. } => match reason {
-            CallRelationMissingDefinition::Unprojected { .. } => "missing_definition_unprojected",
-            CallRelationMissingDefinition::Uncertified => "missing_definition_uncertified",
-            CallRelationMissingDefinition::Universe => "missing_definition_universe",
-            CallRelationMissingDefinition::Unplaced => "missing_definition_unplaced",
-        },
-        Reason::NativeContextPublication { .. } => "native_context_publication",
-        Reason::WorkspaceRevision { .. } => "workspace_revision",
-        Reason::AnalysisGeneration { .. } => "analysis_generation",
-        Reason::ProducerEpoch { .. } => "producer_epoch",
-        Reason::MountInventoryChanged => "mount_inventory_changed",
-        Reason::TransientAnalysisGeneration => "transient_analysis_generation",
-        Reason::TransientOverlayChanged { .. } => "transient_overlay_changed",
-    }
-}
-
 fn completion_subreason(
     completion: &CallRelationCompletion,
     receivers: &[CallRelationReceiverDisposition],
 ) -> String {
-    use CallRelationCompletionReasonKind as Kind;
     let mut labels = std::collections::BTreeSet::new();
     match completion {
         CallRelationCompletion::Complete => {
@@ -104,23 +62,7 @@ fn completion_subreason(
                 labels.insert("incomplete".to_owned());
             }
             for reason in reasons {
-                let label = match reason.kind {
-                    Kind::ProviderPublicationChanged => "jvm_provider_publication_changed",
-                    Kind::Cancelled => "cancelled",
-                    Kind::CyclicExpansion => "cyclic_expansion",
-                    Kind::CyclicPrefixDependency => "cyclic_prefix_dependency",
-                    Kind::InconsistentPrecedence => "inconsistent_precedence",
-                    Kind::OpenBoundary => "open_boundary",
-                    Kind::UnsupportedSemantic => "unsupported_semantic",
-                    Kind::RustUnownedReverseCaller => "rust_unowned_reverse_caller",
-                    Kind::ReceiverBudgetExhausted => "receiver_budget_exhausted",
-                    Kind::TimeBudgetExceeded => "time_budget_exceeded",
-                    Kind::UnmountedFile => "unmounted_file",
-                    Kind::ReceiverSubclassObligation => "receiver_subclass_obligation",
-                    Kind::Unclassified => "unclassified",
-                    Kind::OverlayFrontierUnknown => "overlay_frontier_unknown",
-                    Kind::InactiveCfgTarget => "inactive_cfg_target",
-                };
+                let label = completion_kind_label(reason.kind);
                 labels.insert(reason.boundary.map_or_else(
                     || label.to_owned(),
                     |boundary| format!("{label}:{}", boundary.label()),
@@ -130,16 +72,7 @@ fn completion_subreason(
     }
     for receiver in receivers {
         if let Some(gap) = receiver.gap {
-            labels.insert(
-                match gap {
-                    CallRelationReceiverGap::MissingOrigin => "receiver_gap:missing_origin",
-                    CallRelationReceiverGap::UnresolvedReceiver => {
-                        "receiver_gap:unresolved_receiver"
-                    }
-                    CallRelationReceiverGap::AmbiguousReceiver => "receiver_gap:ambiguous_receiver",
-                }
-                .to_owned(),
-            );
+            labels.insert(format!("receiver_gap:{}", receiver_gap_label(gap)));
         }
     }
     let labels: Vec<_> = labels.into_iter().collect();
@@ -487,7 +420,8 @@ mod tests {
     use super::*;
     use crate::structural::results::{DiagnosticExecutionCause, incomplete_diagnostic};
     use brokk_bifrost_analysis::analyzer::usages::call_relations::{
-        CallRelationDiagnostic, CallRelationDiagnosticCode,
+        CallRelationDiagnostic, CallRelationDiagnosticCode, CallRelationScanLimit,
+        CallRelationSelectionReason,
     };
     use brokk_bifrost_test_macros::hardwon;
 

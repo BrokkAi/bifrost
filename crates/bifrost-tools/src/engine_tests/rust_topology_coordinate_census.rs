@@ -11,6 +11,7 @@ fn rust_topology_coordinate_census_enforces_each_endpoint_state() {
         .file("src/generated.rs", "generate! { pub struct Generated; }\n")
         .build();
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::prepare_rust_resolution(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );

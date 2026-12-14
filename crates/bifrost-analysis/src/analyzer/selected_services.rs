@@ -146,6 +146,347 @@ fn is_current_instance_receiver_proof_ledger(ledger: &super::read_ledger::ReadLe
 #[doc(hidden)]
 pub struct AnalyzerSelectedServices<'a>(pub &'a dyn IAnalyzer);
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct JvmAcquisitionKey {
+    snapshot: usize,
+    stamp: Option<brokk_bifrost_core::analyzer::project::ProjectViewStamp>,
+    source: brokk_bifrost_resolution_api::operation::services::SelectedJvmSourceSet,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JvmAcquisitionKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.stamp.as_ref().map_or(0, |stamp| {
+                stamp
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of_val(stamp))
+            })
+    }
+}
+
+struct JvmAcquisitionValue {
+    answer: brokk_bifrost_resolution_api::operation::services::SelectedJvmAcquisitionRead,
+    receipt: crate::analyzer::i_analyzer::QueryReadReceipt,
+    snapshot: std::sync::Weak<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JvmAcquisitionValue {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.receipt.conservative_retained_bytes()
+    }
+}
+
+#[derive(Default)]
+struct JvmAcquisitionMemo {
+    regions: crate::analyzer::request_private_regions::RequestPrivateRegions<
+        JvmAcquisitionKey,
+        JvmAcquisitionValue,
+    >,
+}
+
+impl brokk_bifrost_core::analyzer::outer_request::RequestResource for JvmAcquisitionMemo {
+    fn close(&self) {
+        self.regions.close();
+    }
+}
+
+impl AnalyzerSelectedServices<'_> {
+    #[cfg(test)]
+    fn jvm_acquisition_uncached(
+        &self,
+        models: Option<&ResolvedActiveSemanticModels>,
+        _source: brokk_bifrost_resolution_api::operation::services::SelectedJvmSourceSet,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> brokk_bifrost_resolution_api::operation::services::SelectedJvmAcquisitionRead {
+        self.jvm_acquisition_observe(models, _source, cancellation, &mut false, None)
+    }
+
+    fn jvm_acquisition_observe(
+        &self,
+        models: Option<&ResolvedActiveSemanticModels>,
+        _source: brokk_bifrost_resolution_api::operation::services::SelectedJvmSourceSet,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+        memoizable: &mut bool,
+        authorities: Option<
+            &[&dyn brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority],
+        >,
+    ) -> brokk_bifrost_resolution_api::operation::services::SelectedJvmAcquisitionRead {
+        use brokk_bifrost_resolution_api::operation::services::SelectedJvmAcquisitionRead;
+        if cancellation.is_cancelled() {
+            return SelectedJvmAcquisitionRead::Stop;
+        }
+        let Some(models) = models else {
+            use brokk_bifrost_core::analyzer::external_selection::{
+                ExternalSelectionQuestionKind, SelectionRefused, SelectionRetry,
+            };
+            let Some(request) = crate::analyzer::i_analyzer::current_outer_request() else {
+                self.refuse_read_reuse();
+                return SelectedJvmAcquisitionRead::Open(
+                    crate::analyzer::semantic_model::FamilyOpen::jvm(
+                        "JVM acquisition request unavailable",
+                    ),
+                );
+            };
+            let mut observed = false;
+            let default_authorities;
+            let authorities = if let Some(authorities) = authorities {
+                authorities
+            } else {
+                default_authorities = self.0.external_selection_authorities();
+                &default_authorities
+            };
+            for authority in authorities {
+                for question in authority
+                    .questions()
+                    .into_iter()
+                    .filter(|question| question.kind == ExternalSelectionQuestionKind::Dependencies)
+                {
+                    observed = true;
+                    let selection = match authority.answer(
+                        &request,
+                        &question,
+                        &SelectionRetry::default(),
+                        cancellation,
+                    ) {
+                        Ok(selection) => selection,
+                        Err(SelectionRefused::Cancelled) => {
+                            return SelectedJvmAcquisitionRead::Stop;
+                        }
+                        Err(_) => {
+                            self.refuse_read_reuse();
+                            return SelectedJvmAcquisitionRead::Open(
+                                crate::analyzer::semantic_model::FamilyOpen::jvm(
+                                    "JVM acquisition selection unavailable",
+                                ),
+                            );
+                        }
+                    };
+                    if selection.replayable() {
+                        self.0.record_read(ReadKey::lookup(
+                            LookupKind::ExternalSelection,
+                            LookupQuestion::ExternalSelection {
+                                question_digest: selection.question_digest,
+                            },
+                            crate::analyzer::semantic::ids::StableDigest::from_array(
+                                selection.answer_digest,
+                            ),
+                        ));
+                    } else {
+                        self.refuse_read_reuse();
+                    }
+                    if !selection.complete {
+                        return SelectedJvmAcquisitionRead::Open(
+                            crate::analyzer::semantic_model::FamilyOpen::jvm(
+                                "JVM acquisition listing incomplete",
+                            ),
+                        );
+                    }
+                    let empty = authority.jvm_dependency_artifacts_empty(&question, &selection);
+                    if empty != Some(true) {
+                        // Only a successful unverified or non-replayable selection
+                        // lacking an artifact-free proof may enter the request memo.
+                        *memoizable = empty.is_none() && !selection.replayable();
+                        self.refuse_read_reuse();
+                        return SelectedJvmAcquisitionRead::Open(
+                            crate::analyzer::semantic_model::FamilyOpen::jvm(
+                                "JVM dependency production unavailable",
+                            ),
+                        );
+                    }
+                }
+            }
+            return if observed {
+                SelectedJvmAcquisitionRead::Complete
+            } else {
+                self.refuse_read_reuse();
+                SelectedJvmAcquisitionRead::Open(crate::analyzer::semantic_model::FamilyOpen::jvm(
+                    "JVM acquisition authority unavailable",
+                ))
+            };
+        };
+        if models
+            .request_source()
+            .is_none_or(|source| source.reads_through_activation())
+        {
+            self.refuse_read_reuse();
+            return SelectedJvmAcquisitionRead::Open(
+                crate::analyzer::semantic_model::FamilyOpen::jvm(
+                    "JVM acquisition selection unavailable",
+                ),
+            );
+        }
+        match super::semantic_model::overlay::active_jvm_dependency_gaps(models) {
+            Ok(gaps) => {
+                use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::JvmDependencyGapCause;
+                let mut applicable = Vec::new();
+                for gap in gaps {
+                    match gap.cause {
+                        // Build topology alone does not establish a missing artifact.
+                        JvmDependencyGapCause::MissingRevisionBuildAuthority => continue,
+                        JvmDependencyGapCause::ListingOmitted(_)
+                        | JvmDependencyGapCause::DiscoveryIncomplete { .. }
+                        | JvmDependencyGapCause::PartialManifest(_)
+                        | JvmDependencyGapCause::UnparsedPom(_)
+                        | JvmDependencyGapCause::PlatformOverride
+                        | JvmDependencyGapCause::UnreadableProbe(_) => {
+                            self.refuse_read_reuse();
+                            return SelectedJvmAcquisitionRead::Open(
+                                crate::analyzer::semantic_model::FamilyOpen::jvm(
+                                    "JVM acquisition listing incomplete",
+                                ),
+                            );
+                        }
+                        _ => applicable.push(gap),
+                    }
+                }
+                if applicable.is_empty() {
+                    SelectedJvmAcquisitionRead::Complete
+                } else {
+                    SelectedJvmAcquisitionRead::Gaps(applicable)
+                }
+            }
+            Err(open) if open.is_cancellation() => SelectedJvmAcquisitionRead::Stop,
+            Err(open) => SelectedJvmAcquisitionRead::Open(open),
+        }
+    }
+}
+
+impl AnalyzerSelectedServices<'_> {
+    fn jvm_acquisition_with_authorities(
+        &self,
+        models: Option<&ResolvedActiveSemanticModels>,
+        source: brokk_bifrost_resolution_api::operation::services::SelectedJvmSourceSet,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+        authorities: Option<
+            &[&dyn brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority],
+        >,
+    ) -> brokk_bifrost_resolution_api::operation::services::SelectedJvmAcquisitionRead {
+        use brokk_bifrost_core::analyzer::outer_request::RequestEntryKey;
+        use brokk_bifrost_resolution_api::operation::services::SelectedJvmAcquisitionRead;
+        if cancellation.is_cancelled() {
+            return SelectedJvmAcquisitionRead::Stop;
+        }
+        // The reader owns admission and freshness of model-backed Opens.
+        if models.is_some() {
+            return self.jvm_acquisition_observe(
+                models,
+                source,
+                cancellation,
+                &mut false,
+                authorities,
+            );
+        }
+        let owner = self.0.request_memo_owner_id();
+        // An unstamped project has no currentness signal: its fail-closed Open
+        // cannot observe manifest changes within this request.
+        let view_stamp = self.0.project().view_stamp();
+        let Some(request) =
+            crate::analyzer::i_analyzer::current_outer_request().filter(|_| owner != 0)
+        else {
+            return self.jvm_acquisition_observe(
+                models,
+                source,
+                cancellation,
+                &mut false,
+                authorities,
+            );
+        };
+        let snapshot = self.0.request_workspace_snapshots_for_reads().or_else(|| {
+            // MultiAnalyzer exposes its Rust snapshot; a Java-only workspace
+            // instead binds the snapshot on the Java delegate itself.
+            let multi = (self.0 as &dyn std::any::Any)
+                .downcast_ref::<crate::analyzer::multi_analyzer::MultiAnalyzer>()?;
+            let mut jvm = multi.delegates().iter().filter(|(language, _)| {
+                matches!(
+                    language,
+                    crate::analyzer::Language::Java
+                        | crate::analyzer::Language::Kotlin
+                        | crate::analyzer::Language::Scala
+                )
+            });
+            let (_, delegate) = jvm.next()?;
+            if jvm.next().is_some() {
+                return None;
+            }
+            delegate.analyzer().request_workspace_snapshots_for_reads()
+        });
+        let Some(snapshot) = snapshot else {
+            return self.jvm_acquisition_observe(
+                models,
+                source,
+                cancellation,
+                &mut false,
+                authorities,
+            );
+        };
+        let key = JvmAcquisitionKey {
+            snapshot: Arc::as_ptr(&snapshot) as usize,
+            stamp: view_stamp.clone(),
+            source,
+        };
+        let Ok(memo) = request.resource(RequestEntryKey::JvmAcquisition { owner }, || {
+            Ok::<_, std::convert::Infallible>(Arc::new(JvmAcquisitionMemo::default()))
+        }) else {
+            return self.jvm_acquisition_observe(
+                models,
+                source,
+                cancellation,
+                &mut false,
+                authorities,
+            );
+        };
+        let Some(region) = memo.regions.region(self.0, "request-jvm-acquisition") else {
+            return self.jvm_acquisition_observe(
+                models,
+                source,
+                cancellation,
+                &mut false,
+                authorities,
+            );
+        };
+        if let Some(entry) = region.get(&key)
+            && entry
+                .snapshot
+                .upgrade()
+                .is_some_and(|old| Arc::ptr_eq(&old, &snapshot))
+            && self.0.project().view_stamp() == view_stamp
+        {
+            entry.receipt.replay(self.0);
+            self.refuse_read_reuse();
+            return entry.answer.clone();
+        }
+        let mut memoizable = false;
+        let (answer, receipt) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(self.0, || {
+                self.jvm_acquisition_observe(
+                    models,
+                    source,
+                    cancellation,
+                    &mut memoizable,
+                    authorities,
+                )
+            });
+        let admissible = memoizable
+            && receipt.reads_allow_request_replay()
+            && receipt.channels().budget_dependences == 0
+            && !cancellation.is_cancelled()
+            && self.0.project().view_stamp() == view_stamp;
+        receipt.replay(self.0);
+        if admissible {
+            memo.regions.insert(
+                &region,
+                key,
+                JvmAcquisitionValue {
+                    answer: answer.clone(),
+                    receipt,
+                    snapshot: Arc::downgrade(&snapshot),
+                },
+            );
+        }
+        answer
+    }
+}
+
 // Keep this exhaustive: a new receipt kind needs an explicit currency proof
 // before a retained frontier can replay it without reading its inputs again.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -716,16 +1057,30 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
         selected
     }
 
-    fn external_inventory_providers(&self, models: &ResolvedActiveSemanticModels) -> Vec<String> {
+    fn external_inventory_providers(
+        &self,
+        models: &ResolvedActiveSemanticModels,
+    ) -> Result<Vec<String>, brokk_bifrost_resolution_api::operation::services::ExternalInventoryStop>
+    {
         // Publish request-owned inventory before the retained index is checked.
         if let Some(open) = models.gate_inventory_providers(&mut Vec::new()) {
             self.record_model_family_open(open);
         }
-        let mut providers = super::languages::selected_external_inventory_providers(self.0, models);
+        let mut providers =
+            super::languages::selected_external_inventory_providers(self.0, models)?;
         if let Some(open) = models.gate_inventory_providers(&mut providers) {
             self.record_model_family_open(open);
         }
-        providers
+        Ok(providers)
+    }
+
+    fn jvm_acquisition(
+        &self,
+        models: Option<&ResolvedActiveSemanticModels>,
+        source: brokk_bifrost_resolution_api::operation::services::SelectedJvmSourceSet,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> brokk_bifrost_resolution_api::operation::services::SelectedJvmAcquisitionRead {
+        self.jvm_acquisition_with_authorities(models, source, cancellation, None)
     }
 
     fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
@@ -920,6 +1275,237 @@ mod tests {
         ) -> ParsedFile {
             unimplemented!("the read bridge does not parse source")
         }
+    }
+
+    #[test]
+    #[hardwon("#20744: cached acquisition Open must replay refusal and respect cancellation")]
+    fn acquisition_open_memo_hit_replays_and_observes_cancellation() {
+        use brokk_bifrost_core::analyzer::outer_request::RequestEntryKey;
+        use brokk_bifrost_resolution_api::operation::services::{
+            SelectedJvmAcquisitionRead, SelectedJvmSourceSet,
+        };
+        let temp = tempfile::tempdir().expect("temporary workspace");
+        let root = temp.path().canonicalize().expect("absolute workspace root");
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Python));
+        assert!(
+            project.view_stamp().is_none(),
+            "unstamped requests retain the fast path"
+        );
+        let _rules =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        let analyzer = TreeSitterAnalyzer::new(project, EmptyPythonAdapter);
+        let ledger = Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+        let bridge = AnalyzerSelectedServices(&analyzer);
+        let source = SelectedJvmSourceSet {
+            context: 1,
+            project: None,
+            role: None,
+        };
+        let cancellation = crate::CancellationToken::new();
+        assert!(matches!(
+            bridge.jvm_acquisition(None, source, &cancellation),
+            SelectedJvmAcquisitionRead::Open(_)
+        ));
+        let request = crate::analyzer::i_analyzer::current_outer_request().unwrap();
+        let memo = request
+            .resource_if_present::<JvmAcquisitionMemo>(&RequestEntryKey::JvmAcquisition {
+                owner: analyzer.request_memo_owner_id(),
+            })
+            .expect("memo resource exists");
+        let region = memo
+            .regions
+            .region(&analyzer, "request-jvm-acquisition")
+            .unwrap();
+        assert_eq!(
+            region.stats().entries,
+            0,
+            "missing authority is not memoized"
+        );
+        let snapshot = analyzer.request_workspace_snapshots_for_reads().unwrap();
+        let key = JvmAcquisitionKey {
+            snapshot: Arc::as_ptr(&snapshot) as usize,
+            stamp: analyzer.project().view_stamp(),
+            source,
+        };
+        let (_, receipt) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(&analyzer, || {
+                bridge.jvm_acquisition_uncached(None, source, &cancellation)
+            });
+        memo.regions.insert(
+            &region,
+            key,
+            JvmAcquisitionValue {
+                answer: SelectedJvmAcquisitionRead::Open(
+                    crate::analyzer::semantic_model::FamilyOpen::jvm("memo-hit sentinel"),
+                ),
+                receipt,
+                snapshot: Arc::downgrade(&snapshot),
+            },
+        );
+        assert_eq!(region.stats().entries, 1, "the retained entry is budgeted");
+        let hit_ledger = Arc::new(crate::analyzer::read_ledger::ReadLedger::new());
+        {
+            let _hit_scope = AnalyzerQueryScope::with_nested_read_ledger(
+                &analyzer,
+                Arc::clone(&hit_ledger),
+                Arc::clone(&ledger),
+            );
+            assert!(!hit_ledger.reuse_refused());
+            assert!(
+                matches!(bridge.jvm_acquisition(None, source, &cancellation), SelectedJvmAcquisitionRead::Open(open) if open.reason == "memo-hit sentinel")
+            );
+            assert!(
+                hit_ledger.reuse_refused(),
+                "hit replays the refusal to its own recorder"
+            );
+        }
+        cancellation.cancel();
+        assert!(matches!(
+            bridge.jvm_acquisition(None, source, &cancellation),
+            SelectedJvmAcquisitionRead::Stop
+        ));
+
+        // A model-backed lookup must not consult the no-model memo, even if
+        // its source set and snapshot are identical.
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelOverlayStatus,
+            runtime::snapshot_without_overlay_fixture,
+        };
+        let model_snapshot = snapshot_without_overlay_fixture("jvm-acquisition-open");
+        let _models_scope = AnalyzerQueryScope::with_semantic_model_activation_read(
+            &analyzer,
+            SemanticModelActivationRead::for_test(
+                Some(Arc::clone(&model_snapshot)),
+                SemanticModelOverlayStatus::NoModels,
+            ),
+        );
+        let token = crate::CancellationToken::new();
+        let first = bridge.jvm_acquisition(Some(model_snapshot.active_models()), source, &token);
+        let second = bridge.jvm_acquisition(Some(model_snapshot.active_models()), source, &token);
+        assert!(matches!(first, SelectedJvmAcquisitionRead::Open(_)));
+        assert!(matches!((first, second),
+            (SelectedJvmAcquisitionRead::Open(a), SelectedJvmAcquisitionRead::Open(b))
+                if a.reason == b.reason && a.reason != "memo-hit sentinel"));
+        assert_eq!(region.stats().entries, 1, "model Opens are never memoized");
+    }
+
+    #[test]
+    #[hardwon("#20896: transient selection refusals must not enter the acquisition memo")]
+    fn acquisition_stale_refusal_is_retried_and_success_is_budgeted() {
+        use brokk_bifrost_core::analyzer::external_selection::{
+            ExternalSelectionAuthority, ExternalSelectionQuestion, ExternalSelectionQuestionKind,
+            JvmDependencyBasis, SelectionRefused, SelectionRetry, VerifiedSelection,
+        };
+        use brokk_bifrost_resolution_api::operation::services::{
+            SelectedJvmAcquisitionRead, SelectedJvmSourceSet,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Authority(AtomicUsize);
+        impl ExternalSelectionAuthority for Authority {
+            fn questions(&self) -> Vec<ExternalSelectionQuestion> {
+                vec![ExternalSelectionQuestion {
+                    kind: ExternalSelectionQuestionKind::Dependencies,
+                    digest: [1; 32],
+                    uncertified: true,
+                }]
+            }
+            fn answer(
+                &self,
+                _: &brokk_bifrost_core::analyzer::outer_request::OuterRequest,
+                _: &ExternalSelectionQuestion,
+                _: &SelectionRetry,
+                _: &crate::CancellationToken,
+            ) -> Result<Arc<VerifiedSelection>, SelectionRefused> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(SelectionRefused::Stale);
+                }
+                Ok(Arc::new(VerifiedSelection {
+                    question_digest: [1; 32],
+                    answer_digest: [2; 32],
+                    view_stamp: None,
+                    verified: false,
+                    certified: false,
+                    complete: true,
+                    only_replayable_gaps: false,
+                    records: Arc::new(()),
+                }))
+            }
+            fn basis(
+                &self,
+                _: &ExternalSelectionQuestion,
+                _: [u8; 32],
+            ) -> Option<JvmDependencyBasis> {
+                None
+            }
+            fn answer_under_basis(
+                &self,
+                _: &ExternalSelectionQuestion,
+                _: &JvmDependencyBasis,
+            ) -> Option<[u8; 32]> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(
+            temp.path().canonicalize().unwrap(),
+            Language::Python,
+        ));
+        let _rules =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        let analyzer = TreeSitterAnalyzer::new(project, EmptyPythonAdapter);
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let bridge = AnalyzerSelectedServices(&analyzer);
+        let source = SelectedJvmSourceSet {
+            context: 1,
+            project: None,
+            role: None,
+        };
+        let token = crate::CancellationToken::new();
+        let authority = Authority(AtomicUsize::new(0));
+        let authorities: &[&dyn ExternalSelectionAuthority] = &[&authority];
+        let call =
+            || bridge.jvm_acquisition_with_authorities(None, source, &token, Some(authorities));
+        assert!(
+            matches!(call(), SelectedJvmAcquisitionRead::Open(open) if open.reason == "JVM acquisition selection unavailable")
+        );
+        assert!(
+            matches!(call(), SelectedJvmAcquisitionRead::Open(open) if open.reason == "JVM dependency production unavailable")
+        );
+        assert!(
+            matches!(call(), SelectedJvmAcquisitionRead::Open(open) if open.reason == "JVM dependency production unavailable")
+        );
+        assert_eq!(
+            authority.0.load(Ordering::SeqCst),
+            2,
+            "Stale retries, successful unverified answer is memoized"
+        );
+        let request = crate::analyzer::i_analyzer::current_outer_request().unwrap();
+        let memo = request
+            .resource_if_present::<JvmAcquisitionMemo>(
+                &brokk_bifrost_core::analyzer::outer_request::RequestEntryKey::JvmAcquisition {
+                    owner: analyzer.request_memo_owner_id(),
+                },
+            )
+            .unwrap();
+        let region = memo
+            .regions
+            .region(&analyzer, "request-jvm-acquisition")
+            .unwrap();
+        assert_eq!(region.stats().entries, 1);
+        assert!(
+            region.stats().accounted_bytes > 0,
+            "memo consumes owner budget"
+        );
+        region.evict_all_for_test();
+        assert!(
+            matches!(call(), SelectedJvmAcquisitionRead::Open(open) if open.reason == "JVM dependency production unavailable")
+        );
+        assert_eq!(
+            authority.0.load(Ordering::SeqCst),
+            3,
+            "eviction recomputes the answer"
+        );
     }
 
     /// A language without a wrapper-supplied extension hashes nothing beyond

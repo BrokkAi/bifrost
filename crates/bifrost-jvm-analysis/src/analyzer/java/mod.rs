@@ -63,17 +63,55 @@ mod hierarchy;
 pub(crate) mod imports;
 pub(crate) mod unshadowed;
 // Exercise the native consumer before the approved atomic JVM cutover.
+// B3: the shared JVM incoming-call core lives in `crate::analyzer::jvm`;
+// this shim keeps the pre-cutover Java path working for the selected-reverse
+// tests until their move.
 #[cfg(any(test, feature = "test-support"))]
-pub(super) mod native_call_relations;
+pub(super) mod native_call_relations {
+    #[cfg(test)]
+    pub(crate) use crate::analyzer::jvm::native_call_relations::java_native_incoming_calls;
+}
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod native_points;
+// B4 PR1: the shared JVM counterfactual rename lives in
+// `crate::analyzer::jvm`; this shim keeps the pre-cutover Java path
+// working for its tests until the cutover completes.
 #[cfg(any(test, feature = "test-support"))]
-pub(super) mod native_rename;
+pub(super) mod native_rename {
+    #[allow(unused_imports)]
+    pub(crate) use crate::analyzer::jvm::native_rename::{
+        JavaNativeRenameProvider, java_native_rename,
+    };
+}
+// B1: the shared JVM reverse core lives in `crate::analyzer::jvm`; this
+// shim keeps the pre-cutover Java path working for native_call_relations
+// (B3) until its move. The selected-reverse
+// tests stay at their original path/content (Draft #19991 edits them);
+// they are hosted here so their `super::` and glob imports keep resolving.
 #[cfg(any(test, feature = "test-support"))]
-pub(super) mod native_usages;
-#[cfg(any(test, feature = "test-support"))]
-pub(super) mod selected_reverse;
+pub(super) mod selected_reverse {
+    #[cfg(test)]
+    use crate::analyzer::java::JavaAnalyzer;
+    #[cfg(test)]
+    pub(crate) use crate::analyzer::jvm::selected_reverse::JavaNativeSelectedInverseProvider;
+    #[allow(unused_imports)]
+    pub(crate) use crate::analyzer::jvm::selected_reverse::{
+        JavaSelectedReverseOutcome, java_selected_inverse_for,
+    };
+    #[cfg(test)]
+    use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
+    #[cfg(test)]
+    use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeDerivationResult;
+    #[cfg(test)]
+    use brokk_bifrost_core::analyzer::model::CodeUnit;
+    #[cfg(test)]
+    use brokk_bifrost_core::analyzer::model::Language;
+    #[cfg(test)]
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    #[cfg(test)]
+    mod tests;
+}
 mod semantic;
 #[doc(hidden)]
 pub mod source_facts;
@@ -700,7 +738,7 @@ impl JavaAnalyzer {
         raw_name: &str,
     ) -> bool {
         self.resolve_type_name_with_external(token, packs, file, raw_name)
-            .is_some()
+            .is_ok_and(|answer| answer.is_some())
     }
 
     pub fn package_name_of(&self, file: &ProjectFile) -> Option<String> {
@@ -731,26 +769,31 @@ impl JavaAnalyzer {
         file: &ProjectFile,
         name: &str,
     ) -> (BoundaryStatus, Option<String>) {
-        let type_evidence =
-            match self.resolve_type_name_with_external(token, packs.clone(), file, name) {
-                Some(JavaTypeResolution::External(external_type)) => {
-                    brokk_bifrost_analysis::analyzer::languages::ExternalTypeBoundaryEvidence::Indexed(Some(
-                        external_type.fqn().to_owned(),
-                    ))
-                }
-                _ => brokk_bifrost_analysis::analyzer::languages::ExternalTypeBoundaryEvidence::Unresolved,
-            };
+        let type_evidence = match self.resolve_type_name_with_external(token, packs.clone(), file, name) {
+            Ok(Some(JavaTypeResolution::External(external_type))) => {
+                return (BoundaryStatus::ExternalIndexed, Some(external_type.fqn().to_owned()));
+            }
+            Ok(_) => brokk_bifrost_analysis::analyzer::languages::ExternalTypeBoundaryEvidence::Unresolved,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
+        let member = match self.resolve_member_name_with_external(token, packs, file, name) {
+            Ok(Some(member)) => {
+                return (
+                    BoundaryStatus::ExternalIndexed,
+                    Some(member.fqn().to_owned()),
+                );
+            }
+            Ok(None) => None,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
+        let index = match self.external_declaration_index() {
+            Ok(index) => index,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
         brokk_bifrost_analysis::analyzer::languages::classify_jvm_external_boundary_evidence(
             type_evidence,
-            || {
-                self.resolve_member_name_with_external(token, packs, file, name)
-                    .map(|member| member.fqn().to_owned())
-            },
-            || {
-                self.external_declaration_index()
-                    .production_diagnostic_count()
-                    > 0
-            },
+            || member,
+            || index.production_diagnostic_count() > 0,
         )
     }
 
@@ -770,7 +813,10 @@ impl JavaAnalyzer {
         file: &ProjectFile,
         canonical_callee: &str,
     ) -> (BoundaryStatus, Option<String>) {
-        let external = self.external_declarations(packs.clone());
+        let external = match self.external_declarations(packs.clone()) {
+            Ok(external) => external,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
         let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(self);
         if let Some((owner_fqn, member_name)) = canonical_callee.rsplit_once('.')
             && let Some(owner) = external.resolve_canonical_jdk_owner(owner_fqn)
@@ -790,7 +836,12 @@ impl JavaAnalyzer {
                 // diagnostic not attributed to a dependency artifact can say
                 // the JDK surface is unread, so that is the narrowed state.
                 None => {
-                    match owner.retained_index_state(Some(&self.external_declaration_index())) {
+                    match owner.retained_index_state(Some(
+                        match self.external_declaration_index() {
+                            Ok(ref index) => index,
+                            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+                        },
+                    )) {
                         JvmRetainedExternalIndex::Partial => {
                             (BoundaryStatus::ExternalDeclaredUnindexed, None)
                         }
@@ -827,7 +878,10 @@ impl JavaAnalyzer {
 
     pub(crate) fn external_declaration_acquisition(
         &self,
-    ) -> crate::analyzer::jvm::authority::JvmExternalAcquisition {
+    ) -> Result<
+        crate::analyzer::jvm::authority::JvmExternalAcquisition,
+        brokk_bifrost_jvm::ExternalDataStop,
+    > {
         crate::analyzer::jvm::external::acquire_external_declaration_index(
             self,
             &self.external_index,
@@ -840,7 +894,9 @@ impl JavaAnalyzer {
         )
     }
 
-    pub(crate) fn external_declaration_index(&self) -> Arc<JvmExternalDeclarationIndex> {
+    pub(crate) fn external_declaration_index(
+        &self,
+    ) -> Result<Arc<JvmExternalDeclarationIndex>, brokk_bifrost_jvm::ExternalDataStop> {
         crate::analyzer::jvm::external::get_or_build_external_declaration_index(
             self,
             &self.external_index,
@@ -859,17 +915,21 @@ impl JavaAnalyzer {
     pub(crate) fn external_declarations(
         &self,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    ) -> JvmExternalDeclarations<'_> {
-        JvmExternalDeclarations::acquired(self.external_declaration_acquisition(), packs)
+    ) -> Result<JvmExternalDeclarations<'_>, brokk_bifrost_jvm::ExternalDataStop> {
+        Ok(JvmExternalDeclarations::acquired(
+            self.external_declaration_acquisition()?,
+            packs,
+        ))
     }
 
     pub(crate) fn external_declarations_for_jdk_identity(
         &self,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         identity: &crate::analyzer::jvm::external::SelectedJdkIdentity,
-    ) -> JvmExternalDeclarations<'_> {
-        self.external_declarations(packs)
-            .select_jdk_identity(identity)
+    ) -> Result<JvmExternalDeclarations<'_>, brokk_bifrost_jvm::ExternalDataStop> {
+        Ok(self
+            .external_declarations(packs)?
+            .select_jdk_identity(identity))
     }
 
     pub(crate) fn bulk_file_states(
@@ -979,6 +1039,10 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for JavaFileClassIndexE
 }
 
 impl JavaSource for JavaAnalyzer {
+    fn provider_not_prepared(&self) -> bool {
+        brokk_bifrost_analysis::analyzer::i_analyzer::provider_stop_recorded()
+    }
+
     fn creation_constructor_refused(
         &self,
         file: &ProjectFile,
@@ -1032,7 +1096,9 @@ impl JavaSource for JavaAnalyzer {
         let package: Arc<str> = Arc::from(self.inner.package_name_of(file)?);
         {
             let cache_key = file.clone();
-            if cache_fill.is_complete() {
+            if cache_fill.is_complete()
+                && !brokk_bifrost_analysis::analyzer::i_analyzer::provider_stop_recorded()
+            {
                 self.memo_caches
                     .package_names
                     .insert(cache_key, Arc::clone(&package));
@@ -1041,10 +1107,13 @@ impl JavaSource for JavaAnalyzer {
         Some(package)
     }
 
-    fn resolved_imports(&self, file: &ProjectFile) -> Arc<HashMap<String, CodeUnit>> {
+    fn resolved_imports(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Arc<HashMap<String, CodeUnit>>, brokk_bifrost_jvm::ExternalDataStop> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
-        Arc::new((**self.resolve_imports(token, file)).clone())
+        Ok(Arc::new((**self.resolve_imports(token, file)).clone()?))
     }
 
     fn forward_definition_fqn(&self, fqn: &str) -> Vec<CodeUnit> {
@@ -1451,28 +1520,34 @@ impl IAnalyzer for JavaAnalyzer {
         file: &ProjectFile,
         reuse: &mut brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
     ) -> Option<Arc<brokk_bifrost_core::analyzer::statement_facts::StatementFactRows>> {
-        use crate::analyzer::usages::get_definition::java::{
-            JavaResolutionSession, java_type_from_node_with_context, resolve_java_type_reference,
-        };
-        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
-        use brokk_bifrost_analysis::analyzer::structural::lexical_environment::{
-            BindingOfOutcome, binding_of, environment_for_file,
-        };
-        use brokk_bifrost_core::analyzer::statement_facts::producer::{
-            StatementFacts, capture_statement_facts,
-        };
-        use brokk_bifrost_core::analyzer::structural::occurrences::Namespace;
-        use brokk_bifrost_jvm::java::structural::JAVA_STRUCTURAL_SPEC;
+        let (result, stopped) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                self,
+                || {
+                    use crate::analyzer::usages::get_definition::java::{
+                        JavaResolutionSession, java_type_from_node_with_context,
+                        resolve_java_type_reference,
+                    };
+                    use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+                    use brokk_bifrost_analysis::analyzer::structural::lexical_environment::{
+                        BindingOfOutcome, binding_of, environment_for_file,
+                    };
+                    use brokk_bifrost_core::analyzer::statement_facts::producer::{
+                        StatementFacts, capture_statement_facts,
+                    };
+                    use brokk_bifrost_core::analyzer::structural::occurrences::Namespace;
+                    use brokk_bifrost_jvm::java::structural::JAVA_STRUCTURAL_SPEC;
 
-        let generation = self.project().analysis_generation();
-        let source = self.inner.file_source(file)?;
-        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
-            .expect("source blob hash");
-        // The key is the exact blob plus its coordinate: a proof depends on
-        // the file's own source, and a different blob is a different proof.
-        let key = (oid, file.clone());
-        let mut fill_reuse = brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::Content;
-        let result = self.memo_caches.statement_facts.read(
+                    let generation = self.project().analysis_generation();
+                    let source = self.inner.file_source(file)?;
+                    let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+                        .expect("source blob hash");
+                    // The key is the exact blob plus its coordinate: a proof depends on
+                    // the file's own source, and a different blob is a different proof.
+                    let key = (oid, file.clone());
+                    let mut fill_reuse =
+                        brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::Content;
+                    let result = self.memo_caches.statement_facts.read(
             &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(self),
             |cache, capture| {
                 if self.project().analysis_generation() == generation
@@ -1638,8 +1713,20 @@ impl IAnalyzer for JavaAnalyzer {
                 Ok(entry)
             },
         ).ok()?;
-        reuse.join_in(fill_reuse);
-        Some(Arc::clone(&result))
+                    reuse.join_in(fill_reuse);
+                    Some(Arc::clone(&result))
+                },
+            );
+        if stopped {
+            reuse.join_in(
+                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                ),
+            );
+            None
+        } else {
+            result
+        }
     }
 
     delegate_inner_procedure_fact_methods!();
@@ -1666,8 +1753,15 @@ impl IAnalyzer for JavaAnalyzer {
     /// ladder peeks at this cell and calls an unbuilt one an unknown boundary.
     /// This is the hook that fills it: `IndexWarmer` runs it on a background
     /// thread for the generation, and the once-lock makes it idempotent.
+    fn warm_jvm_external_inventory(&self) {
+        self.warm_query_indexes();
+    }
+
     fn warm_query_indexes(&self) {
-        self.external_declaration_index();
+        match self.external_declaration_index() {
+            Ok(_) => (),
+            Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared) => (),
+        }
     }
 
     fn query_indexes_warm(&self) -> bool {
@@ -1679,8 +1773,10 @@ impl IAnalyzer for JavaAnalyzer {
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
         let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(self);
         Some(
-            self.external_declaration_index()
-                .dispatch_behavior_identity(),
+            crate::analyzer::jvm::external::external_identity_or_unprepared(
+                self.external_declaration_index(),
+                Language::Java,
+            ),
         )
     }
 
@@ -2561,7 +2657,25 @@ impl JavaWorkspaceImportResolver<'_> {
     }
 }
 
+/// The Java trial flag selects the native engine in test and `test-support`
+/// builds. Production builds do not compile the reader, so no environment can
+/// route a released binary.
+#[cfg(any(test, feature = "test-support"))]
+fn trial_native_java_points()
+-> Option<&'static dyn brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver> {
+    std::env::var_os("BIFROST_TRIAL_NATIVE_JAVA")
+        .is_some()
+        .then_some(
+            &crate::analyzer::jvm::native_points::JVM_NATIVE_ROLLOUT_POINTS
+                as &dyn brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver,
+        )
+}
+
 impl LanguageSupport for JavaSupport {
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+    }
+
     fn workspace_import_resolver<'a>(
         &self,
         workspace: &'a brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer,
@@ -2795,17 +2909,29 @@ impl LanguageSupport for JavaSupport {
             }
             use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
             if let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) {
-                return Some(java.external_declaration_index().gap_identity());
+                return Some(
+                    crate::analyzer::jvm::external::external_gap_identity_or_unprepared(
+                        java.external_declaration_index(),
+                        Language::Java,
+                    ),
+                );
             }
             if let Some(kotlin) =
                 resolve_analyzer::<crate::analyzer::kotlin::KotlinAnalyzer>(analyzer)
             {
-                return Some(kotlin.external_declaration_index().gap_identity());
+                return Some(
+                    crate::analyzer::jvm::external::external_gap_identity_or_unprepared(
+                        kotlin.external_declaration_index(),
+                        Language::Kotlin,
+                    ),
+                );
             }
             return Some(
-                resolve_analyzer::<crate::analyzer::scala::ScalaAnalyzer>(analyzer)?
-                    .external_declaration_index()
-                    .gap_identity(),
+                crate::analyzer::jvm::external::external_gap_identity_or_unprepared(
+                    resolve_analyzer::<crate::analyzer::scala::ScalaAnalyzer>(analyzer)?
+                        .external_declaration_index(),
+                    Language::Scala,
+                ),
             );
         }
         workspace_facts::answer(analyzer, family, language, subject)
@@ -3175,7 +3301,8 @@ impl LanguageSupport for JavaSupport {
         &self,
         analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
         models: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, brokk_bifrost_resolution::operation::services::ExternalInventoryStop>
+    {
         crate::analyzer::jvm::external::java_inventory_providers(analyzer, models)
     }
 
@@ -3185,6 +3312,25 @@ impl LanguageSupport for JavaSupport {
     ) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver>
     {
         Some(&crate::analyzer::jvm::native_points::JVM_NATIVE_ROLLOUT_POINTS)
+    }
+
+    /// The Java trial flag selects the native engine in test and `test-support`
+    /// builds. Production builds never read the variable, so the default
+    /// definition and type routes stay legacy until the flip.
+    #[cfg(any(test, feature = "test-support"))]
+    fn default_definition_points(
+        &self,
+    ) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver>
+    {
+        trial_native_java_points()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn structural_receiver(
+        &self,
+    ) -> Option<&'static dyn brokk_bifrost_analysis::analyzer::languages::StructuralReceiverResolver>
+    {
+        trial_native_java_points()
     }
 
     fn explicit_import_model_target(
@@ -3320,7 +3466,9 @@ impl LanguageSupport for JavaSupport {
             file,
             spelling,
         )
-        .is_some_and(|member| member.is_static() && member.is_compile_time_constant())
+        .is_ok_and(|member| {
+            member.is_some_and(|member| member.is_static() && member.is_compile_time_constant())
+        })
     }
 
     /// Answers from Java's checked-exception rules; see
@@ -3477,6 +3625,13 @@ impl LanguageSupport for JavaSupport {
             brokk_bifrost_analysis::analyzer::usages::get_type::TypeLookupOutcome,
         >,
     > {
+        // The trial flag makes the public type lookup answer from the selected
+        // native engine, exactly as the receiver query does. The legacy
+        // resolution session stays the production route until the flip.
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(points) = self.structural_receiver() {
+            return Some(points.resolve_type_bounded(query));
+        }
         definitions.set_language(language);
         let session = crate::analyzer::usages::get_definition::java::JavaResolutionSession::bounded(
             definitions,
@@ -3650,6 +3805,23 @@ impl LanguageSupport for JavaSupport {
             bulk: Some(&JavaDeadCodeBulk),
         }
     }
+
+    fn dead_code_coverage(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        candidates: &[CodeUnit],
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
+    > {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+
+        let _ = resolve_analyzer::<JavaAnalyzer>(analyzer).ok_or_else(|| {
+            brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                "resolved Java analyzer unavailable for dead-code vetoes",
+            )
+        })?;
+        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates)
+    }
 }
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSupport {
     fn contextual_function_type(
@@ -3682,6 +3854,10 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSuppo
     }
 
     fn supports_exact_type_argument_links(&self) -> bool {
+        true
+    }
+
+    fn variable_obscures_type_name(&self) -> bool {
         true
     }
 

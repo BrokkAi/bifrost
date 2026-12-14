@@ -123,12 +123,14 @@ fn dispersed_project() -> BuiltInlineTestProject {
 }
 
 fn uncached_workspace(project: &BuiltInlineTestProject) -> WorkspaceAnalyzer {
-    WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
         project.project_dyn(),
         AnalyzerConfig::default(),
         &RetentionBudget::retain_nothing(),
     )
-    .expect("workspace without a facts cache")
+    .expect("workspace without a facts cache");
+    super::tests::prepare_rust_resolution_for_test(&workspace);
+    workspace
 }
 
 const FILTERED: &str =

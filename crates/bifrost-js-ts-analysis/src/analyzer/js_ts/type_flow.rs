@@ -84,7 +84,9 @@ use brokk_bifrost_analysis::analyzer::semantic::type_flow::TypeFlowAdapter;
 
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::UnknownReason;
 
-use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
+    SemanticModelMemberStep, SemanticModelOverlay, SemanticModelOverlayDisposition,
+};
 
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol;
 
@@ -293,11 +295,32 @@ fn external_class(
     }
 }
 
+/// The owner records with `symbol_id` in the JavaScript and TypeScript
+/// realms only, so an open read of an unrelated realm (a JVM catalog, say)
+/// does not open a JS/TS answer. `None` when either realm's read is open.
+fn js_ts_owners_with_id(
+    overlay: &SemanticModelOverlay,
+    symbol_id: &str,
+) -> Option<Vec<Arc<SemanticModelSymbol>>> {
+    let mut owners = Vec::new();
+    for language in ["javascript", "typescript"] {
+        let read = overlay.symbols_with_id_in_family(symbol_id, language);
+        if matches!(read.disposition, SemanticModelOverlayDisposition::Open(_)) {
+            return None;
+        }
+        owners.extend(read.records);
+    }
+    Some(owners)
+}
+
 fn external_class_surface_is_closed(overlay: &SemanticModelOverlay, class: &ClassIdentity) -> bool {
     let ClassIdentity::External { symbol_id, .. } = class else {
         return false;
     };
-    let owners = overlay.symbols_with_id(symbol_id).records;
+    // An open owner read proves no closed surface.
+    let Some(owners) = js_ts_owners_with_id(overlay, symbol_id) else {
+        return false;
+    };
     let [owner] = owners.as_slice() else {
         return false;
     };
@@ -1366,7 +1389,10 @@ fn external_member_lookup(
     kind: MemberAccessKind,
     member: &str,
 ) -> MemberLookup {
-    let owners = overlay.symbols_with_id(symbol_id).records;
+    // An open owner read can prove neither a member nor its absence.
+    let Some(owners) = js_ts_owners_with_id(overlay, symbol_id) else {
+        return MemberLookup::Unknown(UnknownReason::PackIncomplete);
+    };
     let [owner] = owners.as_slice() else {
         return MemberLookup::Unknown(UnknownReason::PackIncomplete);
     };
@@ -1386,12 +1412,17 @@ fn external_member_lookup(
             .is_some()
     });
     for candidate_owner in &surface.closure {
-        let records = overlay
-            .members_of(&candidate_owner.id)
-            .records
-            .into_iter()
-            .filter(|symbol| symbol.name == member && !symbol.is_static())
-            .collect::<Vec<_>>();
+        // The name's family read in this closure owner's own realm, so an
+        // open read of an unrelated realm does not open the step, and a base
+        // of the other JS/TS dialect is read in its own realm. An open read
+        // stops the walk instead of reaching a same-named member of a base
+        // (#16866).
+        let SemanticModelMemberStep::Records(records) = SemanticModelOverlay::closed_member_step(
+            overlay.members_named_in_family(&candidate_owner.id, member, &candidate_owner.language),
+            |symbol| symbol.name == member && !symbol.is_static(),
+        ) else {
+            return MemberLookup::Unknown(UnknownReason::PackIncomplete);
+        };
         if records.is_empty() {
             continue;
         }
@@ -2909,13 +2940,13 @@ impl_js_ts_type_flow_adapter!(
     JavascriptSupport,
     Language::JavaScript,
     "javascript-type-flow",
-    b"javascript-type-flow-v9-18917-realm-scoped-external-types"
+    b"javascript-type-flow-v9-18917-realm-scoped-external-types-16866-open-member-disposition"
 );
 impl_js_ts_type_flow_adapter!(
     TypescriptSupport,
     Language::TypeScript,
     "typescript-type-flow",
-    b"typescript-type-flow-v9-18917-realm-scoped-external-types"
+    b"typescript-type-flow-v9-18917-realm-scoped-external-types-16866-open-member-disposition"
 );
 
 #[cfg(test)]
@@ -2960,6 +2991,50 @@ mod tests {
             root, kind,
         )
         .unwrap_or_else(|| panic!("missing {kind}"))
+    }
+
+    /// A derived owner's open member read stops the walk: before #16866 the
+    /// walk ignored the read's disposition and reached the base's same-named
+    /// method. Each dialect's owners are read in their own realm. A
+    /// TypeScript owner's `extends` of a JavaScript base is an unpublished
+    /// surface edge today, so cross-realm inheritance stays open at the
+    /// surface, not in this read.
+    #[test]
+    #[hardwon(
+        "#16866: the JS/TS external member walk read past an owner's open member read to a same-named base member"
+    )]
+    fn open_derived_member_read_does_not_fall_through_to_the_base() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::{
+            class, extends, method, overlay, with_open_member_owners,
+        };
+        for language in ["javascript", "typescript"] {
+            let base = class("pkg.Base", language);
+            let derived = class("pkg.Derived", language);
+            let run = method(&base, "base.run", "run", None);
+            let edge = extends(&derived, &base.qualified_name);
+            let closed = overlay(
+                vec![base.clone(), derived.clone(), run.clone()],
+                vec![edge.clone()],
+            );
+            let lookup =
+                external_member_lookup(&closed, &derived.id, MemberAccessKind::Call, "run");
+            let MemberLookup::Present(hit) = lookup else {
+                panic!("{language}: the inherited method must be present, got {lookup:?}");
+            };
+            assert!(
+                format!("{hit:?}").contains("base.run"),
+                "{language}: the hit names the base method: {hit:?}"
+            );
+            let open = with_open_member_owners(
+                overlay(vec![base, derived.clone(), run], vec![edge]),
+                [derived.id.clone()],
+            );
+            assert_eq!(
+                external_member_lookup(&open, &derived.id, MemberAccessKind::Call, "run"),
+                MemberLookup::Unknown(UnknownReason::PackIncomplete),
+                "{language}: an open derived member read must not reach the base"
+            );
+        }
     }
 
     #[test]

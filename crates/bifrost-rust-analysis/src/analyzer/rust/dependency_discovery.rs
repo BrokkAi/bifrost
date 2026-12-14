@@ -1323,11 +1323,42 @@ fn rust_host_unit_census(
         rust_selected_workspace_profiles_from_paths,
     };
     let unknown = RustHostUnitCensus::HostOrUnknownUnits;
-    let Ok(files) = project.all_files_shared() else {
+    let Ok(listing) = project.all_files_with_omissions() else {
         refuse_external_discovery_reads();
         return unknown;
     };
-    let Ok(rust_files) = project.analyzable_files_from(&files, Language::Rust) else {
+    let mut matcher =
+        brokk_bifrost_core::analyzer::project::ListingOmissionMatcher::new(listing.omissions());
+    let mut omissions: Vec<_> = listing.omissions().iter().collect();
+    if matcher.has_directory_links() {
+        omissions.sort_unstable();
+    }
+    for omission in omissions {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+        if omission.reason == WorkspaceFileOmissionReason::Symlink
+            && listing
+                .files()
+                .contains(&brokk_bifrost_core::analyzer::model::ProjectFile::new(
+                    project.root(),
+                    omission.path.clone(),
+                ))
+        {
+            continue;
+        }
+        if matcher.omission_may_hide(
+            omission,
+            |_| true,
+            |path| {
+                path.file_name().is_some_and(|name| name == "Cargo.toml")
+                    || Language::from_path(path) == Language::Rust
+            },
+        ) {
+            refuse_external_discovery_reads();
+            return unknown;
+        }
+    }
+    let files = listing.files();
+    let Ok(rust_files) = project.analyzable_files_from(files, Language::Rust) else {
         refuse_external_discovery_reads();
         return unknown;
     };
@@ -2441,6 +2472,131 @@ mod tests {
     use crate::analyzer::rust::host_target_triple;
 
     const PACKAGE_ID: &str = "registry+https://github.com/rust-lang/crates.io-index#widget@1.2.3";
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: host census must account for omitted Rust inputs"
+    )]
+    fn host_census_checks_symlink_omissions() {
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+        use std::os::unix::fs::symlink;
+
+        fn fixture() -> (TempDir, TestProject) {
+            let root = TempDir::new().unwrap();
+            fs::create_dir(root.path().join("src")).unwrap();
+            fs::write(
+                root.path().join("Cargo.toml"),
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .unwrap();
+            fs::write(root.path().join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+            let project = TestProject::new(root.path(), Language::Rust);
+            (root, project)
+        }
+
+        fn census(project: &TestProject) -> RustHostUnitCensus {
+            rust_host_unit_census(project, &DependencyPackLimits::default(), &mut 0, None)
+        }
+
+        // The source and manifest directories are already indexed. Their links
+        // hide additional paths even though their targets are contained.
+        for target in ["src", "package"] {
+            let (root, project) = fixture();
+            if target == "package" {
+                fs::create_dir_all(root.path().join("package/src")).unwrap();
+                fs::write(
+                    root.path().join("package/Cargo.toml"),
+                    "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+                )
+                .unwrap();
+                fs::write(root.path().join("package/src/lib.rs"), "pub fn f() {}\n").unwrap();
+            }
+            assert_eq!(census(&project), RustHostUnitCensus::NoHostUnits);
+            symlink(target, root.path().join("alias")).unwrap();
+            let listing = project.all_files_with_omissions().unwrap();
+            let row = listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("alias"))
+                .unwrap();
+            assert_eq!(row.reason, Reason::SymlinkToDirectory);
+            assert!(row.certified_directory_entry_paths().is_some());
+            assert_eq!(census(&project), RustHostUnitCensus::HostOrUnknownUnits);
+        }
+
+        let (root, project) = fixture();
+        fs::create_dir(root.path().join("docs")).unwrap();
+        fs::write(root.path().join("docs/README.md"), "docs\n").unwrap();
+        symlink("docs", root.path().join("docs-link")).unwrap();
+        symlink("missing", root.path().join("notes.txt")).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("docs-link"))
+            .unwrap();
+        assert!(row.certified_directory_entry_paths().is_some());
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("notes.txt") && o.reason == Reason::DanglingSymlink)
+        );
+        assert_eq!(census(&project), RustHostUnitCensus::NoHostUnits);
+
+        let outside = TempDir::new().unwrap();
+        symlink(outside.path(), root.path().join("outside")).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("outside"))
+            .unwrap();
+        assert_eq!(row.reason, Reason::SymlinkToDirectory);
+        assert!(row.certified_directory_entry_paths().is_none());
+        assert_eq!(census(&project), RustHostUnitCensus::HostOrUnknownUnits);
+
+        for path in ["Cargo.toml", "src/lib.rs", "extra.RS"] {
+            let (root, project) = fixture();
+            if path != "extra.RS" {
+                fs::remove_file(root.path().join(path)).unwrap();
+            }
+            symlink("missing", root.path().join(path)).unwrap();
+            let listing = project.all_files_with_omissions().unwrap();
+            assert!(
+                listing
+                    .omissions()
+                    .iter()
+                    .any(|o| o.path == Path::new(path) && o.reason == Reason::DanglingSymlink)
+            );
+            assert_eq!(census(&project), RustHostUnitCensus::HostOrUnknownUnits);
+        }
+
+        let (root, project) = fixture();
+        // Git enumeration admits contained file links; the fallback walk does not.
+        git2::Repository::init(root.path()).unwrap();
+        fs::rename(
+            root.path().join("Cargo.toml"),
+            root.path().join("manifest.txt"),
+        )
+        .unwrap();
+        symlink("manifest.txt", root.path().join("Cargo.toml")).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        assert!(
+            listing
+                .files()
+                .contains(&ProjectFile::new(root.path(), "Cargo.toml"))
+        );
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("Cargo.toml") && o.reason == Reason::Symlink)
+        );
+        assert_eq!(census(&project), RustHostUnitCensus::NoHostUnits);
+    }
 
     /// The target a build that names no target compiles for, which the host
     /// rustdoc also emits.

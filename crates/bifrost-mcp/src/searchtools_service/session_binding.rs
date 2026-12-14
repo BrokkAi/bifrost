@@ -81,7 +81,7 @@ pub(super) struct WorkspaceSession {
     /// advertises a semantic tool, so hosted activation pre-installs persisted
     /// semantic IR only for a toolset that reads it.
     pub(super) advertises_semantic_tools: bool,
-    pub(super) advertises_resolution_tools: bool,
+    pub(super) advertises_resolution_tools: super::HostedResolutionPreinstall,
     // Last field: the slot outlives every session-owned worker and snapshot.
     pub(super) lifetime: Option<Arc<WorkspaceLifetime>>,
 }
@@ -125,7 +125,7 @@ impl WorkspaceSession {
             current_pins: Vec::new(),
             hosted_jvm_refresh: None,
             advertises_semantic_tools: true,
-            advertises_resolution_tools: true,
+            advertises_resolution_tools: super::HostedResolutionPreinstall::All,
             lifetime: None,
         }
     }

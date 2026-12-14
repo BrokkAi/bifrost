@@ -35,6 +35,217 @@ fn configuration_rows(result: &CodeQueryResult) -> Vec<&CodeQueryConfigurationFa
         .collect()
 }
 
+#[test]
+fn configuration_only_query_keeps_cold_rust_unprepared() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='config_query'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+    std::fs::write(root.join("config.json"), r#"{"host":"example"}"#).unwrap();
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap()),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    let token = CancellationToken::new();
+    let pinned = workspace.pin_current_view(&token).unwrap();
+    let query =
+        CodeQuery::from_source(r#"(configuration-facts :format json :key "host")"#).unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
+    brokk_bifrost_analysis::analyzer::store::test_support::with_store_resolution_read_audit(
+        store,
+        true,
+        |audit| {
+            let stamp = store.publication_stamp();
+            for view in [&workspace, pinned.analyzer()] {
+                let result =
+                    execute_workspace(view, &brokk_bifrost_flow::FlowWorkspaceState::new(), &query);
+                assert_eq!(
+                    result.completion(),
+                    CodeQueryCompletion::Complete,
+                    "{result:?}"
+                );
+                assert_eq!(configuration_rows(&result).len(), 1);
+            }
+            assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+            assert_eq!(store.publication_stamp(), stamp);
+        },
+    );
+    assert!(matches!(
+        pinned
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+    ));
+}
+
+#[test]
+fn rust_paths_union_java_declarations_keeps_rust_unprepared() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='mixed_query'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn target() { std::mem::drop(1); }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("Foo.java"), "class Foo {}\n").unwrap();
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap()),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    let token = CancellationToken::new();
+    let pinned = workspace.pin_current_view(&token).unwrap();
+    let query =
+        CodeQuery::from_source("(union (language rust (paths)) (file-of (language java (class))))")
+            .unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    );
+    brokk_bifrost_analysis::analyzer::store::test_support::with_store_resolution_read_audit(
+        store,
+        true,
+        |audit| {
+            let stamp = store.publication_stamp();
+            for view in [&workspace, pinned.analyzer()] {
+                let result =
+                    execute_workspace(view, &brokk_bifrost_flow::FlowWorkspaceState::new(), &query);
+                assert_eq!(
+                    result.completion(),
+                    CodeQueryCompletion::Complete,
+                    "{result:?}"
+                );
+                assert!(!result.results.is_empty(), "{result:?}");
+                assert!(result.results.iter().any(|row| matches!(&row.value, CodeQueryResultValue::QualifiedPath { value } if value.path == "src/lib.rs")), "{result:?}");
+                assert!(result.results.iter().any(|row| matches!(&row.value, CodeQueryResultValue::File { value } if value.path == "Foo.java")), "{result:?}");
+            }
+            assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+            assert_eq!(store.publication_stamp(), stamp);
+        },
+    );
+    assert!(matches!(
+        pinned
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+    ));
+    let file_control = CodeQuery::from_source("(file-of (language rust (paths)))").unwrap();
+    let result = execute_workspace(
+        pinned.analyzer(),
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &file_control,
+    );
+    assert_ne!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:?}"
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message().contains("resolution is not prepared")),
+        "{result:?}"
+    );
+    let control = CodeQuery::from_source("(enclosing-decl (language rust (paths)))").unwrap();
+    let result = execute_workspace(
+        pinned.analyzer(),
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &control,
+    );
+    assert_ne!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:?}"
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message().contains("resolution is not prepared")),
+        "{result:?}"
+    );
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &control,
+    );
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:?}"
+    );
+    assert!(!result.results.is_empty(), "{result:?}");
+}
+
+#[test]
+fn direct_rust_semantic_unit_retries_placement_and_read_only_refuses() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("src")).unwrap();
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[package]\nname='unit_retry'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(temp.path()).unwrap(),
+        ),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    let token = CancellationToken::new();
+    let pinned = workspace.pin_current_view(&token).unwrap();
+    let query = CodeQuery::from_source("(language rust (class))").unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let run = |view: &WorkspaceAnalyzer| {
+        execute_code_query_semantic_unit_in_scope(
+            view.analyzer(),
+            SemanticFlowResources::from_workspace_state(&flow),
+            Some(view),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        )
+    };
+    let refused = run(pinned.analyzer());
+    assert_ne!(refused.unit.completion, CodeQueryCompletion::Complete);
+    assert!(
+        refused
+            .unit
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("resolution is not prepared")),
+        "{:?}",
+        refused.unit.diagnostics
+    );
+    let ready = run(&workspace);
+    assert_eq!(
+        ready.unit.completion,
+        CodeQueryCompletion::Complete,
+        "{:?}",
+        ready.unit.diagnostics
+    );
+    assert!(!ready.unit.rows.is_empty());
+}
+
 fn assert_scoped_configuration_path(
     workspace: &WorkspaceAnalyzer,
     query: CodeQuery,
@@ -1723,6 +1934,7 @@ fn uncertified_configuration_listing_cannot_prove_empty_scope() {
         })
     };
     let bounded = |path: &str| WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -1737,6 +1949,7 @@ fn uncertified_configuration_listing_cannot_prove_empty_scope() {
     #[cfg(unix)]
     assert!(check(vec![bounded("dir\\settings.template.json")]));
     let known = |path: &str| WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: path.into(),
         reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -1810,6 +2023,7 @@ fn opaque_configuration_omissions_remain_incomplete_for_empty_scopes() {
     )
     .unwrap();
     let omitted = WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -1890,6 +2104,7 @@ fn configuration_omission_uses_listed_path_spelling() {
     let omitted = run(
         vec![],
         vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: "dir\\settings.json".into(),
             reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -2047,6 +2262,7 @@ fn bounded_nonempty_configuration_seed_distinguishes_omission_kinds() {
         )
         .unwrap();
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -2125,6 +2341,7 @@ fn bounded_unmaterialized_package_exclusion_is_incomplete() {
     )
     .unwrap();
     let omission = WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -2374,6 +2591,7 @@ fn revision_explicit_source_subset_certifies_its_configuration_listing() {
     let withheld = workspace(project(
         &["main.py", "config.json"],
         vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("withheld.json"),
             reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -2429,6 +2647,7 @@ fn bounded_main_only_unmaterialized_config_is_incomplete() {
     )
     .unwrap();
     let omission = WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::BoundedTree,
@@ -2477,4 +2696,192 @@ fn bounded_main_only_unmaterialized_config_is_incomplete() {
         "{}",
         result.render_text()
     );
+}
+
+#[test]
+fn rust_pointer_findings_use_shared_request_memo_on_first_cold_and_warm_queries() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::inert_drop_query_proofs;
+    use std::sync::Arc;
+
+    for prepare in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='memo_fixture'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub struct S; pub fn run() { S {}; }\n",
+        )
+        .unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        if prepare {
+            super::prepare_rust_resolution_for_test(&workspace);
+        }
+        let _request = AnalyzerQueryScope::with_read_ledger(
+            workspace.analyzer(),
+            Arc::new(brokk_bifrost_analysis::analyzer::ReadLedger::default()),
+        );
+        let query = CodeQuery::from_sexp(
+            "(rust-pointer-findings (procedure-of (language rust (function))))",
+        )
+        .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert_eq!(
+            result.completion(),
+            CodeQueryCompletion::Complete,
+            "prepared={prepare}: {result:?}"
+        );
+        if !prepare {
+            let warmed = execute_workspace(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                &query,
+            );
+            assert_eq!(
+                warmed.completion(),
+                CodeQueryCompletion::Complete,
+                "{warmed:?}"
+            );
+        }
+        let proofs = inert_drop_query_proofs(&workspace);
+        assert!(
+            !proofs.is_empty(),
+            "prepared={prepare}: no inert-drop query memo: {result:?}"
+        );
+        let again = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert_eq!(
+            again.completion(),
+            CodeQueryCompletion::Complete,
+            "{again:?}"
+        );
+        let reused = inert_drop_query_proofs(&workspace);
+        assert!(
+            proofs
+                .iter()
+                .any(|proof| reused.iter().any(|other| proof.ptr_eq(other)))
+        );
+    }
+}
+
+#[test]
+fn python_resolution_query_does_not_prepare_cold_rust() {
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='mixed_memo_fixture'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+    std::fs::write(
+        root.join("main.py"),
+        "def callee(x):\n    return x\n\ncallee(1)\n",
+    )
+    .unwrap();
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap()),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    let token = CancellationToken::new();
+    let pinned = workspace.pin_current_view(&token).unwrap();
+    let query =
+        CodeQuery::from_source("(call-bindings (call-shape (language python (call))))").unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(!result.results.is_empty(), "{result:?}");
+    let snapshot = workspace
+        .analyzer()
+        .selected_workspace_snapshots_for_reads()
+        .unwrap()["rust"]
+        .clone();
+    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    assert!(!store.rust_resolution_context_ready(&snapshot).unwrap());
+    assert!(matches!(
+        pinned
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+    ));
+}
+
+#[hardwon(
+    "#3737: additive Rust macro-capsule publication bumped the placement write epoch and invalidated ready placement mid-query"
+)]
+#[test]
+fn prepared_rust_placement_survives_query_macro_capsule_publication() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='macro_ready'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), r#"macro_rules! my_macro { () => {{ let value = 1_i64; let ptr: *const i64 = &value; ptr }}; }
+pub fn run() { let ptr = my_macro!(); unsafe { let value = *ptr; println!("{value}"); } }"#).unwrap();
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap()),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    super::prepare_rust_resolution_for_test(&workspace);
+    let analyzer = workspace.analyzer();
+    let store = workspace.store().unwrap();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let count = || {
+        store.conn.execute(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM resolution_capsule_inputs",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        })
+    };
+    let before_count = count();
+    let epoch = store.rust_resolution_write_epoch();
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+    assert!(analyzer.rust_declaration_placement_ready());
+    let query =
+        CodeQuery::from_sexp("(rust-pointer-findings (procedure-of (language rust (function))))")
+            .unwrap();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    assert!(
+        count() > before_count,
+        "query must publish a real macro capsule: {result:?}"
+    );
+    assert_eq!(store.rust_resolution_write_epoch(), epoch);
+    assert!(analyzer.rust_declaration_placement_ready());
+    assert!(!scope.captured_read_incompleteness().iter().any(|cause| matches!(cause.base_cause(), brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { stop, .. } if stop.reason() == "rust_placement_unpublished")), "{:?}", scope.captured_read_incompleteness());
 }

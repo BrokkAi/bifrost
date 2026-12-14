@@ -38,7 +38,6 @@ use crate::analyzer::semantic::{
     StableDigest, TypeFlowAdapter, UnknownReason, WorkspaceIcfgProvider, WorkspaceRelativePath,
     type_flow_adapter,
 };
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::{ProjectFile, Range, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 use crate::hash::HashMap;
@@ -99,6 +98,7 @@ struct TypeFlowCacheKey {
     /// Separates results if this cache is ever reused across provider builds.
     provider_behavior: IcfgProviderBehaviorIdentity,
     field_slots: StableDigest,
+    active_pack: StableDigest,
 }
 
 // Cold scans on 2026-10-26 retained 34.4 MiB for one product per unique root
@@ -109,7 +109,6 @@ const ROOT_MEMO_RETAINED_BYTES: u64 = 256 * 1024 * 1024;
 struct TypeFlowRootMemoKey {
     root: TypeFlowCacheKey,
     allotment: CodeQueryRootAllotment,
-    active_pack: StableDigest,
     workspace_content: [u8; 32],
 }
 
@@ -159,6 +158,7 @@ struct AbsentMemberWitnessProjectionKey {
 struct FieldSlotCacheKey {
     language: crate::analyzer::Language,
     provider_behavior: IcfgProviderBehaviorIdentity,
+    active_pack: StableDigest,
 }
 
 /// A solve that returned an error is `Owned` with the product's `failure`
@@ -1504,12 +1504,15 @@ impl TypeFlowQueryState {
                 semantic_model_input,
             );
         }
+        let active_pack = brokk_bifrost_flow_lib::engine::engine()
+            .active_semantic_model_pack_digest(&semantic_model_input);
         let (inputs, input_reads) = self.capture_root_inputs(
             workspace,
             procedure,
             semantic_budget,
             cancellation,
             semantic_model_input.clone(),
+            active_pack,
         );
         let (adapter, provider_behavior, field_slots) = inputs?;
         // Direct queries still own the completed acquisition capture even
@@ -1527,6 +1530,7 @@ impl TypeFlowQueryState {
             root: SemanticProcedureReference::of(&procedure.handle),
             provider_behavior,
             field_slots: field_slots.digest(),
+            active_pack,
         };
         match self.cache.get(&cache_key).cloned() {
             Some(CachedTypeFlowAnalysis::FindingFreeRows(_))
@@ -1562,7 +1566,6 @@ impl TypeFlowQueryState {
             procedure,
             semantic_budget,
             cancellation,
-            semantic_model_input.snapshot().map(Arc::as_ref),
         ) {
             RootProductAcquisition::Applied(result) => return result,
             RootProductAcquisition::Solve(permit) => permit,
@@ -1576,7 +1579,7 @@ impl TypeFlowQueryState {
                 provider_behavior,
                 &field_slots,
                 &procedure.handle,
-                semantic_model_input.snapshot().map(Arc::as_ref),
+                active_pack,
                 limits,
                 self.allotment,
             )
@@ -1686,12 +1689,15 @@ impl TypeFlowQueryState {
         semantic_model_input: SemanticModelInput,
     ) -> Option<CachedTypeFlowAnalysis> {
         self.select_summary_partition(workspace);
+        let active_pack = brokk_bifrost_flow_lib::engine::engine()
+            .active_semantic_model_pack_digest(&semantic_model_input);
         let (inputs, input_reads) = self.capture_root_inputs(
             workspace,
             procedure,
             semantic_budget,
             cancellation,
             semantic_model_input.clone(),
+            active_pack,
         );
         let (adapter, provider_behavior, field_slots) = inputs?;
         let cache_key = TypeFlowCacheKey {
@@ -1702,6 +1708,7 @@ impl TypeFlowQueryState {
             root: SemanticProcedureReference::of(&procedure.handle),
             provider_behavior,
             field_slots: field_slots.digest(),
+            active_pack,
         };
         match self.cache.get(&cache_key).cloned() {
             Some(CachedTypeFlowAnalysis::Owned(result)) => {
@@ -1720,7 +1727,6 @@ impl TypeFlowQueryState {
             procedure,
             semantic_budget,
             cancellation,
-            semantic_model_input.snapshot().map(Arc::as_ref),
         ) {
             RootProductAcquisition::Applied(result) => return result,
             RootProductAcquisition::Solve(permit) => permit,
@@ -1735,7 +1741,7 @@ impl TypeFlowQueryState {
                     provider_behavior,
                     &field_slots,
                     &procedure.handle,
-                    semantic_model_input.snapshot().map(Arc::as_ref),
+                    active_pack,
                     limits,
                     self.allotment,
                 )
@@ -1765,6 +1771,7 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
         semantic_model_input: SemanticModelInput,
+        active_pack: StableDigest,
     ) -> (
         Option<QueryFieldSlotInputs>,
         Arc<brokk_bifrost_analysis::analyzer::ReadLedger>,
@@ -1782,6 +1789,7 @@ impl TypeFlowQueryState {
                 semantic_budget,
                 cancellation,
                 semantic_model_input.clone(),
+                active_pack,
             )
         })
     }
@@ -1793,6 +1801,7 @@ impl TypeFlowQueryState {
         semantic_budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
         semantic_model_input: SemanticModelInput,
+        active_pack: StableDigest,
     ) -> Option<QueryFieldSlotInputs> {
         // Per-class field-slot keys cover the slots and survey a root reads.
         // They subsume acquisition's build keys, but not unattributed reads.
@@ -1818,6 +1827,7 @@ impl TypeFlowQueryState {
             let field_slot_key = FieldSlotCacheKey {
                 language,
                 provider_behavior,
+                active_pack,
             };
             let query_field_slots = match self.field_slots.get(&field_slot_key).cloned() {
                 Some(Ok(index)) => {
@@ -2441,7 +2451,6 @@ impl TypeFlowQueryState {
         procedure: &SemanticProcedureValue,
         budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
-        snapshot: Option<&ActiveSemanticModelSnapshot>,
     ) -> RootProductAcquisition {
         let Some(memo) = self.root_memo.as_ref().map(|memo| {
             memo.backend()
@@ -2456,8 +2465,6 @@ impl TypeFlowQueryState {
         let memo_key = TypeFlowRootMemoKey {
             root: key.clone(),
             allotment: self.allotment,
-            active_pack: brokk_bifrost_flow_lib::engine::engine()
-                .active_semantic_model_pack_digest(snapshot),
             workspace_content: *identity.as_bytes(),
         };
         match memo.products.acquire(&memo_key, cancellation).0 {
@@ -2714,7 +2721,7 @@ fn root_result_persistence_key(
     provider_behavior: IcfgProviderBehaviorIdentity,
     field_slots: &FieldSlotIndex,
     root: &ProcedureHandle,
-    active_semantic_model_snapshot: Option<&ActiveSemanticModelSnapshot>,
+    active_pack: StableDigest,
     limits: CodeQueryValueFlowLimits,
     allotment: CodeQueryRootAllotment,
 ) -> Option<FindingFreeClassSetRootKey> {
@@ -2726,8 +2733,6 @@ fn root_result_persistence_key(
     let owner_storage_language_key =
         workspace.semantic_artifact_storage_language_key(root.artifact().key())?;
     let workspace_content = workspace.analyzer().workspace_content_identity()?;
-    let active_pack = brokk_bifrost_flow_lib::engine::engine()
-        .active_semantic_model_pack_digest(active_semantic_model_snapshot);
     let semantics = root_result_semantics_digest(adapter, limits, allotment);
     Some(FindingFreeClassSetRootKey {
         generation: ClassSetRootResultGenerationKey {
@@ -3639,13 +3644,17 @@ mod tests {
         ) -> HeadFieldSlotAnswers {
             let mut state = TypeFlowQueryState::default();
             state.select_summary_partition(workspace);
+            let input = SemanticModelInput::capture(workspace.analyzer());
+            let active_pack =
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(&input);
             let (_, _, index) = state
                 .query_field_slots(
                     workspace,
                     root,
                     &mut SemanticBudget::default(),
                     &CancellationToken::default(),
-                    SemanticModelInput::capture(workspace.analyzer()),
+                    input,
+                    active_pack,
                 )
                 .expect("head field-slot acquisition");
             HeadFieldSlotAnswers(index)
@@ -4962,6 +4971,272 @@ mod tests {
         use brokk_bifrost_test_macros::hardwon;
         use std::sync::Arc;
 
+        #[test]
+        #[hardwon("#21304: query, root memo and persisted root keys crossed activation states")]
+        fn activation_input_partitions_all_root_and_field_slot_keys() {
+            use super::super::{FieldSlotCacheKey, TypeFlowCacheKey, TypeFlowRootMemoKey};
+            use brokk_bifrost_analysis::analyzer::semantic_model::{
+                SemanticModelActivationRead, SemanticModelOverlayStatus as Status,
+                SemanticModelWarmStage as Stage,
+            };
+            use std::collections::HashSet;
+            let project = InlineTestProject::with_language(Language::Python)
+                .with_git()
+                .file(
+                    "roots.py",
+                    "class Box:\n    pass\ndef first():\n    return Box()\n",
+                )
+                .build();
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                project.project_dyn(),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+            let procedure = root(&workspace, &project, "first");
+            let cancellation = CancellationToken::default();
+            let inputs = [
+                SemanticModelInput::ModelFree,
+                SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                    None,
+                    Status::NoModels,
+                )),
+                SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                    None,
+                    Status::Pending {
+                        stage: Stage::SelectedNotPublished,
+                        pending_acquisitions: vec![],
+                        shipped_pack_acquisition: None,
+                    },
+                )),
+                SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                    None,
+                    Status::Unavailable {
+                        reason: "failed".into(),
+                        budget: None,
+                    },
+                )),
+            ];
+            let mut state = TypeFlowQueryState::default();
+            state.select_summary_partition(&workspace);
+            let digest = |input| {
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(input)
+            };
+            let first_digest = digest(&inputs[0]);
+            let (result, _) = state.capture_root_inputs(
+                &workspace,
+                &procedure,
+                &mut SemanticBudget::default(),
+                &cancellation,
+                inputs[0].clone(),
+                first_digest,
+            );
+            let (adapter, provider, fields) = result.unwrap();
+            let workspace_content = workspace.analyzer().workspace_content_identity().unwrap();
+            let mut budget = SemanticBudget::default();
+            let solve_live = |state: &mut TypeFlowQueryState,
+                              budget: &mut SemanticBudget,
+                              input: SemanticModelInput| {
+                state.solve_live(
+                    &workspace,
+                    &procedure,
+                    budget,
+                    CodeQueryValueFlowLimits::default(),
+                    &cancellation,
+                    input,
+                )
+            };
+            let Some(CachedTypeFlowAnalysis::Owned(first)) =
+                solve_live(&mut state, &mut budget, inputs[0].clone())
+            else {
+                panic!(
+                    "model-free root must be solved: {:?}",
+                    state.take_diagnostics()
+                );
+            };
+            let first_key = state.cache.keys().next().unwrap().clone();
+            let first_solves = state.work.solves;
+            let first_cache_hits = state.work.cache_hits;
+            assert!(solve_live(&mut state, &mut budget, inputs[0].clone()).is_some());
+            assert_eq!(state.work.solves, first_solves);
+            assert_eq!(state.work.cache_hits, first_cache_hits + 1);
+            assert!(solve_live(&mut state, &mut budget, inputs[1].clone()).is_some());
+            assert_eq!(state.work.solves, first_solves + 1);
+            assert_eq!(state.field_slots.len(), 2);
+            let field_key = |input| FieldSlotCacheKey {
+                language: Language::Python,
+                provider_behavior: provider,
+                active_pack: digest(input),
+            };
+            let first_slots = state
+                .field_slots
+                .get(&field_key(&inputs[0]))
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .index
+                .clone();
+            let no_models_slots = state
+                .field_slots
+                .get(&field_key(&inputs[1]))
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .index
+                .clone();
+            assert!(!Arc::ptr_eq(&first_slots, &no_models_slots));
+            let (_, _, repeat_slots) = state
+                .query_field_slots(
+                    &workspace,
+                    &procedure,
+                    &mut SemanticBudget::default(),
+                    &cancellation,
+                    inputs[0].clone(),
+                    digest(&inputs[0]),
+                )
+                .unwrap();
+            assert!(Arc::ptr_eq(&first_slots, &repeat_slots));
+            assert_eq!(state.cache.len(), 2);
+            let second_key = state
+                .cache
+                .keys()
+                .find(|key| key.active_pack == digest(&inputs[1]))
+                .unwrap()
+                .clone();
+            assert_ne!(first_key.active_pack, second_key.active_pack);
+            assert!(solve_live(&mut state, &mut budget, inputs[1].clone()).is_some());
+            assert_eq!(state.work.cache_hits, first_cache_hits + 2);
+
+            let memo = super::super::TypeFlowRootMemo::default();
+            let backend = memo
+                .backend()
+                .downcast_ref::<super::super::TypeFlowRootMemoState>()
+                .unwrap();
+            let memo_key = TypeFlowRootMemoKey {
+                root: first_key.clone(),
+                allotment: state.allotment,
+                workspace_content: *workspace_content.as_bytes(),
+            };
+            let super::super::CompleteValueAcquisition::Leader { permit } =
+                backend.products.acquire(&memo_key, &cancellation).0
+            else {
+                panic!("fresh root memo grants leader");
+            };
+            permit.publish_complete(first.product.clone());
+            let mut consumer = TypeFlowQueryState::default();
+            consumer.set_root_memo(Some(memo));
+            for input in &inputs[1..] {
+                let mut other = first_key.clone();
+                other.active_pack = digest(input);
+                assert!(matches!(
+                    consumer.acquire_root_memo(
+                        &workspace,
+                        &other,
+                        &procedure,
+                        &mut SemanticBudget::default(),
+                        &cancellation
+                    ),
+                    super::super::RootProductAcquisition::Solve(Some(_))
+                ));
+            }
+            assert!(matches!(
+                consumer.acquire_root_memo(
+                    &workspace,
+                    &first_key,
+                    &procedure,
+                    &mut SemanticBudget::default(),
+                    &cancellation
+                ),
+                super::super::RootProductAcquisition::Applied(Some(_))
+            ));
+            assert_eq!(consumer.work.root_memo_hits, 1);
+            let mut field_keys = HashSet::new();
+            let mut root_keys = HashSet::new();
+            let mut memo_keys = HashSet::new();
+            let mut durable_keys = Vec::new();
+            let mut durable_limits = CodeQueryValueFlowLimits::default();
+            durable_limits.max_retained_relations -= 1;
+            for input in &inputs {
+                let active_pack = digest(input);
+                let field = FieldSlotCacheKey {
+                    language: Language::Python,
+                    provider_behavior: provider,
+                    active_pack,
+                };
+                let root_key = TypeFlowCacheKey {
+                    workspace_content: Some(super::super::StableDigest::sha256(
+                        workspace_content.as_bytes(),
+                    )),
+                    root: super::super::SemanticProcedureReference::of(&procedure.handle),
+                    provider_behavior: provider,
+                    field_slots: fields.digest(),
+                    active_pack,
+                };
+                let memo = TypeFlowRootMemoKey {
+                    root: root_key.clone(),
+                    allotment: state.allotment,
+                    workspace_content: *workspace_content.as_bytes(),
+                };
+                assert!(field_keys.insert(field.clone()));
+                assert!(root_keys.insert(root_key.clone()));
+                assert!(memo_keys.insert(memo.clone()));
+                assert!(field_keys.contains(&field));
+                assert!(root_keys.contains(&root_key));
+                assert!(memo_keys.contains(&memo));
+                durable_keys.push(
+                    root_result_persistence_key(
+                        &workspace,
+                        adapter,
+                        provider,
+                        &fields,
+                        &procedure.handle,
+                        active_pack,
+                        durable_limits,
+                        state.allotment,
+                    )
+                    .unwrap(),
+                );
+            }
+            let attachment = workspace
+                .semantic_artifact_store_attachment(procedure.handle.artifact().key())
+                .unwrap()
+                .unwrap();
+            let store = workspace.store().unwrap();
+            let row =
+                FindingFreeClassSetRootResult::try_new(durable_keys[0].clone(), attachment, vec![])
+                    .unwrap();
+            assert!(
+                store
+                    .publish_finding_free_class_set_root_result(row, &cancellation)
+                    .unwrap()
+            );
+            let limits = durable_limits;
+            assert!(matches!(
+                store
+                    .finding_free_class_set_root_result(
+                        &durable_keys[0],
+                        limits.max_retained_relations,
+                        limits.max_retained_bytes,
+                        &cancellation
+                    )
+                    .unwrap(),
+                ClassSetRootResultLookup::Hit(_)
+            ));
+            for key in &durable_keys[1..] {
+                assert!(matches!(
+                    store
+                        .finding_free_class_set_root_result(
+                            key,
+                            limits.max_retained_relations,
+                            limits.max_retained_bytes,
+                            &cancellation
+                        )
+                        .unwrap(),
+                    ClassSetRootResultLookup::Miss
+                ));
+            }
+        }
+
         #[cfg(unix)]
         #[test]
         #[hardwon(
@@ -4991,6 +5266,8 @@ mod tests {
                 &mut SemanticBudget::default(),
                 &initial_cancel,
                 initial_models.clone(),
+                brokk_bifrost_flow_lib::engine::engine()
+                    .active_semantic_model_pack_digest(&initial_models),
             );
             let (initial_adapter, initial_behavior, initial_fields) = inputs.unwrap();
             let initial_key = root_result_persistence_key(
@@ -4999,7 +5276,8 @@ mod tests {
                 initial_behavior,
                 &initial_fields,
                 &initial_procedure.handle,
-                initial_models.snapshot().map(Arc::as_ref),
+                brokk_bifrost_flow_lib::engine::engine()
+                    .active_semantic_model_pack_digest(&initial_models),
                 initial_limits,
                 primed.allotment,
             )
@@ -5091,6 +5369,7 @@ mod tests {
                 &mut SemanticBudget::default(),
                 &cancellation,
                 models.clone(),
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(&models),
             );
             let (adapter, behavior, fields) = inputs.unwrap();
             let clean_key = root_result_persistence_key(
@@ -5099,7 +5378,7 @@ mod tests {
                 behavior,
                 &fields,
                 &procedure.handle,
-                models.snapshot().map(Arc::as_ref),
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(&models),
                 limits,
                 state.allotment,
             )
@@ -5111,7 +5390,8 @@ mod tests {
                     behavior,
                     &fields,
                     &procedure.handle,
-                    models.snapshot().map(Arc::as_ref),
+                    brokk_bifrost_flow_lib::engine::engine()
+                        .active_semantic_model_pack_digest(&models),
                     limits,
                     state.allotment
                 )
@@ -5158,6 +5438,8 @@ mod tests {
                     root: super::super::SemanticProcedureReference::of(&procedure.handle),
                     provider_behavior: behavior,
                     field_slots: fields.digest(),
+                    active_pack: brokk_bifrost_flow_lib::engine::engine()
+                        .active_semantic_model_pack_digest(&models),
                 },
                 CachedTypeFlowAnalysis::FindingFreeRows(Arc::from([])),
             );
@@ -5759,6 +6041,7 @@ mod tests {
                 &mut SemanticBudget::default(),
                 &cancellation,
                 models.clone(),
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(&models),
             );
             let (adapter, behavior, fields) = inputs.unwrap();
             let key = root_result_persistence_key(
@@ -5767,7 +6050,7 @@ mod tests {
                 behavior,
                 &fields,
                 &procedure.handle,
-                models.snapshot().map(Arc::as_ref),
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(&models),
                 limits,
                 state.allotment,
             )
@@ -6028,6 +6311,7 @@ mod tests {
                 &mut SemanticBudget::default(),
                 &cancellation,
                 models.clone(),
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(&models),
             );
             let (adapter, behavior, fields) = inputs.unwrap();
             let key = root_result_persistence_key(
@@ -6036,7 +6320,7 @@ mod tests {
                 behavior,
                 &fields,
                 &procedure.handle,
-                models.snapshot().map(Arc::as_ref),
+                brokk_bifrost_flow_lib::engine::engine().active_semantic_model_pack_digest(&models),
                 limits,
                 seed_state.allotment,
             )
@@ -6295,8 +6579,6 @@ mod tests {
             let key = super::TypeFlowRootMemoKey {
                 root: root_key,
                 allotment: consumer.allotment,
-                active_pack: brokk_bifrost_flow_lib::engine::engine()
-                    .active_semantic_model_pack_digest(snapshot.snapshot().map(Arc::as_ref)),
                 workspace_content: *workspace
                     .analyzer()
                     .workspace_content_identity()
@@ -6757,6 +7039,10 @@ mod tests {
             root: product.root.clone(),
             provider_behavior: workspace.icfg_provider().behavior_identity(),
             field_slots: StableDigest::from_array([0; 32]),
+            active_pack: brokk_bifrost_flow_lib::engine::engine()
+                .active_semantic_model_pack_digest(&SemanticModelInput::capture(
+                    workspace.analyzer(),
+                )),
         };
         let mut state = TypeFlowQueryState::default();
         state.cache.insert(

@@ -331,6 +331,7 @@ fn native_coverage(value: &PipelineValue) -> Option<Cause> {
             extent(member_family::family_coverage(outcome) == "exhaustive")
         }
         PipelineValue::ContractCase(v) => extent(v.row.complete),
+        PipelineValue::ValueTransfer(v) => extent(v.row.complete),
         PipelineValue::GuardedPath(v) => extent(v.row.complete),
         _ => None,
     }

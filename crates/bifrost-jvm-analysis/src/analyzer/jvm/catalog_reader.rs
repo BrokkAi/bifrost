@@ -47,6 +47,73 @@ use brokk_bifrost_analysis::analyzer::store::active_models::{
 /// no JVM catalog. Names `update_paths`, the only call that refreshes it.
 const STALE_MEMBERSHIP_REASON: &str = "JVM catalog stale: the resident listing names a build manifest that is gone or unreadable; update_paths and retry";
 
+/// The producer site of a plain `JVM catalog stale` refusal.
+///
+/// Every site used to collapse into the same message, so a scheduled failure
+/// could not say whether a selection was refused, the pair was admitted under
+/// different views, or the live view moved after both answers. The messages are
+/// static because they become the `FamilyOpen` reason and the deterministic
+/// refusal memo compares outcomes by kind, never by a rendered stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JvmCatalogStaleSite {
+    PreparationInputs,
+    BoundReaderView,
+    DependencySelection,
+    JdkSelection,
+    MixedAdmissionViews,
+    JdkAliasView,
+    ProviderPublicationView,
+    BindView,
+    ReadView,
+}
+
+impl JvmCatalogStaleSite {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::PreparationInputs => {
+                "JVM catalog stale: a JVM preparation failure's inputs changed since binding"
+            }
+            Self::BoundReaderView => {
+                "JVM catalog stale: the bound request reader no longer matches the live project view"
+            }
+            Self::DependencySelection => {
+                "JVM catalog stale: the dependency selection was refused after the project view moved"
+            }
+            Self::JdkSelection => {
+                "JVM catalog stale: the JDK selection was refused after the project view moved"
+            }
+            Self::MixedAdmissionViews => {
+                "JVM catalog stale: the dependency and JDK selections settled on different project views"
+            }
+            Self::JdkAliasView => {
+                "JVM catalog stale: the project view moved during JDK alias observation"
+            }
+            Self::ProviderPublicationView => {
+                "JVM catalog stale: the project view moved during JVM provider publication"
+            }
+            Self::BindView => {
+                "JVM catalog stale: the project view moved before the request reader was bound"
+            }
+            Self::ReadView => {
+                "JVM catalog stale: the request reader stopped matching the live project view during a read"
+            }
+        }
+    }
+
+    fn refusal_reason(self) -> ReaderRefusalReason {
+        match self {
+            Self::PreparationInputs => ReaderRefusalReason::StalePreparation,
+            Self::DependencySelection | Self::JdkSelection => ReaderRefusalReason::StaleSelection,
+            Self::MixedAdmissionViews => ReaderRefusalReason::StaleMixedAdmission,
+            Self::BoundReaderView
+            | Self::JdkAliasView
+            | Self::ProviderPublicationView
+            | Self::BindView
+            | Self::ReadView => ReaderRefusalReason::Stale,
+        }
+    }
+}
+
 pub struct JvmSelectionAuthority {
     pub config: brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
     pub project: Arc<dyn Project>,
@@ -59,6 +126,26 @@ pub struct JvmSelectionAuthority {
 }
 
 impl ExternalSelectionAuthority for JvmSelectionAuthority {
+    fn jvm_dependency_artifacts_empty(
+        &self,
+        question: &brokk_bifrost_core::analyzer::external_selection::ExternalSelectionQuestion,
+        selection: &VerifiedSelection,
+    ) -> Option<bool> {
+        use brokk_bifrost_core::analyzer::external_selection::ExternalSelectionQuestionKind;
+        if question.kind != ExternalSelectionQuestionKind::Dependencies
+            || selection.question_digest != question.digest
+            || !selection.verified
+            || !selection.complete
+        {
+            return None;
+        }
+        selection
+            .records
+            .downcast_ref::<Option<ExternalInventorySelection>>()?
+            .as_ref()
+            .map(ExternalInventorySelection::artifacts_empty)
+    }
+
     fn answer(
         &self,
         request: &OuterRequest,
@@ -457,6 +544,9 @@ enum ReaderRefusalReason {
     PublicationUnavailable,
     CatalogUnavailable,
     Stale,
+    StalePreparation,
+    StaleSelection,
+    StaleMixedAdmission,
     SelectionShardsUnavailable,
     ProductionPartiallyExcluded,
     CuratedPackPartiallySelected,
@@ -480,6 +570,9 @@ impl ReaderRefusalReason {
             | Self::PublicationUnavailable
             | Self::CatalogUnavailable
             | Self::Stale
+            | Self::StalePreparation
+            | Self::StaleSelection
+            | Self::StaleMixedAdmission
             | Self::SelectionShardsUnavailable
             | Self::ProductionPartiallyExcluded
             | Self::CuratedPackPartiallySelected
@@ -520,6 +613,9 @@ impl ReaderRefusal {
             ReaderRefusalReason::PublicationUnavailable => "provider_publication_unavailable",
             ReaderRefusalReason::CatalogUnavailable => "catalog_unavailable",
             ReaderRefusalReason::Stale => "catalog_stale",
+            ReaderRefusalReason::StalePreparation => "stale_preparation",
+            ReaderRefusalReason::StaleSelection => "stale_selection",
+            ReaderRefusalReason::StaleMixedAdmission => "stale_mixed_admission",
             ReaderRefusalReason::SelectionShardsUnavailable => "selection_shards_unavailable",
             ReaderRefusalReason::ProductionPartiallyExcluded => "production_partially_excluded",
             ReaderRefusalReason::CuratedPackPartiallySelected => "curated_pack_partially_selected",
@@ -658,10 +754,10 @@ impl JvmRequestRowReaderSource {
                         FamilyOpen::jvm("JVM catalog unavailable"),
                     ));
                 }
-                Ok(JvmCatalogReaderAccess::Stale) => {
+                Ok(JvmCatalogReaderAccess::Stale(site)) => {
                     return Err(ReaderRefusal::new(
-                        ReaderRefusalReason::Stale,
-                        FamilyOpen::jvm("JVM catalog stale"),
+                        site.refusal_reason(),
+                        FamilyOpen::jvm(site.reason()),
                     ));
                 }
                 Ok(JvmCatalogReaderAccess::StaleMembership) => {
@@ -1072,7 +1168,7 @@ fn reader_failure_open(error: JvmCatalogReaderError) -> ReaderRefusal {
         }
         JvmCatalogReaderError::Stale => ReaderRefusal::new(
             ReaderRefusalReason::Stale,
-            FamilyOpen::jvm("JVM catalog stale"),
+            FamilyOpen::jvm(JvmCatalogStaleSite::ReadView.reason()),
         ),
         JvmCatalogReaderError::InvalidProjection(_) => ReaderRefusal::new(
             ReaderRefusalReason::InvalidProjection,
@@ -1995,7 +2091,9 @@ pub enum JvmCatalogReaderAccess {
     SelectionIncomplete,
     CertificateConflict,
     ProviderPublicationUnavailable,
-    Stale,
+    /// The request reader stopped matching the live project view. The site
+    /// names which window moved; see [`JvmCatalogStaleSite`].
+    Stale(JvmCatalogStaleSite),
     /// The pinned listing names a build manifest that is gone from the disk;
     /// only `update_paths` refreshes it (see [`SelectionRefused::StaleMembership`]).
     StaleMembership,
@@ -2040,7 +2138,9 @@ pub fn jvm_catalog_reader_for_request(
         // replays: carry refuses while any failure exists, and a
         // PreparationFailure gap is excluded from replay (#9559 3d).
         if failure.inputs.changed_since_binding() {
-            return Ok(JvmCatalogReaderAccess::Stale);
+            return Ok(JvmCatalogReaderAccess::Stale(
+                JvmCatalogStaleSite::PreparationInputs,
+            ));
         }
     }
     let activation_id = activation.active_model_set_hash();
@@ -2063,7 +2163,9 @@ pub fn jvm_catalog_reader_for_request(
             Ok(handle) => match handle.guard() {
                 Ok(()) => Ok(JvmCatalogReaderAccess::Ready(handle)),
                 Err(JvmCatalogReaderError::Closed) => Ok(JvmCatalogReaderAccess::Closed),
-                Err(JvmCatalogReaderError::Stale) => Ok(JvmCatalogReaderAccess::Stale),
+                Err(JvmCatalogReaderError::Stale) => Ok(JvmCatalogReaderAccess::Stale(
+                    JvmCatalogStaleSite::BoundReaderView,
+                )),
                 Err(error) => Err(error),
             },
             Err(RequestResourceError::Closed) => Ok(JvmCatalogReaderAccess::Closed),
@@ -2098,8 +2200,19 @@ pub fn jvm_catalog_reader_for_request(
         ) => {
             return Ok(JvmCatalogReaderAccess::StaleMembership);
         }
-        Err(_) => return Ok(JvmCatalogReaderAccess::Stale),
+        Err(_) => {
+            return Ok(JvmCatalogReaderAccess::Stale(
+                JvmCatalogStaleSite::DependencySelection,
+            ));
+        }
     };
+    brokk_bifrost_core::profiling::view_trace(|| {
+        format!(
+            "jvm-reader dependency-answer={:?} live={:?}",
+            dependencies.view_stamp,
+            project.view_stamp()
+        )
+    });
     let preparation_failures = jvm_preparation_failures(activation);
     let gaps = brokk_bifrost_analysis::analyzer::semantic_model::overlay::dependency_gaps(
         &preparation_failures,
@@ -2154,10 +2267,37 @@ pub fn jvm_catalog_reader_for_request(
         Err(brokk_bifrost_core::analyzer::external_selection::SelectionRefused::Cancelled) => {
             return Ok(JvmCatalogReaderAccess::Cancelled);
         }
-        Err(_) => return Ok(JvmCatalogReaderAccess::Stale),
+        Err(_) => {
+            return Ok(JvmCatalogReaderAccess::Stale(
+                JvmCatalogStaleSite::JdkSelection,
+            ));
+        }
     };
     if !jdk.complete {
         return Ok(JvmCatalogReaderAccess::SelectionIncomplete);
+    }
+    brokk_bifrost_core::profiling::view_trace(|| {
+        format!(
+            "jvm-reader jdk-answer={:?} live={:?}",
+            jdk.view_stamp,
+            project.view_stamp()
+        )
+    });
+    // The reader key requires one live view. A move between the two answers
+    // admits a pair the guard can never accept; name that window here instead
+    // of opening a handle that is stale on arrival.
+    if dependencies.view_stamp != jdk.view_stamp {
+        brokk_bifrost_core::profiling::view_trace(|| {
+            format!(
+                "jvm-reader refusal=mixed-admission dependency={:?} jdk={:?} live={:?}",
+                dependencies.view_stamp,
+                jdk.view_stamp,
+                project.view_stamp()
+            )
+        });
+        return Ok(JvmCatalogReaderAccess::Stale(
+            JvmCatalogStaleSite::MixedAdmissionViews,
+        ));
     }
     let selected_jdk = jdk
         .records
@@ -2220,7 +2360,11 @@ pub fn jvm_catalog_reader_for_request(
         match handle.guard() {
             Ok(()) => {}
             Err(JvmCatalogReaderError::Closed) => return Ok(JvmCatalogReaderAccess::Closed),
-            Err(JvmCatalogReaderError::Stale) => return Ok(JvmCatalogReaderAccess::Stale),
+            Err(JvmCatalogReaderError::Stale) => {
+                return Ok(JvmCatalogReaderAccess::Stale(
+                    JvmCatalogStaleSite::JdkAliasView,
+                ));
+            }
             Err(error) => return Err(error),
         }
         store.toolchain_verifications().observe_jdk_aliases(
@@ -2260,7 +2404,11 @@ pub fn jvm_catalog_reader_for_request(
                     return Ok(JvmCatalogReaderAccess::Cancelled);
                 }
                 Err(JvmCatalogReaderError::Closed) => return Ok(JvmCatalogReaderAccess::Closed),
-                Err(JvmCatalogReaderError::Stale) => return Ok(JvmCatalogReaderAccess::Stale),
+                Err(JvmCatalogReaderError::Stale) => {
+                    return Ok(JvmCatalogReaderAccess::Stale(
+                        JvmCatalogStaleSite::ProviderPublicationView,
+                    ));
+                }
                 Err(error) => return Err(error),
             });
         }
@@ -2333,7 +2481,17 @@ pub fn jvm_catalog_reader_for_request(
     match handle.guard() {
         Ok(()) => {}
         Err(JvmCatalogReaderError::Closed) => return Ok(JvmCatalogReaderAccess::Closed),
-        Err(JvmCatalogReaderError::Stale) => return Ok(JvmCatalogReaderAccess::Stale),
+        Err(JvmCatalogReaderError::Stale) => {
+            brokk_bifrost_core::profiling::view_trace(|| {
+                format!(
+                    "jvm-reader refusal=bind-dependency={:?} jdk={:?} live={:?}",
+                    handle.key().dependencies.view_stamp,
+                    handle.key().jdk.view_stamp,
+                    handle.project.view_stamp()
+                )
+            });
+            return Ok(JvmCatalogReaderAccess::Stale(JvmCatalogStaleSite::BindView));
+        }
         Err(error) => return Err(error),
     }
     // Bind under the view the handle's selections were admitted for; the
@@ -5353,6 +5511,180 @@ verified_raw_artifacts: Vec::new(),
             get(Some(&first_request)),
             JvmCatalogReaderAccess::Closed
         ));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MoveViewAt {
+        BeforeJdkAnswer,
+        AfterBothAnswers,
+    }
+
+    /// Answers both selection questions and moves the project view once at the
+    /// configured window, the way a mid-request listing invalidation does.
+    struct MovingViewAuthority {
+        project: Arc<dyn Project>,
+        move_at: MoveViewAt,
+    }
+
+    impl ExternalSelectionAuthority for MovingViewAuthority {
+        fn basis(
+            &self,
+            _question: &ExternalSelectionQuestion,
+            _answer: [u8; 32],
+        ) -> Option<brokk_bifrost_core::analyzer::external_selection::JvmDependencyBasis> {
+            None
+        }
+
+        fn answer_under_basis(
+            &self,
+            _question: &ExternalSelectionQuestion,
+            _basis: &brokk_bifrost_core::analyzer::external_selection::JvmDependencyBasis,
+        ) -> Option<[u8; 32]> {
+            None
+        }
+
+        fn questions(&self) -> Vec<ExternalSelectionQuestion> {
+            vec![
+                ExternalSelectionQuestion {
+                    kind: ExternalSelectionQuestionKind::Dependencies,
+                    digest: [1; 32],
+                    uncertified: false,
+                },
+                ExternalSelectionQuestion {
+                    kind: ExternalSelectionQuestionKind::Jdk,
+                    digest: [2; 32],
+                    uncertified: true,
+                },
+            ]
+        }
+
+        fn answer(
+            &self,
+            request: &OuterRequest,
+            question: &ExternalSelectionQuestion,
+            _retry: &SelectionRetry,
+            _cancellation: &CancellationToken,
+        ) -> Result<Arc<VerifiedSelection>, SelectionRefused> {
+            let jdk_answer = question.kind == ExternalSelectionQuestionKind::Jdk;
+            if jdk_answer && self.move_at == MoveViewAt::BeforeJdkAnswer {
+                self.project.invalidate_cached_file_listing();
+            }
+            let answer =
+                request.external_selection(self.project.as_ref(), question.digest, || {
+                    let records: Arc<dyn std::any::Any + Send + Sync> = match question.kind {
+                        ExternalSelectionQuestionKind::RustToolchain => {
+                            unreachable!("JVM question")
+                        }
+                        ExternalSelectionQuestionKind::Dependencies => Arc::new(Some(
+                            ExternalInventorySelection::empty_for_catalog_reader_test(),
+                        )),
+                        ExternalSelectionQuestionKind::Jdk => Arc::new(
+                            super::super::external::JvmExternalDeclarationIndex::select_jdk(
+                                &hermetic_jvm_config(),
+                                self.project.as_ref(),
+                                &super::super::external::test_digests(),
+                                None,
+                            )
+                            .expect("hermetic JDK selection"),
+                        ),
+                    };
+                    let answer = VerifiedSelection {
+                        question_digest: question.digest,
+                        answer_digest: question.digest,
+                        view_stamp: self.project.view_stamp(),
+                        verified: false,
+                        certified: false,
+                        complete: true,
+                        only_replayable_gaps: false,
+                        records,
+                    };
+                    Ok(answer)
+                })?;
+            // Move only after the hand-out check: this is the final-review
+            // window, where no later derivation re-asks the pair.
+            if jdk_answer && self.move_at == MoveViewAt::AfterBothAnswers {
+                self.project.invalidate_cached_file_listing();
+            }
+            Ok(answer)
+        }
+    }
+
+    /// The `FamilyOpen` refusal of one reader derivation with the view moved at
+    /// `move_at`. The assertions compare reasons, not process-local stamps.
+    fn moving_view_reader_error(move_at: MoveViewAt) -> FamilyOpen {
+        use brokk_bifrost_analysis::analyzer::store::active_models::{
+            MatcherIndexes, SemanticModelActivationReport,
+        };
+
+        let root = tempfile::tempdir().expect("temporary project root");
+        std::fs::write(root.path().join("Main.java"), "class Main {}\n")
+            .expect("write Java fixture");
+        let project: Arc<dyn Project> = Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path())
+                .expect("open fixture project"),
+        );
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
+            .expect("open ephemeral catalog");
+        let source = JvmRequestRowReaderSource {
+            questions_digest: Default::default(),
+            authority: Arc::new(MovingViewAuthority {
+                project: Arc::clone(&project),
+                move_at,
+            }),
+            project: Arc::clone(&project),
+            catalog: catalog.pinned_catalog_source(
+                &brokk_bifrost_store::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                ),
+            ),
+            store: Arc::new(AnalyzerStore::open_ephemeral().expect("open ephemeral store")),
+        };
+        let activation = ResolvedActiveSemanticModels::new(
+            "empty-jvm-activation".into(),
+            None,
+            Vec::new(),
+            MatcherIndexes::default(),
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            SemanticModelActivationReport::default(),
+        );
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new_with_config(
+            Arc::clone(&project),
+            hermetic_analyzer_config(),
+        );
+        let request = OuterRequest::new();
+        let _scope = AnalyzerQueryScope::with_outer_request(&analyzer, Arc::clone(&request));
+        match source.jvm_reader(&activation) {
+            Err(open) => open,
+            Ok(_) => panic!("a moved project view cannot admit a request reader"),
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#17391: a move between the dependency and JDK answers left a reader whose guard could never pass, reported only as JVM catalog stale"
+    )]
+    fn a_view_move_between_selection_answers_names_the_admission_window() {
+        assert_eq!(
+            moving_view_reader_error(MoveViewAt::BeforeJdkAnswer),
+            FamilyOpen::jvm(
+                "JVM catalog stale: the dependency and JDK selections settled on different project views"
+            )
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#17391: a move after both answers refused the final review derivation during provider publication, with no later derivation to recover"
+    )]
+    fn a_view_move_after_both_answers_names_the_publication_window() {
+        assert_eq!(
+            moving_view_reader_error(MoveViewAt::AfterBothAnswers),
+            FamilyOpen::jvm(
+                "JVM catalog stale: the project view moved during JVM provider publication"
+            )
+        );
     }
 
     #[test]

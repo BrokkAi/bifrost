@@ -16,7 +16,8 @@ use brokk_bifrost_rql_api::schema::{
     reference_kind_label, rewrite_path_filter_labels, supported_query_schema_versions,
 };
 use brokk_bifrost_rql_api::structural::{
-    ContractCaseKindFilter, GuardedPathDirection, GuardedPathEventFilter,
+    ContractCaseKindFilter, GuardedPathDirection, GuardedPathEventFilter, ValueTransferDirection,
+    ValueTransferPort,
 };
 use serde_json::{Value, json};
 
@@ -29,6 +30,7 @@ pub const EXTENDED_TOOL_NAMES: &[&str] = &[
     "get_symbol_locations",
     "get_symbol_ancestors",
     "most_relevant_files",
+    "file_graph",
 ];
 
 /// The longest `explain_policy` finding identity: a policy finding id renders
@@ -169,6 +171,7 @@ fn query_step_input_variants() -> Vec<Value> {
                 && !op.allows_flow_relation_options()
                 && !op.allows_guarded_path_options()
                 && !op.allows_contract_case_options()
+                && !op.allows_value_transfer_options()
                 && !op.allows_control_relation_options()
                 && !op.allows_rewrite_path_options()
                 && !op.allows_segment_options()
@@ -406,6 +409,17 @@ fn query_step_input_variants() -> Vec<Value> {
                 "op": { "const": QueryStepOp::ContractCases.label() },
                 "kind": { "type": "string", "enum": ContractCaseKindFilter::LABELS, "default": "all" },
                 "depth": { "type": "integer", "minimum": 0, "maximum": MAX_GUARDED_PATH_DEPTH, "default": 1 }
+            },
+            "required": ["op"],
+            "additionalProperties": false
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "op": { "const": QueryStepOp::ValueTransfers.label() },
+                "direction": { "type": "string", "enum": ValueTransferDirection::LABELS, "default": ValueTransferDirection::Upstream.label() },
+                "port": { "type": "string", "enum": ValueTransferPort::LABELS, "default": ValueTransferPort::Return.label() },
+                "depth": { "type": "integer", "minimum": 0, "maximum": MAX_GUARDED_PATH_DEPTH, "default": 2 }
             },
             "required": ["op"],
             "additionalProperties": false
@@ -1764,6 +1778,11 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
                 "required": ["seed_file_paths"]
             }),
         ),
+        tool_descriptor(
+            "file_graph",
+            "Return the indexed workspace's fast file-to-file dependency graph in one call: every indexed source file (`files`, including files with no edges) and each structured direct dependency (`edges`, from the dependent or importing file to the file it imports). This is the coarse file graph (imports and structured direct file dependencies), not the exact symbol-level `usage_graph`. Rust edges cover `use` imports and explicit external `mod` declarations such as `mod child;`, not path-only qualified references without `use`. A Go import links the importing file to every file of the imported package, and files in the same Go package have no edges between them. Check `complete` and `incomplete` before treating a missing edge as proof of absence.",
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        ),
     ]
 }
 
@@ -1910,6 +1929,36 @@ mod tests {
     }
 
     #[test]
+    fn file_graph_schema_and_description_pin_the_graph_contract() {
+        assert!(EXTENDED_TOOL_NAMES.contains(&"file_graph"));
+        assert!(!crate::mcp_slopcop::SLOPCOP_TOOL_NAMES.contains(&"file_graph"));
+        // The 11 language fixtures return the same graph cold and ensured;
+        // PHP is incomplete in both modes. Avoid workspace-wide preparation.
+        // If a language later needs backfill for file edges, it should require
+        // preparation at its own language/readiness boundary.
+        assert!(!crate::searchtools_service::tool_requires_resolution(
+            "file_graph"
+        ));
+        let descriptor = extended_tool_descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor["name"] == "file_graph")
+            .expect("file_graph descriptor");
+        let schema = &descriptor["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false, "{descriptor:#}");
+        assert!(schema.get("required").is_none(), "{descriptor:#}");
+        assert_eq!(schema["properties"], json!({}), "{descriptor:#}");
+        let description = descriptor["description"].as_str().expect("description");
+        for needle in [
+            "mod child;",
+            "same Go package have no edges",
+            "including files with no edges",
+            "Check `complete` and `incomplete`",
+        ] {
+            assert!(description.contains(needle), "{needle} in {description}");
+        }
+    }
+
+    #[test]
     fn steps_parameter_schema_documents_every_registry_step() {
         let query_code = extended_tool_descriptors()
             .into_iter()
@@ -2052,6 +2101,24 @@ mod tests {
             contract_cases["properties"]["depth"],
             json!({"type":"integer", "minimum":0, "maximum":8, "default":1})
         );
+        let value_transfers = steps["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|variant| variant["properties"]["op"]["const"] == "value_transfers")
+            .expect("value-transfers traversal schema");
+        assert_eq!(
+            value_transfers["properties"]["direction"]["enum"],
+            json!(["upstream", "downstream"])
+        );
+        assert_eq!(
+            value_transfers["properties"]["port"]["enum"],
+            json!(["return", "argument", "input", "write"])
+        );
+        assert_eq!(
+            value_transfers["properties"]["depth"],
+            json!({"type":"integer", "minimum":0, "maximum":8, "default":2})
+        );
         let receiver_variant = steps["items"]["oneOf"]
             .as_array()
             .unwrap()
@@ -2191,6 +2258,7 @@ mod tests {
                 op.allows_flow_relation_options(),
                 op.allows_guarded_path_options(),
                 op.allows_contract_case_options(),
+                op.allows_value_transfer_options(),
                 op.allows_control_relation_options(),
                 op.allows_rewrite_path_options(),
                 op.allows_segment_options(),

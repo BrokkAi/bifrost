@@ -41,9 +41,9 @@ impl AnalyzerAuthority {
 
     /// Selected-read recording inside a scoped or capsule-staged operation can
     /// still certify derivations that read only published main Rust summary
-    /// tables and `selected_workspace_revisions`, as long as the binding proves
-    /// no overlays, no arbitrary direct temp writes, and a current Rust
-    /// placement epoch.
+    /// tables, `selected_workspace_revisions`, and selected Rust unit summaries
+    /// when the binding proves an overlay-free and untampered TEMP selection
+    /// and a current Rust placement epoch.
     pub(super) fn for_selected_question(
         binding: &ReaderBinding,
         kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
@@ -52,7 +52,9 @@ impl AnalyzerAuthority {
             Self::UnprovedStage
                 if matches!(
                     kind.0,
-                    "derivation:rust_file_units:v1" | "derivation:unit_summary:v1"
+                    "derivation:rust_file_units:v1"
+                        | "derivation:unit_summary:v1"
+                        | "derivation:rust_selected_file_unit_set:v1"
                 ) && binding.proves_published_rust_summary() =>
             {
                 Self::PublishedRustSummary
@@ -92,6 +94,67 @@ impl RetainedBytes for AnalyzerAuthority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21206: rust_selected_file_unit_set requires PublishedRustSummary promotion only when overlay-free and untampered"
+    )]
+    fn selected_file_unit_set_requires_published_summary_authority() {
+        use crate::analyzer::store_support::selection_test_support::SelectionFixture;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId;
+
+        let fixture = SelectionFixture::with_blob_writer(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
+            0,
+            "rust",
+            Language::Rust,
+            false,
+            false,
+            |_, _, _, _, _| {},
+        );
+        let inventory = fixture.open_ready(&[]);
+        inventory.note_stage_content_commit();
+        let _lease = inventory.derivation_read().unwrap();
+        let kind = DerivationKindId("derivation:rust_selected_file_unit_set:v1");
+        let binding = inventory.reader_binding().unwrap();
+        assert!(!binding.proves_main_selection());
+        assert!(binding.proves_published_rust_summary());
+        assert_eq!(
+            AnalyzerAuthority::for_selected_question(&binding, kind),
+            AnalyzerAuthority::PublishedRustSummary
+        );
+        inventory
+            .with_owned_temp_write(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TABLE selected_unit_authority_tamper(value INTEGER)",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let binding = inventory.reader_binding().unwrap();
+        assert!(!binding.proves_published_rust_summary());
+        let authority = AnalyzerAuthority::for_selected_question(&binding, kind);
+        assert_eq!(authority, AnalyzerAuthority::UnprovedStage);
+        assert_eq!(
+            authority.retention_refusal(),
+            Some(NotReusableCause::UnprovedStage)
+        );
+        drop(_lease);
+        drop(inventory);
+        let mask = brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask::removal(
+            "rust",
+            "src/missing.rs",
+        );
+        let overlay = fixture.open_ready(&[mask]);
+        let _lease = overlay.derivation_read().unwrap();
+        let binding = overlay.reader_binding().unwrap();
+        assert!(!binding.proves_published_rust_summary());
+        assert_eq!(
+            AnalyzerAuthority::for_selected_question(&binding, kind),
+            AnalyzerAuthority::UnprovedStage
+        );
+    }
 
     #[test]
     fn unsaved_overlay_and_unproved_stage_refuse_retention() {

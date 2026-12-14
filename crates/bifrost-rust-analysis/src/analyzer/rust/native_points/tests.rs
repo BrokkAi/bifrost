@@ -125,6 +125,7 @@ fn selected_operator_alias_read_invalidates_replay_after_import_edit() {
         .file("src/lib.rs", before)
         .build();
     let workspace = project.certified_workspace_analyzer(Default::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
     let ledger = Arc::new(ReadLedger::new());
@@ -179,6 +180,7 @@ fn selected_operator_alias_read_invalidates_replay_after_import_edit() {
     let file = project.file("src/lib.rs");
     file.write(before.replace("First", "Second")).unwrap();
     let updated = workspace.update(&std::collections::BTreeSet::from([file]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
     let verdict = verify(&updated, &ChangedFacts::between(&workspace, &updated));
     assert!(
         verdict.changed().is_some(),
@@ -443,7 +445,10 @@ fn selected_call_context_retries_after_source_certification_drift() {
         fn external_inventory_providers(
             &self,
             _: &brokk_bifrost_analysis::analyzer::store::active_models::ResolvedActiveSemanticModels,
-        ) -> Vec<String> {
+        ) -> std::result::Result<
+            Vec<String>,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        > {
             unreachable!("certifier only")
         }
         fn active_models(&self) -> Option<Arc<brokk_bifrost_analysis::analyzer::store::active_models::ResolvedActiveSemanticModels>>{
@@ -866,6 +871,7 @@ fn rust_call_context_derivation_invalidates_after_method_edit() {
         .file("src/lib.rs", before)
         .build();
     let workspace = project.certified_workspace_analyzer(Default::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
     let snapshots = rust.inner.selected_workspace_snapshots();
@@ -956,6 +962,7 @@ fn rust_call_context_derivation_invalidates_after_method_edit() {
     drop(inventory);
     file.write("pub fn f(s: String) { s.other(); }").unwrap();
     let updated = workspace.update(&std::collections::BTreeSet::from([file]));
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
     let verdict = verify(&updated, &ChangedFacts::between(&workspace, &updated));
     assert!(
         verdict.changed().is_some(),
@@ -1118,6 +1125,7 @@ fn batch_variant_prover_replays_its_reads() {
         .file("src/child.rs", source)
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn IAnalyzer = &rust;
     let file = fixture.file("src/child.rs");
     let tree = rust_tree(source);
@@ -1486,6 +1494,7 @@ fn detached_macro_with_incomplete_inventory_stays_content_reusable() {
         .file("detached.rs", detached_source)
         .build();
     let workspace = project.certified_workspace_analyzer(Default::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
     let file = project.file("detached.rs");
@@ -1669,6 +1678,7 @@ fn dispatch_topology_coverage_retains_its_receipt_after_macro_staging() {
     }
     let project = fixture.build();
     let workspace = project.certified_workspace_analyzer(Default::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
     let cancellation = CancellationToken::new();
@@ -1740,6 +1750,7 @@ fn dispatch_topology_coverage_rejects_same_revision_withdrawal() {
         .file("src/lib.rs", "pub fn caller() {}\n")
         .build();
     let workspace = project.certified_workspace_analyzer(Default::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
     let file = project.file("src/lib.rs");
@@ -2085,6 +2096,7 @@ pub mod external { pub fn call() { exported!(); } }\n";
         .file("src/imported.rs", imported)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
 
     let answer = |path: &str, source: &str, spelling: &str| {
         let start = source
@@ -2171,6 +2183,7 @@ pub fn run() { pick(); via_glob(); }
         )
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     for (spelling, suffix) in [("pick", ".explicit.pick"), ("via_glob", ".glob.via_glob")] {
         let site = reference_site(source, spelling);
         let answers = resolve_point_answers(&analyzer, &fixture.file("src/lib.rs"), &site);
@@ -2199,6 +2212,7 @@ pub fn run() { pick(); via_glob(); }
 fn rust_2018_macro_reexport_import_binds_exact_declaration() {
     let (fixture, other) = rust_2018_macro_reexport_project();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let imported_start = other.rfind("m!()").unwrap();
     let site = rust_2018_reexport_site(other, imported_start);
     let answer = resolve_point_answers(&analyzer, &fixture.file("src/other.rs"), &site)
@@ -2224,6 +2238,7 @@ fn rust_2018_macro_reexport_import_binds_exact_declaration() {
 fn rust_2018_macro_reexport_qualified_path_resolves_exact_declaration() {
     let (fixture, other) = rust_2018_macro_reexport_project();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let imported_start = other.rfind("m!()").unwrap();
     let imported_site = rust_2018_reexport_site(other, imported_start);
     let imported_answer =
@@ -2468,6 +2483,7 @@ fn native_definition_retains_canonical_ambiguity_when_display_units_coincide() {
         false,
         false,
         false,
+        false,
     );
     assert_eq!(single.status, DefinitionLookupStatus::Resolved);
     assert_eq!(single.definitions.len(), 1);
@@ -2475,6 +2491,7 @@ fn native_definition_retains_canonical_ambiguity_when_display_units_coincide() {
         &left_site,
         vec![left, right],
         ResolutionCompletion::Complete,
+        false,
         false,
         false,
         false,
@@ -2842,6 +2859,7 @@ fn native_definition_trace_projects_units_without_claiming_rejection_coverage() 
         .build();
     let workspace =
         project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let file = project.file("src/lib.rs");
     let start = source.rfind("Item").expect("fixture reference");
     let (outcome, trace) = resolve_definition_batch_with_trace(
@@ -2897,6 +2915,7 @@ fn native_trace_records_external_boundary_only_after_callee_lookup() {
         .build();
     let workspace =
         project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let dependency = ResolvedDependency::undeclared_scope(
         "missing_dep".into(),
         SemanticModelActivationEvidence {
@@ -3004,6 +3023,7 @@ fn native_cfg_activation_filters_declarations_and_body_references() {
             }
             let fixture = project.build();
             let analyzer = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             let file = fixture.file("src/lib.rs");
             let selected_source = source.clone();
             let _declarations = analyzer.declarations(&file);
@@ -3360,6 +3380,7 @@ fn native_open_export_inventory_carries_macro_evidence() {
             None,
         )
         .unwrap();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         if unrelated_first {
             let unrelated_source = "pub fn probe() { absent(); }";
             let unrelated_file = fixture.file("src/aaa.rs");
@@ -4104,6 +4125,7 @@ fn native_closed_namespace_uses_only_route_dependency_inventory() {
             .file("src/hidden.rs", "unknown_macro!();")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let file = fixture.file("src/lib.rs");
         let _declarations = analyzer.declarations(&file);
         let site = reference_site(source, "Target");
@@ -4426,6 +4448,7 @@ fn native_definition_click_on_rust_parameter_declaration_answers_itself() {
     let overlay_source = SOURCE.replace("usize", "u32");
     file.write(&overlay_source).unwrap();
     let dirty = disk.update_all();
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&dirty);
     assert!(!dirty.declarations(&file).is_empty());
 
     for (analyzer, source) in [(&disk, SOURCE), (&dirty, overlay_source.as_str())] {
@@ -6080,6 +6103,7 @@ fn rust_supertrait_callable_trace_records_each_owner_hop() {
     let (project, _) = rust_source_project(source);
     let workspace =
         project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let file = project.file("src/lib.rs");
     let start = source.rfind("base").unwrap();
     let (outcome, trace) = resolve_definition_batch_with_trace(
@@ -6493,6 +6517,7 @@ fn definition_in_workspace(
     }
     let fixture = project.build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let source = files
         .iter()
         .find(|(file, _)| *file == path)
@@ -6648,6 +6673,7 @@ fn rust_definition_batch_reuses_one_selected_operation_per_file() {
     let (project, _) = rust_source_project(source);
     let workspace =
         project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let file = project.file("src/lib.rs");
     let requests = source
         .match_indices("Item")
@@ -6851,6 +6877,7 @@ fn precomputed_rust_slots_belong_to_their_request_after_a_skipped_request() {
     let workspace = fixture
         .project
         .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let cancellation = CancellationToken::new();
     let mut resolver = crate::analyzer::usages::get_definition::rust::definition_batch_resolver(
@@ -6894,6 +6921,7 @@ fn precomputed_rust_slots_keep_duplicate_sites_and_empty_slots_apart() {
     let workspace = fixture
         .project
         .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let cancellation = CancellationToken::new();
     let mut resolver = crate::analyzer::usages::get_definition::rust::definition_batch_resolver(
@@ -6939,6 +6967,7 @@ fn precomputed_rust_slots_do_not_outlive_their_batch() {
     let workspace = fixture
         .project
         .workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let cancellation = CancellationToken::new();
     let mut resolver = crate::analyzer::usages::get_definition::rust::definition_batch_resolver(
@@ -7340,6 +7369,7 @@ fn repeated_macro_point_reads_match_unshared_preparation() {
     let (project, _) = rust_source_project(source);
     let workspace =
         project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let file = project.file("src/lib.rs");
     let sites = source
@@ -7466,6 +7496,7 @@ fn retained_macro_frontier_preserves_derive_helper_decisions() {
         .file("src/results.rs", source)
         .build();
     let rust = RustAnalyzer::new(project.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let file = project.file("src/results.rs");
     let start = source.find("Value::Flow").unwrap() + "Value::".len();
@@ -7562,6 +7593,7 @@ fn incomplete_macro_frontier_clears_and_reuses_reader() {
         .file("src/plain.rs", "pub fn plain() -> u32 { 1 }")
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let project = fixture;
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let file = project.file("src/lib.rs");
@@ -7682,6 +7714,7 @@ fn macro_admission_refusal_preserves_answer_without_shadow_pages() {
     let (project, _) = rust_source_project(source);
     let workspace =
         project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let file = project.file("src/lib.rs");
     let _unit = AnalyzerQueryScope::with_policy_unit_read_ledger(
@@ -7726,6 +7759,7 @@ fn native_lookup_content_stop_is_classified_at_observation() {
     let workspace = fixture.certified_workspace_analyzer(
         brokk_bifrost_core::analyzer::config::AnalyzerConfig::default(),
     );
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let file = fixture.file("src/lib.rs");
     let tree = rust_tree(SOURCE);
     let site = reference_site(SOURCE, "self");
@@ -7789,6 +7823,7 @@ fn unprojected_definition_records_foreign_selected_files() {
         .file("src/b.rs", "pub enum B { Variant }")
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let cancellation = CancellationToken::default();
     let brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(
         mut operation,
@@ -7943,6 +7978,7 @@ fn primitive_universe_certificate_records_own_reads_and_refuses_shadows() {
             .file(".cargo/config.toml", config)
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let cancellation = CancellationToken::default();
         let factory = RustDefinitionOperationFactory::new(&analyzer, &cancellation).unwrap();
         let brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome::Ready(
@@ -8069,6 +8105,7 @@ fn primitive_name_survives_unrelated_reaching_root_failure() {
         }
         let fixture = builder.build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let cancellation = CancellationToken::default();
         let factory = RustDefinitionOperationFactory::new(&analyzer, &cancellation).unwrap();
         let SelectedOperationOpenOutcome::Ready(operation) = factory.open(&cancellation).unwrap()
@@ -8107,6 +8144,7 @@ fn primitive_universe_certificate_refuses_unselected_ast_content() {
         .file("src/mysql.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let cancellation = CancellationToken::default();
     let factory = RustDefinitionOperationFactory::new(&analyzer, &cancellation).unwrap();
     let brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome::Ready(
@@ -8169,6 +8207,7 @@ fn empty_fronts_in_one_operation_do_not_seed_cross_history_hits() {
         .file("src/b.rs", "pub struct B;")
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let open = || {
@@ -8249,6 +8288,7 @@ fn pristine_macro_fronts_keep_file_sets_and_isolate_reader_histories() {
         .file("src/empty.rs", "pub struct Empty;")
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let open = || {
@@ -8499,6 +8539,7 @@ fn macro_front_terminal_states_precede_optional_receipt_admission() {
             epoch: epoch.clone(),
         });
         let rust = RustAnalyzer::new(project);
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
         let cancellation = CancellationToken::new();
         let report = rust.open_selected_rust_operation_for_test(&cancellation);
@@ -8554,6 +8595,7 @@ fn macro_front_owned_publication_is_ready_then_retains_the_second_build() {
         .file("src/lib.rs", "#[macro_use] mod defs; pub struct Tensor; impl Tensor { pub fn datum_type(&self) -> u8 {0} } pub fn permute<T>(_dt:u8,_t:&Tensor) {} pub fn caller(t:&Tensor) { let _x = dispatch!(permute(t.datum_type())(t)); }")
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let open = || {
@@ -8730,6 +8772,7 @@ fn macro_front_rejected_restore_rolls_back_stage_and_latches_stale() {
         .file("src/lib.rs", source)
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let open = || {
@@ -8873,6 +8916,7 @@ fn macro_front_restore_tolerates_unrelated_data_version_advance() {
         .file("src/lib.rs", source)
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let open = || {
@@ -8981,6 +9025,7 @@ fn cancelled_macro_overlay_rolls_back_partial_stage_for_reuse() {
         .file("src/b.rs", src_b)
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let open_cancel = CancellationToken::new();
     let report = rust.open_selected_rust_operation_for_test(&open_cancel);
@@ -9093,6 +9138,7 @@ fn post_stale_selected_operation_returns_stale_without_running_again() {
         epoch: epoch.clone(),
     });
     let rust = RustAnalyzer::new(project);
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let report = rust.open_selected_rust_operation_for_test(&cancellation);
@@ -9295,6 +9341,7 @@ fn lost_crate_stage_after_committed_macro_frontier_returns_stale() {
         .file("src/lib.rs", source)
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let report = rust.open_selected_rust_operation_for_test(&cancellation);
@@ -9382,6 +9429,7 @@ fn macro_overlay_normalizes_and_deduplicates_duplicate_file_paths() {
         .file("src/lib.rs", source)
         .build();
     let rust = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
     let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
     let cancellation = CancellationToken::new();
     let open = || {
@@ -9710,6 +9758,7 @@ fn selected_external_reexport_has_terminal_coordinates() {
             .file("src/bridge.rs", "pub use std::io::{stdout as g, stderr};")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let tree = rust_tree(source);
         let file = fixture.file("src/lib.rs");
         let name = if source.contains("z();") {
@@ -9788,6 +9837,7 @@ fn selected_external_reexport_proof_observes_late_cancellation() {
         .build();
     let workspace =
         project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
     let file = project.file("src/lib.rs");
     let start = source.find("g()").unwrap();
     let request = DefinitionLookupRequest {
@@ -10098,5 +10148,146 @@ fn external_glob_does_not_open_an_unrelated_qualified_module() {
             DefinitionLookupStatus::Incomplete | DefinitionLookupStatus::UnresolvableImportBoundary
         ),
         "{outcome:#?}"
+    );
+}
+
+#[test]
+fn primitive_surface_refuses_open_route_at_macro() {
+    let source = "fn f() { println!(\"x\"); }";
+    let (_fixture, analyzer) = super::super::test_support::certified_project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname='route_open'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='../../../unavailable.rs'\n",
+        ),
+        ("src/lib.rs", source),
+    ]);
+    let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+    let tree = rust_tree(source);
+    let result = brokk_bifrost_rust::graph_support::with_usage_read_frame(&analyzer, || {
+        primitive_shadow_surface_is_closed(
+            &analyzer,
+            &file,
+            &tree,
+            source,
+            "u8",
+            None,
+            &CancellationToken::default(),
+        )
+    });
+    assert!(
+        matches!(result, Err(PrimitiveUniverseRefusal::Routes)),
+        "{result:?}"
+    );
+}
+
+#[test]
+#[hardwon("#20314: impl trait inventory gap hid qualified external boundaries")]
+fn impl_trait_external_boundary_keeps_argument_and_self_frontiers_open() {
+    let source = "use std::io; use std as ext; pub struct X; pub trait Bound: ext::Base { fn f() -> Self::Item; } pub trait Unbounded { fn f(&self) { self.unknown_method(); } } pub trait Local {} impl Local for X {} impl std::fmt::Display for X {} impl io::Read for X {} impl<T: Bound> ext::Tr<T::Item> for X {}";
+    for (marker, name) in [
+        ("std::fmt::Display", "Display"),
+        ("io::Read", "Read"),
+        ("ext::Tr<T::Item>", "Tr"),
+    ] {
+        let answer = definition_at_name(source, marker, name);
+        assert_eq!(
+            answer.status,
+            DefinitionLookupStatus::UnresolvableImportBoundary,
+            "{marker}: {answer:#?}"
+        );
+    }
+    let local = definition_at_name(source, "impl Local for", "Local");
+    assert_eq!(local.status, DefinitionLookupStatus::Resolved, "{local:#?}");
+    let argument = definition_at_name(source, "ext::Tr<T::Item>", "Item");
+    assert_eq!(
+        argument.status,
+        DefinitionLookupStatus::Incomplete,
+        "{argument:#?}"
+    );
+    let self_member = definition_at_name(source, "self.unknown_method()", "unknown_method");
+    assert_eq!(
+        self_member.status,
+        DefinitionLookupStatus::Incomplete,
+        "{self_member:#?}"
+    );
+    // Reuse the real stored header gap to pin the adapter's non-header branch.
+    let (fixture, analyzer) = rust_source_project(source);
+    let site = reference_site(source, "Display");
+    let answers = resolve_point_answers(&analyzer, &fixture.file("src/lib.rs"), &site);
+    assert!(
+        answers
+            .iter()
+            .flat_map(|answer| &answer.gap_origins)
+            .any(|(_, origin)| super::super::rust_impl_trait_inventory_gap(*origin))
+    );
+    let completion = ResolutionCompletion::combine_all_with_poll(
+        answers
+            .iter()
+            .map(|answer| answer.resolution.binding().completion()),
+        &mut || false,
+    )
+    .unwrap();
+    let non_header = adapt_definition_answer(&site, answers, completion, true, false, false, false);
+    assert_eq!(
+        non_header.status,
+        DefinitionLookupStatus::Incomplete,
+        "{non_header:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#20314: impl trait hierarchy gap hid the selected external import from traces")]
+fn impl_trait_trace_keeps_declared_external_import() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryOutcome;
+    use brokk_bifrost_analysis::analyzer::structural::BoundaryStatus;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::trace::{
+        TraceCandidateRef, resolve_definition_batch_with_trace,
+    };
+    let source = "use std::io; struct X; impl io::Read for X {}";
+    let (project, _) = rust_source_project(source);
+    let workspace =
+        project.workspace_analyzer(brokk_bifrost_core::analyzer::config::AnalyzerConfig::default());
+    super::super::test_support::prepare_rust_workspace_for_test(&workspace);
+    workspace.retain_dependency_discovery_evidence(
+        &[Language::Rust],
+        &DependencyDiscoveryOutcome::complete(vec![]),
+    );
+    let file = project.file("src/lib.rs");
+    let start = source.find("Read").unwrap();
+    let (outcome, trace) = resolve_definition_batch_with_trace(
+        workspace.analyzer(),
+        vec![DefinitionLookupRequest {
+            file: file.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + 4),
+        }],
+        file,
+        Arc::from(source),
+        &CancellationToken::new(),
+    )
+    .pop()
+    .unwrap();
+    assert_eq!(
+        outcome.status,
+        DefinitionLookupStatus::UnresolvableImportBoundary,
+        "{outcome:#?}"
+    );
+    assert!(
+        trace.candidates.iter().any(|row| matches!(
+            row.candidate,
+            TraceCandidateRef::ExternalRoute { .. }
+        ) && row.boundary
+            == BoundaryStatus::ExternalDeclaredUnindexed),
+        "{trace:#?}"
+    );
+    assert!(
+        !trace.candidates.iter().any(|row| matches!(
+            row.candidate,
+            TraceCandidateRef::ExternalRoute { .. }
+        ) && row.boundary == BoundaryStatus::ExternalUnknown),
+        "{trace:#?}"
     );
 }

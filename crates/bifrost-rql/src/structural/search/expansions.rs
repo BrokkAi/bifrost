@@ -888,6 +888,20 @@ pub(super) fn probe_call_depth_bound(
 mod depth_probe_tests {
     use super::*;
 
+    fn prepare_rust_for_test(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+        let token = crate::cancellation::CancellationToken::new();
+        let outcome = workspace
+            .ensure_resolution_for_languages(&[crate::analyzer::Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     fn join_coverage_tracks_filtered_calls_without_a_depth_probe() {
         use crate::analyzer::CodeUnitType;
@@ -1316,6 +1330,7 @@ mod depth_probe_tests {
             )
             .build();
         let workspace = project.workspace_analyzer(Default::default());
+        prepare_rust_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let declarations = analyzer.declarations(&project.file("src/lib.rs"));
         let unit = |name| {
@@ -1405,6 +1420,7 @@ mod depth_probe_tests {
             )
             .build();
         let workspace = project.workspace_analyzer(Default::default());
+        prepare_rust_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let file = ProjectFile::new(project.root(), "src/lib.rs");
         let root = analyzer
@@ -1889,6 +1905,7 @@ mod depth_probe_tests {
             )
             .build();
         let workspace = project.workspace_analyzer(Default::default());
+        prepare_rust_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let declarations = analyzer.declarations(&project.file("src/lib.rs"));
         let named = |name| {
@@ -2048,6 +2065,7 @@ mod depth_probe_tests {
             )
             .build();
         let workspace = project.workspace_analyzer(Default::default());
+        prepare_rust_for_test(&workspace);
         let analyzer = workspace.analyzer();
         let file = ProjectFile::new(project.root(), "src/lib.rs");
         let root = analyzer
@@ -2491,13 +2509,37 @@ pub(super) fn inbound_reference_expansions(
         if let Some(cancellation) = cancellation {
             finder = finder.with_cancellation(cancellation.clone());
         }
-        let query = finder.query_with_source_budget(
+        let mut accounting = None;
+        let (query, stopped) = crate::analyzer::i_analyzer::capture_provider_stop_during(
             analyzer,
-            std::slice::from_ref(&declaration.unit),
-            MAX_SCANNED_FILES.min(remaining_files),
-            max_hits.max(1),
-            remaining_source_bytes,
+            || finder.query_with_source_budget_accounted(
+                analyzer,
+                std::slice::from_ref(&declaration.unit),
+                MAX_SCANNED_FILES.min(remaining_files),
+                max_hits.max(1),
+                remaining_source_bytes,
+                |raw| {
+                    let mut counts = reference_scan_accounting(&raw.result);
+                    let stopped = crate::analyzer::i_analyzer::provider_stop_usage_work(&declaration.unit).0;
+                    if stopped != 0 {
+                        assert_eq!(counts.0, 0, "a stopped graph must withhold its payload");
+                        counts.0 = stopped;
+                    }
+                    accounting = Some(counts);
+                },
+            ),
         );
+        let (examined_references, retained_unproven, accounting_result) =
+            accounting.expect("every reference scan reports accounting");
+        if stopped {
+            super::fold_query_read_incompleteness_backend(
+                diagnostics,
+                [crate::analyzer::QueryReadIncomplete::ProviderNotPrepared],
+            );
+            if let Some(unknown) = producer_unknown.as_deref_mut() {
+                *unknown = true;
+            }
+        }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return (Vec::new(), true);
         }
@@ -2530,7 +2572,6 @@ pub(super) fn inbound_reference_expansions(
                 feedback_iteration: None,
             }
         }).collect::<Vec<_>>();
-        let examined_references = fuzzy_result_examination_count(&query.result);
         if charge_reference_scan(
             budget,
             limits,
@@ -2555,7 +2596,9 @@ pub(super) fn inbound_reference_expansions(
             }
             scan.replay_diagnostics(GapSiteMemoKey::ReferenceInbound(declaration.unit.clone()), diagnostics);
             cache.reporting.inbound.insert(declaration.unit.clone());
-            inbound.insert(declaration.unit.clone(), scan);
+            if !stopped {
+                inbound.insert(declaration.unit.clone(), scan);
+            }
             return (Vec::new(), true);
         }
         let mut hits = Vec::new();
@@ -2615,7 +2658,7 @@ pub(super) fn inbound_reference_expansions(
         if let FuzzyResult::Incomplete {
             diagnostics: reasons,
             ..
-        } = &query.result
+        } = if stopped { &accounting_result } else { &query.result }
         {
             let language = crate::analyzer::common::language_for_file(declaration.unit.source())
                 .config_label();
@@ -2714,7 +2757,7 @@ pub(super) fn inbound_reference_expansions(
                 }));
             }
         }
-        match query.result {
+        match if stopped { accounting_result } else { query.result } {
             FuzzyResult::Success {
                 hits_by_overload,
                 unproven_by_overload,
@@ -2745,11 +2788,9 @@ pub(super) fn inbound_reference_expansions(
                 let omitted = unproven_total_by_overload
                     .values()
                     .sum::<usize>()
-                    .saturating_sub(
-                        hits.iter()
-                            .filter(|hit| hit.proof == UsageProof::Unproven)
-                            .count(),
-                    );
+                    .saturating_sub(if stopped { retained_unproven } else {
+                        hits.iter().filter(|hit| hit.proof == UsageProof::Unproven).count()
+                    });
                 if omitted > 0 {
                     scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                         ambiguity_sites: Vec::new(),
@@ -2863,6 +2904,10 @@ pub(super) fn inbound_reference_expansions(
         if let Some(profile) = cache_profile {
             profile.inbound_reference.record_build(Some(scan.complete()));
         }
+        if stopped {
+            scan.replay_diagnostics(GapSiteMemoKey::ReferenceInbound(declaration.unit.clone()), diagnostics);
+            return (Vec::new(), exhausted);
+        }
         inbound.entry(declaration.unit.clone()).or_insert(scan)
     };
     if cache.reporting.inbound.insert(declaration.unit.clone()) {
@@ -2973,6 +3018,64 @@ pub(super) fn inbound_reference_expansions(
         .collect::<Vec<_>>();
     (expansions, exhausted)
     })
+}
+
+// Keep only accounting and diagnostic shape: no stopped hit or candidate can
+// escape the callback, while every normal refusal keeps its original variant.
+fn reference_scan_accounting(result: &FuzzyResult) -> (usize, usize, FuzzyResult) {
+    let examined = fuzzy_result_examination_count(result);
+    let retained_unproven = match result {
+        FuzzyResult::Success {
+            unproven_by_overload,
+            ..
+        }
+        | FuzzyResult::Incomplete {
+            unproven_by_overload,
+            ..
+        } => unproven_by_overload.values().map(BTreeSet::len).sum(),
+        _ => 0,
+    };
+    let shape = match result {
+        FuzzyResult::Success {
+            unproven_total_by_overload,
+            ..
+        } => FuzzyResult::Success {
+            hits_by_overload: Default::default(),
+            unproven_by_overload: Default::default(),
+            unproven_total_by_overload: unproven_total_by_overload.clone(),
+        },
+        FuzzyResult::Incomplete {
+            unproven_total_by_overload,
+            diagnostics,
+            ..
+        } => FuzzyResult::Incomplete {
+            hits_by_overload: Default::default(),
+            unproven_by_overload: Default::default(),
+            unproven_total_by_overload: unproven_total_by_overload.clone(),
+            diagnostics: diagnostics.clone(),
+        },
+        FuzzyResult::TooManyCallsites {
+            short_name,
+            total_callsites,
+            limit,
+            ..
+        } => FuzzyResult::TooManyCallsites {
+            short_name: short_name.clone(),
+            total_callsites: *total_callsites,
+            limit: *limit,
+            sample_hits: Default::default(),
+        },
+        FuzzyResult::Failure {
+            fq_name,
+            reason_kind,
+            reason,
+        } => FuzzyResult::Failure {
+            fq_name: fq_name.clone(),
+            reason_kind: reason_kind.clone(),
+            reason: reason.clone(),
+        },
+    };
+    (examined, retained_unproven, shape)
 }
 
 fn fuzzy_result_examination_count(result: &FuzzyResult) -> usize {

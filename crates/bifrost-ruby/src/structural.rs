@@ -1,5 +1,7 @@
 //! Ruby structural spec for `query_code`.
 
+use brokk_bifrost_core::analyzer::tree_walk::{has_recovery_ancestor, has_recovery_descendant};
+
 #[cfg(test)]
 use crate::local_bindings::UnboundedLocalBindingBudget;
 use crate::local_bindings::{LocalBindingTimeline, collect_local_bindings};
@@ -143,27 +145,6 @@ fn body_statement_result_use(body: Node<'_>, expression: Node<'_>) -> CallResult
     }
 }
 
-fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.is_error() || parent.is_missing() {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
-fn has_recovery_descendant(root: Node<'_>) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.id() != root.id() && (node.is_error() || node.is_missing()) {
-            return true;
-        }
-        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
-    }
-    false
-}
-
 fn has_deferred_ancestor(mut node: Node<'_>, source: &str) -> bool {
     while let Some(parent) = node.parent() {
         if parent.kind() == "lambda" {
@@ -192,16 +173,10 @@ pub struct RubyCallResultUseIndex {
 
 impl RubyCallResultUseIndex {
     pub fn new(root: Node<'_>, source: &str) -> Self {
-        let mut sites = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "call" {
-                sites.push(ruby_call_result_use(node, source));
-            }
-            brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
-        }
         Self {
-            inner: CallResultUseIndex::new(sites),
+            inner: CallResultUseIndex::from_tree(root, |node| {
+                (node.kind() == "call").then(|| ruby_call_result_use(node, source))
+            }),
         }
     }
 

@@ -1035,6 +1035,22 @@ mod memo_tests {
     }
 }
 
+/// A provider refusal cannot mask cancellation that arrived during acquisition.
+pub(crate) fn provider_stop_family_status(
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> brokk_bifrost_analysis::analyzer::usages::member_family::ExternalMemberFamilyStatus {
+    use brokk_bifrost_analysis::analyzer::usages::member_family::{
+        ExternalMemberFamilyIncompleteReason, ExternalMemberFamilyStatus,
+    };
+    if cancellation.is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled) {
+        ExternalMemberFamilyStatus::Cancelled
+    } else {
+        ExternalMemberFamilyStatus::Incomplete(
+            ExternalMemberFamilyIncompleteReason::HierarchyFactsUnavailable,
+        )
+    }
+}
+
 /// Whether a back-edge to a type on the current path opens the lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemberTypeCyclePolicy {

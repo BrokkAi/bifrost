@@ -69,6 +69,7 @@ fn native_rust_edges_of_does_not_certify_absence_under_open_inventory() {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let target = workspace
         .analyzer()
         .all_declarations()
@@ -755,6 +756,7 @@ fn native_rust_edges_of_filters_aliases_and_decoys_and_renders_public_rows() {
         .file("src/api.rs", "pub fn target() {}\npub fn decoy() {}\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     for (name, expected) in [("target", 2), ("decoy", 0)] {
         let target = workspace
             .analyzer()
@@ -859,6 +861,7 @@ fn production_rust_edges_of_preserves_aliases_decoys_and_cache_reuse() {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let target = analyzer
         .all_declarations()
@@ -929,6 +932,7 @@ fn production_rust_edges_of_preserves_glob_import_references() {
         .file("src/dep.rs", "pub fn target() {}\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let target = analyzer
         .all_declarations()
@@ -973,6 +977,7 @@ fn production_rust_edges_of_covers_module_rows_from_reverse_demands() {
         .file("src/dep.rs", "pub fn target() {}\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let module = analyzer
         .all_declarations()

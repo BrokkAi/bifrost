@@ -773,11 +773,7 @@ fn php_path_tail_node<'tree>(path: Node<'tree>) -> Option<Node<'tree>> {
             tail = Some(current);
             continue;
         }
-        for index in (0..current.named_child_count()).rev() {
-            if let Some(child) = current.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(current, &mut stack);
     }
     tail
 }
@@ -948,11 +944,9 @@ pub fn php_dynamic_type_keyword_node(
                 }
             }
             "named_type" | "optional_type" | "union_type" => {
-                for index in (0..current.named_child_count()).rev() {
-                    if let Some(child) = current.named_child(index) {
-                        stack.push(child);
-                    }
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    current, &mut stack,
+                );
             }
             _ => {}
         }

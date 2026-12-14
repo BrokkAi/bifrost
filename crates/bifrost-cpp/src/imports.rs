@@ -89,24 +89,18 @@ pub fn canonical_include_statement(path: &str, quoted: bool) -> String {
 impl IncludeTargetIndex {
     pub fn allocated_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
-        let mut bytes = allocation_size(
-            self.by_rel_path
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(PathBuf, Vec<ProjectFile>)>() + 1),
+        let mut bytes = crate::allocated_cpp_table_bytes::<(PathBuf, Vec<ProjectFile>)>(
+            self.by_rel_path.capacity(),
         )
-        .saturating_add(allocation_size(
-            self.by_file_name
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(String, Vec<ProjectFile>)>() + 1),
-        ));
+        .saturating_add(
+            crate::allocated_cpp_table_bytes::<(String, Vec<ProjectFile>)>(
+                self.by_file_name.capacity(),
+            ),
+        );
         for (path, files) in &self.by_rel_path {
             bytes = bytes
                 .saturating_add(allocation_size(path.capacity()))
-                .saturating_add(allocation_size(
-                    files
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<ProjectFile>()),
-                ));
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(files));
             for file in files {
                 bytes = bytes.saturating_add(file.allocated_heap_bytes());
             }
@@ -114,11 +108,7 @@ impl IncludeTargetIndex {
         for (name, files) in &self.by_file_name {
             bytes = bytes
                 .saturating_add(allocation_size(name.capacity()))
-                .saturating_add(allocation_size(
-                    files
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<ProjectFile>()),
-                ));
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(files));
             for file in files {
                 bytes = bytes.saturating_add(file.allocated_heap_bytes());
             }

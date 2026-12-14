@@ -234,7 +234,7 @@ pub(super) fn current_candidate_read_owner() -> Option<Arc<CandidateReadOwner>> 
     brokk_bifrost_core::analyzer::carried_context::candidate_publication()
 }
 
-fn conn_key(conn: &Connection) -> usize {
+pub(super) fn conn_key(conn: &Connection) -> usize {
     // SAFETY: `Connection::handle` returns the underlying heap-allocated
     // `sqlite3*` pointer; we only use its address as an opaque identity key
     // while the connection is alive and never dereference it.
@@ -840,6 +840,13 @@ fn rollback_language_to_predecessor_in_tx(
     }
 
     // 3. Delete per-revision selection epochs above `r`.
+    // workspace_revision_high_water is durable across candidate_isolation and
+    // delete_workspace_projection;
+    // open_workspace_revision allocates above it, so deleted revision keys cannot recur.
+    // workspace_seed::census and workspace_seed::destination_occupied make seed_workspace
+    // reject destinations with a high-water row. pin_revisions refuses missing or retiring
+    // revisions, and cache_gc_reclaim rescans leases before reclamation. The epoch column
+    // has CHECK(epoch > 0), keeping an absent epoch (0) distinct from a present one (>= 1).
     tx.execute(
         "DELETE FROM workspace_selection_epochs
           WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND revision > ?4",
@@ -1144,6 +1151,8 @@ impl PendingCandidateFenceGuard {
     /// Disarm the guard and clear its durable pending record in one
     /// `IMMEDIATE` transaction as the candidate is published.
     pub fn commit(&mut self) -> Result<()> {
+        let store = Arc::clone(&self.store);
+        let _rust_write = store.enter_rust_resolution_write_for_workspace(&self.workspace_id);
         assert!(!self.disarmed && !self.rollback_only);
         require_unfrozen(&self.workspace_id)?;
         self.mark_rollback_only();
@@ -1198,6 +1207,8 @@ impl PendingCandidateFenceGuard {
     /// Roll back every revision opened under this guard in one `IMMEDIATE`
     /// transaction and return any failure to the caller.
     pub fn discard(&mut self) -> Result<()> {
+        let store = Arc::clone(&self.store);
+        let _rust_write = store.enter_rust_resolution_write_for_workspace(&self.workspace_id);
         assert!(!self.disarmed);
         self.mark_rollback_only();
         let rejected_work = CANDIDATE_WORK
@@ -1308,18 +1319,15 @@ impl Drop for PendingCandidateFenceGuard {
 
 impl AnalyzerStore {
     /// Whether any in-process candidate fence currently owns this store's
-    /// writer connection. This is a non-blocking observation: it takes the
-    /// writer connection only for the check and never waits.
+    /// writer connection. This is a non-blocking in-memory observation.
     #[doc(hidden)]
     pub fn writer_has_active_candidate_fence(&self) -> bool {
-        if ACTIVE_CANDIDATE_FENCES
+        let handle = self.conn.conn_key();
+        ACTIVE_CANDIDATE_FENCES
             .lock()
             .expect("active candidate fences poisoned")
-            .is_empty()
-        {
-            return false;
-        }
-        self.conn.execute(|conn| writer_has_active_candidate(conn))
+            .keys()
+            .any(|(key, _)| *key == handle)
     }
 
     /// Wait until no in-process candidate fence owns this store's writer
@@ -1332,7 +1340,7 @@ impl AnalyzerStore {
         &self,
         cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> bool {
-        let handle = self.conn.execute(|conn| conn_key(conn));
+        let handle = self.conn.conn_key();
         loop {
             if cancellation.is_cancelled() {
                 return false;
@@ -1357,7 +1365,7 @@ impl AnalyzerStore {
         if owner.workspace != *workspace {
             return None;
         }
-        let handle = self.conn.execute(|conn| conn_key(conn));
+        let handle = self.conn.conn_key();
         ACTIVE_CANDIDATE_FENCES
             .lock()
             .expect("active candidate fences poisoned")
@@ -1366,7 +1374,20 @@ impl AnalyzerStore {
             .map(|owner| owner.fence_id.clone())
     }
 
-    pub(super) fn candidate_context_is_reversible(
+    /// Check the carried candidate without waiting for the fence registry.
+    pub fn try_building_candidate_fence_id(&self, workspace: &WorkspaceId) -> Option<String> {
+        let owner = current_candidate_read_owner()?;
+        if owner.workspace != *workspace {
+            return None;
+        }
+        let active = ACTIVE_CANDIDATE_FENCES.try_lock().ok()?;
+        active
+            .get(&(self.conn.conn_key(), workspace.clone()))
+            .filter(|active| !active.rollback_only && active.fence_id == owner.fence_id)
+            .map(|active| active.fence_id.clone())
+    }
+
+    pub fn candidate_context_is_reversible(
         &self,
         snapshot: &super::WorkspaceSnapshotId,
     ) -> Result<bool> {
@@ -1552,6 +1573,7 @@ impl AnalyzerStore {
         workspace_id: &WorkspaceId,
         published: &WorkspaceSnapshots,
     ) -> Result<()> {
+        let _rust_write = self.enter_rust_resolution_write_for_workspace(workspace_id);
         let workspace_id_str = workspace_id.as_str().to_owned();
         let published_by_lang: BTreeMap<String, (GenerationId, i64)> = published
             .iter()

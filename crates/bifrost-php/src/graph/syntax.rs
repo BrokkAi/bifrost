@@ -558,11 +558,7 @@ pub fn foreach_value_reassigned_before(reference: Node<'_>, source: &str) -> boo
         }) {
             return true;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     false
 }
@@ -882,11 +878,7 @@ where
         }) {
             return true;
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     false
 }
@@ -1349,11 +1341,7 @@ pub fn infer_indexed_local_element_type(
                 }
             }
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                stack.push(child);
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     (!invalidated).then_some(inferred).flatten()
 }
@@ -1713,9 +1701,7 @@ fn this_is_rebound_closure_object(this_node: Node<'_>, source: &str, ctx: &PhpFi
             }
             _ => {}
         }
-        for index in (0..node.named_child_count()).rev() {
-            stack.push(node.named_child(index).expect("valid named child"));
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);
     }
     false
 }

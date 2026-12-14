@@ -5038,6 +5038,70 @@ fn guarded_paths_round_trip_and_bound_depth_in_both_frontends() {
 }
 
 #[test]
+fn value_transfers_round_trip_and_bound_depth_in_both_frontends() {
+    let default_query = parse_ok(
+        json!({"match": {"kind": "function"}, "steps": [{"op": "procedure_of"}, {"op": "value_transfers"}]}),
+    );
+    assert_eq!(
+        default_query.validate_steps().unwrap(),
+        QueryValueKind::ValueTransfer
+    );
+    let canonical = default_query.to_canonical_json();
+    assert_eq!(canonical["steps"][1]["direction"], "upstream");
+    assert_eq!(canonical["steps"][1]["port"], "return");
+    assert_eq!(canonical["steps"][1]["depth"], 2);
+    for spelling in ["value-transfers", "value_transfers"] {
+        assert_eq!(
+            CodeQuery::from_sexp(&format!("({spelling} (procedure-of (function)))"))
+                .unwrap()
+                .to_canonical_json(),
+            canonical
+        );
+    }
+    for direction in ["upstream", "downstream"] {
+        for port in ["return", "argument", "input", "write"] {
+            for depth in [0, 8] {
+                let input = json!({"match": {"kind": "function"}, "steps": [{"op": "procedure_of"}, {"op": "value_transfers", "direction": direction, "port": port, "depth": depth}]});
+                let canonical = parse_ok(input).to_canonical_json();
+                assert_eq!(parse_ok(canonical.clone()).to_canonical_json(), canonical);
+                assert_eq!(
+                    CodeQuery::from_sexp(&format!(
+                        "(value-transfers :direction {direction} :port {port} :depth {depth} (procedure-of (function)))"
+                    ))
+                    .unwrap()
+                    .to_canonical_json(),
+                    canonical
+                );
+            }
+        }
+    }
+    for depth in [-1, 9] {
+        let input = json!({"match": {"kind": "function"}, "steps": [{"op": "procedure_of"}, {"op": "value_transfers", "depth": depth}]});
+        assert_eq!(error_of(input).path, "steps[1].depth");
+        assert!(
+            CodeQuery::from_sexp(&format!(
+                "(value-transfers :depth {depth} (procedure-of (function)))"
+            ))
+            .is_err()
+        );
+    }
+    // The field is `direction`; its registry name is not a second spelling.
+    let input = json!({"match": {"kind": "function"}, "steps": [{"op": "procedure_of"}, {"op": "value_transfers", "value_transfer_direction": "downstream"}]});
+    assert_eq!(error_of(input).path, "steps[1].value_transfer_direction");
+    let input = json!({"match": {"kind": "function"}, "steps": [{"op": "guarded_paths", "value_transfer_direction": "downstream"}]});
+    assert!(CodeQuery::from_json(&input).is_err());
+    for option in [":port stdout", ":direction outgoing", ":event return"] {
+        assert!(
+            CodeQuery::from_sexp(&format!(
+                "(value-transfers {option} (procedure-of (function)))"
+            ))
+            .is_err()
+        );
+    }
+    assert!(CodeQuery::from_sexp("(value-transfers (call))").is_err());
+}
+
+#[test]
 fn guarded_paths_restrict_site_seeds_and_typecheck_row_consumers() {
     for seed in ["(call)", "(call-sites-from (enclosing-decl (call)))"] {
         for options in [
@@ -5268,4 +5332,43 @@ fn resolved_value_access_preserves_bare_identity_and_round_trips() {
         CodeQuery::from_sexp(&bare.replace(":proof exact", ":proof exact :access invalid"))
             .is_err()
     );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21011: path remains relationally visible without changing default set schemas"
+)]
+fn envelope_path_preserves_set_schemas_and_relational_projection() {
+    let calls = "(enclosing-decl (language python (call)))";
+    let base = CodeQuery::from_sexp(calls).unwrap();
+    let fields = base.validate_row_fields().unwrap().1;
+    assert!(!fields.iter().any(|(name, _)| name == "path"));
+    assert!(
+        base.validate_relational_row_fields()
+            .unwrap()
+            .1
+            .iter()
+            .any(|(name, _)| name == "path")
+    );
+    let columns = fields
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let union = format!("(union {calls} (project :columns ({columns}) {calls}))");
+    let union = CodeQuery::from_sexp(&union).unwrap();
+    assert!(
+        !union
+            .validate_relational_row_fields()
+            .unwrap()
+            .1
+            .iter()
+            .any(|(name, _)| name == "path")
+    );
+    CodeQuery::from_sexp(&format!(r#"(filter :where ((path eq "app.py")) {calls})"#)).unwrap();
+    let projected =
+        CodeQuery::from_sexp(&format!("(project :columns ((path source_path)) {calls})")).unwrap();
+    let projected = projected.validate_relational_row_fields().unwrap().1;
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].0, "source_path");
 }

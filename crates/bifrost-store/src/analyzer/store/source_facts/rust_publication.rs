@@ -321,19 +321,20 @@ fn insert(
     insert_rust_module_source_facts_tx(tx, blob_id, module_facts, facts, cancellation)?;
     rust_items::insert_rust_item_source_facts_tx(tx, blob_id, facts, cancellation)?;
     let counts = rust_manifest_counts(facts);
-    tx.execute(
+    super::prepare_source_admission(
+        tx,
         "UPDATE source_fact_manifests
          SET rust_import_context_count = ?2,
              rust_declaration_property_count = ?3,
              rust_constructor_field_count = ?4
          WHERE blob_id = ?1",
-        params![
-            blob_id,
-            usize_to_i64(counts.import_contexts)?,
-            usize_to_i64(counts.declaration_properties)?,
-            usize_to_i64(counts.constructor_fields)?,
-        ],
-    )?;
+    )?
+    .execute(params![
+        blob_id,
+        usize_to_i64(counts.import_contexts)?,
+        usize_to_i64(counts.declaration_properties)?,
+        usize_to_i64(counts.constructor_fields)?,
+    ])?;
     Ok(())
 }
 
@@ -500,12 +501,12 @@ fn insert_rust_module_source_facts_tx(
     };
     let (root_start, root_end) = span_of(module_facts.root);
     let (logical_rows, payload_bytes) = rust_item_source_cost(&facts.rust_items, &facts.rust_types);
-    tx.execute(
+    super::prepare_source_admission(tx,
         "INSERT INTO source_rust_manifests(
            blob_id, module_facts_version, root_occurrence_id, root_start_byte, root_end_byte, root_provenance,
            item_facts_version, logical_rows, payload_bytes, macro_facts_version, type_forms_version,
            macro_contexts_version, census_version, impl_count, boundary_count, arguments_version
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, 1)",
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, 1)")?.execute(
         params![
             blob_id, RUST_MODULE_SOURCE_FACTS_VERSION, i64::from(module_facts.root.get()),
             usize_to_i64(root_start)?, usize_to_i64(root_end)?,

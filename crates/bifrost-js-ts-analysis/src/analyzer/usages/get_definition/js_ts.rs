@@ -2738,7 +2738,10 @@ fn resolve_js_ts_module_as_namespace(
                 analyzer.record_query_incomplete(unresolved_import_gap(file, module));
                 let mut outcome = no_definition(
                     "unresolved_import",
-                    format!("`{module}` could not be resolved from {file}"),
+                    format!(
+                        "`{module}` could not be resolved from {}",
+                        rel_path_string(file)
+                    ),
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
                 return outcome;
@@ -3185,7 +3188,10 @@ fn resolve_js_ts_specifier_binding(
                 analyzer.record_query_incomplete(unresolved_import_gap(file, module));
                 let mut outcome = no_definition(
                     "unresolved_import",
-                    format!("`{module}` could not be resolved from {file}"),
+                    format!(
+                        "`{module}` could not be resolved from {}",
+                        rel_path_string(file)
+                    ),
                 );
                 outcome.status = DefinitionLookupStatus::Incomplete;
                 return outcome;
@@ -3240,7 +3246,10 @@ fn resolve_js_ts_specifier_binding(
                     ));
                     let mut outcome = no_definition(
                         "unresolved_import",
-                        format!("`{external_module}` could not be resolved from {reexport_file}"),
+                        format!(
+                            "`{external_module}` could not be resolved from {}",
+                            rel_path_string(&reexport_file)
+                        ),
                     );
                     outcome.status = DefinitionLookupStatus::Incomplete;
                     return outcome;

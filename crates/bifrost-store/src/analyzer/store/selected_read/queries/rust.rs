@@ -10,6 +10,78 @@ use brokk_bifrost_semantic::analyzer::semantic::derivation::{
 };
 use rusqlite::{OptionalExtension, params};
 
+// MATERIALIZED bounds placement work; CROSS JOIN fixes seek order; NOT INDEXED avoids transient indexes.
+pub(crate) const RUST_IMPLICIT_PRELUDE_INPUTS_SQL: &str = r#"WITH RECURSIVE ancestry(route,ordinal,parent,rel_path,declaring_path,kind,activation,depth) AS (
+  SELECT occurrence.placement_ordinal,occurrence.placement_ordinal,occurrence.parent_placement_ordinal,
+         occurrence.rel_path,occurrence.declaring_path,occurrence.source_site_kind,occurrence.activation,0
+  FROM main.rust_resolution_unit_summary_walk_occurrences occurrence
+  JOIN main.rust_resolution_unit_summary_walk_rows row
+    ON row.summary_id=occurrence.summary_id AND row.walk_ordinal=occurrence.walk_ordinal
+  WHERE occurrence.summary_id=?1 AND row.module_path=?2 AND occurrence.rel_path=?3
+    AND occurrence.activation<>0
+  UNION ALL
+  SELECT ancestry.route,parent.placement_ordinal,parent.parent_placement_ordinal,
+         parent.rel_path,parent.declaring_path,parent.source_site_kind,parent.activation,ancestry.depth+1
+  FROM ancestry CROSS JOIN main.rust_resolution_unit_summary_walk_occurrences parent
+    ON parent.summary_id=?1 AND parent.placement_ordinal=ancestry.parent
+  WHERE ancestry.depth<256
+),
+lookup_keys AS MATERIALIZED (
+ SELECT DISTINCT declaring.blob_id AS blob_id, parent_row.module_path AS module_path
+ FROM ancestry
+ CROSS JOIN temp.selected_resolution_mounts declaring ON declaring.storage_language='rust' AND declaring.persisted_relative_path=ancestry.declaring_path
+ CROSS JOIN main.rust_resolution_unit_summary_walk_occurrences occurrence ON occurrence.summary_id=?1 AND occurrence.placement_ordinal=ancestry.ordinal
+ JOIN main.rust_resolution_unit_summary_walk_occurrences parent ON parent.summary_id=occurrence.summary_id AND parent.placement_ordinal=occurrence.parent_placement_ordinal
+ JOIN main.rust_resolution_unit_summary_walk_rows parent_row ON parent_row.summary_id=parent.summary_id AND parent_row.walk_ordinal=parent.walk_ordinal
+),
+placements AS MATERIALIZED (
+ SELECT p.* FROM lookup_keys k CROSS JOIN temp.selected_rust_container_placements p
+ WHERE p.summary_id=?1 AND p.blob_id=k.blob_id AND p.container_path=k.module_path
+)
+SELECT ancestry.route, ancestry.ordinal, ancestry.rel_path,
+       CASE WHEN ancestry.kind='root' THEN 0
+            WHEN ancestry.kind='include_invocation' THEN 0
+            ELSE declaration.implicit_prelude END,
+       CASE WHEN ancestry.activation<>1 OR (ancestry.depth=256 AND ancestry.parent IS NOT NULL) THEN -1
+            WHEN ancestry.kind='module_declaration' AND declaration.declaration_id IS NULL THEN -1
+            WHEN ancestry.kind='module_declaration' THEN COALESCE(cr_cfg(property.cfg_condition,json(context.cfg_atoms)),-1)
+            ELSE 1 END,
+       CASE WHEN mount.blob_id IS NULL THEN 2
+            WHEN EXISTS(SELECT 1 FROM source_rust_inner_attributes attribute
+                 WHERE attribute.blob_id=mount.blob_id AND attribute.name='no_implicit_prelude') THEN 1
+            WHEN EXISTS(SELECT 1 FROM source_rust_inner_attributes attribute,json_each(attribute.arguments) argument
+                 WHERE attribute.blob_id=mount.blob_id AND attribute.name='cfg_attr'
+                   AND argument.value IN ('no_implicit_prelude','cfg_attr')) THEN 2
+            ELSE 0 END, ancestry.kind='root'
+FROM ancestry
+LEFT JOIN temp.selected_resolution_mounts mount
+ ON mount.storage_language='rust' AND mount.persisted_relative_path=ancestry.rel_path
+LEFT JOIN temp.selected_resolution_mounts declaring
+ ON declaring.storage_language='rust' AND declaring.persisted_relative_path=ancestry.declaring_path
+LEFT JOIN main.rust_resolution_unit_summary_walk_occurrences occurrence
+ ON occurrence.summary_id=?1 AND occurrence.placement_ordinal=ancestry.ordinal
+LEFT JOIN main.rust_resolution_unit_summary_walk_rows child_row
+ ON child_row.summary_id=occurrence.summary_id AND child_row.walk_ordinal=occurrence.walk_ordinal
+LEFT JOIN main.rust_resolution_unit_summary_walk_occurrences parent
+ ON parent.summary_id=occurrence.summary_id AND parent.placement_ordinal=occurrence.parent_placement_ordinal
+LEFT JOIN main.rust_resolution_unit_summary_walk_rows parent_row
+ ON parent_row.summary_id=parent.summary_id AND parent_row.walk_ordinal=parent.walk_ordinal
+LEFT JOIN placements placement NOT INDEXED
+ ON placement.summary_id=occurrence.summary_id AND placement.blob_id=declaring.blob_id
+ AND placement.container_path=parent_row.module_path
+LEFT JOIN main.source_rust_module_inventory inventory
+ ON inventory.blob_id=placement.blob_id AND inventory.parent_scope_ordinal=placement.scope_ordinal
+ AND EXISTS (SELECT 1 FROM main.source_rust_module_declarations candidate
+   WHERE candidate.blob_id=inventory.blob_id AND candidate.declaration_id=inventory.declaration_id
+     AND child_row.module_path=parent_row.module_path||'::'||candidate.module_name)
+LEFT JOIN main.source_rust_module_declarations declaration
+ ON declaration.blob_id=inventory.blob_id AND declaration.declaration_id=inventory.declaration_id
+LEFT JOIN main.source_rust_declaration_properties property
+ ON property.blob_id=declaration.blob_id AND property.declaration_id=declaration.declaration_id
+LEFT JOIN main.rust_resolution_unit_summary_contexts context
+ ON context.summary_id=occurrence.summary_id
+ORDER BY ancestry.route,ancestry.depth"#;
+
 pub(crate) const UNIT_CLOSURE_SQL: &str = "SELECT DISTINCT unit_key FROM temp.selected_rust_unit_closure WHERE root_unit_key IN (SELECT unhex(value) FROM json_each(?1)) ORDER BY unit_key";
 
 /// Whether a module declares or imports a name (`?1` summary, `?2` module
@@ -504,6 +576,18 @@ fn rust_file_units_dependency(content: &RecordedContent) -> SelectedDependency {
     }
 }
 
+fn rust_selected_file_unit_set_dependency(content: &RecordedContent) -> SelectedDependency {
+    SelectedDependency::Derivation {
+        kind: DerivationKindId("derivation:rust_selected_file_unit_set:v1"),
+        question: Box::new(DerivationQuestion {
+            language: Some(Language::Rust),
+            subject: None,
+            rel_path: Some(content.mount.path.clone()),
+            name: None,
+        }),
+    }
+}
+
 fn rust_unit_summary_dependency(unit_key: [u8; 32]) -> SelectedDependency {
     SelectedDependency::Derivation {
         kind: DerivationKindId("derivation:unit_summary:v1"),
@@ -580,9 +664,68 @@ pub struct TraitAliasKey {
     pub content: RecordedContent,
     pub spelling: String,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct BoundaryImportKey {
+    pub content: RecordedContent,
+    pub mount_ordinal: u32,
+    pub semantic_key: u32,
+    pub units: Vec<[u8; 32]>,
+}
+
+pub type BoundaryImportRow = (
+    String,
+    String,
+    bool,
+    String,
+    u32,
+    Option<u32>,
+    String,
+    String,
+);
+
 // The rival queries are one-shot and disable memoization; their zero byte
 // callbacks are never used for retained-memory accounting.
 selected_queries! {
+    // Enumerate every unit compiling the file, including those with no matching
+    // external gap, so negative boundary results retain all summary reads.
+    selection BoundaryImportUnits {
+        params: RecordedContent,
+        answer: Vec<[u8; 32]>,
+        sql: "SELECT DISTINCT owner.unit_key FROM temp.selected_rust_unit_summaries owner JOIN main.resolution_unit_summary_members member USING(summary_id) WHERE member.rel_path=?1 ORDER BY owner.unit_key",
+        read: |statement: &mut rusqlite::Statement<'_>, content: &RecordedContent| {
+            Ok(statement.query_map([content.mount.path.as_ref()], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+        bytes: |rows: &Vec<[u8; 32]>| rows.capacity() * 32,
+        params_bytes: |content: &RecordedContent| content_bytes(content),
+        contract: |content: &RecordedContent, units: &Vec<[u8; 32]>| {
+            let mut dependencies = path_dependency(content);
+            dependencies.rest.push(rust_selected_file_unit_set_dependency(content));
+            dependencies.rest.extend(units.iter().copied().map(rust_unit_summary_dependency));
+            dependencies
+        },
+        selection_stable: true
+    }
+    selection BoundaryImportNames {
+        params: BoundaryImportKey,
+        answer: Vec<BoundaryImportRow>,
+        sql: crate::analyzer::store::resolution_operation::rust_crate_context::BOUNDARY_IMPORT_NAMES,
+        read: |statement: &mut rusqlite::Statement<'_>, key: &BoundaryImportKey| {
+            Ok(statement.query_map(params![key.mount_ordinal, key.semantic_key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+        bytes: |rows: &Vec<BoundaryImportRow>| {
+            rows.capacity() * std::mem::size_of::<BoundaryImportRow>() + rows.iter().map(|row| row.0.capacity() + row.1.capacity() + row.3.capacity() + row.6.capacity() + row.7.capacity()).sum::<usize>()
+        },
+        params_bytes: |key: &BoundaryImportKey| content_bytes(&key.content) + std::mem::size_of::<BoundaryImportKey>() + key.units.capacity() * 32,
+        contract: |key: &BoundaryImportKey, _: &Vec<BoundaryImportRow>| {
+            let mut dependencies = path_dependency(&key.content);
+            dependencies.rest.push(rust_selected_file_unit_set_dependency(&key.content));
+            dependencies.rest.extend(key.units.iter().copied().map(rust_unit_summary_dependency));
+            dependencies
+        },
+        selection_stable: true
+    }
     selection TraitAliasAdmission {
         params: RecordedContent, answer: (), sql: crate::analyzer::store::RUST_ALIAS_ADMISSION_SQL,
         read: |statement: &mut rusqlite::Statement<'_>, content: &RecordedContent| {
@@ -717,64 +860,7 @@ selected_queries! {
     selection RustImplicitPreludeInputs {
         params: RustImplicitPreludeKey,
         answer: Vec<RustImplicitPreludeInput>,
-        sql: r#"WITH RECURSIVE ancestry(route,ordinal,parent,rel_path,declaring_path,kind,activation,depth) AS (
-  SELECT occurrence.placement_ordinal,occurrence.placement_ordinal,occurrence.parent_placement_ordinal,
-         occurrence.rel_path,occurrence.declaring_path,occurrence.source_site_kind,occurrence.activation,0
-  FROM main.rust_resolution_unit_summary_walk_occurrences occurrence
-  JOIN main.rust_resolution_unit_summary_walk_rows row
-    ON row.summary_id=occurrence.summary_id AND row.walk_ordinal=occurrence.walk_ordinal
-  WHERE occurrence.summary_id=?1 AND row.module_path=?2 AND occurrence.rel_path=?3
-    AND occurrence.activation<>0
-  UNION ALL
-  SELECT ancestry.route,parent.placement_ordinal,parent.parent_placement_ordinal,
-         parent.rel_path,parent.declaring_path,parent.source_site_kind,parent.activation,ancestry.depth+1
-  FROM ancestry JOIN main.rust_resolution_unit_summary_walk_occurrences parent
-    ON parent.summary_id=?1 AND parent.placement_ordinal=ancestry.parent
-  WHERE ancestry.depth<256
-)
-SELECT ancestry.route, ancestry.ordinal, ancestry.rel_path,
-       CASE WHEN ancestry.kind='root' THEN 0
-            WHEN ancestry.kind='include_invocation' THEN 0
-            ELSE declaration.implicit_prelude END,
-       CASE WHEN ancestry.activation<>1 OR (ancestry.depth=256 AND ancestry.parent IS NOT NULL) THEN -1
-            WHEN ancestry.kind='module_declaration' AND declaration.declaration_id IS NULL THEN -1
-            WHEN ancestry.kind='module_declaration' THEN COALESCE(cr_cfg(property.cfg_condition,json(context.cfg_atoms)),-1)
-            ELSE 1 END,
-       CASE WHEN mount.blob_id IS NULL THEN 2
-            WHEN EXISTS(SELECT 1 FROM source_rust_inner_attributes attribute
-                 WHERE attribute.blob_id=mount.blob_id AND attribute.name='no_implicit_prelude') THEN 1
-            WHEN EXISTS(SELECT 1 FROM source_rust_inner_attributes attribute,json_each(attribute.arguments) argument
-                 WHERE attribute.blob_id=mount.blob_id AND attribute.name='cfg_attr'
-                   AND argument.value IN ('no_implicit_prelude','cfg_attr')) THEN 2
-            ELSE 0 END, ancestry.kind='root'
-FROM ancestry
-LEFT JOIN temp.selected_resolution_mounts mount
- ON mount.storage_language='rust' AND mount.persisted_relative_path=ancestry.rel_path
-LEFT JOIN temp.selected_resolution_mounts declaring
- ON declaring.storage_language='rust' AND declaring.persisted_relative_path=ancestry.declaring_path
-LEFT JOIN main.rust_resolution_unit_summary_walk_occurrences occurrence
- ON occurrence.summary_id=?1 AND occurrence.placement_ordinal=ancestry.ordinal
-LEFT JOIN main.rust_resolution_unit_summary_walk_rows child_row
- ON child_row.summary_id=occurrence.summary_id AND child_row.walk_ordinal=occurrence.walk_ordinal
-LEFT JOIN main.rust_resolution_unit_summary_walk_occurrences parent
- ON parent.summary_id=occurrence.summary_id AND parent.placement_ordinal=occurrence.parent_placement_ordinal
-LEFT JOIN main.rust_resolution_unit_summary_walk_rows parent_row
- ON parent_row.summary_id=parent.summary_id AND parent_row.walk_ordinal=parent.walk_ordinal
-LEFT JOIN temp.selected_rust_container_placements placement
- ON placement.summary_id=occurrence.summary_id AND placement.blob_id=declaring.blob_id
- AND placement.container_path=parent_row.module_path
-LEFT JOIN main.source_rust_module_inventory inventory
- ON inventory.blob_id=placement.blob_id AND inventory.parent_scope_ordinal=placement.scope_ordinal
- AND EXISTS (SELECT 1 FROM main.source_rust_module_declarations candidate
-   WHERE candidate.blob_id=inventory.blob_id AND candidate.declaration_id=inventory.declaration_id
-     AND child_row.module_path=parent_row.module_path||'::'||candidate.module_name)
-LEFT JOIN main.source_rust_module_declarations declaration
- ON declaration.blob_id=inventory.blob_id AND declaration.declaration_id=inventory.declaration_id
-LEFT JOIN main.source_rust_declaration_properties property
- ON property.blob_id=declaration.blob_id AND property.declaration_id=declaration.declaration_id
-LEFT JOIN main.rust_resolution_unit_summary_contexts context
- ON context.summary_id=occurrence.summary_id
-ORDER BY ancestry.route,ancestry.depth"#,
+        sql: RUST_IMPLICIT_PRELUDE_INPUTS_SQL,
         read: |statement: &mut rusqlite::Statement<'_>, params: &RustImplicitPreludeKey| {
             Ok(statement.query_map(params![params.summary_id, params.module_path.as_ref(), params.rel_path.as_ref()], |row| {
                 Ok(RustImplicitPreludeInput {
@@ -786,7 +872,8 @@ ORDER BY ancestry.route,ancestry.depth"#,
         },
         bytes: |rows: &Vec<RustImplicitPreludeInput>| rows.iter().map(|r| std::mem::size_of::<RustImplicitPreludeInput>() + r.path.as_ref().map_or(0, |p|p.len())).sum(),
         params_bytes: |key: &RustImplicitPreludeKey| content_bytes(&key.content)+key.module_path.len()+key.rel_path.len(),
-        contract: |key: &RustImplicitPreludeKey, _: &Vec<RustImplicitPreludeInput>| path_dependency(&key.content)
+        contract: |key: &RustImplicitPreludeKey, _: &Vec<RustImplicitPreludeInput>| path_dependency(&key.content),
+        selection_stable: true
     }
 
     selection DeclarationKind {

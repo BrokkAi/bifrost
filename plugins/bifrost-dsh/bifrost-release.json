@@ -1,6 +1,6 @@
 {
-  "binaryVersion": "0.16.0",
-  "minimumBinaryVersion": "0.16.0",
+  "binaryVersion": "0.17.0",
+  "minimumBinaryVersion": "0.17.0",
   "allowPrerelease": false,
   "archiveSha256": {
     "aarch64-pc-windows-msvc": "f219ff5f16fe6137428d809e955d40a636db5c04932e2f2493bab33405d60170",

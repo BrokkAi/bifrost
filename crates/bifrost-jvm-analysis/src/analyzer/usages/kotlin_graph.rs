@@ -305,18 +305,27 @@ impl GraphUsageAnalyzer for KotlinUsageGraphStrategy {
         scan_scope: &UsageScanScope<'_>,
         max_usages: usize,
     ) -> GraphUsageOutcome {
-        brokk_bifrost_analysis::analyzer::usages::traits::dispatch_graph_usage_query::<
-            KotlinQueryResolver,
-        >(
+        crate::analyzer::usages::java_graph::guard_jvm_graph(
             analyzer,
             overloads,
             scan_scope,
             max_usages,
-            GraphUsageDispatchSpec {
-                target_language: Language::Kotlin,
-                unsupported_target: "target is not Kotlin",
-                missing_analyzer: "analyzer does not expose KotlinAnalyzer",
-                strategy: "KotlinUsageGraphStrategy",
+            "KotlinUsageGraphStrategy",
+            || {
+                brokk_bifrost_analysis::analyzer::usages::traits::dispatch_graph_usage_query::<
+                    KotlinQueryResolver,
+                >(
+                    analyzer,
+                    overloads,
+                    scan_scope,
+                    max_usages,
+                    GraphUsageDispatchSpec {
+                        target_language: Language::Kotlin,
+                        unsupported_target: "target is not Kotlin",
+                        missing_analyzer: "analyzer does not expose KotlinAnalyzer",
+                        strategy: "KotlinUsageGraphStrategy",
+                    },
+                )
             },
         )
     }

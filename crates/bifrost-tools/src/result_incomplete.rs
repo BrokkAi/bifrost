@@ -3,6 +3,78 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, QueryRead
 use schemars::JsonSchema;
 use serde::Serialize;
 
+/// Retry declaration reads once after preparing Rust outside their read scope.
+pub(crate) fn retry_rust_placement<T>(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    wait: Option<&brokk_bifrost_core::CancellationToken>,
+    attempt: impl FnMut() -> T,
+    on_unready: impl FnOnce(&mut T, String),
+) -> T {
+    use brokk_bifrost_analysis::analyzer::Language;
+    let build = brokk_bifrost_core::CancellationToken::new();
+    let wait_token = wait
+        .cloned()
+        .or_else(brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation)
+        .unwrap_or_default();
+    brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
+        analyzer,
+        wait,
+        attempt,
+        || {
+            analyzer.ensure_resolution_for_languages_for_tool(
+                &[Language::Rust],
+                &build,
+                &wait_token,
+            )
+        },
+        |outcome, mut result| {
+            on_unready(&mut result, rust_placement_unready_detail(outcome));
+            (result, true)
+        },
+    )
+}
+
+fn rust_placement_unready_detail(
+    outcome: brokk_bifrost_analysis::analyzer::i_analyzer::RustPlacementRetryUnready<
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    >,
+) -> String {
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::RustPlacementRetryUnready;
+    match outcome {
+        RustPlacementRetryUnready::InvalidatedAfterEnsure => {
+            "Rust declaration placement became unavailable during a concurrent publication"
+                .to_owned()
+        }
+        RustPlacementRetryUnready::Ensure(Ok(ResolutionEnsureOutcome::StillPreparing {
+            completed,
+            total,
+        })) => format!("resolution is still being prepared ({completed}/{total})"),
+        RustPlacementRetryUnready::Ensure(Ok(ResolutionEnsureOutcome::NotPrepared {
+            missing_count,
+        })) => format!("resolution is not prepared for {missing_count} file(s)"),
+        RustPlacementRetryUnready::Ensure(Ok(ResolutionEnsureOutcome::Cancelled)) => {
+            "resolution preparation was cancelled".to_owned()
+        }
+        RustPlacementRetryUnready::Ensure(Ok(ResolutionEnsureOutcome::Ready(_))) => {
+            unreachable!("ready retries before reporting refusal")
+        }
+        RustPlacementRetryUnready::Ensure(Err(error)) => {
+            format!("resolution preparation failed: {error}")
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalidated_placement_refusal_has_concurrent_publication_detail() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::RustPlacementRetryUnready;
+    assert_eq!(
+        rust_placement_unready_detail(RustPlacementRetryUnready::InvalidatedAfterEnsure),
+        "Rust declaration placement became unavailable during a concurrent publication"
+    );
+}
+
 #[derive(Debug)]
 pub(crate) enum ResolutionPrepStop {
     TimeBudget,
@@ -37,7 +109,8 @@ pub(crate) fn ensure_resolution_outcome(
         return Err(stopped());
     }
     let build = brokk_bifrost_core::CancellationToken::new();
-    match analyzer.ensure_resolution_for_tool(&build, &wait) {
+    let outcome = analyzer.ensure_resolution_for_tool(&build, &wait);
+    match outcome {
         Ok(ResolutionEnsureOutcome::Ready(_)) => Ok(()),
         Ok(ResolutionEnsureOutcome::Cancelled | ResolutionEnsureOutcome::StillPreparing { .. })
             if wait.is_cancelled() =>
@@ -163,6 +236,10 @@ impl From<QueryReadIncomplete> for ToolResultIncomplete {
                     R::SemanticEvidenceIncomplete
                 },
                 Some(stop.reason().into()),
+            ),
+            QueryReadIncomplete::ProviderNotPrepared => (
+                R::AnalysisFailure,
+                Some("external provider is not prepared".into()),
             ),
             QueryReadIncomplete::SemanticModelsPending => (
                 R::SemanticModelsPending,

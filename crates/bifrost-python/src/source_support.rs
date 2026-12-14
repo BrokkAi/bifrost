@@ -38,10 +38,6 @@ use std::sync::Arc;
 /// of its own accessors, so the cells stay where they are and no free function
 /// can reach past this surface.
 ///
-/// The usage index is deliberately absent: [`PythonUsageIndex::build`] and
-/// everything it calls take this trait, so the build cannot re-enter the memo
-/// it is filling. Code that runs once the index exists takes
-/// [`crate::graph_support::PythonUsageSource`].
 pub trait PythonSource:
     CodeUnitIndex + ImportAnalysisProvider + crate::source_facts::PythonSourceFactProvider
 {

@@ -130,7 +130,8 @@ selected_queries! {
         read:|statement:&mut rusqlite::Statement<'_>,ordinal:&u32| Ok(statement.query_row([ordinal],decode_mount)?),
         bytes:|mount:&MountContent|std::mem::size_of::<MountContent>()+mount.path.len(),
         params_bytes:|_:&u32|std::mem::size_of::<u32>(),
-        contract:|_:&u32,mount:&MountContent| NonEmpty::one(dependency(mount))
+        contract:|_:&u32,mount:&MountContent| NonEmpty::one(dependency(mount)),
+        selection_stable: true
     }
     content BlobOid {
         params:RecordedContent, answer:String,

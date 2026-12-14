@@ -1569,6 +1569,7 @@ fn reference_proof_filter_records_only_unproven_omissions() {
         resolved: unit,
         kind: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
         confidence: 1_000_000,
+        spelling: brokk_bifrost_core::analyzer::usages::model::ReferenceSpelling::Spelled,
         usage_kind: UsageHitKind::Reference,
         proof: UsageProof::Unproven,
     };
@@ -1629,6 +1630,8 @@ fn outbound_uses_projection_reports_unindexed_target_and_suppresses_advisory() {
                         ),
                         resolved: CodeUnit::file_scope(declaration.unit.source().clone()),
                         confidence: 1_000_000,
+                        spelling:
+                            brokk_bifrost_core::analyzer::usages::model::ReferenceSpelling::Spelled,
                         usage_kind: UsageHitKind::Reference,
                         proof: UsageProof::Unproven,
                     }],
@@ -1769,6 +1772,7 @@ fn m3_inbound_reference_distinguishes_missing_real_owner_from_file_scope() {
         kind: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
         resolved: target.clone(),
         confidence: 1_000_000,
+        spelling: brokk_bifrost_core::analyzer::usages::model::ReferenceSpelling::Spelled,
         usage_kind: UsageHitKind::Reference,
         proof: UsageProof::Unproven,
     };

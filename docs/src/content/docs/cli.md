@@ -244,7 +244,7 @@ to non-negative integer milliseconds. Parallel batches start unknown policies
 first, then hinted policies from longest to shortest; hints never change the report.
 
 `--policy-deadlines-ms <path>` reads a JSON object mapping non-empty policy IDs
-to integer milliseconds of at least 1, at most 256 entries; a relative path is
+to integer milliseconds of at least 1, at most 1,024 entries; a relative path is
 read from the current directory. Each listed policy
 stops when the run has spent that long on it, counting the time to prepare
 the policy and to evaluate it but not the time it waits for a worker: it ends

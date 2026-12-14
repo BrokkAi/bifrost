@@ -2063,6 +2063,44 @@ fn has_same_package_library_dependency(
     ) && cargo_library_target_enabled(package)
 }
 
+impl RustCallerTargetKind {
+    /// The target kind a persisted Rust route row names.
+    pub fn from_route_row_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "lib" => Some(Self::Library),
+            "bin" => Some(Self::Binary),
+            "example" => Some(Self::Example),
+            "test" => Some(Self::Test),
+            "bench" => Some(Self::Bench),
+            "build" => Some(Self::Build),
+            "detached" => Some(Self::Detached),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::cargo_routes::RustCargoDependencyKind> for RustCargoDependencyKind {
+    fn from(kind: crate::cargo_routes::RustCargoDependencyKind) -> Self {
+        match kind {
+            crate::cargo_routes::RustCargoDependencyKind::Normal => Self::Normal,
+            crate::cargo_routes::RustCargoDependencyKind::Development => Self::Development,
+            crate::cargo_routes::RustCargoDependencyKind::Build => Self::Build,
+        }
+    }
+}
+
+/// Whether a dependency of `kind` declared for the target named by a persisted
+/// route row is available to that target's production compilation.
+pub fn dependency_available_to_route_target(
+    kind: RustCargoDependencyKind,
+    target_kind: &str,
+) -> bool {
+    let Some(target) = RustCallerTargetKind::from_route_row_kind(target_kind) else {
+        return false;
+    };
+    dependency_available(kind, target, false)
+}
+
 pub(crate) fn dependency_available(
     kind: RustCargoDependencyKind,
     target: RustCallerTargetKind,

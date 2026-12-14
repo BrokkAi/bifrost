@@ -1211,10 +1211,14 @@ impl ExternalOwnerRelations {
         &self,
         analyzer: Option<&dyn super::SelectedAnalyzerServices>,
         models: &crate::analyzer::store::active_models::ResolvedActiveSemanticModels,
-    ) -> Vec<String> {
-        analyzer
-            .map(|analyzer| analyzer.external_inventory_providers(models))
-            .unwrap_or_default()
+    ) -> std::result::Result<
+        Vec<String>,
+        brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+    > {
+        match analyzer {
+            Some(analyzer) => analyzer.external_inventory_providers(models),
+            None => Ok(Vec::new()),
+        }
     }
 }
 

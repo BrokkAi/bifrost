@@ -17,6 +17,7 @@ use brokk_bifrost_core::analyzer::usages::resolution_session::{
     BoundedResolution, ResolutionSession,
 };
 use brokk_bifrost_core::hash::{HashMap, HashSet};
+use brokk_bifrost_go::syntax::go_is_statement;
 use std::sync::Arc;
 use tree_sitter::Node;
 
@@ -3334,28 +3335,6 @@ fn go_nearest_binding_in_scope<'tree>(
         }
     }
     nearest.map(|(_, binding)| binding)
-}
-
-/// The Go grammar's statement supertype includes the nested simple-statement
-/// supertype. Traverse that constant-size metadata graph so a newly added
-/// statement defaults to an unknown binding, rather than silently falling out.
-fn go_is_statement(node: Node<'_>) -> bool {
-    let language = node.language();
-    let statement = language.id_for_node_kind("_statement", true);
-    assert!(language.node_kind_is_supertype(statement));
-    assert!(!language.subtypes_for_supertype(statement).is_empty());
-    let mut pending = vec![statement];
-    while let Some(supertype) = pending.pop() {
-        for &subtype in language.subtypes_for_supertype(supertype) {
-            if subtype == node.kind_id() {
-                return true;
-            }
-            if language.node_kind_is_supertype(subtype) {
-                pending.push(subtype);
-            }
-        }
-    }
-    false
 }
 
 /// Every recognized declaration either supplies a type or an opaque shadow.

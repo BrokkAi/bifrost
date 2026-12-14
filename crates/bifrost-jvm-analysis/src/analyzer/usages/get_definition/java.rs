@@ -97,6 +97,7 @@ pub(crate) struct JavaResolutionSession<'a> {
     /// A Java-only stop: catalog rows the request needs are unavailable. The
     /// first stop wins, so this is set only while `resolution` runs.
     unavailable: Cell<Option<&'static str>>,
+    provider_stop: Cell<Option<brokk_bifrost_jvm::ExternalDataStop>>,
     /// What each type parameter this request has already expanded denotes for
     /// member lookup, keyed by its `type_parameter` declaration site. `None`
     /// marks an expansion still in progress, which is the cycle a bound that
@@ -126,6 +127,7 @@ impl<'a> JavaResolutionSession<'a> {
             resolution,
             bounded,
             unavailable: Cell::new(None),
+            provider_stop: Cell::new(None),
             type_parameter_bounds:
                 brokk_bifrost_analysis::analyzer::workspace_authority::CaptureScopedMemo::default(),
             receiver_depth: Cell::new(0),
@@ -239,25 +241,35 @@ impl<'a> JavaResolutionSession<'a> {
     /// Finish a request whose answer reports an open-supertype binding
     /// itself, through its status and diagnostics.
     pub(crate) fn finish_reported<T>(&self, value: T) -> BoundedResolution<T> {
-        match self.unavailable.get() {
-            Some(reason) => BoundedResolution::Unavailable {
-                reason,
-                work: self.resolution.finish(()).work(),
-            },
+        match self.unavailable.get().or_else(|| {
+            self.provider_stop
+                .get()
+                .map(|_| "JVM external provider is not prepared")
+        }) {
+            Some(reason) => crate::analyzer::jvm::native_points::map_completed_preserving_terminal(
+                self.resolution.finish(value),
+                |_, work| BoundedResolution::Unavailable { reason, work },
+            ),
             None => self.resolution.finish(value),
         }
     }
 
     fn observe_cancellation(&self) -> bool {
-        self.unavailable.get().is_none() && self.resolution.observe_cancellation()
+        self.provider_stop.get().is_none()
+            && self.unavailable.get().is_none()
+            && self.resolution.observe_cancellation()
     }
 
     fn charge_scope_step(&self) -> bool {
-        self.unavailable.get().is_none() && self.resolution.scope_step()
+        self.provider_stop.get().is_none()
+            && self.unavailable.get().is_none()
+            && self.resolution.scope_step()
     }
 
     fn is_stopped(&self) -> bool {
-        self.unavailable.get().is_some() || self.resolution.is_stopped()
+        self.provider_stop.get().is_some()
+            || self.unavailable.get().is_some()
+            || self.resolution.is_stopped()
     }
 
     pub(crate) fn unavailable(&self, reason: &'static str) {
@@ -395,6 +407,26 @@ impl<'a> JavaResolutionSession<'a> {
         self.observe_cancellation().then_some(value)
     }
 
+    fn query_external_optional<T>(
+        &self,
+        query: impl FnOnce() -> Result<Option<T>, brokk_bifrost_jvm::ExternalDataStop>,
+    ) -> Option<T> {
+        self.query_optional_row(|| self.observe_external_result(query()).flatten())
+    }
+
+    fn observe_external_result<T>(
+        &self,
+        result: Result<T, brokk_bifrost_jvm::ExternalDataStop>,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(stop) => {
+                self.provider_stop.set(Some(stop));
+                None
+            }
+        }
+    }
+
     fn query_optional_row<T>(&self, query: impl FnOnce() -> Option<T>) -> Option<T> {
         let row = self.structured_query(query)??;
         self.charge_scope_step().then_some(row)
@@ -459,7 +491,7 @@ impl<'a> JavaResolutionSession<'a> {
             return false;
         };
         matches!(
-            java_resolve_type_with_selected_jdk(analyzer, token, java, file, &name, site),
+            java_resolve_type_with_selected_jdk(analyzer, token, java, file, &name, site, self),
             TypeNameOutcome::Resolved(_)
         )
     }
@@ -1500,23 +1532,12 @@ pub(crate) fn dispatch_implicit_resource_close(
         '_,
     >,
 ) -> Option<brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchLookup> {
-    use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
     use brokk_bifrost_analysis::analyzer::usages::call_relations::{
         CallDispatchLookup, dispatch_selected_call, unresolved_dispatch_lookup,
     };
     // IR lowered before #11014 cannot enter this new dispatch path.
     if request.member_selection?.member.as_ref() != "close" {
         return None;
-    }
-    // The native trial must resolve explicit and implicit calls through its own
-    // resolver. Native cleanup occurrences remain deferred to the #6291 cutover.
-    #[cfg(any(test, feature = "test-support"))]
-    if std::env::var_os("BIFROST_TRIAL_NATIVE_JAVA").is_some() {
-        return Some(unresolved_dispatch_lookup(
-            DefinitionLookupStatus::Unavailable,
-            "native Java implicit resource close resolution is unavailable (#6291)".into(),
-            request.work,
-        ));
     }
     let root = request.tree.root_node();
     let node = brokk_bifrost_core::analyzer::usages::reference_site::smallest_named_node_covering(
@@ -1546,12 +1567,47 @@ pub(crate) fn dispatch_implicit_resource_close(
         }
         node
     };
+    let result = implicit_resource_close_resolution(&request, node, object);
+    Some(match result {
+        BoundedResolution::Complete { value, .. } => {
+            dispatch_selected_call(request.analyzer, request.file, value, request.work)
+        }
+        BoundedResolution::Cancelled { .. } => CallDispatchLookup {
+            cancelled: true,
+            work: request.work,
+            ..Default::default()
+        },
+        BoundedResolution::Exceeded { .. } => CallDispatchLookup {
+            budget_exhausted: true,
+            truncated: true,
+            work: request.work,
+            ..Default::default()
+        },
+        BoundedResolution::Unavailable { reason, .. } => unresolved_dispatch_lookup(
+            DefinitionLookupStatus::Unavailable,
+            reason.into(),
+            request.work,
+        ),
+    })
+}
+
+/// The production implicit-close lookup: the same bound-member resolver an
+/// explicit call uses, on the resource node as its written receiver.
+fn shared_implicit_resource_close(
+    request: &brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchLanguageRequest<
+        '_,
+    >,
+    node: Node<'_>,
+    object: Node<'_>,
+) -> BoundedResolution<JavaDefinitionResolution> {
+    use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
     let support = AnalyzerDefinitionLookup::new(request.analyzer, Language::Java);
     let session = JavaResolutionSession::bounded(
         &support,
         ReceiverAnalysisBudget::default(),
         request.cancellation,
     );
+    let root = request.tree.root_node();
     let binding = java_bound_method_invocation_binding(
         request.analyzer,
         request.token,
@@ -1574,38 +1630,106 @@ pub(crate) fn dispatch_implicit_resource_close(
             arity: 0,
         },
     );
-    let result = session.finish_definition(JavaDefinitionResolution {
+    session.finish_definition(JavaDefinitionResolution {
         outcome: binding.outcome,
         evidence: binding.evidence,
-    });
-    Some(match result {
-        BoundedResolution::Complete { value, .. } => dispatch_selected_call(
-            request.analyzer,
-            request.file,
-            DefinitionResolution {
+    })
+}
+
+fn implicit_resource_close_resolution(
+    request: &brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchLanguageRequest<
+        '_,
+    >,
+    node: Node<'_>,
+    object: Node<'_>,
+) -> BoundedResolution<DefinitionResolution> {
+    #[cfg(any(test, feature = "test-support"))]
+    if std::env::var_os("BIFROST_TRIAL_NATIVE_JAVA").is_some() {
+        return trial_implicit_resource_close(request, node);
+    }
+    match shared_implicit_resource_close(request, node, object) {
+        BoundedResolution::Complete { value, work } => BoundedResolution::Complete {
+            value: DefinitionResolution {
                 outcome: value.outcome,
                 evidence: value.evidence,
                 call_binding_discharge_digests: Vec::new(),
             },
-            request.work,
-        ),
-        BoundedResolution::Cancelled { .. } => CallDispatchLookup {
-            cancelled: true,
-            work: request.work,
-            ..Default::default()
+            work,
         },
-        BoundedResolution::Exceeded { .. } => CallDispatchLookup {
-            budget_exhausted: true,
-            truncated: true,
-            work: request.work,
-            ..Default::default()
-        },
-        BoundedResolution::Unavailable { reason, .. } => unresolved_dispatch_lookup(
-            DefinitionLookupStatus::Unavailable,
-            reason.into(),
-            request.work,
-        ),
-    })
+        BoundedResolution::Unavailable { reason, work } => {
+            BoundedResolution::Unavailable { reason, work }
+        }
+        BoundedResolution::Exceeded { limit, work } => BoundedResolution::Exceeded { limit, work },
+        BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn trial_implicit_resource_close(
+    request: &brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchLanguageRequest<
+        '_,
+    >,
+    node: Node<'_>,
+) -> BoundedResolution<DefinitionResolution> {
+    let site = ResolvedReferenceSite {
+        path: request.file.to_string(),
+        text: "close".into(),
+        range: node_range(node),
+        focus_start_byte: node.start_byte(),
+        focus_end_byte: node.end_byte(),
+    };
+    let query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
+        analyzer: request.analyzer,
+        file: request.file,
+        source: request.source,
+        tree: Some(request.tree),
+        site: &site,
+        budget: ReceiverAnalysisBudget::default(),
+        cancellation: request.cancellation,
+    };
+    match crate::analyzer::java::native_points::resolve_java_convention_close(query) {
+        BoundedResolution::Complete { mut value, work } => {
+            if matches!(
+                value.outcome.status,
+                DefinitionLookupStatus::NoDefinition
+                    | DefinitionLookupStatus::NotAReference
+                    | DefinitionLookupStatus::Unavailable
+                    | DefinitionLookupStatus::Incomplete
+            ) {
+                value.outcome.status = DefinitionLookupStatus::Incomplete;
+                value.outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                    kind: "java-implicit-close-native-selection-incomplete".into(),
+                    message: "native implicit close selection did not prove a target".into(),
+                    claim: None,
+                });
+            }
+            BoundedResolution::Complete {
+                value: DefinitionResolution {
+                    outcome: value.outcome,
+                    evidence: value.evidence,
+                    call_binding_discharge_digests: value.call_binding_reason_digests,
+                },
+                work,
+            }
+        }
+        BoundedResolution::Unavailable { reason, work } => {
+            let mut outcome = no_definition(
+                "java-implicit-close-native-selection-incomplete",
+                format!("native implicit close selection is unavailable: {reason}"),
+            );
+            outcome.status = DefinitionLookupStatus::Incomplete;
+            BoundedResolution::Complete {
+                value: DefinitionResolution {
+                    outcome,
+                    evidence: CallEvidence::default(),
+                    call_binding_discharge_digests: Vec::new(),
+                },
+                work,
+            }
+        }
+        BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
+        BoundedResolution::Exceeded { limit, work } => BoundedResolution::Exceeded { limit, work },
+    }
 }
 
 fn resolve_java_method_invocation(
@@ -2541,6 +2665,7 @@ fn resolve_java_constructor_call(
                     file,
                     &name,
                     Some(&site),
+                    session,
                 ))
             })
             && let Some(proved) = java_certified_external_constructor(
@@ -2703,11 +2828,15 @@ fn java_certified_external_constructor(
         None
     };
     let digest = explicit_digest.or_else(|| default_digest.clone());
-    let surface = match digest.as_ref() {
-        Some(digest) => java.external_declarations_for_jdk_identity(packs, digest),
-        None => java.external_declarations(packs),
-    }
-    .with_active_models(Some(std::sync::Arc::clone(active.active_models())));
+    let surface = session
+        .query_external_optional(|| {
+            match digest.as_ref() {
+                Some(digest) => java.external_declarations_for_jdk_identity(packs, digest),
+                None => java.external_declarations(packs),
+            }
+            .map(Some)
+        })?
+        .with_active_models(Some(std::sync::Arc::clone(active.active_models())));
     if default_digest.is_some() && surface.override_possible() {
         return Some((
             external_type_boundary_outcome(owner),
@@ -2882,6 +3011,7 @@ fn java_external_constructor_family(
                     file,
                     &parsed_name,
                     Some(&site),
+                    session,
                 ))
             })?
         else {
@@ -3494,15 +3624,19 @@ fn java_source_reference_applicability(
         .or_else(|| java.unique_default_jdk_identity());
     let query_scope = AnalyzerQueryScope::new(analyzer);
     let snapshot = analyzer.active_semantic_model_snapshot();
-    let surface = match selected.as_ref() {
-        Some(digest) => java.external_declarations_for_jdk_identity(packs, digest),
-        None => java.external_declarations(packs),
-    }
-    .with_active_models(
-        snapshot
-            .as_ref()
-            .map(|snapshot| std::sync::Arc::clone(snapshot.active_models())),
-    );
+    let surface = session
+        .query_external_optional(|| {
+            match selected.as_ref() {
+                Some(digest) => java.external_declarations_for_jdk_identity(packs, digest),
+                None => java.external_declarations(packs),
+            }
+            .map(Some)
+        })?
+        .with_active_models(
+            snapshot
+                .as_ref()
+                .map(|snapshot| std::sync::Arc::clone(snapshot.active_models())),
+        );
     fn contains_workspace_type(ty: &TypeRef) -> bool {
         let mut pending = vec![ty];
         while let Some(current) = pending.pop() {
@@ -3648,6 +3782,7 @@ fn java_source_reference_applicability(
                         &unit,
                         &source,
                         type_node,
+                        self.session,
                     )?;
                     match resolved {
                         JavaTypeResolution::Source(parent) => pending.push_back(parent),
@@ -4382,10 +4517,10 @@ fn java_unresolved_receiver_outcome(
         let selected_digest = explicit_digest.or_else(|| default_digest.clone());
         let packs = pinned_models.clone()?;
         let actuals = java_external_call_actual_types(analyzer, token, java, session, file, source, root, node, &pattern_names)?;
-        let surface = match selected_digest.as_ref() {
+        let surface = session.query_external_optional(|| match selected_digest.as_ref() {
             Some(digest) => java.external_declarations_for_jdk_identity(packs, digest),
             None => java.external_declarations(packs),
-        }
+        }.map(Some))?
         .with_active_models(Some(std::sync::Arc::clone(active.active_models())));
         // A platform override can supply competing declarations even when the
         // default JDK selection itself is unique.
@@ -4564,9 +4699,10 @@ fn java_unresolved_receiver_outcome(
                             &spelling,
                             Some(&object_site),
                             JvmMemberKind::Unknown,
+                            session,
                         )
                     });
-                    member.is_none()
+                    member.is_none() && !session.is_stopped()
                 });
                 imported_bound_is_none && member_is_none
             },
@@ -4687,6 +4823,7 @@ fn java_resolve_supertype_node(
     unit: &CodeUnit,
     source: &str,
     type_node: Node<'_>,
+    session: &JavaResolutionSession<'_>,
 ) -> Option<JavaTypeResolution> {
     let nominal = if type_node.kind() == "generic_type" {
         let mut cursor = type_node.walk();
@@ -4719,6 +4856,7 @@ fn java_resolve_supertype_node(
         unit.source(),
         &parsed,
         Some(&site),
+        session,
     ) {
         TypeNameOutcome::Resolved(resolved) => Some(resolved),
         _ => None,
@@ -4732,6 +4870,7 @@ fn java_resolve_type_with_selected_jdk(
     file: &ProjectFile,
     name: &JavaTypeName,
     site: Option<&UseSite<'_>>,
+    session: &JavaResolutionSession<'_>,
 ) -> TypeNameOutcome {
     java.resolve_type_name_outcome_at(
         token,
@@ -4741,8 +4880,16 @@ fn java_resolve_type_with_selected_jdk(
         java.selected_jdk_identity_for_file(analyzer, file).as_ref(),
         site,
     )
+    .unwrap_or_else(|stop| {
+        session.provider_stop.set(Some(stop));
+        TypeNameOutcome::Stopped
+    })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolver context, scope, member kind and stop session are independent lookup inputs"
+)]
 fn java_resolve_member_with_selected_jdk(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
@@ -4751,6 +4898,7 @@ fn java_resolve_member_with_selected_jdk(
     name: &str,
     site: Option<&UseSite<'_>>,
     kind: JvmMemberKind,
+    session: &JavaResolutionSession<'_>,
 ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
     java.resolve_member_name_at(
         token,
@@ -4761,6 +4909,10 @@ fn java_resolve_member_with_selected_jdk(
         site,
         kind,
     )
+    .unwrap_or_else(|stop| {
+        session.provider_stop.set(Some(stop));
+        None
+    })
 }
 
 /// The member `member_name` of an owner the type ladder already resolved. A
@@ -4773,6 +4925,7 @@ fn java_resolve_member_of_resolved_owner(
     owner: &crate::analyzer::jvm::external::ExplicitImportHit,
     member_name: &str,
     kind: JvmMemberKind,
+    session: &JavaResolutionSession<'_>,
 ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
     java.resolve_member_of_hit(
         crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
@@ -4782,6 +4935,10 @@ fn java_resolve_member_of_resolved_owner(
         java.selected_jdk_identity_for_file(analyzer, file).as_ref(),
         kind,
     )
+    .unwrap_or_else(|stop| {
+        session.provider_stop.set(Some(stop));
+        None
+    })
 }
 
 /// How many chained calls the receiver ladder walks inward before it refuses
@@ -5690,9 +5847,12 @@ fn java_external_call_return_type_fqn(
         call,
         chain_budget,
     )?;
-    let external = java.external_declarations(
-        crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
-    );
+    let external = session.query_external_optional(|| {
+        java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
+            analyzer,
+        ))
+        .map(Some)
+    })?;
     // A type a member signature of a witness-backed owner names derives a
     // witness: its members and member types are JDK too.
     let derived = |fqn: &str| {
@@ -5766,19 +5926,21 @@ fn java_external_invocation_member(
         None,
         JvmMemberKind::Method,
     )?;
-    let member = session.query_optional_row(|| {
-        if let Some(witness) = owner.witness.as_ref() {
-            java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
-                analyzer,
-            ))
-            .resolve_member_of_unshadowed_owner(
+    let member = if let Some(witness) = owner.witness.as_ref() {
+        session.query_external_optional(|| {
+            let external = java.external_declarations(
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
+            )?;
+            Ok(external.resolve_member_of_unshadowed_owner(
                 &crate::analyzer::jvm::external::QueryGapRecorder::new(java),
                 witness,
                 member_name,
                 &java.package_name_of(file).unwrap_or_default(),
                 JvmMemberKind::Method,
-            )
-        } else {
+            ))
+        })
+    } else {
+        session.query_optional_row(|| {
             java_resolve_member_with_selected_jdk(
                 analyzer,
                 token,
@@ -5787,9 +5949,10 @@ fn java_external_invocation_member(
                 &format!("{}.{member_name}", owner.fqn),
                 None,
                 JvmMemberKind::Method,
+                session,
             )
-        }
-    })?;
+        })
+    }?;
     Some((owner, member))
 }
 
@@ -5834,19 +5997,21 @@ pub(crate) fn java_external_field_type(
         None,
         JvmMemberKind::Field,
     )?;
-    let member = session.query_optional_row(|| {
-        if let Some(witness) = owner.witness.as_ref() {
-            java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
-                java,
-            ))
-            .resolve_member_of_unshadowed_owner(
+    let member = if let Some(witness) = owner.witness.as_ref() {
+        session.query_external_optional(|| {
+            let external = java.external_declarations(
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(java),
+            )?;
+            Ok(external.resolve_member_of_unshadowed_owner(
                 &crate::analyzer::jvm::external::QueryGapRecorder::new(java),
                 witness,
                 field,
                 &java.package_name_of(file).unwrap_or_default(),
                 JvmMemberKind::Field,
-            )
-        } else {
+            ))
+        })
+    } else {
+        session.query_optional_row(|| {
             java_resolve_member_with_selected_jdk(
                 java,
                 token,
@@ -5855,9 +6020,10 @@ pub(crate) fn java_external_field_type(
                 &format!("{}.{field}", owner.fqn),
                 None,
                 JvmMemberKind::Field,
+                session,
             )
-        }
-    })?;
+        })
+    }?;
     member.declared_field_type().cloned()
 }
 
@@ -5923,13 +6089,16 @@ pub(crate) fn java_external_signature_type_witness(
         call,
         JAVA_CHAINED_RECEIVER_LIMIT,
     )?;
-    owner.witness.as_ref()?.signature_type(
-        &java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
+    let external = session.query_external_optional(|| {
+        java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
             java,
-        )),
-        &member,
-        type_ref,
-    )
+        ))
+        .map(Some)
+    })?;
+    owner
+        .witness
+        .as_ref()?
+        .signature_type(&external, &member, type_ref)
 }
 
 /// Both return consumers preserve receiver proof and select the same declared
@@ -6052,7 +6221,15 @@ fn java_simple_external_type(
         node,
     };
     let TypeNameOutcome::Resolved(JavaTypeResolution::External(ty)) =
-        java_resolve_type_with_selected_jdk(analyzer, token, java, file, &name, Some(&site))
+        java_resolve_type_with_selected_jdk(
+            analyzer,
+            token,
+            java,
+            file,
+            &name,
+            Some(&site),
+            session,
+        )
     else {
         return None;
     };
@@ -6217,11 +6394,14 @@ fn java_resolved_type_owner_fqn(
         JavaTypeSite::Written(site) => session
             .query_optional_row(|| {
                 Some(java_resolve_type_with_selected_jdk(
-                    analyzer, token, java, file, name, site,
+                    analyzer, token, java, file, name, site, session,
                 ))
             })
             .unwrap_or(TypeNameOutcome::Unbound),
     };
+    if session.is_stopped() {
+        return None;
+    }
     match Some(outcome) {
         // The ladder stopped on a bound miss, an ambiguity or an unresolved
         // inherited member type. The name is bound, so no fallback below may
@@ -6311,6 +6491,7 @@ fn java_owner_of_external_type(
             external_type,
             member_name,
             kind,
+            session,
         )
     }) {
         // A written type or type name is proved by construction. A chained
@@ -6346,6 +6527,9 @@ fn java_owner_of_external_type(
             member.abstract_at(matches!(form, JavaExternalReceiverForm::BoundValue), arity)
         });
         return Some(owner);
+    }
+    if session.is_stopped() {
+        return None;
     }
     // A redacted hidden ancestor can make ordinary member lookup miss even
     // though the receiver type was resolved exactly. Preserve that type hit
@@ -7962,18 +8146,31 @@ fn java_type_parameter_types(
             if let Some(expanded) = recorded {
                 return expanded;
             }
-            cache.borrow_mut().insert(key.clone(), None);
-            let mut expanded = Vec::new();
-            for bound in
-                brokk_bifrost_jvm::java::graph_support::java_type_parameter_bounds(parameter)
-            {
-                for candidate in
-                    java_receiver_types_in_tree(analyzer, token, java, session, file, source, bound)
-                {
-                    java_push_receiver_type(&mut expanded, candidate);
-                }
+            let (expanded, stopped) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                    analyzer,
+                    || {
+                        cache.borrow_mut().insert(key.clone(), None);
+                        let mut expanded = Vec::new();
+                        for bound in
+                            brokk_bifrost_jvm::java::graph_support::java_type_parameter_bounds(
+                                parameter,
+                            )
+                        {
+                            for candidate in java_receiver_types_in_tree(
+                                analyzer, token, java, session, file, source, bound,
+                            ) {
+                                java_push_receiver_type(&mut expanded, candidate);
+                            }
+                        }
+                        expanded
+                    },
+                );
+            if stopped {
+                cache.borrow_mut().remove(&key);
+            } else {
+                cache.borrow_mut().insert(key, Some(expanded.clone()));
             }
-            cache.borrow_mut().insert(key, Some(expanded.clone()));
             expanded
         },
     )
@@ -8879,7 +9076,10 @@ impl WorkspaceMemberTypeEnv for SessionMemberTypeEnv<'_, '_, '_> {
     fn raw_supertypes_of(&self, unit: &CodeUnit) -> Vec<String> {
         let mut raw = self.java.raw_supertypes_of(unit);
         if let Some(implicit) = implicit_supertype_at_site(self.java, unit, self.site) {
-            self.external.get();
+            if let Err(stop) = self.external.get() {
+                self.session.provider_stop.set(Some(stop));
+                return raw;
+            }
             if !raw.iter().any(|s| s == implicit) {
                 raw.push(implicit.to_owned());
             }
@@ -9060,7 +9260,9 @@ fn java_file_level_unique_type(
             .import_infos(token, java, file)
             .iter()
             .any(|import| import.is_wildcard)
-        && java_type_name_is_ambiguous(analyzer, token, java, file, normalized, site)
+        && session.observe_external_result(java_type_name_is_ambiguous(
+            analyzer, token, java, file, normalized, site,
+        ))?
     {
         return None;
     }
@@ -9135,16 +9337,16 @@ fn java_type_name_is_ambiguous(
     file: &ProjectFile,
     name: &str,
     site: Option<(&str, Node<'_>)>,
-) -> bool {
+) -> Result<bool, brokk_bifrost_jvm::ExternalDataStop> {
     let Some(name) = JavaTypeName::from_normalized_spelling(name) else {
-        return false;
+        return Ok(false);
     };
     let use_site = site.map(|(source, node)| UseSite {
         token,
         source,
         node,
     });
-    !matches!(
+    Ok(!matches!(
         java.resolve_type_name_outcome_at(
             token,
             crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
@@ -9152,9 +9354,9 @@ fn java_type_name_is_ambiguous(
             &name,
             java.selected_jdk_identity_for_file(analyzer, file).as_ref(),
             use_site.as_ref(),
-        ),
+        )?,
         TypeNameOutcome::Resolved(_) | TypeNameOutcome::Unbound
-    )
+    ))
 }
 
 /// Find a method- or lambda-local class visible at `byte`.
@@ -10895,9 +11097,9 @@ fn java_static_import_superclasses_complete(
         let [type_node] = children.as_slice() else {
             return false;
         };
-        let Some(resolved) =
-            java_resolve_supertype_node(analyzer, token, java, &current, &source, *type_node)
-        else {
+        let Some(resolved) = java_resolve_supertype_node(
+            analyzer, token, java, &current, &source, *type_node, session,
+        ) else {
             return false;
         };
         match resolved {
@@ -11202,6 +11404,7 @@ fn java_static_import_candidates(
                     &format!("{owner}.{member}"),
                     None,
                     JvmMemberKind::Method,
+                    session,
                 )
                 .and_then(|resolved| {
                     let parameter_count = resolved.applicable_parameter_count(false, arity)?;
@@ -12045,6 +12248,122 @@ mod canonical_constructor_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wildcard_ambiguity_provider_stop_blocks_argument_fallback() {
+        use super::*;
+        use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("dep/Mode.java", "package dep; public class Mode {}")
+            .file(
+                "Use.java",
+                "import dep.*; class Use { void accept(Mode m) {} }",
+            )
+            .build();
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let file = project.file("Use.java");
+        let support = AnalyzerDefinitionLookup::new(&java, Language::Java);
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&java);
+        let baseline = JavaResolutionSession::unbounded(&support);
+        let resolved = java_file_level_unique_type(
+            &java,
+            scope.token(),
+            &java,
+            &baseline,
+            &file,
+            "Mode",
+            None,
+        );
+        assert_eq!(
+            resolved
+                .as_ref()
+                .map(|unit| unit.fq_name().to_string())
+                .as_deref(),
+            Some("dep.Mode")
+        );
+        let session = JavaResolutionSession::unbounded(&support);
+        let resolved = with_external_data_stop_for_test(|| {
+            java_file_level_unique_type(&java, scope.token(), &java, &session, &file, "Mode", None)
+        });
+        assert!(resolved.is_none());
+        assert!(
+            session.is_stopped(),
+            "ambiguity lookup must stop the session"
+        );
+        assert!(session.provider_stop.get().is_some());
+        // Conversion only enters its fallback on Complete { value: None }.
+        assert!(matches!(
+            session.finish(resolved),
+            BoundedResolution::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn cancellation_during_unprepared_lookup_wins_over_provider_stop() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {}")
+            .build();
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let support = AnalyzerDefinitionLookup::new(&java, Language::Java);
+        let cancellation = CancellationToken::new();
+        let session = JavaResolutionSession::bounded(
+            &support,
+            ReceiverAnalysisBudget::default(),
+            Some(&cancellation),
+        );
+        let _scope = AnalyzerQueryScope::capturing_read_incompleteness(&java);
+        assert!(
+            crate::analyzer::jvm::external::with_external_data_stop_for_test(|| {
+                session.query_external_optional::<()>(|| {
+                    cancellation.cancel();
+                    java.external_declaration_index().map(|_| Some(()))
+                })
+            })
+            .is_none()
+        );
+        assert!(session.provider_stop.get().is_some());
+        assert!(
+            matches!(session.finish_reported(()), BoundedResolution::Cancelled { work } if work.scope_nodes > 0)
+        );
+    }
+
+    #[test]
+    fn witness_member_rows_charge_one_optional_lookup_each() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {}")
+            .build();
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let support = AnalyzerDefinitionLookup::new(&java, Language::Java);
+        for member in ["method", "field"] {
+            let session = JavaResolutionSession::new(
+                &support,
+                ResolutionSession::bounded_with_total_work(
+                    ReceiverAnalysisBudget::default(),
+                    2,
+                    None,
+                ),
+                true,
+            );
+            let before = session.resolution().scope_step_calls();
+            assert_eq!(
+                session.query_external_optional(|| Ok(Some(member))),
+                Some(member)
+            );
+            assert_eq!(
+                session.resolution().scope_step_calls() - before,
+                2,
+                "{member} must charge the same one optional row as the original success path"
+            );
+            assert!(
+                matches!(session.resolution().finish(()), BoundedResolution::Complete { work, .. } if work.scope_nodes == 2)
+            );
+        }
+    }
+
     #[test]
     fn typed_proof_refusal_blocks_only_operational_and_budget_fallback() {
         use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;

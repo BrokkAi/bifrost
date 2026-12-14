@@ -322,7 +322,9 @@ mod external_receipt_budget_tests {
             &analyzer,
             &analyzer.external_index,
             || {
-                analyzer.external_declaration_index();
+                analyzer
+                    .external_declaration_index()
+                    .expect("external provider available");
             },
         );
         let tiny = KotlinAnalyzer::new_with_config(

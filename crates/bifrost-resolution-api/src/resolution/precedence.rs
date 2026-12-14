@@ -361,7 +361,7 @@ pub enum ScopeChoice {
 fn java_binding_origin_rank(origin: BindingOrigin) -> Option<u32> {
     use BindingOrigin as Origin;
     match origin {
-        Origin::DefaultImport => Some(4),
+        Origin::DefaultImport => Some(3),
         Origin::RootPackage => None,
         Origin::LocalOrInherited => Some(0),
         Origin::SingleTypeImport | Origin::ExplicitImport => Some(1),

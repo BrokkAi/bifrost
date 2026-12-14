@@ -289,6 +289,8 @@ pub enum RouteRelationIncompleteReason {
     /// head or a body could not be read as either, so a peer of this file can
     /// be missing from the rows (issue #1650).
     PeerOccurrenceUnclassified,
+    /// Rust placement has not been published for this declaration inventory.
+    PlacementUnpublished(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,7 +333,8 @@ impl RouteRelationCompleteness {
                         RouteRelationIncompleteReason::PeerOccurrenceUnclassified => {
                             relation == RouteHopKind::DeclarationDefinitionPeer
                         }
-                        RouteRelationIncompleteReason::NoStructuralAdapter
+                        RouteRelationIncompleteReason::PlacementUnpublished(_)
+                        | RouteRelationIncompleteReason::NoStructuralAdapter
                         | RouteRelationIncompleteReason::FactsUnavailable
                         | RouteRelationIncompleteReason::OccurrenceRowsIncomplete => true,
                     })
@@ -368,6 +371,8 @@ pub fn route_relations_for_file(
     if cancellation.is_cancelled() {
         return Err(RoutesCancelled);
     }
+    let scope =
+        crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
     let language = language_for_file(file);
     let Some(spec) = structural_spec_for(language) else {
         return Ok(unavailable(
@@ -550,6 +555,15 @@ pub fn route_relations_for_file(
     }
 
     declaration_relation_rows(analyzer, file, support, &mut rows, &mut reasons);
+    if let Some(stop) = scope.captured_rust_placement_stop() {
+        reasons.push(RouteRelationIncompleteReason::PlacementUnpublished(stop));
+        for &relation in super::routes::ALL_ROUTE_HOP_KINDS {
+            if support.supports_relation(relation) {
+                super::note_once(&mut incomplete_site_relations, relation);
+                super::note_once(&mut incomplete_declaration_relations, relation);
+            }
+        }
+    }
     if reasons.contains(&RouteRelationIncompleteReason::PeerOccurrenceUnclassified) {
         incomplete_declaration_relations.push(RouteHopKind::DeclarationDefinitionPeer);
     }

@@ -74,50 +74,35 @@ pub(crate) struct CppCReading {
 
 impl CppCReading {
     pub(super) fn allocated_bytes(&self) -> usize {
-        use brokk_bifrost_core::allocation_size::allocation_size;
         let mut bytes = self.declarations.iter().fold(0usize, |bytes, unit| {
             bytes
                 .saturating_add(unit.allocated_bytes())
                 .saturating_add(128)
         });
         for units in [&self.top_level_declarations, &self.c_only, &self.cpp_only] {
-            bytes = bytes.saturating_add(allocation_size(
-                units
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<CodeUnit>()),
-            ));
+            bytes = bytes.saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(units));
             for unit in units {
                 bytes = bytes.saturating_add(unit.allocated_bytes());
             }
         }
-        bytes = bytes.saturating_add(allocation_size(
-            self.ranges
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(CodeUnit, Vec<Range>)>() + 1),
-        ));
+        bytes = bytes.saturating_add(brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
+            CodeUnit,
+            Vec<Range>,
+        )>(self.ranges.capacity()));
         for (unit, ranges) in &self.ranges {
             bytes = bytes
                 .saturating_add(unit.allocated_bytes())
-                .saturating_add(allocation_size(
-                    ranges
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Range>()),
-                ));
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(ranges));
         }
         for map in [&self.children, &self.site_equivalents] {
-            bytes = bytes
-                .saturating_add(allocation_size(map.capacity().saturating_mul(
-                    2 * std::mem::size_of::<(CodeUnit, Vec<CodeUnit>)>() + 1,
-                )));
+            bytes = bytes.saturating_add(brokk_bifrost_cpp::allocated_cpp_table_bytes::<(
+                CodeUnit,
+                Vec<CodeUnit>,
+            )>(map.capacity()));
             for (unit, values) in map {
-                bytes =
-                    bytes
-                        .saturating_add(unit.allocated_bytes())
-                        .saturating_add(allocation_size(
-                            values
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<CodeUnit>()),
-                        ));
+                bytes = bytes
+                    .saturating_add(unit.allocated_bytes())
+                    .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(values));
                 for value in values {
                     bytes = bytes.saturating_add(value.allocated_bytes());
                 }

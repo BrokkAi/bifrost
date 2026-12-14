@@ -78,10 +78,25 @@ pub fn overlay(
         conditional_types_by_callable: HashMap::default(),
         deferred_yields: Vec::new(),
         deferred_yields_by_scope: HashMap::default(),
+        open_member_owners: Default::default(),
     };
     overlay
         .rebuild_indexes(&brokk_bifrost_core::cancellation::CancellationToken::default())
         .expect("indexes build");
+    overlay
+}
+
+/// Answer every member read of `owner_ids` as open, the way an unfinished
+/// pack row read does in production, so a test can drive an adapter's member
+/// walk through an incomplete read.
+#[doc(hidden)]
+pub fn with_open_member_owners(
+    mut overlay: SemanticModelOverlay,
+    owner_ids: impl IntoIterator<Item = impl Into<String>>,
+) -> SemanticModelOverlay {
+    overlay
+        .open_member_owners
+        .extend(owner_ids.into_iter().map(Into::into));
     overlay
 }
 

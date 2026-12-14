@@ -476,4 +476,65 @@ mod tests {
             .is_snapshot()
         );
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20530: an unacquired-provider open parent was not content-only, so the ancestor memo redid resolution"
+    )]
+    fn unacquired_provider_parent_is_content_only() {
+        let identities = SelectedContextIdentities::new();
+        // The reason the hierarchy query mints for an outstanding
+        // jvm-package-provider-unacquired obligation: same frozen label,
+        // request-pinned over the selected provider inventory.
+        let provider_reason = identities.named_semantic(
+            [9; 32],
+            "jvm-package-provider-unacquired",
+            ReasonDeterminism::RequestPinned {
+                inputs: "selected JVM package/provider inventory rows",
+            },
+            "Unacquired package provider for a.x.Base",
+        );
+        let target = identities.semantic([3; 32]);
+        let parent =
+            crate::analyzer::store::resolution_operation::direct_supertypes::DirectSupertype {
+                kind: None,
+                parent_ordinal: 0,
+                reference: target,
+                applied_arguments: None,
+                targets: vec![target],
+                completion: ResolutionCompletion::incomplete([
+                    ResolutionIncompleteReason::UnsupportedSemantic(provider_reason),
+                ]),
+            };
+        let raw = DirectSupertypeAnswer {
+            parents: vec![parent],
+            completion: ResolutionCompletion::Complete,
+        };
+        assert!(
+            raw_evidence_is_admissible(&identities, &raw),
+            "single-target parent whose only gap is the unacquired provider must be content-only"
+        );
+        // The reference-keyed reason used before #20530 round 3 is not
+        // classified and must stay inadmissible.
+        let unclassified = identities.semantic([5; 32]);
+        let parent =
+            crate::analyzer::store::resolution_operation::direct_supertypes::DirectSupertype {
+                kind: None,
+                parent_ordinal: 0,
+                reference: target,
+                applied_arguments: None,
+                targets: vec![target],
+                completion: ResolutionCompletion::incomplete([
+                    ResolutionIncompleteReason::UnsupportedSemantic(unclassified),
+                ]),
+            };
+        let raw = DirectSupertypeAnswer {
+            parents: vec![parent],
+            completion: ResolutionCompletion::Complete,
+        };
+        assert!(
+            !raw_evidence_is_admissible(&identities, &raw),
+            "reference-keyed reason must not be content-only"
+        );
+    }
 }

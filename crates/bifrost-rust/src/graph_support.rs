@@ -27,23 +27,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tree_sitter::Node;
 
-use crate::cargo_manifest::normalize_crate_name;
 use crate::cargo_routes::{RustCargoTargetRelation, RustFileRoutes, RustUnscopedLibraries};
 use crate::crate_naming;
+use crate::declaration_rows::{RustDeclarationFacts, RustUsageQueries};
 use crate::declarations::rust_node_text;
-use crate::hierarchy::{
-    RustHierarchySourceFacts, resolve_rust_hierarchy_source_ref, source_type_identifier,
-};
+use crate::header_evidence::{CensusGap, Implements, SpellingSet};
+use crate::hierarchy::{RustHierarchySourceFacts, source_type_identifier};
 use crate::hierarchy_source_context::RustSourceContextIndex;
 use crate::imports::{
     RustVisibility, resolve_rust_module_path_with_crate, resolve_rust_module_segments_with_crate,
     rust_item_has_attribute,
 };
-use crate::usage::{
-    RustReferenceNamespace, exported_targets_from_files, exported_targets_from_files_answer_while,
-};
-use crate::usage_queries::{RustDeclarationFacts, RustUsageQueries};
-use crate::usage_walks::RustWalkCaches;
+use crate::route_cache::RustWalkCaches;
+use crate::rust_paths::RustReferenceNamespace;
+use crate::usage::{exported_targets_from_files, exported_targets_from_files_answer_while};
 use brokk_bifrost_core::analyzer::rust_facts::{RustDeclarationPropertyFact, RustUsageFacts};
 use brokk_bifrost_core::analyzer::source_facts::{SourceDeclarationId, SourceOccurrenceId};
 use brokk_bifrost_core::analyzer::usages::common::same_node;
@@ -407,14 +404,6 @@ pub trait RustSource:
         progress: Option<&dyn Fn() -> bool>,
     ) -> Result<RustFileRoutes, RustCargoRouteError>;
 
-    /// The whole package and member index. The per-question methods below
-    /// default to it, and step d of #9737 removes both.
-    fn package_file_index_while(
-        &self,
-        token: QueryToken<'_>,
-        keep_going: &dyn Fn() -> bool,
-    ) -> Result<Arc<RustWholePackageIndex>, RustCargoRouteError>;
-
     /// The member files whose path-derived package is `package`. An incomplete
     /// answer may omit members.
     fn package_files_of(
@@ -422,12 +411,7 @@ pub trait RustSource:
         token: QueryToken<'_>,
         package: &str,
         progress: Option<&dyn Fn() -> bool>,
-    ) -> Result<RustRoutedAnswer<Vec<ProjectFile>>, RustCargoRouteError> {
-        let index = self.package_file_index_while(token, progress.unwrap_or(&|| true))?;
-        Ok(RustRoutedAnswer::complete(
-            index.files_in_package(package).cloned().collect(),
-        ))
-    }
+    ) -> Result<RustRoutedAnswer<Vec<ProjectFile>>, RustCargoRouteError>;
 
     /// Whether `file` is a member of some package listing. `false` proves
     /// absence only when the answer is complete.
@@ -436,10 +420,7 @@ pub trait RustSource:
         token: QueryToken<'_>,
         file: &ProjectFile,
         progress: Option<&dyn Fn() -> bool>,
-    ) -> Result<RustRoutedAnswer<bool>, RustCargoRouteError> {
-        let index = self.package_file_index_while(token, progress.unwrap_or(&|| true))?;
-        Ok(RustRoutedAnswer::complete(index.contains(file)))
-    }
+    ) -> Result<RustRoutedAnswer<bool>, RustCargoRouteError>;
 
     /// Strict topology proofs require an implementation with certified inputs.
     fn certified_package_files_of(
@@ -467,14 +448,7 @@ pub trait RustSource:
         token: QueryToken<'_>,
         import_name: &str,
         progress: Option<&dyn Fn() -> bool>,
-    ) -> Result<RustRoutedAnswer<Vec<String>>, RustCargoRouteError> {
-        let index = self.package_file_index_while(token, progress.unwrap_or(&|| true))?;
-        Ok(RustRoutedAnswer::complete(
-            index
-                .crate_packages(&normalize_crate_name(import_name))
-                .to_vec(),
-        ))
-    }
+    ) -> Result<RustRoutedAnswer<Vec<String>>, RustCargoRouteError>;
 
     fn import_binder_of(&self, file: &ProjectFile) -> ImportBinder;
 
@@ -548,6 +522,86 @@ pub struct RustTraitImplRow {
     pub subject: Option<RustPlacedDeclaration>,
 }
 
+/// One proof answer: every positive the proof established on its own, and
+/// whether the enumeration behind it was closed.
+///
+/// A positive in `value` is never dropped because a later gap opened the
+/// answer. An open answer is not an absence: it says the negatives are not
+/// proved. Cancellation and operational failures stay `Err` beside this type,
+/// so a caller never has to tell an operational stop from a content gap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustProofAnswer<T> {
+    /// Every positive the proof established independently of any gap.
+    pub value: T,
+    pub completion: RustProofCompletion,
+}
+
+/// Whether the enumeration behind a [`RustProofAnswer`] is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustProofCompletion {
+    /// The enumeration was closed: the answer's negatives are proved.
+    Complete,
+    /// The enumeration is open. The answer keeps its positives and names
+    /// every cause that left it open.
+    ///
+    /// `first` is a cause rather than a `Vec` element so that an open
+    /// enumeration always names at least one: a caller that discards
+    /// `completion` can then never read an empty `Open` as a proved absence.
+    Open {
+        first: RustProofCause,
+        rest: Vec<RustProofCause>,
+    },
+}
+
+/// Why a proof enumeration is open.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RustProofCause {
+    /// The declaration may have generated trait implementations.
+    GeneratedSurface(RustGeneratedSurfaceReason),
+    /// Union query roots are not yet fully supported by the hierarchy.
+    UnsupportedUnionRoot,
+}
+
+/// Recorded facts that leave a declaration's generated surface open.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RustGeneratedSurfaceReason {
+    GeneratedSurface,
+    MissingProperty,
+    AmbiguousDeclarationKind,
+}
+
+impl RustProofCompletion {
+    /// Combine independent causes in deterministic order.
+    pub fn merge(&mut self, other: Self) {
+        let mut causes = Vec::new();
+        for completion in [std::mem::replace(self, Self::Complete), other] {
+            if let Self::Open { first, rest } = completion {
+                causes.push(first);
+                causes.extend(rest);
+            }
+        }
+        causes.sort();
+        causes.dedup();
+        if !causes.is_empty() {
+            let first = causes.remove(0);
+            *self = Self::Open {
+                first,
+                rest: causes,
+            };
+        }
+    }
+}
+
+impl<T> RustProofAnswer<T> {
+    /// A closed answer: nothing left the enumeration open.
+    pub fn complete(value: T) -> Self {
+        Self {
+            value,
+            completion: RustProofCompletion::Complete,
+        }
+    }
+}
+
 /// One item-position macro invocation a file writes: its invocation, its
 /// unqualified name when it has one, and what crate derivation decided about
 /// its expansion.
@@ -589,6 +643,189 @@ pub struct RustUnresolvedImpl {
     pub impl_blob: git2::Oid,
     pub impl_rel_path: String,
     pub impl_declaration: Option<u32>,
+}
+
+/// Whether the file's declarations sit in more than one Cargo placement. A
+/// path-level read (a persisted row or a native point) cannot say which
+/// mount's trait a header names, so no such read may stand in for one mount.
+pub fn rust_file_is_multi_mounted(rust: &dyn RustFactSource, file: &ProjectFile) -> bool {
+    let mut first: Option<CodeUnit> = None;
+    for unit in rust.code_units().declarations(file) {
+        if unit.rust_placement_crate().is_none() {
+            continue;
+        }
+        match &first {
+            None => first = Some(unit),
+            Some(first) if !first.at_same_rust_placement(&unit) => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// Whether each file is multi-mounted, computed once per request: the answer
+/// rebuilds the file's placed declaration set, so asking it per impl is
+/// quadratic in a file's impls. A request owns one memo and never shares it
+/// with another request. The first ask of a file reads what it always did and
+/// repeats record nothing new.
+#[derive(Default)]
+pub struct MountMemo(HashMap<ProjectFile, bool>);
+
+impl MountMemo {
+    pub fn is_multi_mounted(&mut self, rust: &dyn RustFactSource, file: &ProjectFile) -> bool {
+        *self.0.entry(file.clone()).or_insert_with(|| {
+            #[cfg(any(test, feature = "test-support"))]
+            MOUNT_COMPUTES.with(|count| count.set(count.get() + 1));
+            rust_file_is_multi_mounted(rust, file)
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static MOUNT_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Placement computations through any [`MountMemo`] since the last call on
+/// this thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_mount_computes_for_test() -> usize {
+    MOUNT_COMPUTES.with(|count| count.replace(0))
+}
+
+/// What one impl's trait header proves, read natively from its trait reference.
+///
+/// Every value is decided by the selected native answer and nothing else: a
+/// workspace trait needs one complete, resolved, trait-kind definition in a
+/// workspace source unit; an external trait needs the same closed-world
+/// entitlement `get_definition` demands before it calls a name external.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustImplTraitHeader {
+    Workspace(CodeUnit),
+    /// A trait outside the workspace (standard library, dependency, pack).
+    External,
+    /// The selected placement is proved inactive; the source header still
+    /// carries its own trait identity for navigation.
+    ProvedInactive(RustInactiveTrait),
+    /// Not proved, and the cause says why. Never an absence or a trait.
+    Open(RustImplHeaderOpen),
+}
+
+/// The source trait identity of an inactive impl, independent of its activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustInactiveTrait {
+    Workspace(CodeUnit),
+    External,
+    Open(RustImplHeaderOpen),
+}
+
+/// Why an impl's trait header is not proved. Typed so consumers can tell a
+/// structural gap from an operational one; none of these is "no such trait".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RustImplHeaderOpen {
+    /// A complete selection found no such name in scope (an unproved header
+    /// that a per-impl consumer must not read as an external trait).
+    Unresolved,
+    /// The file is mounted more than once and a path-level read cannot say
+    /// which mount's trait the header names.
+    MultiMounted,
+    /// The selected operation, the file's prepared syntax or an import
+    /// inventory was not available (operational, retryable).
+    Unavailable,
+    /// The header has no site in the file's primary syntax tree (an impl an
+    /// item macro expands to, or an embedded tree): a content property.
+    NoSyntaxSite,
+    /// The resolution exceeded its work budget.
+    BudgetExceeded,
+    /// The file's prepared source is not the selected blob the facts and the
+    /// operation describe (an edit raced the query).
+    StaleSource,
+    /// Incomplete evidence: a macro frontier, a stored gap or a partial route.
+    Incomplete,
+    /// More than one declaration answers the header.
+    Ambiguous,
+    /// The header resolves to something that is not a workspace trait: a
+    /// non-trait kind, a modeled or pack definition, or a non-workspace unit.
+    NotWorkspaceTrait,
+}
+
+/// One request's read context for impl trait headers.
+///
+/// The context owns, for the whole request: the ONE selected operation every
+/// residual header is read through (borrowed from the caller's live operation
+/// when it has one, opened lazily by the first header otherwise, so a request
+/// with no residual header opens nothing), and the request's cancellation. A
+/// consumer takes its `keep_going` from the context, never from an always-true
+/// predicate or the analyzer's global token. Callers batch the headers of one
+/// file in a single call.
+pub trait HierarchyReadContext<'a> {
+    /// The request's cancellation: false once the request is cancelled.
+    fn keep_going(&self) -> &'a (dyn Fn() -> bool + 'a);
+
+    /// The first operational gap (unavailable, budget, stale) any header read
+    /// of this request answered with. The request's own stop was recorded once,
+    /// by the reader, when it was answered; a consumer that renders the
+    /// request's reason asks here instead of recording again.
+    fn operational_gap(&self) -> Option<crate::header_evidence::HeaderGap>;
+
+    /// One answer per entry of `impls`, in order. `impls` are primary impl
+    /// declarations of `file` that state a trait; `facts` are that file's
+    /// canonical hierarchy facts. Every answer is read only if `facts` were
+    /// read for the exact blob the context's operation selected for `file`;
+    /// otherwise it is `Open(StaleSource)`.
+    fn read(
+        &mut self,
+        file: &ProjectFile,
+        facts: &RustHierarchySourceFacts,
+        impls: &[SourceDeclarationId],
+    ) -> Result<Vec<RustImplTraitHeader>, RustCargoRouteError>;
+
+    /// The subset of `impls` whose own or enclosing cfg is not always active
+    /// (or that have no readable syntax node, or whose facts are not the
+    /// bytes of the file's current tree). A row cannot say which cfg world
+    /// binds such an impl, so no consumer may take its trait from one.
+    fn cfg_conditional(
+        &mut self,
+        file: &ProjectFile,
+        facts: &RustHierarchySourceFacts,
+        impls: &[SourceDeclarationId],
+    ) -> Result<HashSet<SourceDeclarationId>, RustCargoRouteError>;
+}
+
+/// The context of a source that cannot open a selected operation.
+pub struct UnavailableHierarchyContext<'a>(pub &'a (dyn Fn() -> bool + 'a));
+
+impl<'a> HierarchyReadContext<'a> for UnavailableHierarchyContext<'a> {
+    fn keep_going(&self) -> &'a (dyn Fn() -> bool + 'a) {
+        self.0
+    }
+
+    fn operational_gap(&self) -> Option<crate::header_evidence::HeaderGap> {
+        None
+    }
+
+    fn read(
+        &mut self,
+        _file: &ProjectFile,
+        _facts: &RustHierarchySourceFacts,
+        impls: &[SourceDeclarationId],
+    ) -> Result<Vec<RustImplTraitHeader>, RustCargoRouteError> {
+        Ok(vec![
+            RustImplTraitHeader::Open(
+                RustImplHeaderOpen::Unavailable
+            );
+            impls.len()
+        ])
+    }
+
+    fn cfg_conditional(
+        &mut self,
+        _file: &ProjectFile,
+        _facts: &RustHierarchySourceFacts,
+        impls: &[SourceDeclarationId],
+    ) -> Result<HashSet<SourceDeclarationId>, RustCargoRouteError> {
+        Ok(impls.iter().copied().collect())
+    }
 }
 
 /// The live file a placed row names: the file at `rel_path`, provided it
@@ -700,7 +937,7 @@ pub trait RustFactSource: RustSource {
     fn capture_walk_completion(
         &self,
         build: &mut dyn FnMut(),
-    ) -> Option<crate::usage_walks::WalkCompletion>;
+    ) -> Option<crate::route_cache::WalkCompletion>;
 
     /// Capture one leaf route read. A Closed leaf owns no receipt: only an Open
     /// completion is ever observed, so a Closed read builds no binding check,
@@ -708,7 +945,7 @@ pub trait RustFactSource: RustSource {
     fn capture_leaf_completion(
         &self,
         build: &mut dyn FnMut(),
-    ) -> crate::usage_walks::LeafCompletion;
+    ) -> crate::route_cache::LeafCompletion;
 
     /// Replay a request-local failed route's original typed causes through the
     /// current completion owner. This does not re-demand the failed producer.
@@ -723,7 +960,7 @@ pub trait RustFactSource: RustSource {
 
     /// Exact live-reader validation only. Cross-binding verification belongs
     /// to the separate warm-request reuse layer.
-    fn walk_completion_is_current(&self, completion: &crate::usage_walks::WalkCompletion) -> bool;
+    fn walk_completion_is_current(&self, completion: &crate::route_cache::WalkCompletion) -> bool;
 
     /// This question must record its answer in the calling consumer's ledger.
     fn local_glob_name_absence(
@@ -817,43 +1054,73 @@ pub trait RustFactSource: RustSource {
         component: &str,
     ) -> Result<Vec<git2::Oid>, RustCargoRouteError>;
 
+    /// Alias spellings in the selected import inventory for this component.
+    fn rust_module_import_candidate_aliases(
+        &self,
+        _component: &str,
+    ) -> Result<(Vec<git2::Oid>, Vec<String>), RustCargoRouteError> {
+        Err(RustCargoRouteError::Unavailable)
+    }
+
     /// Blobs that re-export `exported_name`. An empty successful result is
     /// distinct from an unavailable read.
     fn rust_export_blobs(&self, exported_name: &str)
     -> Result<Vec<git2::Oid>, RustCargoRouteError>;
 
     /// The traits one placed type declaration implements, as placed
-    /// declarations. Crate derivation bound both ends of every reachable
-    /// `impl Trait for Type`, so this is an index seek rather than a walk of
-    /// the workspace's impls.
-    fn rust_traits_implemented_by(
+    /// declarations, with the completeness of the proof. Crate derivation
+    /// bound both ends of every reachable `impl Trait for Type`, so this is an
+    /// index seek rather than a walk of the workspace's impls.
+    ///
+    /// A proof read and a navigation read are separate reads, never one read
+    /// under a mode: the proof read returns what the selected build proves
+    /// together with the completeness of that proof, and it may later refuse
+    /// a positive that only the source states.
+    fn rust_traits_implemented_by_proof(
         &self,
         declaration: &RustPlacedDeclaration,
-    ) -> Result<Vec<RustPlacedDeclaration>, RustCargoRouteError>;
+    ) -> Result<RustProofAnswer<Vec<RustPlacedDeclaration>>, RustCargoRouteError>;
 
-    /// The types that implement one placed trait declaration. The reverse
-    /// direction of [`RustFactSource::rust_traits_implemented_by`].
-    fn rust_types_implementing(
+    /// The types that implement one placed trait declaration, with the
+    /// completeness of the proof. The reverse direction of
+    /// [`RustFactSource::rust_traits_implemented_by_proof`].
+    fn rust_types_implementing_proof(
         &self,
         declaration: &RustPlacedDeclaration,
-    ) -> Result<Vec<RustPlacedDeclaration>, RustCargoRouteError>;
+    ) -> Result<RustProofAnswer<Vec<RustPlacedDeclaration>>, RustCargoRouteError>;
 
-    /// Every impl of one placed trait declaration as the crate rows state it.
+    /// Navigation read: every impl of one placed trait declaration as the
+    /// crate rows state it, for a consumer that navigates to source impls and
+    /// keeps every source candidate.
     ///
     /// The bound on every member-level walk across a trait: without it the walk
     /// reads every analyzed file to find the handful that implement the trait,
     /// and resolves every impl header in them to find which are this trait's.
-    fn rust_trait_impl_rows(
+    /// See [`RustFactSource::rust_trait_impl_rows_proof`] for why the two are
+    /// separate reads.
+    fn rust_trait_impl_rows_navigation(
         &self,
         declaration: &RustPlacedDeclaration,
     ) -> Result<Vec<RustTraitImplRow>, RustCargoRouteError>;
 
-    /// The placed traits the crate rows say one placed impl item states: the
-    /// impl's blob, its file, and its source declaration there.
-    fn rust_traits_of_impl(
+    /// Proof read: every impl of one placed trait declaration the selected
+    /// build proves, with the completeness of that proof.
+    ///
+    /// This read wraps [`RustFactSource::rust_trait_impl_rows_navigation`]:
+    /// the impl rows are one statement, read once, and the proof is what the
+    /// selected build makes of them. Navigation keeps the source identity of
+    /// every impl, including one the selected build excludes.
+    fn rust_trait_impl_rows_proof(
+        &self,
+        declaration: &RustPlacedDeclaration,
+    ) -> Result<RustProofAnswer<Vec<RustTraitImplRow>>, RustCargoRouteError>;
+
+    /// The placed traits the selected build proves one placed impl item
+    /// states: the impl's blob, its file, and its source declaration there.
+    fn rust_traits_of_impl_proof(
         &self,
         impl_item: &RustPlacedDeclaration,
-    ) -> Result<Vec<RustPlacedDeclaration>, RustCargoRouteError>;
+    ) -> Result<RustProofAnswer<Vec<RustPlacedDeclaration>>, RustCargoRouteError>;
 
     /// Every item-position macro invocation one live file writes, with what
     /// crate derivation decided about it.
@@ -940,6 +1207,17 @@ pub trait RustFactSource: RustSource {
         Arc<brokk_bifrost_core::retention_budget::Accounted<RustHierarchySourceFacts>>,
         RustCargoRouteError,
     >;
+
+    /// The read context of one request, with the request's own `keep_going`.
+    /// Each impl header is read through the selected native resolver, never
+    /// the binder/export walk, and the context opens at most one selected
+    /// operation for all of them.
+    fn hierarchy_read_context<'a>(
+        &'a self,
+        keep_going: &'a (dyn Fn() -> bool + 'a),
+    ) -> Box<dyn HierarchyReadContext<'a> + 'a> {
+        Box::new(UnavailableHierarchyContext(keep_going))
+    }
 
     fn live_blobs(&self) -> Arc<dyn RustLiveBlobs>;
 
@@ -1048,7 +1326,6 @@ pub struct RustReferenceContext<'a> {
     /// its resolutions make (issue #2414 step 3).
     token: QueryToken<'a>,
     file: ProjectFile,
-    forward: bool,
     keep_going: Box<dyn Fn() -> bool + 'a>,
     package: String,
     crate_package: String,
@@ -1063,7 +1340,6 @@ impl std::fmt::Debug for RustReferenceContext<'_> {
         formatter
             .debug_struct("RustReferenceContext")
             .field("file", &self.file)
-            .field("forward", &self.forward)
             .field("package", &self.package)
             .field("crate_package", &self.crate_package)
             .field("memo", &self.memo)
@@ -1076,14 +1352,12 @@ impl<'a> RustReferenceContext<'a> {
         rust: &'a dyn RustFactSource,
         token: QueryToken<'a>,
         file: &ProjectFile,
-        forward: bool,
         keep_going: Box<dyn Fn() -> bool + 'a>,
     ) -> Self {
         Self {
             rust,
             token,
             file: file.clone(),
-            forward,
             keep_going,
             package: crate::declarations::rust_package_name_with(rust.crate_naming_caches(), file),
             crate_package: crate::imports::rust_crate_root_package_with(
@@ -1419,8 +1693,8 @@ impl<'a> RustReferenceContext<'a> {
     /// Query the selected crate and module prelude through the shared route walk.
     pub fn implicit_prelude_contains_type(&self, name: &str) -> ReferenceContextResult<bool> {
         with_usage_read_frame(self.rust, || {
-            let walks = crate::usage_walks::RustUsageWalks::new(self.rust, self.token)?;
-            Ok(walks.implicit_prelude_contains_type(&self.file, name)?)
+            let proof = crate::owner_proof::RustOwnerProof::new(self.rust, self.token)?;
+            Ok(proof.implicit_prelude_contains_type(&self.file, name)?)
         })
     }
 
@@ -1492,7 +1766,6 @@ impl<'a> RustReferenceContext<'a> {
             self.token,
             module_files,
             name,
-            self.forward,
             &*self.keep_going,
         )
     }
@@ -1503,24 +1776,14 @@ impl<'a> RustReferenceContext<'a> {
         name: &str,
     ) -> ReferenceContextResult<RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>> {
         reference_context_checkpoint(&*self.keep_going)?;
-        if self.forward {
-            forward_exported_targets_answer_with_progress(
-                self.rust,
-                self.token,
-                module_files,
-                name,
-                &*self.keep_going,
-            )
-        } else {
-            exported_targets_from_files_answer_while(
-                self.rust,
-                self.token,
-                module_files,
-                name,
-                &*self.keep_going,
-            )
-            .map_err(Into::into)
-        }
+        exported_targets_from_files_answer_while(
+            self.rust,
+            self.token,
+            module_files,
+            name,
+            &*self.keep_going,
+        )
+        .map_err(Into::into)
     }
 
     fn declaration_targets(
@@ -1673,7 +1936,7 @@ pub fn reference_context_of<'a>(
     token: QueryToken<'a>,
     file: &ProjectFile,
 ) -> RustReferenceContext<'a> {
-    RustReferenceContext::new(rust, token, file, false, Box::new(|| true))
+    RustReferenceContext::new(rust, token, file, Box::new(|| true))
 }
 
 pub fn reference_context_of_while<'a>(
@@ -1682,24 +1945,7 @@ pub fn reference_context_of_while<'a>(
     file: &ProjectFile,
     keep_going: impl Fn() -> bool + 'a,
 ) -> RustReferenceContext<'a> {
-    RustReferenceContext::new(rust, token, file, false, Box::new(keep_going))
-}
-
-pub fn forward_reference_context_of<'a>(
-    rust: &'a dyn RustFactSource,
-    token: QueryToken<'a>,
-    file: &ProjectFile,
-) -> RustReferenceContext<'a> {
-    forward_reference_context_of_while(rust, token, file, || true)
-}
-
-pub fn forward_reference_context_of_while<'a>(
-    rust: &'a dyn RustFactSource,
-    token: QueryToken<'a>,
-    file: &ProjectFile,
-    keep_going: impl Fn() -> bool + 'a,
-) -> RustReferenceContext<'a> {
-    RustReferenceContext::new(rust, token, file, true, Box::new(keep_going))
+    RustReferenceContext::new(rust, token, file, Box::new(keep_going))
 }
 
 pub(crate) fn join_rust_fqn(package: &str, name: &str) -> String {
@@ -1827,30 +2073,6 @@ impl<'a> RustPackageFileIndex<'a> {
     }
 }
 
-/// The analyzed Rust files bucketed by their path-derived package name — the
-/// indexed form of the two questions [`RustAnalyzer::resolve_module_files`] asks
-/// of the workspace: "is this file analyzed?" and "which analyzed files spell
-/// package `p`?".
-///
-/// This is the whole-workspace form, kept until step d of #9737 removes it:
-/// the per-question defaults of [`RustSource`] answer from it, and the oracle
-/// compares the per-unit kinds against it.
-///
-/// Both were previously answered by materializing a fresh `BTreeSet` of every
-/// analyzed file and recomputing the allocating `rust_package_name` for each of
-/// them, *per call* — a whole-workspace sweep to answer a single-module question,
-/// issued once per import binding per file per reference context (#1230 item 3).
-/// The projection retains file identities and their path-derived package names
-/// only: no declarations, file states, sources, or persisted rows, so it is a
-/// pure reindex of data `get_analyzed_files` already returns and cannot change
-/// what a resolution answers.
-#[derive(Debug, Default)]
-pub struct RustWholePackageIndex {
-    files: Vec<ProjectFile>,
-    by_package: HashMap<String, Vec<u32>>,
-    crate_packages_by_name: HashMap<String, Vec<String>>,
-}
-
 #[derive(Debug, Clone)]
 pub struct RustPackageFileRow {
     pub file: ProjectFile,
@@ -1858,70 +2080,6 @@ pub struct RustPackageFileRow {
     pub crate_name: String,
     pub target_kind: String,
     pub is_root_member: bool,
-}
-
-impl RustWholePackageIndex {
-    pub fn from_summary_rows(rows: Vec<RustPackageFileRow>) -> Self {
-        let mut package_by_file: HashMap<ProjectFile, Vec<String>> = HashMap::default();
-        let mut crate_packages_by_name: HashMap<String, Vec<String>> = HashMap::default();
-        for row in rows {
-            let package = row.package_components.join(".");
-            if let Some(previous) = package_by_file.get(&row.file) {
-                assert_eq!(
-                    previous, &row.package_components,
-                    "live Rust summaries agree on package naming for {:?}",
-                    row.file
-                );
-            } else {
-                package_by_file.insert(row.file.clone(), row.package_components);
-            }
-            if row.is_root_member && matches!(row.target_kind.as_str(), "lib" | "bin") {
-                let packages = crate_packages_by_name
-                    .entry(normalize_crate_name(&row.crate_name))
-                    .or_default();
-                if !packages.contains(&package) {
-                    packages.push(package);
-                }
-            }
-        }
-        let mut files = package_by_file.keys().cloned().collect::<Vec<_>>();
-        files.sort();
-        let mut by_package: HashMap<String, Vec<u32>> = HashMap::default();
-        for (index, file) in files.iter().enumerate() {
-            let package = package_by_file
-                .get(file)
-                .expect("every file key retains its package components")
-                .join(".");
-            by_package
-                .entry(package)
-                .or_default()
-                .push(u32::try_from(index).expect("Rust file index fits u32"));
-        }
-        Self {
-            files,
-            by_package,
-            crate_packages_by_name,
-        }
-    }
-
-    pub fn contains(&self, file: &ProjectFile) -> bool {
-        self.files.binary_search(file).is_ok()
-    }
-
-    pub fn files_in_package(&self, package: &str) -> impl Iterator<Item = &ProjectFile> {
-        self.by_package
-            .get(package)
-            .into_iter()
-            .flatten()
-            .filter_map(|index| self.files.get(*index as usize))
-    }
-
-    pub fn crate_packages(&self, import_name: &str) -> &[String] {
-        self.crate_packages_by_name
-            .get(import_name)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-    }
 }
 
 fn single_reexport_target_fqn(
@@ -2369,7 +2527,7 @@ pub fn forward_imported_identities(
     package: &str,
     module_specifier: &str,
     name: &str,
-) -> ReferenceContextResult<HashSet<crate::usage::RustSymbolIdentity>> {
+) -> ReferenceContextResult<HashSet<crate::rust_paths::RustSymbolIdentity>> {
     with_usage_read_frame(rust, || {
         let walks = crate::usage_walks::RustUsageWalks::new(rust, token)?;
         let importer = walks.queries().module_key_of(file, package);
@@ -2698,77 +2856,15 @@ pub fn canonical_export_fqn_from_files(
     token: QueryToken<'_>,
     module_files: &[ProjectFile],
     name: &str,
-    forward: bool,
     progress: &dyn Fn() -> bool,
 ) -> ReferenceContextResult<Option<String>> {
     rust.note_export_name_canonicalization();
-    let targets = if forward {
-        forward_exported_targets_answer_with_progress(rust, token, module_files, name, progress)?
-    } else {
-        exported_targets_from_files_answer_while(rust, token, module_files, name, progress)?
-    };
+    let targets =
+        exported_targets_from_files_answer_while(rust, token, module_files, name, progress)?;
     if !targets.complete {
         return Err(RustCargoRouteError::Unavailable.into());
     }
     single_rust_target_fqn(rust, targets.value, progress)
-}
-
-pub fn forward_exported_targets_from_files(
-    rust: &dyn RustSource,
-    token: QueryToken<'_>,
-    module_files: &[ProjectFile],
-    export_name: &str,
-) -> ReferenceContextResult<BTreeSet<(ProjectFile, String)>> {
-    forward_exported_targets_from_files_with_progress(
-        rust,
-        token,
-        module_files,
-        export_name,
-        &|| true,
-    )
-}
-
-fn forward_exported_targets_from_files_with_progress(
-    rust: &dyn RustSource,
-    token: QueryToken<'_>,
-    module_files: &[ProjectFile],
-    export_name: &str,
-    progress: &dyn Fn() -> bool,
-) -> ReferenceContextResult<BTreeSet<(ProjectFile, String)>> {
-    let answer = forward_exported_targets_answer_with_progress(
-        rust,
-        token,
-        module_files,
-        export_name,
-        progress,
-    )?;
-    if !answer.complete {
-        return Err(RustCargoRouteError::Unavailable.into());
-    }
-    Ok(answer.value)
-}
-
-fn forward_exported_targets_answer_with_progress(
-    rust: &dyn RustSource,
-    token: QueryToken<'_>,
-    module_files: &[ProjectFile],
-    export_name: &str,
-    progress: &dyn Fn() -> bool,
-) -> ReferenceContextResult<RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>> {
-    let package_files = RustPackageFileIndex::new(rust, token, Some(progress));
-    match run_module_resolution(
-        rust,
-        token,
-        &package_files,
-        ModuleResolutionTask::ForwardTargets {
-            module_files: module_files.to_vec(),
-            name: export_name.to_string(),
-        },
-        Some(progress),
-    )? {
-        ModuleResolutionValue::Targets(targets) => Ok(targets),
-        _ => unreachable!("forward export walk returns targets"),
-    }
 }
 
 fn rust_member_reexport_targets_while(
@@ -2968,10 +3064,6 @@ enum ModuleResolutionTask {
         module_files: Vec<ProjectFile>,
         name: String,
     },
-    ForwardTargets {
-        module_files: Vec<ProjectFile>,
-        name: String,
-    },
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -2989,10 +3081,6 @@ enum ModuleResolutionTaskKey {
         module_specifier: String,
     },
     ForwardFqn {
-        module_files: Vec<ProjectFile>,
-        name: String,
-    },
-    ForwardTargets {
         module_files: Vec<ProjectFile>,
         name: String,
     },
@@ -3031,15 +3119,6 @@ impl ModuleResolutionTask {
                     name: name.clone(),
                 }
             }
-            Self::ForwardTargets { module_files, name } => {
-                let mut module_files = module_files.clone();
-                module_files.sort();
-                module_files.dedup();
-                ModuleResolutionTaskKey::ForwardTargets {
-                    module_files,
-                    name: name.clone(),
-                }
-            }
         }
     }
 
@@ -3054,9 +3133,6 @@ impl ModuleResolutionTask {
                 ModuleResolutionValue::Package(None)
             }
             Self::ForwardFqn { .. } => ModuleResolutionValue::Fqn(None),
-            Self::ForwardTargets { .. } => {
-                ModuleResolutionValue::Targets(RustRoutedAnswer::complete(BTreeSet::new()))
-            }
         }
     }
 }
@@ -3066,7 +3142,6 @@ enum ModuleResolutionValue {
     Files(RustRoutedAnswer<Vec<ProjectFile>>),
     Package(Option<String>),
     Fqn(Option<String>),
-    Targets(RustRoutedAnswer<BTreeSet<(ProjectFile, String)>>),
 }
 
 enum ModuleResolutionAction {
@@ -3080,7 +3155,6 @@ enum ModuleResolutionFrame {
     ExportedPackage(ExportedModulePackageFrame),
     AliasPackage(AliasModulePackageFrame),
     ForwardFqn(ForwardModuleFqnFrame),
-    ForwardTargets(ForwardExportedTargetsFrame),
 }
 
 fn run_module_resolution(
@@ -3201,20 +3275,6 @@ impl ModuleResolutionFrame {
                     awaiting: None,
                 })
             }
-            ModuleResolutionTask::ForwardTargets { module_files, name } => {
-                Self::ForwardTargets(ForwardExportedTargetsFrame {
-                    pending: module_files
-                        .into_iter()
-                        .map(|file| (file, name.clone(), false))
-                        .collect(),
-                    visited: HashSet::default(),
-                    targets: BTreeSet::new(),
-                    complete: true,
-                    child_requests: Vec::new(),
-                    child_results: Vec::new(),
-                    awaiting: None,
-                })
-            }
         }
     }
 
@@ -3230,7 +3290,6 @@ impl ModuleResolutionFrame {
             Self::ExportedPackage(frame) => frame.step(rust, token, package_files, progress),
             Self::AliasPackage(frame) => frame.step(rust, token, progress),
             Self::ForwardFqn(frame) => frame.step(rust, token, progress),
-            Self::ForwardTargets(frame) => frame.step(rust, token, progress),
         }
     }
 
@@ -3249,7 +3308,6 @@ impl ModuleResolutionFrame {
             }
             Self::AliasPackage(frame) => frame.accept(value),
             Self::ForwardFqn(frame) => frame.accept(value),
-            Self::ForwardTargets(frame) => frame.accept(value, rust, token, progress),
         }
     }
 }
@@ -3913,159 +3971,6 @@ impl ForwardModuleFqnFrame {
     }
 }
 
-enum ForwardTargetChildKind {
-    Named,
-    Star,
-}
-
-struct ForwardTargetChildRequest {
-    importing_file: ProjectFile,
-    module_specifier: String,
-    target_name: String,
-    kind: ForwardTargetChildKind,
-}
-
-struct ForwardExportedTargetsFrame {
-    pending: Vec<(ProjectFile, String, bool)>,
-    visited: HashSet<(ProjectFile, String, bool)>,
-    targets: BTreeSet<(ProjectFile, String)>,
-    complete: bool,
-    child_requests: Vec<ForwardTargetChildRequest>,
-    child_results: Vec<(Vec<ProjectFile>, String)>,
-    awaiting: Option<ForwardTargetChildRequest>,
-}
-
-impl ForwardExportedTargetsFrame {
-    fn step(
-        &mut self,
-        rust: &dyn RustSource,
-        _token: QueryToken<'_>,
-        progress: Option<&dyn Fn() -> bool>,
-    ) -> ReferenceContextResult<ModuleResolutionAction> {
-        if let Some(request) = self.child_requests.pop() {
-            self.awaiting = Some(ForwardTargetChildRequest {
-                importing_file: request.importing_file.clone(),
-                module_specifier: request.module_specifier.clone(),
-                target_name: request.target_name.clone(),
-                kind: match request.kind {
-                    ForwardTargetChildKind::Named => ForwardTargetChildKind::Named,
-                    ForwardTargetChildKind::Star => ForwardTargetChildKind::Star,
-                },
-            });
-            return Ok(ModuleResolutionAction::Push(ModuleResolutionTask::Files {
-                importing_file: request.importing_file,
-                module_specifier: request.module_specifier,
-            }));
-        }
-        for (files, name) in self.child_results.drain(..) {
-            self.pending
-                .extend(files.into_iter().map(|file| (file, name.clone(), true)));
-        }
-        let Some((file, name, reached_through_reexport)) = self.pending.pop() else {
-            route_progress_checkpoint(progress)?;
-            return Ok(ModuleResolutionAction::Complete(
-                ModuleResolutionValue::Targets(RustRoutedAnswer {
-                    value: std::mem::take(&mut self.targets),
-                    complete: self.complete,
-                }),
-            ));
-        };
-        reference_context_checkpoint(progress.unwrap_or(&|| true))?;
-        if !self
-            .visited
-            .insert((file.clone(), name.clone(), reached_through_reexport))
-        {
-            return Ok(ModuleResolutionAction::Continue);
-        }
-        let index = rust.export_index_of_while(&file, progress.unwrap_or(&|| true))?;
-        match index.exports_by_name.get(&name) {
-            Some(ExportEntry::Local { local_name }) => {
-                self.targets.insert((file.clone(), local_name.clone()));
-            }
-            Some(ExportEntry::ReexportedNamed {
-                module_specifier,
-                imported_name,
-            }) => self.child_requests.push(ForwardTargetChildRequest {
-                importing_file: file.clone(),
-                module_specifier: module_specifier.clone(),
-                target_name: imported_name.clone(),
-                kind: ForwardTargetChildKind::Named,
-            }),
-            Some(ExportEntry::Default {
-                local_name: Some(local_name),
-            }) => {
-                self.targets.insert((file.clone(), local_name.clone()));
-            }
-            Some(ExportEntry::Default { local_name: None })
-            | Some(ExportEntry::ReexportedModule { .. }) => {}
-            None if reached_through_reexport => {
-                let properties =
-                    declaration_source_properties_while(rust, &file, progress.unwrap_or(&|| true))?;
-                for unit in rust.declarations(&file) {
-                    reference_context_checkpoint(progress.unwrap_or(&|| true))?;
-                    if unit.identifier() == name {
-                        let rows = properties
-                            .get(&unit.physical_declaration_key())
-                            .ok_or(RustCargoRouteError::Unavailable)?;
-                        if declaration_properties_are_export_visible(
-                            rows,
-                            progress.unwrap_or(&|| true),
-                        )? {
-                            self.targets
-                                .insert((file.clone(), unit.identifier().to_string()));
-                        }
-                    }
-                }
-            }
-            None => {}
-        }
-        for star in &index.reexport_stars {
-            self.child_requests.push(ForwardTargetChildRequest {
-                importing_file: file.clone(),
-                module_specifier: star.module_specifier.clone(),
-                target_name: name.clone(),
-                kind: ForwardTargetChildKind::Star,
-            });
-        }
-        self.child_requests.reverse();
-        Ok(ModuleResolutionAction::Continue)
-    }
-
-    fn accept(
-        &mut self,
-        value: ModuleResolutionValue,
-        rust: &dyn RustSource,
-        token: QueryToken<'_>,
-        progress: Option<&dyn Fn() -> bool>,
-    ) -> ReferenceContextResult<()> {
-        let request = self
-            .awaiting
-            .take()
-            .expect("forward target child result has a request");
-        let ModuleResolutionValue::Files(files) = value else {
-            unreachable!("forward export child lookup returns files")
-        };
-        self.complete &= files.complete;
-        if files.complete
-            && files.value.is_empty()
-            && matches!(request.kind, ForwardTargetChildKind::Named)
-        {
-            let always = || true;
-            self.targets.extend(rust_member_reexport_targets_while(
-                rust,
-                token,
-                &request.importing_file,
-                &request.module_specifier,
-                &request.target_name,
-                progress.unwrap_or(&always),
-            )?);
-        } else {
-            self.child_results.push((files.value, request.target_name));
-        }
-        Ok(())
-    }
-}
-
 /// Follow a crate-root or dependency-crate module path through public facade
 /// exports. The crate-root helper above is retained for the explicit `crate::`
 /// path used by local module resolution; this variant also admits a routed
@@ -4278,66 +4183,6 @@ pub fn rust_usage_candidate_files(
         .collect()
 }
 
-pub fn trait_implementer_names(
-    rust: &dyn RustFactSource,
-    token: QueryToken<'_>,
-    trait_owner: &CodeUnit,
-    spellings: &[String],
-    keep_going: &dyn Fn() -> bool,
-) -> Result<HashSet<String>, RustCargoRouteError> {
-    let mut implementer_names = HashSet::default();
-    for file in impl_files_of_trait(rust, trait_owner, spellings)? {
-        if !keep_going() {
-            return Err(RustCargoRouteError::Cancelled);
-        }
-        let facts = rust.canonical_rust_hierarchy_source_facts(&file, keep_going)?;
-        let contexts = RustSourceContextIndex::new(facts.as_ref(), keep_going)?;
-        let types = rust_hierarchy_types_by_occurrence(facts.as_ref());
-
-        for impl_fact in &facts.items.impls {
-            if !keep_going() {
-                return Err(RustCargoRouteError::Cancelled);
-            }
-            if impl_fact.negation.is_some()
-                || !contexts.is_primary(facts.as_ref(), impl_fact.context)?
-            {
-                continue;
-            }
-            let Some(trait_occurrence) = impl_fact.trait_type else {
-                continue;
-            };
-            let Some(target_occurrence) = impl_fact.target_type else {
-                continue;
-            };
-            let target = types
-                .get(&target_occurrence)
-                .copied()
-                .expect("published impl target type has a type source fact");
-            if !rust_impl_resolves_to_trait_owner(
-                rust,
-                token,
-                &file,
-                facts.as_ref(),
-                &contexts,
-                impl_fact,
-                trait_occurrence,
-                &types,
-                trait_owner,
-                keep_going,
-            )? {
-                continue;
-            }
-            if let Some(name) = source_type_identifier(target) {
-                implementer_names.insert(name.to_string());
-            }
-        }
-    }
-    if !keep_going() {
-        return Err(RustCargoRouteError::Cancelled);
-    }
-    Ok(implementer_names)
-}
-
 fn rust_hierarchy_types_by_occurrence(
     facts: &RustHierarchySourceFacts,
 ) -> HashMap<SourceOccurrenceId, &RustTypeSourceFact> {
@@ -4349,44 +4194,6 @@ fn rust_hierarchy_types_by_occurrence(
         );
     }
     types
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "trait implementation resolution needs its file-scoped source indexes"
-)]
-fn rust_impl_resolves_to_trait_owner(
-    rust: &dyn RustFactSource,
-    token: QueryToken<'_>,
-    file: &ProjectFile,
-    facts: &RustHierarchySourceFacts,
-    contexts: &RustSourceContextIndex,
-    impl_fact: &RustImplSourceFact,
-    trait_occurrence: SourceOccurrenceId,
-    types: &HashMap<SourceOccurrenceId, &RustTypeSourceFact>,
-    trait_owner: &CodeUnit,
-    keep_going: &dyn Fn() -> bool,
-) -> ReferenceContextResult<bool> {
-    let trait_ref = types
-        .get(&trait_occurrence)
-        .copied()
-        .expect("published impl trait type has a type source fact");
-    let binder = contexts.visible_import_binder(facts, impl_fact.context, keep_going)?;
-    let Some(resolved_trait) = resolve_rust_hierarchy_source_ref(
-        rust,
-        token,
-        file,
-        contexts,
-        facts,
-        impl_fact.context,
-        &binder,
-        trait_ref,
-        |candidate| is_rust_trait_declaration(rust, candidate),
-    )?
-    else {
-        return Ok(false);
-    };
-    Ok(resolved_trait == *trait_owner)
 }
 
 /// The files that hold an `impl` of one trait.
@@ -4406,12 +4213,72 @@ fn rust_impl_resolves_to_trait_owner(
 /// introduces. Impls the relation could not bind, and impls whose subject has
 /// no nominal path (`impl Trait for u16`), are found only by those spellings,
 /// so a renamed import must be in the set for its impls to be nominated.
+///
+/// The impl rows come from the proof read, so a row the selected build does
+/// not prove never nominates a file. See
+/// [`RustFactSource::rust_trait_impl_rows_proof`].
 #[doc(hidden)]
-pub fn impl_files_of_trait(
+pub fn impl_files_of_trait_proof(
+    rust: &dyn RustFactSource,
+    trait_owner: &CodeUnit,
+    spellings: &SpellingSet,
+) -> Result<RustProofAnswer<Vec<ProjectFile>>, RustCargoRouteError> {
+    impl_files_of_trait_proof_while(rust, trait_owner, spellings, &|| true)
+}
+
+/// [`impl_files_of_trait_proof`] under a request's cancellation, checked
+/// between the rows and spellings it materialises.
+#[doc(hidden)]
+pub fn impl_files_of_trait_proof_while(
+    rust: &dyn RustFactSource,
+    trait_owner: &CodeUnit,
+    spellings: &SpellingSet,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<RustProofAnswer<Vec<ProjectFile>>, RustCargoRouteError> {
+    // A trait-applicability question: no header is read and no operation is
+    // opened. The caller bails on a partial census, so the files are the
+    // names' own nomination.
+    let completion = std::cell::RefCell::new(RustProofCompletion::Complete);
+    let value = impl_files_and_bound_impls_of_trait(
+        rust,
+        trait_owner,
+        &spellings.names,
+        keep_going,
+        &mut MountMemo::default(),
+        &|placed| {
+            let answer = rust.rust_trait_impl_rows_proof(placed)?;
+            completion.borrow_mut().merge(answer.completion);
+            Ok(answer.value)
+        },
+    )?
+    .0;
+    Ok(RustProofAnswer {
+        value,
+        completion: completion.into_inner(),
+    })
+}
+
+/// The files holding impls of a trait, and the impls its rows bind, as
+/// `(file, source impl declaration)`.
+type ImplFilesAndBoundImpls = (Vec<ProjectFile>, HashSet<(ProjectFile, u32)>);
+
+/// The impl files of a trait together with the impls the crate rows bind to
+/// the trait, as `(file, source impl declaration)`. A bound impl already
+/// states this trait, so its header needs no read.
+///
+/// `impl_rows` is the read the caller routes this nomination through, a proof
+/// read or a navigation read: which rows nominate a file is the caller's
+/// question, and the walk over them is the same either way.
+fn impl_files_and_bound_impls_of_trait(
     rust: &dyn RustFactSource,
     trait_owner: &CodeUnit,
     spellings: &[String],
-) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
+    keep_going: &dyn Fn() -> bool,
+    mounts: &mut MountMemo,
+    impl_rows: &dyn Fn(
+        &RustPlacedDeclaration,
+    ) -> Result<Vec<RustTraitImplRow>, RustCargoRouteError>,
+) -> Result<ImplFilesAndBoundImpls, RustCargoRouteError> {
     debug_assert!(
         spellings
             .iter()
@@ -4421,6 +4288,7 @@ pub fn impl_files_of_trait(
     );
     let live = rust.live_blobs();
     let mut files = Vec::new();
+    let mut bound = HashSet::default();
 
     // The trait's source can contain impls whose self type has no indexed
     // nominal identity, so no trait-impl row names that file. It is still a
@@ -4430,8 +4298,12 @@ pub fn impl_files_of_trait(
     }
 
     // Impls the relation bound: found by the trait's own placed declaration.
+    // A multi-mounted trait file has one row set for its several placements,
+    // so no row says which mount an impl binds: the rows still nominate the
+    // impl files, but no impl is bound and each header is read natively.
+    let rows_are_placed = !mounts.is_multi_mounted(rust, trait_owner.source());
     if let Some(blob) = live.oid_for_path(trait_owner.source()) {
-        let facts = rust.canonical_rust_hierarchy_source_facts(trait_owner.source(), &|| true)?;
+        let facts = rust.canonical_rust_hierarchy_source_facts(trait_owner.source(), keep_going)?;
         let rel_path = brokk_bifrost_core::path_utils::rel_path_string(trait_owner.source());
         for (declaration, unit) in &facts.declaration_units {
             if unit != trait_owner.physical_unit() {
@@ -4442,8 +4314,17 @@ pub fn impl_files_of_trait(
                 blob,
                 declaration: declaration.get(),
             };
-            for row in rust.rust_trait_impl_rows(&placed)? {
-                files.extend(live_file_at(rust, row.impl_blob, &row.impl_rel_path));
+            for row in impl_rows(&placed)? {
+                nomination_checkpoint(keep_going)?;
+                let Some(file) = live_file_at(rust, row.impl_blob, &row.impl_rel_path) else {
+                    continue;
+                };
+                if let Some(impl_declaration) = row.impl_declaration
+                    && rows_are_placed
+                {
+                    bound.insert((file.clone(), impl_declaration));
+                }
+                files.push(file);
             }
         }
     }
@@ -4456,7 +4337,9 @@ pub fn impl_files_of_trait(
     // The same rows also hold impls whose subject has no nominal path: they
     // persist in the structural impl family and are found by spelling too.
     for spelling in spellings {
+        nomination_checkpoint(keep_going)?;
         for unresolved in rust.rust_unresolved_trait_impl_files(spelling)? {
+            nomination_checkpoint(keep_going)?;
             files.extend(live_file_at(
                 rust,
                 unresolved.impl_blob,
@@ -4465,10 +4348,19 @@ pub fn impl_files_of_trait(
         }
     }
 
-    files.extend(macro_impl_files_of_trait(rust, trait_owner)?);
+    files.extend(macro_impl_files_of_trait(rust, spellings, keep_going)?);
     files.sort();
     files.dedup();
-    Ok(files)
+    Ok((files, bound))
+}
+
+/// The nomination's cancellation check, between rows and between spellings.
+fn nomination_checkpoint(keep_going: &dyn Fn() -> bool) -> Result<(), RustCargoRouteError> {
+    if keep_going() {
+        Ok(())
+    } else {
+        Err(RustCargoRouteError::Cancelled)
+    }
 }
 
 /// The files that could hold an impl of one trait inside a macro's token tree.
@@ -4477,17 +4369,22 @@ pub fn impl_files_of_trait(
 /// fact and no row describes it. It still decides enumerability -- a macro that
 /// can contribute an implementation means the trait's implementations are not
 /// exhaustively known -- so the files that could hold one have to be offered
-/// to the walk. The bound is the identifier and the macro bit together: a file
-/// that never writes this name inside a macro cannot expand to an impl of it.
+/// to the walk. Each visible spelling and the macro bit nominate files whose
+/// invocations could name the trait.
 pub(crate) fn macro_impl_files_of_trait(
     rust: &dyn RustFactSource,
-    trait_owner: &CodeUnit,
+    spellings: &[String],
+    keep_going: &dyn Fn() -> bool,
 ) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
     let live = rust.live_blobs();
     let mut files = Vec::new();
-    for (blob, context) in rust.rust_identifier_occurrence_blobs(trait_owner.identifier())? {
-        if context & RUST_OCCURRENCE_MACRO != 0 {
-            files.extend(live.paths_for_oid(blob));
+    for spelling in spellings {
+        nomination_checkpoint(keep_going)?;
+        for (blob, context) in rust.rust_identifier_occurrence_blobs(spelling)? {
+            nomination_checkpoint(keep_going)?;
+            if context & RUST_OCCURRENCE_MACRO != 0 {
+                files.extend(live.paths_for_oid(blob));
+            }
         }
     }
     Ok(files)
@@ -4498,10 +4395,29 @@ pub(crate) fn macro_impl_files_of_trait(
 pub struct RustTraitMemberImplementations {
     pub implementations: Vec<CodeUnit>,
     pub gaps: Vec<RustImplMemberIdentityGap>,
+    pub header_gaps: Vec<RustImplHeaderGap>,
+    pub completion: RustProofCompletion,
+    /// Set when the spelling census was partial: the scan read only the names
+    /// it had, claims no exclusion for any other impl, and this is the one gap
+    /// that says so.
+    pub census: Option<CensusGap>,
 }
 
 pub const IMPL_MEMBER_WITHOUT_DECLARATION_IDENTITY: &str =
     "impl member without declaration identity";
+
+/// An impl whose trait header is written as one of the trait's spellings and
+/// whose trait the native read could not prove. It may implement the trait, so
+/// the family is not exhaustively known.
+pub const IMPL_TRAIT_HEADER_NOT_PROVED: &str = "impl trait header not proved";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RustImplHeaderGap {
+    pub file: ProjectFile,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub cause: RustImplHeaderOpen,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustImplMemberIdentityGap {
@@ -4510,12 +4426,66 @@ pub struct RustImplMemberIdentityGap {
     pub end_byte: usize,
 }
 
-pub fn rust_trait_member_implementations(
+/// The workspace members that implement `trait_member`, read through the
+/// request's `headers` context: its cancellation and its one selected
+/// operation serve every file. `admits` is the request's file scope, applied
+/// before a file is read.
+pub fn rust_trait_member_implementations<'a>(
     rust: &dyn RustFactSource,
-    token: QueryToken<'_>,
+    headers: &mut dyn HierarchyReadContext<'a>,
     trait_member: &CodeUnit,
-    trait_spellings: &dyn Fn(&CodeUnit) -> Vec<String>,
+    trait_spellings: &dyn Fn(&CodeUnit) -> Result<SpellingSet, RustCargoRouteError>,
+    admits: &dyn Fn(&ProjectFile) -> bool,
 ) -> ReferenceContextResult<Option<RustTraitMemberImplementations>> {
+    let completion = std::cell::RefCell::new(RustProofCompletion::Complete);
+    let mut result = rust_trait_member_implementations_walk(
+        rust,
+        headers,
+        trait_member,
+        trait_spellings,
+        admits,
+        &|placed| {
+            let answer = rust.rust_trait_impl_rows_proof(placed)?;
+            completion.borrow_mut().merge(answer.completion);
+            Ok(answer.value)
+        },
+        &|header, owner| header.implements(owner),
+    )?;
+    if let Some(found) = &mut result {
+        found.completion = completion.into_inner();
+    }
+    Ok(result)
+}
+
+/// Find source implementations, including candidates from inactive placements.
+pub fn rust_trait_member_implementations_navigation<'a>(
+    rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
+    trait_member: &CodeUnit,
+    trait_spellings: &dyn Fn(&CodeUnit) -> Result<SpellingSet, RustCargoRouteError>,
+    admits: &dyn Fn(&ProjectFile) -> bool,
+) -> ReferenceContextResult<Option<RustTraitMemberImplementations>> {
+    rust_trait_member_implementations_walk(
+        rust,
+        headers,
+        trait_member,
+        trait_spellings,
+        admits,
+        &|placed| rust.rust_trait_impl_rows_navigation(placed),
+        &|header, owner| header.navigation_implements(owner),
+    )
+}
+
+fn rust_trait_member_implementations_walk<'a>(
+    rust: &dyn RustFactSource,
+    headers: &mut dyn HierarchyReadContext<'a>,
+    trait_member: &CodeUnit,
+    trait_spellings: &dyn Fn(&CodeUnit) -> Result<SpellingSet, RustCargoRouteError>,
+    admits: &dyn Fn(&ProjectFile) -> bool,
+    rows: &dyn Fn(&RustPlacedDeclaration) -> Result<Vec<RustTraitImplRow>, RustCargoRouteError>,
+    project: &dyn Fn(&RustImplTraitHeader, &CodeUnit) -> Implements,
+) -> ReferenceContextResult<Option<RustTraitMemberImplementations>> {
+    let keep_going = headers.keep_going();
     let Some(trait_owner) = rust.parent_of(trait_member) else {
         return Ok(None);
     };
@@ -4529,15 +4499,88 @@ pub fn rust_trait_member_implementations(
 
     let mut implementations = Vec::new();
     let mut gaps = Vec::new();
+    // The gaps in the order they were found, and the set that dedups them.
+    let mut header_gaps = Vec::new();
+    let mut header_gap_set = HashSet::default();
     let mut seen = HashSet::default();
-    for file in impl_files_of_trait(rust, &trait_owner, &trait_spellings(&trait_owner))? {
-        let facts = rust.canonical_rust_hierarchy_source_facts(&file, &|| true)?;
-        let contexts = RustSourceContextIndex::new(facts.as_ref(), &|| true)?;
+    // A partial census keeps the names it read (the trait's own name is always
+    // among them) and claims no exclusion; cancellation is an error.
+    let set = trait_spellings(&trait_owner)?;
+    let census = set.gap();
+    let mut spellings = set.names;
+    if !spellings
+        .iter()
+        .any(|spelling| spelling == trait_owner.identifier())
+    {
+        spellings.push(trait_owner.identifier().to_owned());
+    }
+    let mut mounts = MountMemo::default();
+    let (files, bound) = impl_files_and_bound_impls_of_trait(
+        rust,
+        &trait_owner,
+        &spellings,
+        keep_going,
+        &mut mounts,
+        rows,
+    )?;
+    for file in files {
+        reference_context_checkpoint(keep_going)?;
+        // The request's scope is applied before anything of the file is read:
+        // an excluded file contributes no fact read, no header read and no gap.
+        if !admits(&file) {
+            continue;
+        }
+        let facts = rust.canonical_rust_hierarchy_source_facts(&file, keep_going)?;
+        let contexts = RustSourceContextIndex::new(facts.as_ref(), keep_going)?;
         let types = rust_hierarchy_types_by_occurrence(facts.as_ref());
         let mut declarations: HashMap<SourceDeclarationId, Vec<&CodeUnit>> = HashMap::default();
         for (declaration, unit) in &facts.declaration_units {
             declarations.entry(*declaration).or_default().push(unit);
         }
+
+        // The rows already bind some impls to this trait, unless a row cannot
+        // be trusted: a multi-mounted file's row carries one placement's unit
+        // and a cfg-conditional impl's row cannot say which world binds it.
+        // Every other impl is read natively only if it is spelled as the
+        // trait (or has no nominal spelling); any other spelling cannot be
+        // this trait's impl and is excluded before the read.
+        let multi_mounted = mounts.is_multi_mounted(rust, &file);
+        let bound_here: Vec<_> = facts
+            .items
+            .impls
+            .iter()
+            .filter(|fact| bound.contains(&(file.clone(), fact.declaration.get())))
+            .map(|fact| fact.declaration)
+            .collect();
+        let conditional = if multi_mounted {
+            bound_here.iter().copied().collect()
+        } else {
+            headers.cfg_conditional(&file, facts.as_ref(), &bound_here)?
+        };
+        let is_bound = |impl_fact: &RustImplSourceFact| {
+            !multi_mounted
+                && bound.contains(&(file.clone(), impl_fact.declaration.get()))
+                && !conditional.contains(&impl_fact.declaration)
+        };
+        let spelling_set: HashSet<&str> = spellings.iter().map(String::as_str).collect();
+        let mut residual = Vec::new();
+        for impl_fact in &facts.items.impls {
+            reference_context_checkpoint(keep_going)?;
+            let Some(trait_occurrence) = impl_fact.trait_type else {
+                continue;
+            };
+            if impl_fact.negation.is_none()
+                && !is_bound(impl_fact)
+                && source_type_identifier(types[&trait_occurrence])
+                    .is_none_or(|name| spelling_set.contains(name))
+                && contexts.is_primary(facts.as_ref(), impl_fact.context)?
+            {
+                residual.push(impl_fact.declaration);
+            }
+        }
+        let read = headers.read(&file, facts.as_ref(), &residual)?;
+        assert_eq!(read.len(), residual.len(), "one header answer per impl");
+        let answers: HashMap<_, _> = residual.into_iter().zip(read).collect();
 
         for impl_fact in &facts.items.impls {
             if !contexts.is_primary(facts.as_ref(), impl_fact.context)?
@@ -4545,22 +4588,36 @@ pub fn rust_trait_member_implementations(
             {
                 continue;
             }
-            let Some(trait_occurrence) = impl_fact.trait_type else {
+            if impl_fact.trait_type.is_none() {
                 continue;
-            };
-            if !rust_impl_resolves_to_trait_owner(
-                rust,
-                token,
-                &file,
-                facts.as_ref(),
-                &contexts,
-                impl_fact,
-                trait_occurrence,
-                &types,
-                &trait_owner,
-                &|| true,
-            )? {
-                continue;
+            }
+            if !is_bound(impl_fact) {
+                // Not read: spelled as another trait, so not this one's impl.
+                let Some(header) = answers.get(&impl_fact.declaration) else {
+                    continue;
+                };
+                match project(header, &trait_owner) {
+                    Implements::Proved => {}
+                    // Proved another trait or an external one: not this
+                    // trait's impl, and no gap.
+                    Implements::Excluded => continue,
+                    // Unproved, and spelled as the trait: it may be this
+                    // trait's impl, so the family is not exhaustively known.
+                    Implements::Gap(gap) => {
+                        let (start_byte, end_byte) =
+                            facts.declaration_spans[impl_fact.declaration.index()];
+                        let gap = RustImplHeaderGap {
+                            file: file.clone(),
+                            start_byte,
+                            end_byte,
+                            cause: gap.cause,
+                        };
+                        if header_gap_set.insert(gap.clone()) {
+                            header_gaps.push(gap);
+                        }
+                        continue;
+                    }
+                }
             }
             let expected_syntax_kind = match member_kind {
                 RustTraitMemberKind::AssociatedType => "type_item",
@@ -4608,6 +4665,9 @@ pub fn rust_trait_member_implementations(
     Ok(Some(RustTraitMemberImplementations {
         implementations,
         gaps,
+        header_gaps,
+        census,
+        completion: RustProofCompletion::Complete,
     }))
 }
 
@@ -5338,6 +5398,31 @@ pub fn resolve_direct_import_files_with(
 }
 
 #[cfg(test)]
+mod proof_completion_tests {
+    use super::{
+        RustGeneratedSurfaceReason as Reason, RustProofCause as Cause,
+        RustProofCompletion as Completion,
+    };
+
+    #[test]
+    fn independent_open_causes_are_unique_and_deterministic() {
+        let missing = Cause::GeneratedSurface(Reason::MissingProperty);
+        let generated = Cause::GeneratedSurface(Reason::GeneratedSurface);
+        let open = |first| Completion::Open {
+            first,
+            rest: Vec::new(),
+        };
+        let mut left = open(missing.clone());
+        left.merge(open(generated.clone()));
+        left.merge(open(missing.clone()));
+        let mut right = open(generated);
+        right.merge(open(missing));
+        assert_eq!(left, right);
+        assert!(matches!(left, Completion::Open { rest, .. } if rest.len() == 1));
+    }
+}
+
+#[cfg(test)]
 mod fact_source_coverage_guard {
     // Every set-membership read needs wrapper recording or a documented enclosing
     // recompute-verified lookup. Other methods name their content/capability cover.
@@ -5399,6 +5484,10 @@ mod fact_source_coverage_guard {
             "(b) Ancestor-relative candidate selection in usage_queries.rs. Usages / Importers recomputation covers the verified bindings, as for rust_import_target_blobs.",
         ),
         (
+            "rust_module_import_candidate_aliases",
+            "(a) RustModuleImportCandidateInventory records and replays selected alias spellings together with candidate blobs.",
+        ),
+        (
             "rust_module_import_candidate_blobs",
             "(a) RustModuleImportCandidateInventory, M:2366; shared reader store/rust_inventory.rs:131.",
         ),
@@ -5407,20 +5496,24 @@ mod fact_source_coverage_guard {
             "(b) No production caller found by repository-wide name search; trait and implementation only.",
         ),
         (
-            "rust_traits_implemented_by",
-            "(a) RustTraitsImplementedByInventory: wrapper records the subject placed-declaration question; shared selected bound endpoint reader reverses trait/subject endpoint roles, uses topology/context completeness readiness, and owned replay verifies the same digest. Sole caller hierarchy.rs:295.",
+            "rust_traits_implemented_by_proof",
+            "(a) RustTraitsImplementedByInventory: wrapper records the subject placed-declaration question; shared selected bound endpoint reader reverses trait/subject endpoint roles, uses topology/context completeness readiness, and owned replay verifies the same digest. Sole caller rust_direct_ancestors_answer.",
         ),
         (
-            "rust_types_implementing",
-            "(b) Sole production caller rust_direct_descendants, hierarchy.rs:378 -> RustAnalyzer hierarchy provider -> MultiAnalyzer complete_workspace_descendants; records Descendants at multi_analyzer.rs:1405, recomputed at read_verification.rs:1708.",
+            "rust_types_implementing_proof",
+            "(b) Derived from rust_trait_impl_rows_proof's recorded RustBoundTraitImplInventory rows. Sole production caller rust_direct_descendants -> RustAnalyzer hierarchy provider -> MultiAnalyzer complete_workspace_descendants; records Descendants at multi_analyzer.rs:1405, recomputed at read_verification.rs:1708.",
         ),
         (
-            "rust_trait_impl_rows",
-            "(a) RustBoundTraitImplInventory: shared selected-summary reader now records the placed trait question and sorted bound rows at this wrapper.",
+            "rust_trait_impl_rows_navigation",
+            "(a) RustBoundTraitImplInventory: shared selected-summary reader records the placed trait question and sorted bound rows at this wrapper. Navigation caller: impl_files_and_bound_impls_of_trait (rust_trait_member_implementations), where a row-bound impl of a single-mounted file needs no header read.",
         ),
         (
-            "rust_traits_of_impl",
-            "(b) Sole production caller hierarchy.rs:699 row_trait_of_impl_member -> owning_trait_of_member -> rust_member_family_of; ProcedureDispatch boundary traced below.",
+            "rust_trait_impl_rows_proof",
+            "(a) Wraps rust_trait_impl_rows_navigation, so it records the same RustBoundTraitImplInventory question and replays the same digest. Proof callers: TraitImplPlan (family walk, owner selection) and impl_files_of_trait_proof (trait applicability).",
+        ),
+        (
+            "rust_traits_of_impl_proof",
+            "(b) Sole production caller row_trait_of_impl_member -> owning_trait_of_member -> rust_member_family_of; ProcedureDispatch boundary traced below.",
         ),
         (
             "rust_item_macro_decisions",
@@ -5432,7 +5525,7 @@ mod fact_source_coverage_guard {
         ),
         (
             "rust_trait_impl_spellings",
-            "(b) Only production caller hierarchy.rs:564 trait_spellings -> TraitImplPlan -> member-family; ProcedureDispatch boundary. Fourth kind's impl blob identity would also detect changed bound impl spelling.",
+            "(b) TraitImplPlan serves member-family and owner-selection; its bound-impl inventory records impl blob identities, which detect changed bound impl spellings. Member-family dispatch also has the ProcedureDispatch boundary.",
         ),
         (
             "rust_alias_blobs_mentioning",
@@ -5465,6 +5558,10 @@ mod fact_source_coverage_guard {
         (
             "canonical_rust_hierarchy_source_facts",
             "(b) Per-file source facts, not workspace candidate enumeration.",
+        ),
+        (
+            "hierarchy_read_context",
+            "(b) Request-local read context of impl trait headers. Each header is one selected native point answer in the reader's single lazily opened operation; the operation-open receipt is replayed into the calling ledger on every read and the point reads go through the operation read frame. Callers: hierarchy.rs residual impl headers, graph_support rust_trait_member_implementations, owner_selection, std_types trait_signature_target.",
         ),
         (
             "live_blobs",

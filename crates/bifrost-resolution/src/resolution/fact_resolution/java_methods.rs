@@ -578,6 +578,7 @@ impl FactEvaluation<'_, '_> {
             .map(|row| (row.definition, row))
             .collect::<HashMap<_, _>>();
         let mut removed = HashSet::default();
+        let mut access_denied = Vec::new();
         let mut unresolved = false;
         for &target in answer.targets() {
             if self.poll_cancelled() {
@@ -612,6 +613,7 @@ impl FactEvaluation<'_, '_> {
                 continue;
             };
             if visibility == DeclaredVisibility::Private {
+                access_denied.push(target);
                 removed.insert(target);
                 continue;
             }
@@ -637,6 +639,7 @@ impl FactEvaluation<'_, '_> {
                             if method.package.same_known_package(&declaration.package)
                                 == Some(false) =>
                         {
+                            access_denied.push(target);
                             removed.insert(target);
                             break;
                         }
@@ -739,6 +742,10 @@ impl FactEvaluation<'_, '_> {
             .into_iter()
             .filter(|target| !removed.contains(target))
             .collect::<Vec<_>>();
+        if targets.is_empty() && !access_denied.is_empty() {
+            completion =
+                completion.combine(&self.access_denied_for_targets(reference, &access_denied)?);
+        }
         let witnesses = witnesses
             .into_vec()
             .into_iter()

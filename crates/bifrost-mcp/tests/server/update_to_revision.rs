@@ -115,6 +115,17 @@ fn init_workspace() -> (
     git2::Repository,
     SearchToolsService,
 ) {
+    init_workspace_with_extra_files(&[])
+}
+
+fn init_workspace_with_extra_files(
+    extra: &[(&str, &str)],
+) -> (
+    WorkspaceGuards,
+    PathBuf,
+    git2::Repository,
+    SearchToolsService,
+) {
     let ignore_home = crate::common::ignore_home::IsolatedIgnoreHome::new();
     let temp = tempfile::tempdir().expect("workspace");
     let root = temp.path().canonicalize().expect("absolute root");
@@ -138,6 +149,9 @@ fn init_workspace() -> (
     );
     write(&root, "src/listed.rs", "pub fn probe_listed_before() {}\n");
     commit_paths(&repo, &root, &COMMIT_1_PATHS, "commit 1");
+    for (relative, text) in extra {
+        write(&root, relative, text);
+    }
     precreate_default_store(&root);
     // Establish a quiet window past the 2s filesystem ctime granularity so the
     // initial build's ignore receipt certifies and records commit 1.
@@ -576,6 +590,9 @@ fn refuses_ignored_packs_json_edit() {
 }
 
 #[test]
+#[hardwon(
+    "#21120: lazy resolution preparation must read the snapshot blob, not a dirty working tree"
+)]
 fn refuses_dirty_file_in_plain_mode() {
     let (_temp, root, repo, service) = init_workspace();
     let commit1 = head_oid(&repo);
@@ -590,6 +607,34 @@ fn refuses_dirty_file_in_plain_mode() {
         search_symbols(&service, "probe_alpha_before")
             .to_string()
             .contains("probe_alpha_before")
+    );
+}
+
+#[test]
+#[hardwon(
+    "#21120: a tracked snapshot blob that is not in Git must keep lazy resolution failing closed"
+)]
+fn dirty_uncommitted_snapshot_source_still_refuses_resolution() {
+    // `src/edited.rs` is tracked by commit 1, but the service builds while it
+    // carries uncommitted content, so the snapshot blob is in no Git object.
+    // HEAD still has a different blob for this path: a path-based lookup would
+    // quietly prepare HEAD's content and answer, which this test rejects.
+    let (_temp, root, _repo, service) = init_workspace_with_extra_files(&[(
+        "src/edited.rs",
+        "pub fn probe_dirty_snapshot_before() {}\n",
+    )]);
+    write(
+        &root,
+        "src/edited.rs",
+        "pub fn probe_dirty_snapshot_after() {}\n",
+    );
+    assert_refused(
+        service.call_tool_value(
+            "search_symbols",
+            json!({"patterns": ["probe_dirty_snapshot_before"], "include_tests": true, "limit": 100}),
+        ),
+        "resolution_not_prepared",
+        false,
     );
 }
 

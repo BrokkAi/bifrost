@@ -2,7 +2,8 @@ use crate::query::QueryValueKind;
 use crate::structural::{
     ContractCaseKind, ContractConstructorVariant, ContractErrorOriginKind, GuardedPathAsyncMode,
     GuardedPathContinuationKind, GuardedPathDirection, GuardedPathEventKind,
-    GuardedPathFeasibility, GuardedPathRaiseCertainty,
+    GuardedPathFeasibility, GuardedPathRaiseCertainty, ValueTransferDirection,
+    ValueTransferEndpointKind, ValueTransferPort, ValueTransferProof,
 };
 use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 use serde::{Deserialize, Serialize};
@@ -162,10 +163,14 @@ pub struct CodeQueryRowField {
     /// Which file a `StableId` value is unique within; see
     /// [`CodeQueryIdentityScope`].
     pub identity_scope: CodeQueryIdentityScope,
+    /// The scalar is a same-file program-point wire ID.
+    pub program_point_wire_id: bool,
     /// A specifically audited join-key producer, or no join capability.
     pub join_key: Option<CodeQueryJoinKey>,
     /// A derived field read only by an explicit predicate or projection.
     pub explicit_only: bool,
+    /// Resolve this field from the retained row path envelope.
+    pub row_envelope_path: bool,
 }
 
 impl CodeQueryRowField {
@@ -229,8 +234,10 @@ impl CodeQueryRowField {
             nullable: false,
             value_domain: None,
             identity_scope: default_identity_scope(scalar_type),
+            program_point_wire_id: false,
             join_key: None,
             explicit_only: false,
+            row_envelope_path: false,
         }
     }
 
@@ -245,8 +252,10 @@ impl CodeQueryRowField {
             nullable: true,
             value_domain: None,
             identity_scope: default_identity_scope(scalar_type),
+            program_point_wire_id: false,
             join_key: None,
             explicit_only: false,
+            row_envelope_path: false,
         }
     }
 
@@ -265,8 +274,10 @@ impl CodeQueryRowField {
             nullable: false,
             value_domain: Some(value_domain),
             identity_scope: CodeQueryIdentityScope::NotAnIdentifier,
+            program_point_wire_id: false,
             join_key: None,
             explicit_only: false,
+            row_envelope_path: false,
         }
     }
 
@@ -285,8 +296,10 @@ impl CodeQueryRowField {
             nullable: true,
             value_domain: Some(value_domain),
             identity_scope: CodeQueryIdentityScope::NotAnIdentifier,
+            program_point_wire_id: false,
             join_key: None,
             explicit_only: false,
+            row_envelope_path: false,
         }
     }
 
@@ -299,6 +312,11 @@ impl CodeQueryRowField {
     /// An optional enum field whose producer's vocabulary cannot be enumerated.
     pub const fn optional_open_enum(name: &'static str, reason: &'static str) -> Self {
         Self::optional_constrained_enum(name, CodeQueryEnumDomain::Unenumerable(reason))
+    }
+
+    pub const fn from_row_envelope_path(mut self) -> Self {
+        self.row_envelope_path = true;
+        self
     }
 
     /// Omit an on-demand field from default whole-row projections.
@@ -351,6 +369,18 @@ impl CodeQueryRowField {
         );
         Self {
             identity_scope: CodeQueryIdentityScope::RowFilePathScoped,
+            ..self
+        }
+    }
+
+    /// Mark a row-file-scoped program-point wire ID for cross-domain joins.
+    pub const fn program_point_wire_id(self) -> Self {
+        assert!(matches!(
+            self.identity_scope,
+            CodeQueryIdentityScope::RowFilePathScoped
+        ));
+        Self {
+            program_point_wire_id: true,
             ..self
         }
     }
@@ -1421,7 +1451,16 @@ macro_rules! detailed_row_domains {
 
             /// Default whole-row projection excludes explicitly demanded fields.
             pub fn default_row_fields(self) -> impl Iterator<Item = &'static CodeQueryRowField> {
-                self.row_fields().iter().filter(|field| !field.explicit_only)
+                self.stored_unit_row_fields().filter(|field| !field.explicit_only)
+            }
+
+            /// Fields retained separately from the row's path envelope.
+            pub fn stored_unit_row_fields(self) -> impl Iterator<Item = &'static CodeQueryRowField> {
+                self.row_fields().iter().filter(|field| !field.row_envelope_path)
+            }
+
+            pub fn is_row_envelope_path_field(self, name: &str) -> bool {
+                self.row_fields().iter().any(|field| field.name == name && field.row_envelope_path)
             }
 
         }
@@ -1441,6 +1480,7 @@ macro_rules! rql_detailed_row_registry {
         display_range: |value| value.node_range,
         identities: Primary,
         fields: [
+                    CodeQueryRowField::required("path", Scalar::String).from_row_envelope_path(),
                     CodeQueryRowField::optional("id", Scalar::StableId).row_file_path_scoped(),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::optional("parent_ast_id", Scalar::StableId),
@@ -1489,6 +1529,7 @@ macro_rules! rql_detailed_row_registry {
         display_range: |value| value.node_range,
         identities: Primary,
         fields: [
+                    CodeQueryRowField::required("path", Scalar::String).from_row_envelope_path(),
                     CodeQueryRowField::optional("id", Scalar::DeclarationIdentity).join_key(CodeQueryJoinKey::Declaration),
                     CodeQueryRowField::optional("site_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
@@ -1734,6 +1775,7 @@ macro_rules! rql_detailed_row_registry {
         display_range: |value| Some(value.range),
         identities: Call,
         fields: [
+                    CodeQueryRowField::required("path", Scalar::String).from_row_envelope_path(),
                     CodeQueryRowField::optional("site_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("program_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("caller_id", Scalar::DeclarationIdentity).join_key(CodeQueryJoinKey::Caller),
@@ -1925,6 +1967,7 @@ macro_rules! rql_detailed_row_registry {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
+                    CodeQueryRowField::required("path", Scalar::String).from_row_envelope_path(),
                     CodeQueryRowField::required("id", Scalar::StableId),
                     CodeQueryRowField::required("site_id", Scalar::StableId),
                     CodeQueryRowField::required("site_ast_id", Scalar::StableId),
@@ -1993,10 +2036,12 @@ macro_rules! rql_detailed_row_registry {
         // language adapter publishes yet: a language that gains the fact
         // adds a value, not a column.
         fields: [
+                    CodeQueryRowField::required("path", Scalar::String).from_row_envelope_path(),
                     CodeQueryRowField::required("id", Scalar::StableId),
                     CodeQueryRowField::required("site_id", Scalar::StableId),
                     CodeQueryRowField::required("site_ast_id", Scalar::StableId),
-                    CodeQueryRowField::optional("program_point_id", Scalar::StableId).path_scoped(),
+                    // Same-file invoke point, asserted at semantic lookup.
+                    CodeQueryRowField::optional("program_point_id", Scalar::StableId).row_file_path_scoped().program_point_wire_id(),
                     CodeQueryRowField::optional("group_id", Scalar::StableId),
                     CodeQueryRowField::optional("argument_id", Scalar::StableId),
                     CodeQueryRowField::optional("binding_id", Scalar::StableId),
@@ -2267,7 +2312,10 @@ macro_rules! rql_detailed_row_registry {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("id", Scalar::StableId).row_file_path_scoped(),
+                    // Wording copied from ResultContractUse.acquisition_id. All current
+                    // producers are same-file (asserted in result_contract_failure_use_expansion);
+                    // id folds consumer_point_id, a program_point_wire_id of that procedure.
                     CodeQueryRowField::required("acquisition_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
                     CodeQueryRowField::required("acquisition_site_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
                     CodeQueryRowField::required("acquisition_site_ast_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
@@ -2304,7 +2352,7 @@ macro_rules! rql_detailed_row_registry {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("id", Scalar::StableId).row_file_path_scoped(),
                     CodeQueryRowField::required("procedure_id", Scalar::StableId).row_file_path_scoped(),
                     CodeQueryRowField::required("operation_point_id", Scalar::StableId).row_file_path_scoped(),
                     CodeQueryRowField::required("subject_value_id", Scalar::Integer),
@@ -3081,8 +3129,9 @@ macro_rules! rql_detailed_row_registry {
                         "exit_partition",
                         value_domain::CONTROL_EXIT_PARTITION
                     ),
-                    CodeQueryRowField::required("source_id", Scalar::StableId).path_scoped(),
-                    CodeQueryRowField::required("target_id", Scalar::StableId).path_scoped(),
+                    // Both endpoints are wire IDs of the row's procedure, asserted at projection.
+                    CodeQueryRowField::required("source_id", Scalar::StableId).row_file_path_scoped().program_point_wire_id(),
+                    CodeQueryRowField::required("target_id", Scalar::StableId).row_file_path_scoped().program_point_wire_id(),
                     CodeQueryRowField::required_enum(
                         "source_boundary",
                         value_domain::PROGRAM_POINT_BOUNDARY
@@ -3156,6 +3205,21 @@ macro_rules! rql_detailed_row_registry {
             CodeQueryRowField::required_enum("origin_kind", ContractErrorOriginKind::LABELS),
             CodeQueryRowField::required("operand_count", Scalar::Integer),
             CodeQueryRowField::required("open_operand_count", Scalar::Integer),
+            CodeQueryRowField::required("guard_count", Scalar::Integer),
+            CodeQueryRowField::required_enum("feasibility", GuardedPathFeasibility::LABELS),
+            CodeQueryRowField::required("open_count", Scalar::Integer),
+            CodeQueryRowField::required("complete", Scalar::Boolean),
+        ],
+    },
+    ValueTransfer => "value_transfer" {
+        display_range: |value| value.selected_port.site.as_ref().and_then(|site| site.range),
+        identities: None,
+        fields: [
+            CodeQueryRowField::required_enum("direction", ValueTransferDirection::LABELS),
+            CodeQueryRowField::required_enum("port", ValueTransferPort::LABELS),
+            CodeQueryRowField::required_enum("source_kind", ValueTransferEndpointKind::LABELS),
+            CodeQueryRowField::required_enum("proof", ValueTransferProof::LABELS),
+            CodeQueryRowField::required("transfer_count", Scalar::Integer),
             CodeQueryRowField::required("guard_count", Scalar::Integer),
             CodeQueryRowField::required_enum("feasibility", GuardedPathFeasibility::LABELS),
             CodeQueryRowField::required("open_count", Scalar::Integer),
@@ -3830,6 +3894,8 @@ mod toy_domain {
                 .collect::<Vec<_>>(),
             ["id", "kind"]
         );
+        assert_eq!(ToyDomain::Widget.stored_unit_row_fields().count(), 2);
+        assert!(!ToyDomain::Widget.is_row_envelope_path_field("id"));
         assert_eq!(
             fields[1].value_domain,
             Some(CodeQueryEnumDomain::Labels(&["round", "square"])),

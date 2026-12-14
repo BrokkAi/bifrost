@@ -2097,6 +2097,8 @@ impl<Function> ModelTransfer<Function> {
 /// `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallModel<Function = TaintEdgeFunction> {
+    /// Proven absent returned variants. A model retaining dispatch never carries this witness.
+    pub absent_returned_variants: Box<[PartialFlowPort]>,
     pub transfers: Vec<ModelTransfer<Function>>,
     /// The selected schema-35 model carries typed endpoint paths. Its exact
     /// component transfers can answer returned-member demands.
@@ -2159,8 +2161,20 @@ impl<Function> CallModel<Function> {
                 }
             }
         }
-        if refusal == ModelOutputRefusal::ReturnedMemberNotDescribed && described {
-            return None;
+        if refusal == ModelOutputRefusal::ReturnedMemberNotDescribed {
+            if described {
+                return None;
+            }
+            if endpoint_projections
+                && let PartialFlowPort::Heap { root, selectors, .. } = demand
+                && let Some(head) = selectors.first()
+                && self.absent_returned_variants.iter().any(|absent| {
+                    matches!(absent, PartialFlowPort::Heap { root: absent_root, selectors: absent_selectors, .. }
+                        if absent_root == root && absent_selectors.first() == Some(head))
+                })
+            {
+                return None;
+            }
         }
         Some(refusal)
     }

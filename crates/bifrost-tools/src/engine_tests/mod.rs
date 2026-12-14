@@ -33,7 +33,7 @@ impl SavedEditAnalyzer for brokk_bifrost_analysis::analyzer::workspace::Workspac
 }
 use brokk_bifrost_go_analysis::persist_live_go_sources_for_test;
 
-fn ensure_test_analyzer_resolution(
+pub(crate) fn ensure_test_analyzer_resolution(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
 ) {
     let cancellation = brokk_bifrost_core::CancellationToken::new();
@@ -47,6 +47,39 @@ fn ensure_test_analyzer_resolution(
         ),
         "{outcome:?}"
     );
+}
+
+pub(crate) struct StatisticsDisabled {
+    previous: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl StatisticsDisabled {
+    pub(crate) fn new() -> Self {
+        let lock = brokk_bifrost_store::analyzer::store::planner_statistics::rust_tests_test_support::statistics_env_lock()
+            .lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os(brokk_bifrost_core::cache_gc::STORE_STATISTICS_ENV);
+        // SAFETY: the environment lock is held and nextest isolates this test.
+        unsafe { std::env::set_var(brokk_bifrost_core::cache_gc::STORE_STATISTICS_ENV, "off") };
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for StatisticsDisabled {
+    fn drop(&mut self) {
+        // SAFETY: the environment lock remains held until this guard is dropped.
+        unsafe {
+            match &self.previous {
+                Some(value) => {
+                    std::env::set_var(brokk_bifrost_core::cache_gc::STORE_STATISTICS_ENV, value)
+                }
+                None => std::env::remove_var(brokk_bifrost_core::cache_gc::STORE_STATISTICS_ENV),
+            }
+        }
+    }
 }
 
 fn build_resolution_workspace_for_test(
@@ -97,6 +130,32 @@ fn run_with_empty_java_home(test: &str) -> bool {
 
 /// One concrete store as the engine-visible shared handle analysis holds.
 #[cfg(any(test, feature = "test-support"))]
+/// Runs `test_path` in a child test process with `selector` set to `1` and
+/// returns `true`; returns `false` when this process already has the selector,
+/// so the caller is that child.
+fn run_in_selector_child(selector: &str, test_path: &str) -> bool {
+    if std::env::var_os(selector).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_path, "--nocapture"])
+        .env(selector, "1")
+        .env("JAVA_HOME", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    true
+}
+
 pub(crate) fn shared_store_for_test(
     store: std::sync::Arc<brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore>,
 ) -> std::sync::Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore> {
@@ -443,6 +502,8 @@ mod jvm_adapter_analyzer_store_relational_query_tests;
 
 mod jvm_adapter_analyzer_store_resolution_operation_java_tests_root;
 
+mod jvm_name_keyed_gap_tests;
+
 mod jvm_adapter_analyzer_store_resolution_producer_tests_root;
 
 mod jvm_adapter_analyzer_store_resolution_publication_tests_root;
@@ -549,6 +610,27 @@ mod usage_answer_coverage;
 mod workspace_selection;
 
 mod rust_reverse_exports_summary_id_tests;
+
+#[cfg(test)]
+pub(crate) fn prepare_rust_resolution(
+    workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+) {
+    let token = brokk_bifrost_analysis::CancellationToken::new();
+    let result = workspace
+        .ensure_resolution_for_languages(
+            &[brokk_bifrost_core::analyzer::Language::Rust],
+            &token,
+            &token,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{result:?}"
+    );
+}
 
 #[cfg(test)]
 pub(crate) fn prepare_python_resolution(

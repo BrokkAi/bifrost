@@ -366,6 +366,7 @@ pub struct McpServerSpec {
     pub instructions: String,
     pub tool_names: HashSet<String>,
     pub tool_descriptors: Vec<Value>,
+    pub(crate) workspace_readiness: HashMap<String, WorkspaceReadinessRequirement>,
 }
 
 /// Checks `BIFROST_MCP_REQUEST_BUDGET_SECS` once at server startup, so a bad
@@ -536,6 +537,7 @@ pub fn build_server_spec_with_hidden(
         ));
     }
     let mut tool_names = HashSet::with_capacity(tool_descriptors.len());
+    let mut workspace_readiness = HashMap::with_capacity(tool_descriptors.len());
     for descriptor in &mut tool_descriptors {
         let Some(name) = descriptor
             .get("name")
@@ -544,6 +546,14 @@ pub fn build_server_spec_with_hidden(
         else {
             return Err("tool descriptor missing string name".to_string());
         };
+        workspace_readiness.insert(
+            name.clone(),
+            crate::mcp_common::workspace_readiness(descriptor),
+        );
+        descriptor
+            .as_object_mut()
+            .expect("tool descriptor is an object")
+            .remove(WORKSPACE_READINESS_MARKER);
         let Some(description) = descriptor.get("description").and_then(Value::as_str) else {
             return Err(format!(
                 "tool descriptor `{name}` missing string description"
@@ -577,6 +587,7 @@ pub fn build_server_spec_with_hidden(
         instructions,
         tool_names,
         tool_descriptors,
+        workspace_readiness,
     })
 }
 
@@ -1536,6 +1547,67 @@ fn rendered_text_for_output(output: &ToolOutput) -> Option<String> {
         ToolOutput::Structured { rendered_text, .. } => rendered_text.clone(),
         ToolOutput::Text(text) => Some(text.clone()),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceReadinessRequirement {
+    Required,
+    Exempt,
+    /// Exempt only when the request provides the named string argument with the
+    /// declared value; missing or other values remain readiness-gated so
+    /// shared-cache paths return `workspace_not_ready` promptly during startup.
+    ExemptWhenStringArgEquals {
+        arg: String,
+        value: String,
+    },
+}
+
+impl WorkspaceReadinessRequirement {
+    pub(crate) fn requires_workspace(&self, arguments: &Value) -> bool {
+        match self {
+            Self::Required => true,
+            Self::Exempt => false,
+            Self::ExemptWhenStringArgEquals { arg, value } => {
+                arguments.get(arg.as_str()).and_then(Value::as_str) != Some(value.as_str())
+            }
+        }
+    }
+}
+
+pub(crate) const WORKSPACE_READINESS_MARKER: &str = "_bifrostWorkspaceReadiness";
+
+pub(crate) fn workspace_readiness(descriptor: &Value) -> WorkspaceReadinessRequirement {
+    match descriptor.get(WORKSPACE_READINESS_MARKER) {
+        Some(Value::String(marker)) if marker == "exempt" => WorkspaceReadinessRequirement::Exempt,
+        Some(Value::Object(map)) => match (
+            map.get("arg").and_then(Value::as_str),
+            map.get("value").and_then(Value::as_str),
+        ) {
+            (Some(arg), Some(value)) => WorkspaceReadinessRequirement::ExemptWhenStringArgEquals {
+                arg: arg.to_owned(),
+                value: value.to_owned(),
+            },
+            _ => WorkspaceReadinessRequirement::Required,
+        },
+        _ => WorkspaceReadinessRequirement::Required,
+    }
+}
+
+pub(crate) fn readiness_exempt(mut descriptor: Value) -> Value {
+    descriptor[WORKSPACE_READINESS_MARKER] = Value::String("exempt".to_owned());
+    descriptor
+}
+
+pub(crate) fn readiness_exempt_when_arg_equals(
+    mut descriptor: Value,
+    arg: &str,
+    value: &str,
+) -> Value {
+    descriptor[WORKSPACE_READINESS_MARKER] = json!({
+        "arg": arg,
+        "value": value,
+    });
+    descriptor
 }
 
 pub fn tool_descriptor(name: &str, description: &str, input_schema: Value) -> Value {

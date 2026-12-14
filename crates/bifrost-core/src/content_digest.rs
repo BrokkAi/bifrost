@@ -148,6 +148,41 @@ fn metadata_identity(metadata: &std::fs::Metadata) -> std::io::Result<FileIdenti
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn cap_metadata_identity(
+    metadata: &cap_std::fs::Metadata,
+) -> std::io::Result<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        Ok(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            mtime_ns: i128::from(metadata.mtime()) * 1_000_000_000
+                + i128::from(metadata.mtime_nsec()),
+            ctime_ns: i128::from(metadata.ctime()) * 1_000_000_000
+                + i128::from(metadata.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        fn nanos(time: SystemTime) -> i128 {
+            match time.duration_since(UNIX_EPOCH) {
+                Ok(after) => after.as_nanos() as i128,
+                Err(before) => -(before.duration().as_nanos() as i128),
+            }
+        }
+        Ok(FileIdentity {
+            device: 0,
+            inode: 0,
+            size: metadata.len(),
+            mtime_ns: nanos(metadata.modified()?.into_std()),
+            ctime_ns: metadata.created().map_or(0, |t| nanos(t.into_std())),
+        })
+    }
+}
+
 #[cfg(windows)]
 fn open_stat_file(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -215,42 +250,49 @@ pub fn open_file_identity(file: &File) -> std::io::Result<FileIdentity> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
-            GetFileInformationByHandleEx,
-        };
-        // SAFETY: these FFI output structures consist only of integer fields,
-        // for which zero is a valid initial value.
-        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
-        // SAFETY: BY_HANDLE_FILE_INFORMATION also admits all-zero initialization.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: both calls fill their documented output structures; file
-        // keeps the borrowed handle alive throughout the calls.
-        if unsafe {
+        open_handle_identity(file.as_raw_handle())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn open_handle_identity(
+    handle: std::os::windows::io::RawHandle,
+) -> std::io::Result<FileIdentity> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    // SAFETY: these FFI output structures consist only of integer fields,
+    // for which zero is a valid initial value.
+    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: BY_HANDLE_FILE_INFORMATION also admits all-zero initialization.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: both calls fill their documented output structures; file
+    // keeps the borrowed handle alive throughout the calls.
+    if unsafe {
             GetFileInformationByHandleEx(
-                file.as_raw_handle(),
+                handle,
                 FileBasicInfo,
                 (&mut basic as *mut FILE_BASIC_INFO).cast(),
                 std::mem::size_of::<FILE_BASIC_INFO>() as u32,
             )
         } == 0
             // SAFETY: info is writable output storage and file owns the handle.
-            || unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        // ChangeTime catches ordinary mtime-preserving saves. SetFileTime
-        // cannot restore it, though SetFileInformationByHandle(FileBasicInfo)
-        // can deliberately restore every timestamp.
-        const UNIX_EPOCH_FILETIME: i128 = 116_444_736_000_000_000;
-        Ok(FileIdentity {
-            device: u64::from(info.dwVolumeSerialNumber),
-            inode: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-            size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
-            mtime_ns: (i128::from(basic.LastWriteTime) - UNIX_EPOCH_FILETIME) * 100,
-            ctime_ns: (i128::from(basic.ChangeTime) - UNIX_EPOCH_FILETIME) * 100,
-        })
+            || unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
+    {
+        return Err(std::io::Error::last_os_error());
     }
+    // ChangeTime catches ordinary mtime-preserving saves. SetFileTime
+    // cannot restore it, though SetFileInformationByHandle(FileBasicInfo)
+    // can deliberately restore every timestamp.
+    const UNIX_EPOCH_FILETIME: i128 = 116_444_736_000_000_000;
+    Ok(FileIdentity {
+        device: u64::from(info.dwVolumeSerialNumber),
+        inode: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+        mtime_ns: (i128::from(basic.LastWriteTime) - UNIX_EPOCH_FILETIME) * 100,
+        ctime_ns: (i128::from(basic.ChangeTime) - UNIX_EPOCH_FILETIME) * 100,
+    })
 }
 
 /// Read a change-time identity suitable for guarding separately reopened artifact

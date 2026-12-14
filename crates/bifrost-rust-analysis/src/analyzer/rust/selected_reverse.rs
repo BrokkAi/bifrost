@@ -459,6 +459,7 @@ impl RustReverseProjection<'_, '_> {
             edges.push(ReferenceEdgeRow {
                 dispatch_extensibility: None,
                 site: EdgeSite {
+                    site_kind: Some(metadata.site_kind()),
                     file: site.file().clone(),
                     range: file.range(metadata.start_byte(), metadata.end_byte()),
                     ast_id,
@@ -510,6 +511,7 @@ pub fn with_rust_selected_reverse_queries<T>(
 
 /// Bound result-site discovery to admitted files without removing definitions,
 /// imports, or receiver producers in the rest of the selected workspace.
+#[cfg(test)]
 pub(crate) fn with_rust_selected_reverse_queries_in_files<T>(
     rust: &RustAnalyzer,
     admitted_files: &HashSet<ProjectFile>,
@@ -529,19 +531,14 @@ pub(crate) fn with_rust_selected_reverse_queries_in_files<T>(
     )
 }
 
-fn with_rust_selected_reverse_reference_admission<T>(
-    rust: &RustAnalyzer,
-    admitted_files: Option<&HashSet<ProjectFile>>,
-    advisory_admitted: Option<&HashSet<ProjectFile>>,
+/// Open the one selected operation a reverse request runs in. A caller that
+/// needs the same operation for other reads (a request's supplemental impl
+/// scan) borrows it before handing it to
+/// [`with_rust_selected_reverse_queries_in_operation`].
+pub(crate) fn open_rust_reverse_operation<'r>(
+    rust: &'r RustAnalyzer,
     cancellation: &CancellationToken,
-    confirm: impl for<'confirm_input> Fn(
-        &mut dyn RustSelectedOperation<'confirm_input>,
-        &std::path::Path,
-        &[&brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator],
-    ) -> Result<RustReverseConfirmation>
-    + Sync,
-    run: impl FnOnce(&mut dyn RustSelectedReverseQueries) -> Result<T>,
-) -> RustSelectedReverseOutcome<T> {
+) -> RustSelectedReverseOutcome<Box<dyn RustSelectedOperation<'r> + 'r>> {
     let _timing = brokk_bifrost_core::profiling::scope("rust_selected::reverse_queries");
     if cancellation.is_cancelled() {
         return RustSelectedReverseOutcome::Cancelled;
@@ -565,13 +562,13 @@ fn with_rust_selected_reverse_reference_admission<T>(
         Ok(SelectedResolutionOverlayInputsOutcome::Cancelled) => {
             return RustSelectedReverseOutcome::Cancelled;
         }
-        Err(error) => return RustSelectedReverseOutcome::StoreError(error.to_string()),
+        Err(error) => return store_error_outcome(&error, cancellation),
     };
     let input = rust
         .selected_resolution_operation_input(snapshots.as_ref(), &languages, &masks)
         .with_content_mounts(content_mounts);
-    let open_timing = brokk_bifrost_core::profiling::scope("rust_selected::reverse_open");
-    let operation = match rust
+    let _open_timing = brokk_bifrost_core::profiling::scope("rust_selected::reverse_open");
+    match rust
         .inner
         .analyzer_store()
         .open_selected_operation(input, cancellation)
@@ -582,20 +579,106 @@ fn with_rust_selected_reverse_reference_admission<T>(
                 rust as &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
             ));
             operation.share_macro_frontier_reads_with_workers();
-            operation
+            RustSelectedReverseOutcome::Ready(operation)
         }
         Ok(SelectedOperationOpenOutcome::Unavailable(reason)) => {
-            return RustSelectedReverseOutcome::Unavailable(format!("{reason:?}"));
+            RustSelectedReverseOutcome::Unavailable(format!("{reason:?}"))
         }
         Ok(SelectedOperationOpenOutcome::Stale(reason)) => {
-            return RustSelectedReverseOutcome::Stale(format!("{reason:?}"));
+            RustSelectedReverseOutcome::Stale(format!("{reason:?}"))
         }
-        Ok(SelectedOperationOpenOutcome::Cancelled) => {
-            return RustSelectedReverseOutcome::Cancelled;
+        Ok(SelectedOperationOpenOutcome::Cancelled) => RustSelectedReverseOutcome::Cancelled,
+        Err(error) => store_error_outcome(&error, cancellation),
+    }
+}
+
+/// A store error raised while the request was cancelled (or that the store
+/// itself reports as a cancellation) is a cancelled outcome, never a failure.
+fn store_error_outcome<T>(
+    error: &StoreError,
+    cancellation: &CancellationToken,
+) -> RustSelectedReverseOutcome<T> {
+    if error.is_cancelled() || cancellation.is_cancelled() {
+        RustSelectedReverseOutcome::Cancelled
+    } else {
+        RustSelectedReverseOutcome::StoreError(error.to_string())
+    }
+}
+
+fn with_rust_selected_reverse_reference_admission<T>(
+    rust: &RustAnalyzer,
+    admitted_files: Option<&HashSet<ProjectFile>>,
+    advisory_admitted: Option<&HashSet<ProjectFile>>,
+    cancellation: &CancellationToken,
+    confirm: impl for<'confirm_input> Fn(
+        &mut dyn RustSelectedOperation<'confirm_input>,
+        &std::path::Path,
+        &[&brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator],
+    ) -> Result<RustReverseConfirmation>
+    + Sync,
+    run: impl FnOnce(&mut dyn RustSelectedReverseQueries) -> Result<T>,
+) -> RustSelectedReverseOutcome<T> {
+    let operation = match open_rust_reverse_operation(rust, cancellation) {
+        RustSelectedReverseOutcome::Ready(operation) => operation,
+        RustSelectedReverseOutcome::Unavailable(reason) => {
+            return RustSelectedReverseOutcome::Unavailable(reason);
         }
-        Err(error) => return RustSelectedReverseOutcome::StoreError(error.to_string()),
+        RustSelectedReverseOutcome::Stale(reason) => {
+            return RustSelectedReverseOutcome::Stale(reason);
+        }
+        RustSelectedReverseOutcome::Cancelled => return RustSelectedReverseOutcome::Cancelled,
+        RustSelectedReverseOutcome::StoreError(reason) => {
+            return RustSelectedReverseOutcome::StoreError(reason);
+        }
     };
-    drop(open_timing);
+    run_rust_reverse_in_operation(
+        rust,
+        operation,
+        admitted_files,
+        advisory_admitted,
+        cancellation,
+        confirm,
+        run,
+    )
+}
+
+/// [`with_rust_selected_reverse_queries_in_files`] over an operation the
+/// caller already opened with [`open_rust_reverse_operation`].
+pub(crate) fn with_rust_selected_reverse_queries_in_operation<'r, T>(
+    rust: &'r RustAnalyzer,
+    operation: Box<dyn RustSelectedOperation<'r> + 'r>,
+    admitted_files: &HashSet<ProjectFile>,
+    advisory_admitted: Option<&HashSet<ProjectFile>>,
+    cancellation: &CancellationToken,
+    run: impl FnOnce(&mut dyn RustSelectedReverseQueries) -> Result<T>,
+) -> RustSelectedReverseOutcome<T> {
+    run_rust_reverse_in_operation(
+        rust,
+        operation,
+        Some(admitted_files),
+        advisory_admitted,
+        cancellation,
+        |operation, root, locators| {
+            operation.confirm_rust_reverse_references(root, locators, cancellation)
+        },
+        run,
+    )
+}
+
+fn run_rust_reverse_in_operation<'r, T>(
+    rust: &'r RustAnalyzer,
+    operation: Box<dyn RustSelectedOperation<'r> + 'r>,
+    admitted_files: Option<&HashSet<ProjectFile>>,
+    advisory_admitted: Option<&HashSet<ProjectFile>>,
+    cancellation: &CancellationToken,
+    confirm: impl for<'confirm_input> Fn(
+        &mut dyn RustSelectedOperation<'confirm_input>,
+        &std::path::Path,
+        &[&brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator],
+    ) -> Result<RustReverseConfirmation>
+    + Sync,
+    run: impl FnOnce(&mut dyn RustSelectedReverseQueries) -> Result<T>,
+) -> RustSelectedReverseOutcome<T> {
     let _query_timing =
         brokk_bifrost_core::profiling::scope("rust_selected::reverse_frontier_queries");
     let generation = rust.inner.project().analysis_generation();
@@ -631,12 +714,32 @@ fn with_rust_selected_reverse_reference_admission<T>(
         Ok(SelectedResolutionOperationOutcome::Cancelled(_)) => {
             RustSelectedReverseOutcome::Cancelled
         }
+        Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
+            RustSelectedReverseOutcome::Cancelled
+        }
         Err(error) => RustSelectedReverseOutcome::StoreError(error.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A store error raised during a cancelled request is the cancelled
+    /// outcome (as the master opener returned), not a store failure.
+    #[test]
+    fn a_store_error_during_a_cancelled_open_is_the_cancelled_outcome() {
+        let error = StoreError::new("opening the selected operation failed".to_owned());
+        let live = CancellationToken::new();
+        assert!(matches!(
+            store_error_outcome::<()>(&error, &live),
+            RustSelectedReverseOutcome::StoreError(_)
+        ));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            store_error_outcome::<()>(&error, &cancelled),
+            RustSelectedReverseOutcome::Cancelled
+        ));
+    }
 
     use crate::analyzer::rust::selected_reverse::*;
 
@@ -657,6 +760,7 @@ mod tests {
             .file("src/unused.rs", "pub fn unrelated() {}")
             .build();
         let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&analyzer);
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 analyzer.analyzer(),
@@ -727,6 +831,7 @@ mod tests {
             None,
         )
         .expect("build selected Rust fixture");
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -777,6 +882,7 @@ mod tests {
             None,
         )
         .unwrap();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&comparison);
         assert_eq!(sequential, run(&comparison, 1, CancellationToken::new()));
         assert_eq!(sequential, run(&comparison, 4, CancellationToken::new()));
         // Force the rich incoming projection to recheck each retained binding,
@@ -881,6 +987,7 @@ mod tests {
             None,
         )
         .unwrap();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&comparison);
         let context = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::scoped_store_context(
             fixture.project_dyn().as_ref(),
         )
@@ -892,6 +999,7 @@ mod tests {
             None,
         )
         .unwrap();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&reader);
         let admitted = reader.analyzed_files().into_iter().collect::<HashSet<_>>();
         let run = |rust: &RustAnalyzer| {
             let target = rust
@@ -1053,6 +1161,9 @@ mod tests {
         };
         let expected = run(&reader);
         for width in [1, 4] {
+            // The other analyzer's publications can advance their shared
+            // store after this fixture's first preparation.
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&comparison);
             rayon::ThreadPoolBuilder::new()
                 .num_threads(width)
                 .build()
@@ -1096,6 +1207,7 @@ mod tests {
                 )
                 .build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let targets = ["target", "f"].map(|name| {
                 rust.declarations(&fixture.file("src/lib.rs"))
                     .into_iter()
@@ -1151,6 +1263,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/implementation.rs"))
             .into_iter()
@@ -1192,6 +1305,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let targets = ["target", "Target"].map(|name| {
             rust.declarations(&fixture.file("src/shared.rs"))
                 .into_iter()
@@ -1265,6 +1379,7 @@ mod tests {
             }
             let fixture = builder.file("src/lib.rs", root).build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let target = rust
                 .declarations(&fixture.file("src/lib.rs"))
                 .into_iter()
@@ -1413,6 +1528,7 @@ mod tests {
             }
             let fixture = builder.build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let target = rust
                 .declarations(&fixture.file("api/src/lib.rs"))
                 .into_iter()
@@ -1535,6 +1651,7 @@ mod tests {
             )
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&disk);
         let target = disk
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1547,6 +1664,7 @@ mod tests {
             .write("use crate::Widget;\npub fn caller(widget: Widget) { let _field = widget.name; widget.name(); }\n")
             .unwrap();
         let prepared = disk.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&prepared);
         assert!(
             prepared
                 .declarations(&caller)
@@ -1596,6 +1714,7 @@ mod tests {
             )
             .unwrap();
         let prepared = disk.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&prepared);
         assert!(
             prepared
                 .declarations(&caller)
@@ -1649,6 +1768,7 @@ mod tests {
                 .file("src/hidden.rs", hidden_source)
                 .build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             assert_target_call_point_status(
                 &rust,
                 &fixture.file("src/lib.rs"),
@@ -1717,6 +1837,7 @@ mod tests {
                 .file("src/api.rs", api_source)
                 .build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             for (path, source) in [
                 ("src/lib.rs", caller_source.as_str()),
                 ("src/api.rs", api_source),
@@ -1805,6 +1926,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -1941,6 +2063,7 @@ mod tests {
             )
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 _workspace.analyzer(),
@@ -2003,6 +2126,7 @@ mod tests {
             )
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 _workspace.analyzer(),
@@ -2084,6 +2208,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2150,6 +2275,7 @@ mod tests {
             )
             .build();
         let _workspace = fixture.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&_workspace);
         let rust =
             brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
                 _workspace.analyzer(),
@@ -2232,6 +2358,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2282,6 +2409,7 @@ mod tests {
                 .file("src/caller.rs", &caller)
                 .build();
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let target = rust
                 .declarations(&fixture.file("src/lib.rs"))
                 .into_iter()
@@ -2330,6 +2458,7 @@ mod tests {
             .file("src/provider.rs", "pub mod api { pub fn target() {} }\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/provider.rs"))
             .into_iter()
@@ -2373,6 +2502,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2387,23 +2517,32 @@ mod tests {
         };
         assert_eq!(rows.len(), 1, "{rows:?}");
         let edges = &rows[0].edges;
-        let owners = edges
-            .iter()
-            .map(|edge| {
-                assert_eq!(edge.proof, UsageProof::Proven, "{edge:?}");
-                edge.site
-                    .enclosing
-                    .as_ref()
-                    .expect("callable-owned reference")
-                    .identifier()
-            })
-            .collect::<std::collections::BTreeSet<_>>();
+        let owners_with = |proof: UsageProof| {
+            edges
+                .iter()
+                .filter(|edge| edge.proof == proof)
+                .map(|edge| {
+                    edge.site
+                        .enclosing
+                        .as_ref()
+                        .expect("callable-owned reference")
+                        .identifier()
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
         assert_eq!(
-            owners,
+            owners_with(UsageProof::Proven),
             std::collections::BTreeSet::from(["descendant", "inside"]),
             "{rows:?}"
         );
-        assert_eq!(edges.len(), 2, "{rows:?}");
+        // The sibling module's call is retained as a denied, unproven edge
+        // instead of being silently dropped (#9853).
+        assert_eq!(
+            owners_with(UsageProof::Unproven),
+            std::collections::BTreeSet::from(["outside"]),
+            "{rows:?}"
+        );
+        assert_eq!(edges.len(), 3, "{rows:?}");
     }
 
     #[test]
@@ -2415,6 +2554,7 @@ mod tests {
             .file("src/right.rs", "pub fn target() {}\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/left.rs"))
             .into_iter()
@@ -2451,6 +2591,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2492,6 +2633,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2660,6 +2802,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         // This deliberately models the structured ambiguous-prefix workload;
         // the duplicate import is allowed in the analyzer's facts even though
         // rustc would reject the program as an ordinary source build.
@@ -2704,6 +2847,7 @@ mod tests {
             .file("src/unrelated.rs", "pub fn unrelated() {}\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let declarations = rust.declarations(&fixture.file("src/lib.rs"));
         let methods = declarations
             .iter()
@@ -2754,6 +2898,7 @@ mod tests {
             )
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = rust
             .declarations(&fixture.file("src/provider.rs"))
             .into_iter()
@@ -2825,6 +2970,7 @@ mod tests {
             .file("src/caller.rs", "pub fn caller() { crate::target(); }")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&disk);
         let target = disk
             .declarations(&fixture.file("src/lib.rs"))
             .into_iter()
@@ -2835,6 +2981,7 @@ mod tests {
             .write("pub fn caller() {}")
             .unwrap();
         let prepared = disk.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&prepared);
         assert!(
             prepared
                 .declarations(&fixture.file("src/caller.rs"))
@@ -2864,6 +3011,7 @@ mod tests {
             )
             .unwrap();
         let prepared = disk.update_all();
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&prepared);
         assert!(
             prepared
                 .declarations(&fixture.file("src/caller.rs"))
@@ -2910,6 +3058,7 @@ trait Abstract { fn unknown() -> Self; }\n";
         // Reopening exercises persisted observation rows as well as fresh lowering.
         for _ in 0..2 {
             let rust = RustAnalyzer::new(fixture.project_dyn());
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
             let target = rust
                 .declarations(&fixture.file("src/lib.rs"))
                 .into_iter()
@@ -2956,6 +3105,7 @@ trait Abstract { fn unknown() -> Self; }\n";
             .file("src/lib.rs", "pub fn target() {}\n")
             .build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let missing = CodeUnit::file_scope(fixture.file("src/lib.rs"));
         let result =
             with_rust_selected_reverse_queries(&rust, &CancellationToken::new(), |queries| {
@@ -2975,6 +3125,7 @@ trait Abstract { fn unknown() -> Self; }\n";
         }
         let fixture = builder.build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         assert!(!rust.declarations(&fixture.file(caller)).is_empty());
         let locator = brokk_bifrost_resolution::resolution::local_identity::SelectedSemanticLocator::for_reference_range(
             "rust",
@@ -3070,6 +3221,7 @@ trait Abstract { fn unknown() -> Self; }\n";
         }
         let fixture = builder.file("src/lib.rs", root).build();
         let rust = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         (fixture, rust)
     }
 
@@ -3209,6 +3361,7 @@ trait Abstract { fn unknown() -> Self; }\n";
         )
         .unwrap();
         let updated = IAnalyzer::update(&rust, &std::collections::BTreeSet::from([host]));
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&updated);
         let updated_target = reverse_target(&updated, &fixture);
         let incremental = ready_edges(reverse_edges(
             &updated,
@@ -3217,6 +3370,7 @@ trait Abstract { fn unknown() -> Self; }\n";
             || {},
         ));
         let fresh = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&fresh);
         let fresh_target = reverse_target(&fresh, &fixture);
         let expected = ready_edges(reverse_edges(
             &fresh,
@@ -3364,6 +3518,7 @@ trait Abstract { fn unknown() -> Self; }\n";
             None,
         )
         .expect("build selected Rust fixture");
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&rust);
         let target = reverse_target(&rust, &fixture);
         let mut expected = None;
         let mut worker_hit = false;

@@ -1,4 +1,5 @@
 //! Native Rust crate derivation and retained frontier verification.
+use super::super::rust_unit_summaries::LiveSummarySlot;
 use super::super::rust_unit_summaries::staged::owned::OwnedRows;
 use super::*;
 use brokk_bifrost_core::analyzer::rust_facts::{RustVisibility, decode_rust_visibility};
@@ -1007,6 +1008,8 @@ pub(in crate::analyzer::store) fn verify_retained_frontier_at(
     cancellation: &crate::CancellationToken,
     selection: FrontierSelection<'_>,
 ) -> Result<RetainedFrontier> {
+    #[cfg(any(test, feature = "test-support"))]
+    let _verification = cancellation.enter_phase("test: rust retained frontier verification");
     if cancellation.is_cancelled() {
         return Err(StoreError::cancelled(
             "foreign frontier verification cancelled",
@@ -1372,6 +1375,7 @@ pub(in crate::analyzer::store) fn verify_acquired_frontier_at(
 /// Admit `key` as a foreign read. `scheduled` is the pass's scheduled Cargo
 /// targets: a unit in it without a live selection is Unavailable, any other
 /// unit without one is Absent.
+#[cfg(test)]
 pub(super) fn admit_foreign_unit(
     conn: &Connection,
     scheduled: &HashSet<CrateKey>,
@@ -1385,15 +1389,33 @@ pub(super) fn admit_foreign_unit(
             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
         })
         .optional()?;
+    let (unit_id, slot) = match selected {
+        Some((unit_id, Some(summary_id))) => (Some(unit_id), LiveSummarySlot::Admitted(summary_id)),
+        Some((_unit_id, None)) => (None, LiveSummarySlot::Unavailable),
+        None => (None, LiveSummarySlot::Missing),
+    };
+    Ok(topology_read(key, unit_id, slot, scheduled))
+}
+
+fn topology_read(
+    key: CrateKey,
+    selected: Option<i64>,
+    slot: LiveSummarySlot,
+    scheduled: &HashSet<CrateKey>,
+) -> TopologyRead {
     // A live row with no admitted summary is explicitly unavailable, not a
     // present provider a reader may inspect: the handoff carries the exact
     // publication, and NULL never falls back to a superseded one.
-    let (selected, summary, availability) = match selected {
-        Some((topology, Some(summary))) => {
-            (Some(topology), Some(summary), TopologyAvailability::Present)
+    let (selected, summary, availability) = match slot {
+        LiveSummarySlot::Admitted(summary) => {
+            debug_assert!(
+                selected.is_some(),
+                "an admitted summary belongs to a selected topology"
+            );
+            (selected, Some(summary), TopologyAvailability::Present)
         }
-        Some((_topology, None)) => (None, None, TopologyAvailability::Unavailable),
-        None => (
+        LiveSummarySlot::Unavailable => (None, None, TopologyAvailability::Unavailable),
+        LiveSummarySlot::Missing => (
             None,
             None,
             if scheduled.contains(&key) {
@@ -1403,13 +1425,13 @@ pub(super) fn admit_foreign_unit(
             },
         ),
     };
-    Ok(TopologyRead {
+    TopologyRead {
         unit_key: key,
         selected,
         summary,
         availability,
         kind: super::super::unit_summaries::ReadKind::ClosureBindings,
-    })
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1634,7 +1656,7 @@ pub struct SelectedPublicationEvent {
 
 #[cfg(any(test, feature = "test-support"))]
 fn note_native_selected_publications(
-    conn: &Connection,
+    selection: &FrozenNativeSelection<'_>,
     events: &std::sync::Mutex<Vec<SelectedPublicationEvent>>,
     consumer: CrateKey,
     reads: &[TopologyRead],
@@ -1653,10 +1675,14 @@ fn note_native_selected_publications(
             })
         })
         .collect();
-    let selected_unpublished = conn.prepare_cached(
-        "SELECT crate_key, unit_id FROM temp.rust_schedule_live WHERE summary_id IS NULL ORDER BY crate_key"
-    )?.query_map([], |row| Ok((row.get::<_, CrateKey>(0)?, row.get::<_, i64>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let selected_unpublished = selection
+        .slots
+        .iter()
+        .filter_map(|(key, (unit, summary))| {
+            (*summary == LiveSummarySlot::Unavailable && selection.visible(key))
+                .then_some((*key, *unit))
+        })
+        .collect();
     let mut unavailable_direct: Vec<_> = unavailable_direct.iter().copied().collect();
     unavailable_direct.sort_unstable();
     events.lock().unwrap().push(SelectedPublicationEvent {
@@ -1823,8 +1849,8 @@ pub(super) struct ExportDerivationContext<'a> {
     pub(super) snapshot: &'a WorkspaceSnapshotId,
     /// Owns the request's worker spool permits and resident charges.
     pub(super) budget: &'a super::super::cache_budget::StoreCacheBudget,
-    /// The pass's scheduled Cargo targets, shared read-only by its workers.
-    pub(super) scheduled: &'a HashSet<CrateKey>,
+    /// The immutable scheduler selection shared by both native attempts.
+    pub(super) selection: &'a FrozenNativeSelection<'a>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) publication_events: &'a std::sync::Mutex<Vec<SelectedPublicationEvent>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1918,9 +1944,10 @@ pub(super) fn derive_exports_native(
             conn,
             context.cancellation,
             |conn| -> Result<Option<_>> {
+                let foreign_selection = context.selection;
                 if seed_budget.is_none() {
                     for key in direct.iter().copied().filter(|key| *key != item.key) {
-                        let read = admit_foreign_unit(conn, context.scheduled, key)?;
+                        let read = foreign_selection.admit(key)?;
                         if read.selected.is_some() {
                             reads.insert(key, read);
                         } else {
@@ -1929,6 +1956,7 @@ pub(super) fn derive_exports_native(
                     }
                     let (seed, budget) = native_reexport_seed(
                         conn,
+                        foreign_selection,
                         &reads,
                         item.key,
                         &item.target.name,
@@ -1950,7 +1978,7 @@ pub(super) fn derive_exports_native(
                 if !selections.unpublished.is_empty() {
                     #[cfg(any(test, feature = "test-support"))]
                     note_native_selected_publications(
-                        conn,
+                        context.selection,
                         context.publication_events,
                         item.key,
                         &selected_reads,
@@ -2163,7 +2191,7 @@ pub(super) fn derive_exports_native(
                         frontier_budget.ensure(256);
                         if let std::collections::btree_map::Entry::Vacant(entry) = reads.entry(key)
                         {
-                            entry.insert(admit_foreign_unit(conn, context.scheduled, key)?);
+                            entry.insert(foreign_selection.admit(key)?);
                         }
                         #[cfg(any(test, feature = "test-support"))]
                         restarts.push((
@@ -2230,7 +2258,7 @@ pub(super) fn derive_exports_native(
                     // diagnostic adds no statement to an attempt without one.
                     if reads.len() == selected_reads.len() {
                         note_native_selected_publications(
-                            conn,
+                            context.selection,
                             context.publication_events,
                             item.key,
                             &selected_reads,
@@ -2246,7 +2274,7 @@ pub(super) fn derive_exports_native(
                             context.owner,
                         )?;
                         note_native_selected_publications(
-                            conn,
+                            context.selection,
                             context.publication_events,
                             item.key,
                             &final_reads,
@@ -2254,10 +2282,6 @@ pub(super) fn derive_exports_native(
                             &unavailable_direct,
                         )?;
                     }
-                    let staged: i64 = conn
-                .prepare_cached("SELECT count(*) FROM temp.sqlite_schema WHERE type IN ('table','view') AND name GLOB 'cr_*'")?
-                .query_row([], |row| row.get(0))?;
-                    assert_eq!(staged, 0, "native Rust worker created derivation staging");
                 }
                 Ok(Some((
                     surface,
@@ -2292,6 +2316,15 @@ pub(super) fn derive_exports_native(
             });
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn assert_native_temp_clean(conn: &Connection) -> Result<()> {
+    let staged: i64 = conn
+        .prepare_cached("SELECT count(*) FROM temp.sqlite_schema WHERE type IN ('table','view') AND name GLOB 'cr_*'")?
+        .query_row([], |row| row.get(0))?;
+    assert_eq!(staged, 0, "native Rust worker created derivation staging");
+    Ok(())
 }
 
 pub(in crate::analyzer::store) const NATIVE_CROSSWALK_SQL: &str = "SELECT EXISTS(SELECT 1 FROM json_each(?4) selected
@@ -2443,6 +2476,7 @@ fn enum_scopes_from_census(
 pub struct SelectedExportFixture {
     pub providers: Vec<CrateKey>,
     pub witness_providers: BTreeSet<CrateKey>,
+    pub content_key: [u8; 32],
     pub answers: BTreeMap<&'static str, Vec<String>>,
 }
 
@@ -2537,6 +2571,20 @@ pub fn derive_exports_with_selected_units_for_test(
         },
     };
     let budget = &store.cache_budget;
+    let scheduled = selected.iter().map(|(key, _)| *key).collect();
+    let slots = conn
+        .prepare_cached("SELECT crate_key,unit_id,summary_id FROM temp.rust_schedule_live")?
+        .query_map([], |row| {
+            let summary_id: Option<i64> = row.get(2)?;
+            let slot = match summary_id {
+                Some(summary_id) => LiveSummarySlot::Admitted(summary_id),
+                None => LiveSummarySlot::Unavailable,
+            };
+            debug_assert_ne!(slot, LiveSummarySlot::Missing);
+            Ok((row.get(0)?, (row.get(1)?, slot)))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let selection = FrozenNativeSelection::new(&slots, None, None, &scheduled);
     let rows = derive_exports_native(
         &conn,
         &item,
@@ -2551,12 +2599,13 @@ pub fn derive_exports_with_selected_units_for_test(
             request: None,
             snapshot,
             budget,
-            scheduled: &selected.iter().map(|(key, _)| *key).collect(),
+            selection: &selection,
             publication_events: &budget.rust_publication_events,
             derive_events: &budget.rust_derive_events,
             s1_events: &budget.rust_s1_events,
         },
     )?;
+    assert_native_temp_clean(&conn)?;
     let spool = rows.products.spool();
     spool.seal()?;
     let mut answers = BTreeMap::new();
@@ -2579,6 +2628,7 @@ pub fn derive_exports_with_selected_units_for_test(
         answers.insert(family, values);
     }
     Ok(SelectedExportFixture {
+        content_key: topology_content_key(&[0; 32], &rows.foreign_reads, &rows.foreign_content).0,
         providers: rows
             .foreign_reads
             .iter()
@@ -2677,30 +2727,132 @@ struct NativeSummarySelections {
     _budget: super::super::rust_inmem_solver::arena::ArenaBudget,
 }
 
-pub(in crate::analyzer::store) const NATIVE_REEXPORT_SEED_SQL: &str = "
-    WITH RECURSIVE reachable(crate_key) AS (
-      SELECT unhex(value) FROM json_each(?1)
-      UNION
-      SELECT export.target_unit_key
-      FROM reachable AS reached
-      CROSS JOIN temp.rust_schedule_live AS live
-      CROSS JOIN rust_resolution_unit_summary_exports_surface AS export
-        INDEXED BY rust_resolution_unit_summary_exports_surface_point
-      WHERE live.crate_key = reached.crate_key
-        AND export.summary_id = live.summary_id
-        AND export.origin <> 'declaration'
-        AND export.target_unit_key IS NOT NULL
-    )
-    SELECT live.crate_key, live.unit_id, live.summary_id
-    FROM reachable AS reached
-    CROSS JOIN temp.rust_schedule_live AS live
-    WHERE live.crate_key = reached.crate_key AND live.summary_id IS NOT NULL
-    ORDER BY live.crate_key";
+pub(in crate::analyzer::store) const NATIVE_REEXPORT_SEED_SQL: &str =
+    "SELECT export.target_unit_key
+     FROM main.rust_resolution_unit_summary_exports_surface AS export
+       INDEXED BY rust_resolution_unit_summary_exports_surface_point
+     WHERE export.summary_id = ?1 AND export.origin <> 'declaration'
+       AND export.target_unit_key IS NOT NULL";
 
-/// Collect re-export targets reachable from the admitted frontier.
-/// This is only a loading hint: unpublished targets remain on the restart path.
+/// Admit a foreign unit before its exports can be inspected. The interface is
+/// independent of the source of the selected view so the batch worker can
+/// later provide its frozen selections without changing the traversal.
+pub(super) trait NativeForeignSelection {
+    fn admit(&self, key: CrateKey) -> Result<TopologyRead>;
+}
+
+pub(super) fn native_slot_row(row: Option<(i64, Option<i64>)>) -> Option<(i64, LiveSummarySlot)> {
+    row.map(|(unit_id, summary)| {
+        (
+            unit_id,
+            match summary {
+                Some(id) => LiveSummarySlot::Admitted(id),
+                None => LiveSummarySlot::Unavailable,
+            },
+        )
+    })
+}
+
+pub(super) type NativeSlotOverrides = HashMap<CrateKey, Option<(i64, LiveSummarySlot)>>;
+
+/// The scheduler's visible slots, captured once for both native attempts.
+/// The map pairs each selected topology id with its id-only live slot; it
+/// never stores `LiveSummarySlot::Missing`, so absence (or a hidden
+/// component) reads as `Missing`.
+pub(super) struct FrozenNativeSelection<'a> {
+    slots: &'a BTreeMap<CrateKey, (i64, LiveSummarySlot)>,
+    overrides: Option<&'a NativeSlotOverrides>,
+    hidden_component: Option<(i64, &'a HashMap<CrateKey, i64>)>,
+    scheduled: &'a HashSet<CrateKey>,
+}
+
+impl<'a> FrozenNativeSelection<'a> {
+    pub(super) fn new(
+        slots: &'a BTreeMap<CrateKey, (i64, LiveSummarySlot)>,
+        overrides: Option<&'a NativeSlotOverrides>,
+        hidden_component: Option<(i64, &'a HashMap<CrateKey, i64>)>,
+        scheduled: &'a HashSet<CrateKey>,
+    ) -> Self {
+        Self {
+            slots,
+            overrides,
+            hidden_component,
+            scheduled,
+        }
+    }
+    fn visible(&self, key: &CrateKey) -> bool {
+        !self
+            .hidden_component
+            .is_some_and(|(component, components)| components.get(key) == Some(&component))
+    }
+
+    fn entry(&self, key: &CrateKey) -> (Option<i64>, LiveSummarySlot) {
+        if !self.visible(key) {
+            return (None, LiveSummarySlot::Missing);
+        }
+        if let Some(overridden) = self.overrides.and_then(|map| map.get(key)) {
+            return match overridden {
+                Some((unit_id, slot)) => {
+                    debug_assert_ne!(*slot, LiveSummarySlot::Missing);
+                    (Some(*unit_id), *slot)
+                }
+                None => (None, LiveSummarySlot::Missing),
+            };
+        }
+        match self.slots.get(key) {
+            Some((unit_id, slot)) => {
+                debug_assert_ne!(*slot, LiveSummarySlot::Missing);
+                (Some(*unit_id), *slot)
+            }
+            None => (None, LiveSummarySlot::Missing),
+        }
+    }
+
+    pub(super) fn slot(&self, key: &CrateKey) -> LiveSummarySlot {
+        self.entry(key).1
+    }
+
+    pub(super) fn unit_id(&self, key: &CrateKey) -> Option<i64> {
+        self.entry(key).0
+    }
+}
+
+impl NativeForeignSelection for FrozenNativeSelection<'_> {
+    fn admit(&self, key: CrateKey) -> Result<TopologyRead> {
+        let (unit_id, slot) = self.entry(&key);
+        Ok(topology_read(key, unit_id, slot, self.scheduled))
+    }
+}
+
+#[test]
+fn retry_overrides_respect_hidden_component_and_shadow_base() {
+    let hidden = [1; 32];
+    let visible = [2; 32];
+    let removed = [3; 32];
+    let slots = BTreeMap::from([(removed, (3, LiveSummarySlot::Admitted(3)))]);
+    let overrides = HashMap::from([
+        (hidden, Some((1, LiveSummarySlot::Admitted(999)))),
+        (visible, Some((2, LiveSummarySlot::Admitted(999)))),
+        (removed, None),
+    ]);
+    let components = HashMap::from([(hidden, 7)]);
+    let scheduled = HashSet::new();
+    let selection =
+        FrozenNativeSelection::new(&slots, Some(&overrides), Some((7, &components)), &scheduled);
+    assert_eq!(selection.entry(&hidden), (None, LiveSummarySlot::Missing));
+    assert_eq!(selection.slot(&hidden), LiveSummarySlot::Missing);
+    assert_eq!(
+        selection.entry(&visible),
+        (Some(2), LiveSummarySlot::Admitted(999))
+    );
+    assert_eq!(selection.entry(&removed), (None, LiveSummarySlot::Missing));
+}
+
+/// Collect present re-export targets reachable from the admitted frontier.
+/// Missing targets stay outside the speculative set so demand retries them.
 fn native_reexport_seed(
     conn: &Connection,
+    selection: &impl NativeForeignSelection,
     reads: &BTreeMap<CrateKey, TopologyRead>,
     consumer: CrateKey,
     name: &str,
@@ -2714,38 +2866,41 @@ fn native_reexport_seed(
     let mut budget = super::super::rust_inmem_solver::arena::ArenaBudget::new(owner);
     let mut seed = BTreeMap::new();
     budget.ensure(reads.len().saturating_mul(256));
-    let roots: Vec<_> = reads
-        .keys()
-        .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
-        .collect();
-    let roots = serde_json::to_string(&roots).expect("Rust seed keys serialize");
-    if cancellation.is_cancelled() {
-        return Err(StoreError::cancelled("Rust re-export seed cancelled"));
-    }
+    let mut pending: BTreeSet<_> = reads.keys().copied().collect();
+    let mut visited = BTreeSet::new();
     let mut stmt = conn.prepare_cached(NATIVE_REEXPORT_SEED_SQL)?;
-    let mut rows = stmt.query([roots])?;
-    while let Some(row) = rows.next()? {
+    while let Some(key) = pending.pop_first() {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("Rust re-export seed cancelled"));
         }
-        let raw: Vec<u8> = row.get(0)?;
-        let key: CrateKey = raw
-            .try_into()
-            .map_err(|_| StoreError::corrupt("invalid Rust re-export unit key"))?;
-        if key == consumer || reads.contains_key(&key) {
+        if key == consumer || !visited.insert(key) {
             continue;
         }
         budget.ensure(512);
-        seed.insert(
-            key,
-            TopologyRead {
-                unit_key: key,
-                selected: Some(row.get(1)?),
-                summary: Some(row.get(2)?),
-                availability: TopologyAvailability::Present,
-                kind: super::super::unit_summaries::ReadKind::ClosureBindings,
-            },
-        );
+        let read = selection.admit(key)?;
+        if read.availability != TopologyAvailability::Present {
+            continue;
+        }
+        let summary = read
+            .summary
+            .ok_or_else(|| StoreError::corrupt("present Rust re-export provider has no summary"))?;
+        if !reads.contains_key(&key) {
+            seed.insert(key, read);
+        }
+        let mut rows = stmt.query([summary])?;
+        while let Some(row) = rows.next()? {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("Rust re-export seed cancelled"));
+            }
+            let raw: Vec<u8> = row.get(0)?;
+            let target: CrateKey = raw
+                .try_into()
+                .map_err(|_| StoreError::corrupt("invalid Rust re-export unit key"))?;
+            if target != consumer && !visited.contains(&target) && !pending.contains(&target) {
+                budget.ensure(128);
+                pending.insert(target);
+            }
+        }
     }
     crate::profiling::note_with(|| {
         format!(
@@ -3573,6 +3728,117 @@ mod public_surface_plan_tests {
     use super::*;
     use crate::analyzer::store::AnalyzerStore;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    fn reexport_seed_admits_cyclic_and_missing_providers_in_key_order() {
+        struct Selections(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl NativeForeignSelection for Selections {
+            fn admit(&self, key: CrateKey) -> Result<TopologyRead> {
+                self.0.lock().unwrap().push(format!("admit{}", key[0]));
+                let (selected, summary, availability) = match key[0] {
+                    1 => (Some(1), Some(1), TopologyAvailability::Present),
+                    2 => (Some(2), Some(2), TopologyAvailability::Present),
+                    3 => (None, None, TopologyAvailability::Unavailable),
+                    4 => (None, None, TopologyAvailability::Absent),
+                    _ => panic!("unexpected provider: {key:?}"),
+                };
+                Ok(TopologyRead {
+                    unit_key: key,
+                    selected,
+                    summary,
+                    availability,
+                    kind: super::super::super::unit_summaries::ReadKind::ClosureBindings,
+                })
+            }
+        }
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rust_resolution_unit_summary_exports_surface(
+            summary_id INTEGER, origin TEXT, target_unit_key BLOB);
+            CREATE INDEX rust_resolution_unit_summary_exports_surface_point
+            ON rust_resolution_unit_summary_exports_surface(summary_id);",
+        )
+        .unwrap();
+        for (summary, key) in [(1, 4), (1, 2), (1, 3), (2, 1)] {
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_exports_surface VALUES(?1,'reexport',?2)",
+                rusqlite::params![summary, [key as u8; 32].as_slice()],
+            )
+            .unwrap();
+        }
+        let root = TopologyRead {
+            unit_key: [1; 32],
+            selected: Some(1),
+            summary: Some(1),
+            availability: TopologyAvailability::Present,
+            kind: super::super::super::unit_summaries::ReadKind::ClosureBindings,
+        };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let selection = Selections(events.clone());
+        let _listener = brokk_bifrost_core::cache_db::sql_profile::attach_listener(&conn, {
+            let events = events.clone();
+            std::sync::Arc::new(move |event| {
+                if let brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement {
+                    sql: Some(sql),
+                    ..
+                } = event
+                    && sql.starts_with("SELECT export.target_unit_key")
+                {
+                    events.lock().unwrap().push("query".to_owned());
+                }
+            })
+        });
+        let owner = RetentionBudget::for_test_capacity(1024 * 1024);
+        let (seeds, _) = native_reexport_seed(
+            &conn,
+            &selection,
+            &BTreeMap::from([([1; 32], root.clone())]),
+            [9; 32],
+            "cycle",
+            &owner,
+            &crate::CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["admit1", "query", "admit2", "query", "admit3", "admit4"]
+        );
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[&[2; 32]].availability, TopologyAvailability::Present);
+        assert!(!seeds.contains_key(&[3; 32]));
+        assert!(!seeds.contains_key(&[4; 32]));
+        let second = TopologyRead {
+            unit_key: [2; 32],
+            selected: Some(2),
+            summary: Some(2),
+            ..root.clone()
+        };
+        for roots in [
+            vec![root.clone(), second.clone()],
+            vec![second.clone(), root.clone()],
+        ] {
+            events.lock().unwrap().clear();
+            let reads = roots
+                .into_iter()
+                .map(|read| (read.unit_key, read))
+                .collect();
+            let (seeds, _) = native_reexport_seed(
+                &conn,
+                &selection,
+                &reads,
+                [9; 32],
+                "shuffled",
+                &owner,
+                &crate::CancellationToken::default(),
+            )
+            .unwrap();
+            assert!(seeds.is_empty());
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["admit1", "query", "admit2", "query", "admit3", "admit4"]
+            );
+        }
+    }
 
     #[test]
     #[hardwon("#14192: frontier witness evidence crossed the publication handoff uncharged")]

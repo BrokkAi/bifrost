@@ -185,7 +185,15 @@ pub(super) struct PythonSourceFile {
     line_starts: std::sync::OnceLock<Vec<usize>>,
     tree: std::sync::OnceLock<Result<Arc<tree_sitter::Tree>, &'static str>>,
     exports: std::sync::OnceLock<CuratedExportSurface>,
+    /// The qualifying implicit concatenations of each list, by list start
+    /// byte, so every seed in a list costs one lookup instead of a rescan.
+    list_concatenations: std::sync::Mutex<HashMap<usize, Arc<ListConcatenations>>>,
 }
+
+/// The implicit concatenations of one list that sit next to another string
+/// constant and hold two constant parts, by group start byte; the value is
+/// whether some adjacent parts share a line.
+type ListConcatenations = HashMap<usize, bool>;
 
 impl PythonSourceFile {
     pub(super) fn new(text: String) -> Self {
@@ -194,6 +202,7 @@ impl PythonSourceFile {
             line_starts: std::sync::OnceLock::new(),
             tree: std::sync::OnceLock::new(),
             exports: std::sync::OnceLock::new(),
+            list_concatenations: Default::default(),
         }
     }
 
@@ -274,6 +283,36 @@ pub(super) mod line_table_builds {
         BUILDS
             .lock()
             .expect("line-table build counter")
+            .get(&ContentIdentity::hash_bytes(source.as_bytes()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Test-only count of list scans by `implicit_string_concatenation_expansions`
+/// per source text, so a test can prove each list is examined once however many
+/// seeds it holds. Keyed by content so parallel tests do not see each other.
+#[cfg(test)]
+pub(super) mod list_concatenation_scans {
+    use crate::analyzer::semantic::ContentIdentity;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static SCANS: LazyLock<Mutex<HashMap<ContentIdentity, usize>>> =
+        LazyLock::new(Default::default);
+
+    pub(in super::super) fn record(source: &str) {
+        *SCANS
+            .lock()
+            .expect("list scan counter")
+            .entry(ContentIdentity::hash_bytes(source.as_bytes()))
+            .or_default() += 1;
+    }
+
+    pub(in super::super) fn count(source: &str) -> usize {
+        SCANS
+            .lock()
+            .expect("list scan counter")
             .get(&ContentIdentity::hash_bytes(source.as_bytes()))
             .copied()
             .unwrap_or(0)
@@ -1281,6 +1320,70 @@ fn python_list_element_is_string_constant(root: Node<'_>, source: &str) -> bool 
     true
 }
 
+/// One pass over a list: the concatenated elements that qualify. Another
+/// string-constant element must exist besides the group; a group with an
+/// interpolated part is not itself a constant, so any constant element counts.
+fn python_list_concatenations(
+    python_source: &PythonSourceFile,
+    list: Node<'_>,
+) -> Arc<ListConcatenations> {
+    let key = list.start_byte();
+    let cached = python_source
+        .list_concatenations
+        .lock()
+        .expect("list concatenation memo")
+        .get(&key)
+        .cloned();
+    if let Some(cached) = cached {
+        return cached;
+    }
+    #[cfg(test)]
+    list_concatenation_scans::record(python_source.text());
+    let source = python_source.text();
+    let elements = named_children(list);
+    let constants = elements
+        .iter()
+        .map(|element| python_list_element_is_string_constant(*element, source))
+        .collect::<Vec<_>>();
+    let constant_count = constants.iter().filter(|constant| **constant).count();
+    let mut groups = ListConcatenations::default();
+    for (element, is_constant) in elements.iter().zip(&constants) {
+        if element.kind() != "concatenated_string" {
+            continue;
+        }
+        let other_constant = constant_count - usize::from(*is_constant);
+        if other_constant == 0 {
+            continue;
+        }
+        let string_children = named_children(*element)
+            .into_iter()
+            .filter(|part| part.kind() == "string")
+            .collect::<Vec<_>>();
+        let constant_parts = string_children
+            .iter()
+            .filter(|part| python_is_string_constant(**part))
+            .count();
+        if constant_parts < 2 {
+            continue;
+        }
+        // A pair on one line is the unambiguous missing comma; a wrap across
+        // lines is indistinguishable from a deliberately wrapped literal.
+        let has_same_line_pair = string_children
+            .windows(2)
+            .any(|pair| pair[0].end_position().row == pair[1].start_position().row);
+        groups.insert(element.start_byte(), has_same_line_pair);
+    }
+    let groups = Arc::new(groups);
+    python_source
+        .list_concatenations
+        .lock()
+        .expect("list concatenation memo")
+        .insert(key, Arc::clone(&groups));
+    groups
+}
+
+/// The fact belongs to the whole concatenation group. A seed selects it when
+/// it is the group or the group's first literal; another part selects nothing.
 pub(super) fn implicit_string_concatenation_expansions(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
@@ -1320,61 +1423,46 @@ pub(super) fn implicit_string_concatenation_expansions(
         return Vec::new();
     };
     if !seed_is_group
-        && named_children(group)
-            .first()
+        && group
+            .named_child(0)
             .is_none_or(|first| first.start_byte() != node.start_byte())
     {
         return Vec::new();
     }
-    let mut list_element = group;
-    let list = loop {
-        let Some(parent) = list_element.parent() else {
-            return Vec::new();
-        };
-        match parent.kind() {
-            "parenthesized_expression" => list_element = parent,
-            "list" => break parent,
-            _ => return Vec::new(),
-        }
-    };
-    let other_string_element = named_children(list).iter().any(|element| {
-        (element.start_byte() != list_element.start_byte()
-            || element.end_byte() != list_element.end_byte())
-            && python_list_element_is_string_constant(*element, source)
-    });
-    let parts = named_children(group)
-        .into_iter()
-        .filter(|part| python_is_string_constant(*part))
-        .collect::<Vec<_>>();
-    if parts.len() < 2
-        || !other_string_element
-        || !named_children(list).iter().any(|element| {
-            element.start_byte() == list_element.start_byte()
-                && element.end_byte() == list_element.end_byte()
-        })
-    {
+    let Some(list) = group.parent().filter(|parent| parent.kind() == "list") else {
         return Vec::new();
-    }
-    parts
-        .into_iter()
-        .map(|part| {
-            let bytes = part.start_byte()..part.end_byte();
-            let range = SourceLines::of_facts(&seed.facts).row_range(bytes.clone());
-            let fact = make_row(
-                Incompleteness::Content,
-                "implicit_string_concatenation",
-                &seed.file,
-                bytes,
-                range,
-                None,
-                "issue",
-                "proven",
-                true,
-                None,
-            );
-            pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(fact)))
-        })
-        .collect()
+    };
+    let Some(&has_same_line_pair) =
+        python_list_concatenations(&python_source, list).get(&group.start_byte())
+    else {
+        return Vec::new();
+    };
+    let bytes = group.start_byte()..group.end_byte();
+    let range = SourceLines::of_facts(&seed.facts).row_range(bytes.clone());
+    // The policy projection requires every non-proven row to name a reason.
+    let (proof, reason) = if has_same_line_pair {
+        ("proven", None)
+    } else {
+        (
+            "best_effort",
+            Some("implicit_string_concatenation_wrapped_across_lines".to_owned()),
+        )
+    };
+    let fact = make_row(
+        Incompleteness::Content,
+        "implicit_string_concatenation",
+        &seed.file,
+        bytes,
+        range,
+        None,
+        "issue",
+        proof,
+        true,
+        reason,
+    );
+    vec![pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(
+        fact,
+    )))]
 }
 
 pub(super) fn node_text<'a>(source: &'a str, node: Node<'_>) -> Option<&'a str> {
@@ -1648,11 +1736,7 @@ fn python_code_line_count(scope: Node<'_>) -> usize {
             ));
             lines.extend(start..=end);
         } else {
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    pending.push(child);
-                }
-            }
+            brokk_bifrost_core::analyzer::tree_walk::push_children_reversed(node, &mut pending);
         }
     }
     lines.len()

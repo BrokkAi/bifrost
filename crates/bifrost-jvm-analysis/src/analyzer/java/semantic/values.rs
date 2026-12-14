@@ -557,6 +557,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     builder.prospective_work(),
                 )));
             }
+            // An inferred lambda parameter is a bare binder identifier, which
+            // the binding observer reads only through an assignment event;
+            // formals have none, so leave it unattested.
+            if node.kind() != "identifier" {
+                self.record_source_point(builder, node, entry)?;
+            }
             let anchor = source_anchor(node, 0).map_err(JavaLoweringError::Invalid)?;
             let metadata = self.session.add_mapping_with_ast_identity(
                 builder,
@@ -656,7 +662,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         } else {
             kind
         };
-        let metadata = self.value_mapping(builder, node)?;
+        let metadata = if matches!(
+            node.kind(),
+            "array_access" | "assignment_expression" | "update_expression" | "lambda_expression"
+        ) {
+            let anchor = source_anchor(node, 0).map_err(JavaLoweringError::Invalid)?;
+            self.session.add_mapping_with_ast_identity(
+                builder,
+                anchor,
+                SourceMappingKind::Exact,
+                self.structural_node_index.identity(node),
+            )?
+        } else {
+            self.value_mapping(builder, node)?
+        };
         let value = self.session.insert_cached_value_with_metadata(
             builder,
             &mut self.expression_values,
@@ -1871,6 +1890,36 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             resolution,
             "callable target requires whole-program dispatch refinement",
             "call target requires whole-program dispatch refinement",
+        )
+    }
+
+    pub(in crate::analyzer::java::semantic) fn source_point(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        effects: Vec<SemanticEffect>,
+    ) -> Result<ProgramPointId, JavaLoweringError> {
+        brokk_bifrost_analysis::analyzer::semantic::structural_identity::source_point(
+            &mut self.session,
+            builder,
+            node,
+            effects,
+            Some(self.structural_node_index),
+        )
+    }
+
+    pub(in crate::analyzer::java::semantic) fn record_source_point(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        point: ProgramPointId,
+    ) -> Result<(), JavaLoweringError> {
+        brokk_bifrost_analysis::analyzer::semantic::structural_identity::record_source_point(
+            &mut self.session,
+            builder,
+            node,
+            point,
+            Some(self.structural_node_index),
         )
     }
 

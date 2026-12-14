@@ -31,8 +31,8 @@ use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::retention_budget::{Accounted, RetentionBudget};
 
 use crate::cargo_manifest::{RustCargoManifestDocument, normalize_crate_name};
+use crate::route_cache::WalkCache;
 use crate::selected_context::RustSelectedManifestMount;
-use crate::usage_walks::WalkCache;
 
 /// Directory names that Cargo gives their own target tree, relative to the
 /// manifest directory. A file directly in one of them is a target root and is

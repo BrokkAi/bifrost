@@ -31,11 +31,12 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // attached to the persistent summary writer (never an inventory's
     // connection); each worker spool is its own scratch connection.
     // Batch worker reader connections open their own short transactions;
-    // they never share the persistent summary writer connection.
+    // they never share the persistent summary writer connection. A drop guard
+    // rolls back a worker transaction before detaching its private snapshot.
     (
         "bifrost-store/src/analyzer/store/unit_summaries.rs",
         Transaction,
-        3,
+        4,
         Derivation,
     ),
     (
@@ -43,6 +44,28 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         Ddl,
         5,
         Derivation,
+    ),
+    // The writer copies each unit into an attached private staging database
+    // in one transaction. Workers also build an owned snapshot on a private
+    // connection before handoff. No resolution inventory shares either connection.
+    (
+        "bifrost-store/src/analyzer/store/rust_unit_summaries/staged.rs",
+        Transaction,
+        5,
+        Derivation,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/rust_unit_summaries/staged.rs",
+        Attach,
+        6,
+        Derivation,
+    ),
+    // Snapshot construction and copy bound the private SQLite pager cache.
+    (
+        "bifrost-store/src/analyzer/store/rust_unit_summaries/staged.rs",
+        Pragma,
+        2,
+        OwnConnection,
     ),
     // Test-only writer-local TEMP triggers count actual summary row mutations;
     // they are removed with the counter and never share an inventory connection.
@@ -461,6 +484,13 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         3,
         Derivation,
     ),
+    // The probe and combined turn roll back their pinned snapshots on exit.
+    (
+        "bifrost-store/src/analyzer/store/rust_crates.rs",
+        Transaction,
+        2,
+        Derivation,
+    ),
     // The package witness spool owns a private SQLite database.
     (
         "bifrost-store/src/analyzer/store/rust_package_route_inputs.rs",
@@ -717,10 +747,11 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         // #18909 package-only reads share the existing import hydration transaction.
         // #18909's bounded segment probes share the reverse candidate read transaction.
         // The #19174 batch qualifier reader uses a generation-checked
-        // transaction on its own checked-out reader.
+        // transaction on its own checked-out reader. #21213 pins the
+        // non-head proof in one read transaction.
         "bifrost-store/src/analyzer/store/mod.rs",
         Typed,
-        88,
+        89,
         Derivation,
     ),
     (
@@ -795,9 +826,13 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         // Claim the durable attempt and pin selected inputs, unavailable
         // walks and final witness reads in their own snapshots. The scoped
         // fallback rechecks and clears its active attempt in one transaction.
+        // Recording a completed head summary attempt takes an immediate write
+        // transaction so cancellation is rechecked after lock acquisition and
+        // before commit. #21213 adds two read transactions for the
+        // head predicate and the combined readiness view.
         "bifrost-store/src/analyzer/store/rust_crates.rs",
         Typed,
-        12,
+        15,
         Derivation,
     ),
     (
@@ -814,12 +849,12 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         OwnConnection,
     ),
     (
-        // The eighth site publishes repaired version metadata in an immediate
-        // transaction on the summary pass's writer connection. The ninth uses
-        // one selected read transaction for completeness and prefix surfaces.
+        // Repaired version metadata is published in an immediate transaction
+        // on the summary pass's writer connection, and one selected read
+        // transaction covers completeness and prefix surfaces.
         "bifrost-store/src/analyzer/store/rust_unit_summaries.rs",
         Typed,
-        9,
+        8,
         Derivation,
     ),
     (
@@ -893,7 +928,7 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         // summary writer, which cannot be a resolution inventory connection.
         "bifrost-store/src/analyzer/store/unit_summaries.rs",
         Typed,
-        5,
+        6,
         Derivation,
     ),
     (
@@ -944,7 +979,9 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // #28 preserves planner statistics during migration; 0596 and 0597 add migrations.
     // Snapshot planner statistics across table rebuilds on the migration-owned connection.
     // Reloading preserved planner statistics runs ANALYZE sqlite_schema on that connection.
-    ("bifrost-core/src/cache_db.rs", Ddl, 16, OwnConnection),
+    // Migration 0600 rebuilds the reference-range index on the migration-owned connection.
+    // Migration 0601 installs Rust selection epoch triggers on the migration-owned connection.
+    ("bifrost-core/src/cache_db.rs", Ddl, 18, OwnConnection),
     ("bifrost-mcp/src/revision_record.rs", Transaction, 1, NotSql),
     (
         "bifrost-store/src/analyzer/store/candidate_isolation.rs",
@@ -1002,10 +1039,18 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         4,
         TestSupport,
     ),
+    // The 0601 migration include_str! and CREATE TRIGGER / BEGIN parser
+    // markers register EXPLAIN QUERY PLAN pins; they never execute mutations.
     (
         "bifrost-store/src/analyzer/store/planner_statistics.rs [test-support]",
         Ddl,
-        1,
+        3,
+        TestSupport,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/planner_statistics.rs [test-support]",
+        Transaction,
+        2,
         TestSupport,
     ),
     (
@@ -1071,13 +1116,19 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     (
         "bifrost-store/src/analyzer/store/surface_relations.rs [test-support]",
         Ddl,
-        1,
+        2,
+        TestSupport,
+    ),
+    (
+        "bifrost-store/src/analyzer/store/surface_relations.rs [test-support]",
+        Savepoint,
+        3,
         TestSupport,
     ),
     (
         "bifrost-store/src/analyzer/store/surface_relations.rs [test-support]",
         Typed,
-        1,
+        2,
         TestSupport,
     ),
     (

@@ -1,5 +1,14 @@
 //! External-writer regressions for connection-local materialized selections.
 
+fn binding_ready<T>(value: super::rust_unit_summaries::RustBindingRead<T>) -> T {
+    match value {
+        super::rust_unit_summaries::RustBindingRead::Ready(value) => value,
+        super::rust_unit_summaries::RustBindingRead::NotPrepared => {
+            panic!("expected published Rust roster")
+        }
+    }
+}
+
 use super::*;
 use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
 use brokk_bifrost_test_macros::hardwon;
@@ -1066,7 +1075,10 @@ fn roster_certificate_live_steps_reject_active_attempt_and_incomplete_receipt() 
 }
 
 #[test]
-fn missing_eligible_summary_closes_binding_owner_and_importer_reads() {
+#[hardwon(
+    "#20700: binding certificates and their surfaces must share one selected read transaction"
+)]
+fn rust_summary_certified_binding_surfaces_handle_mixed_and_conflicting_paths() {
     let (_temp, store, writer, workspace, _unit) = roster_fixture();
     let identity = rust_unit_summaries::rust_unit_summary_derivation_identity();
     let oid = "0123456789012345678901234567890123456789";
@@ -1103,25 +1115,34 @@ fn missing_eligible_summary_closes_binding_owner_and_importer_reads() {
         "elsewhere/healthy.rs".to_owned(),
     ];
     assert_eq!(
-        store
-            .rust_summary_binding_prefix_rows(&snapshots, &paths)
-            .unwrap()
-            .0,
+        binding_ready(
+            store
+                .rust_summary_binding_prefix_rows(&snapshots, &paths)
+                .unwrap()
+        )
+        .0,
         2,
         "both live certificates must be exercised"
     );
     writer.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',0,?2,1,1)", params![workspace, [3u8; 32].as_slice()]).unwrap();
-    let (prefix, rows) = store
-        .rust_summary_binding_prefix_rows(&snapshots, &paths)
-        .unwrap();
-    assert_eq!(prefix, 0);
-    assert!(rows.is_empty());
-    assert!(
+    assert!(matches!(
+        store
+            .rust_summary_binding_prefix_rows(&snapshots, &paths)
+            .unwrap(),
+        rust_unit_summaries::RustBindingRead::NotPrepared
+    ));
+    assert!(matches!(
         store
             .rust_summary_complete_binding_surfaces(&snapshots, &paths)
-            .unwrap()
-            .is_none()
-    );
+            .unwrap(),
+        rust_unit_summaries::RustBindingRead::NotPrepared
+    ));
+    assert!(matches!(
+        store
+            .rust_summary_certified_binding_surfaces(&snapshots, &paths)
+            .unwrap(),
+        rust_unit_summaries::RustBindingRead::NotPrepared
+    ));
     assert!(
         store
             .rust_summary_binding_completeness_rows(&snapshots, &paths)
@@ -1177,19 +1198,46 @@ fn missing_eligible_summary_closes_binding_owner_and_importer_reads() {
             .complete
     );
     assert_eq!(
-        store
-            .rust_summary_binding_prefix_rows(&snapshots, &paths)
-            .unwrap()
-            .0,
+        binding_ready(
+            store
+                .rust_summary_binding_prefix_rows(&snapshots, &paths)
+                .unwrap()
+        )
+        .0,
         0
     );
     assert_eq!(
-        store
-            .rust_summary_binding_prefix_rows(&snapshots, &paths[1..])
-            .unwrap()
-            .0,
+        binding_ready(
+            store
+                .rust_summary_binding_prefix_rows(&snapshots, &paths[1..])
+                .unwrap()
+        )
+        .0,
         1
     );
+    let (certified, surfaces) = binding_ready(
+        store
+            .rust_summary_certified_binding_surfaces(&snapshots, &paths)
+            .unwrap(),
+    );
+    assert_eq!(certified, vec![paths[1].clone()]);
+    assert!(surfaces.is_empty());
+
+    // A second placement of the same healthy path with different naming
+    // conflicts even when both individual certificates say complete.
+    writer.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,2,101,?1,'root')", [&paths[1]]).unwrap();
+    writer.execute("INSERT INTO rust_resolution_unit_summary_file_naming(summary_id,member_ordinal,package_components,package_path,root_components) VALUES(1,2,jsonb('[]'),'',jsonb('[\"other\"]'))", []).unwrap();
+    writer.execute("INSERT INTO rust_resolution_unit_summary_binding_completeness VALUES(1,2,1,'complete','')", []).unwrap();
+    let (certified, surfaces) = binding_ready(
+        store
+            .rust_summary_certified_binding_surfaces(&snapshots, &paths)
+            .unwrap(),
+    );
+    assert!(
+        certified.is_empty(),
+        "conflicting placements cannot certify a path: {certified:?}"
+    );
+    assert!(surfaces.is_empty());
 }
 
 #[test]
@@ -1243,14 +1291,12 @@ fn missing_summary_scopes_placement_unknown_and_refreshes_after_republication() 
         );
         assert!(!rust_placement_summaries_known(&guard).unwrap());
         assert!(
-            matches!(
-                super::rust_crates::declaration_placements::placements_for_file(
-                    &guard,
-                    Path::new(path)
-                )
-                .unwrap(),
-                Some(super::rust_crates::declaration_placements::RustFilePlacementRead::Gap)
-            ),
+            super::rust_crates::declaration_placements::placements_for_file(
+                &guard,
+                Path::new(path)
+            )
+            .unwrap()
+            .is_none(),
             "{path}"
         );
     }
@@ -1517,6 +1563,8 @@ fn head_summary_repair_is_bounded_by_the_recorded_attempt_tuple() {
         generation: GenerationId::BOOTSTRAP,
         revision: 1,
     };
+    let attempt_identity =
+        super::resolution_publication::rust_summary_attempt_identity(&identity, "fixture");
     let attempt = |seq: Option<i64>, revision: Option<i64>| {
         writer
             .execute(
@@ -1525,7 +1573,7 @@ fn head_summary_repair_is_bounded_by_the_recorded_attempt_tuple() {
                      summary_attempted_derivation_identity=CASE WHEN ?3 IS NULL THEN NULL ELSE ?4 END,
                      summary_attempted_seq=?3
                  WHERE workspace_id=?1 AND generation=0",
-                params![workspace, revision, seq, identity.as_slice()],
+                params![workspace, revision, seq, attempt_identity.as_slice()],
             )
             .unwrap();
     };
@@ -1542,6 +1590,11 @@ fn head_summary_repair_is_bounded_by_the_recorded_attempt_tuple() {
             .unwrap(),
         Some(0)
     );
+    writer.execute_batch("CREATE TRIGGER no_redundant_summary_attempt BEFORE UPDATE ON rust_crate_reconciliations BEGIN SELECT RAISE(ABORT, 'unexpected head write'); END;").unwrap();
+    assert!(!store.rust_head_needs_summaries_for_test(&snapshot).unwrap());
+    writer
+        .execute_batch("DROP TRIGGER no_redundant_summary_attempt")
+        .unwrap();
     // A missing admitted summary with no covering attempt needs a pass.
     writer
         .execute(
@@ -1554,6 +1607,20 @@ fn head_summary_repair_is_bounded_by_the_recorded_attempt_tuple() {
     // A recorded attempt for the same content sequence bounds the retry.
     attempt(Some(0), Some(1));
     assert!(!store.rust_head_needs_summaries_for_test(&snapshot).unwrap());
+    // A producer rotation invalidates the recorded attempt at the same sequence.
+    writer
+        .execute(
+            "UPDATE resolution_producer_epochs SET producer_epoch='rotated' WHERE lang='rust'",
+            [],
+        )
+        .unwrap();
+    assert!(store.rust_head_needs_summaries_for_test(&snapshot).unwrap());
+    writer
+        .execute(
+            "UPDATE resolution_producer_epochs SET producer_epoch='fixture' WHERE lang='rust'",
+            [],
+        )
+        .unwrap();
     // New parsed content moves the sequence, so the pass retries once.
     writer
         .execute(
@@ -1736,7 +1803,7 @@ fn populated_0596_upgrade_fails_closed_before_rust_reconcile() {
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        599
+        brokk_bifrost_core::cache_db::cache_db_schema_version()
     );
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
@@ -1780,4 +1847,1025 @@ fn populated_0596_upgrade_fails_closed_before_rust_reconcile() {
         1,
         "no reconcile ran"
     );
+}
+
+#[test]
+#[hardwon("#21213: stale TEMP roster rows hid external seal and member changes")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test inspects the exact pooled reader before and after the proof"
+)]
+fn readiness_roster_refills_inside_snapshot_without_changing_pooled_reader() {
+    for change in ["seal", "member"] {
+        let (_temp, store, writer, workspace, _unit) = roster_fixture();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(workspace),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        };
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+        let ordinary = store.read_conn_for_workspace(&snapshots).unwrap();
+        let before = selected_rows(&ordinary);
+        let token = crate::CancellationToken::new();
+        assert!(
+            !store
+                .with_rust_readiness_snapshot(&snapshot, &token, &mut |view| view
+                    .roster_unpublished())
+                .unwrap()
+        );
+        if change == "seal" {
+            assert_eq!(writer.execute("DELETE FROM rust_summary_coordinate_families WHERE summary_id=1 AND family='placement_impl'", []).unwrap(), 1);
+        } else {
+            assert_eq!(writer.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role) VALUES(1,0,'src/missing.rs','source')", []).unwrap(), 1);
+        }
+        assert!(
+            store
+                .with_rust_readiness_snapshot(&snapshot, &token, &mut |view| view
+                    .roster_unpublished())
+                .unwrap(),
+            "{change}"
+        );
+        assert_eq!(
+            selected_rows(&ordinary),
+            before,
+            "dedicated proof must not rewrite pooled TEMP rows"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21213: an unseeded current Rust head cannot certify a non-head receipt")]
+fn readiness_non_head_refuses_unseeded_head() {
+    let (_temp, store, writer, workspace, _unit) = roster_fixture();
+    writer.execute("INSERT INTO workspace_heads(workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1)", [&workspace]).unwrap();
+    let snapshot = WorkspaceSnapshotId {
+        workspace_id: WorkspaceId(workspace),
+        lang: "rust".into(),
+        generation: GenerationId::BOOTSTRAP,
+        revision: 1,
+    };
+    let mut distinct = Some(true);
+    store
+        .with_rust_readiness_snapshot(&snapshot, &crate::CancellationToken::new(), &mut |view| {
+            distinct = view.distinct_from_head()?;
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(distinct, None);
+}
+
+#[test]
+#[hardwon("#21213: summary damage must be read in the same snapshot as readiness")]
+fn readiness_view_reports_selected_summary_damage() {
+    let (_temp, store, writer, workspace, _unit) = roster_fixture();
+    writer.execute_batch("UPDATE resolution_unit_summaries SET member_count=(SELECT count(*) FROM resolution_unit_summary_members WHERE summary_id=resolution_unit_summaries.summary_id), export_count=(SELECT count(*) FROM resolution_unit_summary_exports WHERE summary_id=resolution_unit_summaries.summary_id), import_count=(SELECT count(*) FROM resolution_unit_summary_imports WHERE summary_id=resolution_unit_summaries.summary_id), consumed_count=(SELECT count(*) FROM resolution_unit_summary_consumed_units WHERE summary_id=resolution_unit_summaries.summary_id); INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,0,0,0),(2,0,0,0);").unwrap();
+    let snapshot = WorkspaceSnapshotId {
+        workspace_id: WorkspaceId(workspace),
+        lang: "rust".into(),
+        generation: GenerationId::BOOTSTRAP,
+        revision: 1,
+    };
+    let token = crate::CancellationToken::new();
+    let before = store
+        .with_rust_readiness_snapshot(&snapshot, &token, &mut |view| {
+            let _roster = view.roster_unpublished()?;
+            view.damaged()
+        })
+        .unwrap();
+    assert!(!before);
+    assert_eq!(writer.execute("UPDATE resolution_unit_summaries SET member_count=member_count+1 WHERE summary_id=1", []).unwrap(), 1);
+    let after = store
+        .with_rust_readiness_snapshot(&snapshot, &token, &mut |view| {
+            let _roster = view.roster_unpublished()?;
+            view.damaged()
+        })
+        .unwrap();
+    assert!(after);
+}
+
+#[test]
+#[hardwon("#21213: a saturated reader pool must respect the readiness deadline")]
+fn readiness_view_cancels_while_reader_pool_is_saturated() {
+    use std::time::{Duration, Instant};
+    let (_temp, store, _writer, workspace, _unit) = roster_fixture();
+    let pool = store.readers.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let permits: Vec<_> = (0..pool.capacity)
+            .map(|_| pool.acquire_concurrency_permit())
+            .collect();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release saturated pool");
+        drop(permits);
+    });
+    held_rx.recv().unwrap();
+    let snapshot = WorkspaceSnapshotId {
+        workspace_id: WorkspaceId(workspace),
+        lang: "rust".into(),
+        generation: GenerationId::BOOTSTRAP,
+        revision: 1,
+    };
+    let token = crate::CancellationToken::new().with_timeout(Duration::from_millis(30));
+    let started = Instant::now();
+    let result =
+        store.with_rust_readiness_snapshot(&snapshot, &token, &mut |view| view.head_ready());
+    let elapsed = started.elapsed();
+    release_tx.send(()).expect("holder is waiting");
+    holder.join().unwrap();
+    assert!(result.unwrap_err().is_cancelled());
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "deadline took {elapsed:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21231: external summary member mutations must invalidate pooled Rust selections")]
+fn external_summary_member_mutations_refresh_selection() {
+    let (_temp, store, writer, workspace, _) = selection_fixture();
+    let snapshots = WorkspaceSnapshots::from_iter([(
+        "rust".into(),
+        WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(workspace),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        },
+    )]);
+    writer
+        .execute(
+            "INSERT INTO blobs(id,blob_oid,lang) VALUES(100,printf('%040x',100),'rust')",
+            [],
+        )
+        .unwrap();
+    check_fresh(&store, &snapshots);
+    for sql in [
+        "INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,100,'src/lib.rs','source')",
+        "UPDATE resolution_unit_summary_members SET rel_path='src/renamed.rs' WHERE summary_id=1 AND member_ordinal=0",
+        "DELETE FROM resolution_unit_summary_members WHERE summary_id=1 AND member_ordinal=0",
+    ] {
+        let before = store.workspace_selection_counts_for_test().1;
+        writer.execute(sql, []).unwrap();
+        check_fresh(&store, &snapshots);
+        assert_eq!(
+            store.workspace_selection_counts_for_test().1,
+            before + 1,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21231: closing a file version must preserve epochs of older observable revisions")]
+fn file_version_close_only_invalidates_symmetric_difference() {
+    let (_temp, _store, writer, workspace, _) = selection_fixture();
+    writer.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'rust',0,'source','src/lib.rs',printf('%040x',1),printf('%064x',1),1)", [&workspace]).unwrap();
+    writer
+        .execute("DELETE FROM workspace_selection_epochs", [])
+        .unwrap();
+    writer.execute("UPDATE workspace_file_versions SET valid_until=3 WHERE workspace_id=?1 AND rel_path='src/lib.rs'", [&workspace]).unwrap();
+    let revisions: Vec<i64> = writer.prepare("SELECT revision FROM workspace_selection_epochs WHERE workspace_id=?1 ORDER BY revision").unwrap()
+        .query_map([&workspace], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(revisions, [3]);
+}
+
+#[test]
+#[hardwon("#21231: every persisted selection input must invalidate a retained Rust selection")]
+fn rust_selection_inputs_have_column_level_epoch_guards() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::collections::BTreeSet;
+
+    let (_temp, store, conn, workspace, _unit) = roster_fixture();
+    let epoch = resolution::resolution_bundle_epoch(Language::Rust);
+    conn.execute(
+        "UPDATE resolution_producer_epochs SET producer_epoch=?1 WHERE lang='rust'",
+        [epoch],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE resolution_unit_summaries SET producer_epoch=?1",
+        [epoch],
+    )
+    .unwrap();
+    let old_oid = rust_crates::tests::publish_member_with_source(
+        &store,
+        GenerationId::BOOTSTRAP,
+        "// old comment\n",
+    );
+    let new_oid = rust_crates::tests::publish_member_with_source(
+        &store,
+        GenerationId::BOOTSTRAP,
+        "// new comment\n",
+    );
+    let old_id: i64 = conn
+        .query_row(
+            "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+            [old_oid.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let new_id: i64 = conn
+        .query_row(
+            "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+            [new_oid.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let old_surface = store
+        .conn
+        .execute(move |writer| unit_summaries::member_surface_fingerprint(writer, "rust", old_id))
+        .unwrap();
+    let new_surface = store
+        .conn
+        .execute(move |writer| unit_summaries::member_surface_fingerprint(writer, "rust", new_id))
+        .unwrap();
+    assert!(old_surface.is_some());
+    assert_eq!(old_surface, new_surface);
+    conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'rust',0,'source','src/equivalent.rs',?2,printf('%064x',1),1)", params![workspace, new_oid.to_string()]).unwrap();
+    conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role,member_surface_fingerprint) VALUES(1,1,?1,'src/equivalent.rs','source',?2)", params![old_id, old_surface.as_ref().map(|value| value.as_slice())]).unwrap();
+    conn.execute("INSERT INTO resolution_unit_summary_dependencies VALUES(1,0,?1,zeroblob(32),'workspace',NULL)", [[2_u8; 32]]).unwrap();
+    // One no-facts attachment is current; the other member is refused. A
+    // third eligible roster binding has no summary, and the dependency above
+    // reaches the second summary through the recursive closure.
+    conn.execute_batch(&format!(
+        "INSERT INTO blobs(id,blob_oid,lang) VALUES(101,printf('%040x',101),'rust'),(102,printf('%040x',102),'rust');
+         INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from)
+         VALUES('{workspace}','rust',0,'source','src/ok.rs',printf('%040x',101),printf('%064x',1),1),
+               ('{workspace}','rust',0,'source','src/refused.rs',printf('%040x',102),printf('%064x',1),1);
+         INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role,member_no_facts_oid)
+         VALUES(1,0,'src/ok.rs','source',printf('%040x',101)),(2,0,'src/refused.rs','source',printf('%040x',103));"
+    )).unwrap();
+    conn.execute("INSERT INTO rust_unit_manifest_bindings(workspace_id,lang,generation,unit_key,valid_from,eligible) VALUES(?1,'rust',0,?2,1,1)", params![workspace, [3_u8; 32]]).unwrap();
+    ensure_revisioned_workspace_views(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO temp.selected_workspace_revisions VALUES(?1,'rust',0,1)",
+        [&workspace],
+    )
+    .unwrap();
+    let reads = Arc::new(Mutex::new(BTreeSet::<(String, String)>::new()));
+    let recorded = Arc::clone(&reads);
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        if context.database_name == Some("main")
+            && let AuthAction::Read {
+                table_name,
+                column_name,
+            } = context.action
+        {
+            recorded
+                .lock()
+                .unwrap()
+                .insert((table_name.to_owned(), column_name.to_owned()));
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    fill_selected_rust_units(&conn).unwrap();
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    let equivalent: i64 = conn.query_row("SELECT count(*) FROM temp.selected_unit_member_blobs WHERE summary_id=1 AND member_ordinal=1 AND blob_id=?1", [new_id], |row| row.get(0)).unwrap();
+    assert_eq!(equivalent, 1, "surface-equivalent member must attach");
+    assert_eq!(conn.query_row("SELECT count(*) FROM temp.selected_unit_member_blobs WHERE summary_id=1 AND member_ordinal=0", [], |row| row.get::<_, i64>(0)).unwrap(), 1, "no-facts member must attach");
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM temp.selected_rust_unverified_summaries WHERE summary_id=2",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        conn.query_row(
+            "SELECT count(*) FROM temp.selected_rust_missing_summaries",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap()
+            > 0
+    );
+    assert!(conn.query_row("SELECT count(*) FROM temp.selected_rust_unit_closure WHERE root_unit_key=?1 AND unit_key=?2", params![[1_u8; 32], [2_u8; 32]], |row| row.get::<_, i64>(0)).unwrap() > 0);
+    let reads = reads.lock().unwrap();
+    assert!(!reads.is_empty());
+    // This linkage key is fixed by the table's schema, not its update trigger.
+    let constant_columns = [(
+        "rust_resolution_unit_summary_versions",
+        "profile_digest",
+        "CHECK(typeof(profile_digest) = 'blob' AND profile_digest = zeroblob(32))",
+    )];
+    for (table, column) in reads.iter() {
+        let table_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1",
+                [table],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        let Some(table_sql) = table_sql else { continue }; // SQLite also authorizes views.
+        if column.is_empty() {
+            continue;
+        } // COUNT(*) has no column.
+        let triggers: Vec<(String, String)> = conn.prepare(
+            "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=?1 AND name GLOB 'workspace_selection_epochs_*'"
+        ).unwrap().query_map([table], |row| Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        for event in ["_insert", "_delete"] {
+            assert!(
+                triggers.iter().any(|(name, _)| name.ends_with(event)),
+                "missing {event} epoch trigger for {table}.{column}"
+            );
+        }
+
+        if table == "source_fact_manifests" && column == "blob_id" {
+            let immutable: i64 = conn.query_row("SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND name='source_fact_manifests_declared_fields_are_immutable'", [], |row| row.get(0)).unwrap();
+            assert_eq!(immutable, 1);
+            continue;
+        }
+        if let Some((_, _, check)) = constant_columns
+            .iter()
+            .find(|(t, c, _)| *t == table.as_str() && *c == column.as_str())
+        {
+            assert!(
+                table_sql.contains(check),
+                "constant check missing for {table}.{column}: {table_sql}"
+            );
+            continue;
+        }
+        let watched = triggers.iter().any(|(name, sql)| {
+            name.ends_with("_update") && {
+                let prefix = sql.split_once("BEGIN").unwrap().0;
+                prefix.contains(&format!("OLD.{column}"))
+                    || prefix.contains(&format!("UPDATE OF {column}"))
+                    || prefix.contains(&format!(", {column}"))
+            }
+        });
+        assert!(
+            watched,
+            "unwatched selection input {table}.{column}: {triggers:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21231: removing a placement seal must refresh ordinary and native Rust readers")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "external mutation regression inspects selection state"
+)]
+fn placement_seal_delete_refreshes_both_reader_pools() {
+    let (_temp, store, writer, workspace, _unit) = roster_fixture();
+    let epoch = resolution::resolution_bundle_epoch(Language::Rust);
+    writer
+        .execute(
+            "UPDATE resolution_producer_epochs SET producer_epoch=?1 WHERE lang='rust'",
+            [epoch],
+        )
+        .unwrap();
+    writer
+        .execute(
+            "UPDATE resolution_unit_summaries SET producer_epoch=?1",
+            [epoch],
+        )
+        .unwrap();
+    let snapshot = WorkspaceSnapshotId {
+        workspace_id: WorkspaceId(workspace.clone()),
+        lang: "rust".into(),
+        generation: GenerationId::BOOTSTRAP,
+        revision: 1,
+    };
+    let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
+    {
+        let reader = store.read_conn_for_workspace(&snapshots).unwrap();
+        assert_ne!(
+            rust_roster_state(&reader, &snapshot).unwrap(),
+            RustRosterState::Unpublished
+        );
+    }
+    let cancellation = CancellationToken::new();
+    let open = || {
+        store
+            .open_selected_resolution_mount_inventory(
+                &WorkspaceId(workspace.clone()),
+                &snapshots,
+                &[resolution_selection::SelectedResolutionLanguage::new(
+                    "rust",
+                    Language::Rust,
+                )],
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+    };
+    let resolution_selection::SelectedResolutionMountInventoryOutcome::Ready(inventory) = open()
+    else {
+        panic!("initial Rust inventory")
+    };
+    assert!(matches!(
+        inventory.revalidate(&cancellation).unwrap(),
+        resolution_selection::SelectedResolutionRevalidationOutcome::Current
+    ));
+    assert_ne!(
+        rust_roster_state(inventory.connection(), &snapshot).unwrap(),
+        RustRosterState::Unpublished
+    );
+    drop(inventory);
+    writer.execute("DELETE FROM rust_summary_coordinate_families WHERE summary_id=1 AND family='placement_impl'", []).unwrap();
+    {
+        let reader = store.read_conn_for_workspace(&snapshots).unwrap();
+        assert_eq!(
+            rust_roster_state(&reader, &snapshot).unwrap(),
+            RustRosterState::Unpublished
+        );
+    }
+    let resolution_selection::SelectedResolutionMountInventoryOutcome::Ready(inventory) = open()
+    else {
+        panic!("refreshed Rust inventory")
+    };
+    assert_eq!(
+        rust_roster_state(inventory.connection(), &snapshot).unwrap(),
+        RustRosterState::Unpublished
+    );
+}
+
+#[test]
+#[hardwon("#21231: registering an already interned blob must not dirty selection epochs")]
+fn warm_register_blobs_does_not_write_selection_epochs() {
+    let (_temp, store, writer, workspace, _) = selection_fixture();
+    let oid = git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap();
+    let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust");
+    writer.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'rust',0,'source','src/lib.rs',?2,printf('%064x',1),1)", params![workspace, oid.to_string()]).unwrap();
+    store
+        .register_blobs(std::slice::from_ref(&key), GenerationId::BOOTSTRAP)
+        .unwrap();
+    writer
+        .execute("DELETE FROM workspace_selection_epochs", [])
+        .unwrap();
+    for _ in 0..2 {
+        store
+            .register_blobs(std::slice::from_ref(&key), GenerationId::BOOTSTRAP)
+            .unwrap();
+    }
+    assert_eq!(
+        writer
+            .query_row(
+                "SELECT count(*) FROM workspace_selection_epochs",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+#[hardwon("#21231: external surface and source-manifest writes invalidate Rust selections")]
+fn surface_and_manifest_epoch_events() {
+    let (_temp, _store, conn, workspace, _) = selection_fixture();
+    conn.execute_batch(&format!(
+        "INSERT INTO blobs(id,blob_oid,lang) VALUES(100,printf('%040x',100),'rust');
+         INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from)
+           VALUES('{workspace}','rust',0,'source','src/lib.rs',printf('%040x',100),printf('%064x',1),1);
+         INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete)
+           VALUES(100,'rust',0,'',0,0,0,0,0,0,0,0,0);
+         INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint)
+           VALUES(100,100,0,1,'fixture',1,zeroblob(32),zeroblob(32));"
+    )).unwrap();
+    for recursive in [false, true] {
+        conn.pragma_update(None, "recursive_triggers", recursive)
+            .unwrap();
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE surface_sets SET admitted=admitted WHERE set_id=100",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM workspace_selection_epochs",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        conn.execute(
+            "UPDATE surface_sets SET fingerprint=randomblob(32) WHERE set_id=100",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.query_row(
+                "SELECT count(*) FROM workspace_selection_epochs",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap()
+                > 0
+        );
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
+        conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(100,1,0,0,0,0,0,0,0,1,0,'building')", []).unwrap();
+        assert!(
+            conn.query_row(
+                "SELECT count(*) FROM workspace_selection_epochs",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap()
+                > 0
+        );
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
+        conn.execute("DELETE FROM blob_meta WHERE blob_id=100", [])
+            .unwrap();
+        assert!(
+            conn.query_row(
+                "SELECT count(*) FROM workspace_selection_epochs",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap()
+                > 0
+        );
+        conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(100,'rust',0,'',0,0,0,0,0,0,0,0,0)", []).unwrap();
+    }
+}
+
+#[test]
+#[hardwon("#21231: unrelated language writes and revision deletion must not leave Rust epoch rows")]
+fn non_rust_writes_and_revision_cascade_do_not_create_epochs() {
+    let (_temp, _store, conn, workspace, _) = selection_fixture();
+    conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'python',0,1)", [&workspace]).unwrap();
+    conn.execute("DELETE FROM workspace_selection_epochs", [])
+        .unwrap();
+    conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'python',0,'source','main.py',printf('%040x',4),printf('%064x',4),1)", [&workspace]).unwrap();
+    conn.execute(
+        "INSERT INTO blobs(id,blob_oid,lang) VALUES(104,printf('%040x',4),'python')",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE blobs SET generation=1 WHERE id=104", [])
+        .unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM workspace_selection_epochs",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    conn.execute(
+        "DELETE FROM workspace_revisions WHERE workspace_id=?1 AND lang='rust' AND revision=1",
+        [&workspace],
+    )
+    .unwrap();
+    assert_eq!(conn.query_row("SELECT count(*) FROM workspace_selection_epochs WHERE workspace_id=?1 AND lang='rust' AND revision=1", [&workspace], |row| row.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+#[hardwon("#21231: file version inserts, updates, deletes, and REPLACE refresh selected revisions")]
+fn file_version_mutations_and_replace_invalidate() {
+    let (_temp, store, writer, workspace, _) = selection_fixture();
+    let snapshots = WorkspaceSnapshots::from_iter([(
+        "rust".into(),
+        WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(workspace.clone()),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        },
+    )]);
+    writer.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'python',0,1)", [&workspace]).unwrap();
+    check_fresh(&store, &snapshots);
+    writer
+        .pragma_update(None, "recursive_triggers", false)
+        .unwrap();
+    for sql in [
+        "INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(100,?1,'rust',0,'source','src/lib.rs',printf('%040x',1),printf('%064x',1),1)",
+        "UPDATE workspace_file_versions SET projection_digest=printf('%064x',2) WHERE workspace_id=?1 AND file_version_id=100",
+        "INSERT OR REPLACE INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(100,?1,'python',0,'source','src/lib.rs',printf('%040x',1),printf('%064x',1),1)",
+    ] {
+        let before = store.workspace_selection_counts_for_test().1;
+        writer.execute(sql, [&workspace]).unwrap();
+        check_fresh(&store, &snapshots);
+        assert_eq!(
+            store.workspace_selection_counts_for_test().1,
+            before + 1,
+            "{sql}"
+        );
+    }
+    writer
+        .execute(
+            "DELETE FROM workspace_file_versions WHERE file_version_id=100",
+            [],
+        )
+        .unwrap();
+    writer.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(100,?1,'rust',0,'source','src/lib.rs',printf('%040x',1),printf('%064x',1),1)", [&workspace]).unwrap();
+    check_fresh(&store, &snapshots);
+    let before = store.workspace_selection_counts_for_test().1;
+    writer
+        .execute(
+            "DELETE FROM workspace_file_versions WHERE file_version_id=100",
+            [],
+        )
+        .unwrap();
+    check_fresh(&store, &snapshots);
+    assert_eq!(store.workspace_selection_counts_for_test().1, before + 1);
+}
+
+#[test]
+#[hardwon("#21231: an admission cascade that withdraws a surface refreshes Rust selections")]
+fn surface_admission_cascade_bumps_selection_epoch() {
+    let (_temp, store, writer, workspace, _) = selection_fixture();
+    let epoch = resolution::resolution_bundle_epoch(Language::Rust);
+    writer
+        .execute(
+            "UPDATE resolution_producer_epochs SET producer_epoch=?1 WHERE lang='rust'",
+            [epoch],
+        )
+        .unwrap();
+    let oid = rust_crates::tests::publish_member_with_source(
+        &store,
+        GenerationId::BOOTSTRAP,
+        "// surface admission\n",
+    );
+    let blob_id: i64 = writer
+        .query_row(
+            "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+            [oid.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let surface = store
+        .conn
+        .execute(move |conn| unit_summaries::member_surface_fingerprint(conn, "rust", blob_id))
+        .unwrap();
+    assert!(surface.is_some());
+    writer.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'rust',0,'source','src/lib.rs',?2,printf('%064x',1),1)", params![workspace, oid.to_string()]).unwrap();
+    assert_eq!(
+        writer
+            .query_row(
+                "SELECT admitted FROM surface_sets WHERE blob_id=?1",
+                [blob_id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    writer
+        .execute("DELETE FROM workspace_selection_epochs", [])
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO analysis_epochs(lang,epoch,generation) VALUES('rust','next',1)
+             ON CONFLICT(lang) DO UPDATE SET generation=1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        writer
+            .query_row(
+                "SELECT admitted FROM surface_sets WHERE blob_id=?1",
+                [blob_id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert!(
+        writer
+            .query_row(
+                "SELECT count(*) FROM workspace_selection_epochs WHERE workspace_id=?1",
+                [&workspace],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn summary_unit_key_change_refreshes_selection() {
+    let (_temp, store, writer, workspace, _) = selection_fixture();
+    let snapshots = WorkspaceSnapshots::from_iter([(
+        "rust".into(),
+        WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(workspace),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        },
+    )]);
+    let before_rows = check_fresh(&store, &snapshots);
+    assert_eq!(before_rows.len(), 4);
+    let fills = store.workspace_selection_counts_for_test().1;
+    writer
+        .execute(
+            "UPDATE resolution_unit_summaries SET unit_key=?1 WHERE summary_id=1",
+            [[9_u8; 32]],
+        )
+        .unwrap();
+    let after_rows = check_fresh(&store, &snapshots);
+    assert_eq!(after_rows.len(), 2);
+    assert_eq!(store.workspace_selection_counts_for_test().1, fills + 1);
+}
+
+fn generation_epoch_fixture() -> (tempfile::TempDir, AnalyzerStore, Connection, String, String) {
+    let (temp, store, conn, workspace, other) = selection_fixture();
+    for generation in 1..=2 {
+        conn.execute(
+            "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',?2,1)",
+            params![workspace, generation],
+        ).unwrap();
+    }
+    for generation in 0..=2 {
+        conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'rust',?2,'source','src/generation.rs',?3,printf('%064x',1),1)", params![workspace, generation, "1".repeat(40)]).unwrap();
+    }
+    conn.execute("INSERT INTO analysis_epochs(lang,epoch,generation) VALUES('rust','fixture',2) ON CONFLICT(lang) DO UPDATE SET generation=2", []).unwrap();
+    conn.execute("DELETE FROM workspace_selection_epochs", [])
+        .unwrap();
+    (temp, store, conn, workspace, other)
+}
+
+fn changed_epoch_generations(conn: &Connection, workspace: &str) -> Vec<i64> {
+    conn.prepare("SELECT DISTINCT generation FROM workspace_selection_epochs WHERE workspace_id=?1 AND lang='rust' ORDER BY generation").unwrap()
+        .query_map([workspace], |row| row.get(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+}
+
+#[test]
+#[hardwon("#21231: blob epoch invalidation must follow the source generation")]
+fn blob_epoch_invalidation_is_generation_scoped() {
+    for operation in ["insert", "register", "replace", "update"] {
+        let (_temp, store, conn, workspace, _) = generation_epoch_fixture();
+        let oid = "1".repeat(40);
+        if operation != "insert" {
+            conn.execute(
+                "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(100,?1,'rust',1)",
+                [&oid],
+            )
+            .unwrap();
+        }
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
+        match operation {
+            "insert" => {
+                conn.execute(
+                    "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(101,?1,'rust',2)",
+                    [&oid],
+                )
+                .unwrap();
+            }
+            "register" => {
+                let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(
+                    git2::Oid::from_str(&oid).unwrap(),
+                    "rust",
+                );
+                store.register_blobs(&[key], GenerationId(2)).unwrap();
+            }
+            "replace" => {
+                conn.execute("INSERT OR REPLACE INTO blobs(id,blob_oid,lang,generation) VALUES(101,?1,'rust',2)", [&oid]).unwrap();
+            }
+            "update" => {
+                conn.execute("UPDATE blobs SET generation=2 WHERE id=100", [])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let expected: &[i64] = if operation == "insert" { &[2] } else { &[1, 2] };
+        assert_eq!(
+            changed_epoch_generations(&conn, &workspace),
+            expected,
+            "{operation}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21231: surface and manifest source invalidations must follow the blob generation")]
+fn surface_manifest_epoch_invalidation_is_generation_scoped() {
+    let (_temp, _store, conn, workspace, _) = generation_epoch_fixture();
+    conn.execute(
+        "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(100,?1,'rust',2)",
+        ["1".repeat(40)],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(100,'rust',0,'',0,0,0,0,0,0,0,0,0)", []).unwrap();
+    for sql in [
+        "INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(100,100,2,1,'fixture',1,zeroblob(32),zeroblob(32))",
+        "UPDATE surface_sets SET fingerprint=randomblob(32) WHERE set_id=100",
+        "DELETE FROM surface_sets WHERE set_id=100",
+        "INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(100,1,0,0,0,0,0,0,0,1,0,'building')",
+        "DELETE FROM blob_meta WHERE blob_id=100",
+    ] {
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
+        conn.execute(sql, []).unwrap();
+        assert_eq!(changed_epoch_generations(&conn, &workspace), [2], "{sql}");
+    }
+}
+
+#[test]
+#[hardwon("#21231: prior summary members must invalidate even across blob generations")]
+fn prior_summary_member_invalidates_across_generations() {
+    let (_temp, _store, conn, workspace, _) = generation_epoch_fixture();
+    conn.execute("DELETE FROM workspace_file_versions WHERE generation=1", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(100,?1,'rust',0)",
+        ["1".repeat(40)],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(100,'rust',0,'',0,0,0,0,0,0,0,0,0)", []).unwrap();
+    conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',1,?2,1,1)", params![workspace, [1_u8;32]]).unwrap();
+    conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,100,'src/generation.rs','source')", []).unwrap();
+    for sql in [
+        "INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(100,100,0,1,'fixture',1,zeroblob(32),zeroblob(32))",
+        "UPDATE surface_sets SET fingerprint=randomblob(32) WHERE set_id=100",
+        "DELETE FROM surface_sets WHERE set_id=100",
+        "INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(100,1,0,0,0,0,0,0,0,1,0,'building')",
+        "DELETE FROM blob_meta WHERE blob_id=100",
+        "UPDATE blobs SET generation=2 WHERE id=100",
+        "DELETE FROM blobs WHERE id=100",
+    ] {
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
+        conn.execute(sql, []).unwrap();
+        assert!(
+            changed_epoch_generations(&conn, &workspace).contains(&1),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21231: interval-only file updates must seek the symmetric difference")]
+fn file_version_interval_changes_bound_the_revision_walk() {
+    fn run(
+        h: i64,
+        from: i64,
+        until: Option<i64>,
+        new_from: i64,
+        new_until: Option<i64>,
+        lang: &str,
+    ) -> (i32, Vec<i64>) {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let workspace = "d".repeat(64);
+        for revision in 1..=h {
+            for language in ["rust", "python"] {
+                conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,?2,0,?3)", params![workspace, language, revision]).unwrap();
+            }
+        }
+        conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from,valid_until) VALUES(1,?1,'rust',0,'source','src/lib.rs',printf('%040x',1),printf('%064x',1),?2,?3)", params![workspace,from,until]).unwrap();
+        conn.execute("DELETE FROM workspace_selection_epochs", [])
+            .unwrap();
+        let steps = if from == 1
+            && until.is_none()
+            && new_from == 1
+            && new_until.is_some()
+            && lang == "rust"
+        {
+            let mut statement = conn.prepare("UPDATE workspace_file_versions SET valid_until=?1 WHERE file_version_id=1 AND valid_until IS NULL").unwrap();
+            statement.execute([new_until]).unwrap();
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        } else {
+            let mut statement = conn.prepare("UPDATE workspace_file_versions SET valid_from=?1,valid_until=?2,lang=?3 WHERE file_version_id=1").unwrap();
+            statement
+                .execute(params![new_from, new_until, lang])
+                .unwrap();
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let revisions = conn.prepare("SELECT revision,epoch FROM workspace_selection_epochs WHERE workspace_id=?1 AND lang='rust' ORDER BY revision").unwrap().query_map([workspace], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(revisions.iter().all(|(_, epoch)| *epoch == 1));
+        let revisions = revisions
+            .into_iter()
+            .map(|(revision, _)| revision)
+            .collect();
+        (steps, revisions)
+    }
+    // Close with exactly one affected observable revision, regardless of
+    // how many older observable revisions remain in the store.
+    let (short, short_rows) = run(5, 1, None, 1, Some(5), "rust");
+    let (long, long_rows) = run(50, 1, None, 1, Some(50), "rust");
+    assert_eq!(short_rows, [5]);
+    assert_eq!(long_rows, [50]);
+    eprintln!("#21231 interval close VM steps: H=5 {short}, H=50 {long}");
+    assert!(long <= short + 50, "H=5 {short}; H=50 {long}");
+    assert_eq!(run(12, 1, None, 2, None, "rust").1, [1]);
+    assert_eq!(
+        run(12, 1, Some(10), 1, Some(5), "rust").1,
+        (5..=9).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        run(12, 1, Some(5), 1, Some(10), "rust").1,
+        (5..=9).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        run(12, 1, Some(5), 1, None, "rust").1,
+        (5..=12).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        run(12, 1, None, 1, None, "python").1,
+        (1..=12).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[hardwon("#21231: reopening a file version must invalidate a displaced open interval")]
+fn reopening_file_version_invalidates_displaced_open_path() {
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let conn = store.conn.lock().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn.pragma_update(None, "recursive_triggers", false)
+        .unwrap();
+    let workspace = "d".repeat(64);
+    for revision in 1..=10 {
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',0,?2)", params![workspace, revision]).unwrap();
+    }
+    conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from,valid_until) VALUES(1,?1,'rust',0,'source','src/lib.rs',printf('%040x',1),printf('%064x',1),1,NULL),(2,?1,'rust',0,'source','src/lib.rs',printf('%040x',2),printf('%064x',2),3,5)", [&workspace]).unwrap();
+    conn.execute("DELETE FROM workspace_selection_epochs", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE OR REPLACE workspace_file_versions SET valid_until=NULL WHERE file_version_id=2",
+        [],
+    )
+    .unwrap();
+    let rows = conn.prepare("SELECT revision FROM workspace_selection_epochs WHERE workspace_id=?1 ORDER BY revision").unwrap().query_map([workspace], |row| row.get::<_,i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(rows, (1..=10).collect::<Vec<_>>());
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM workspace_file_versions WHERE file_version_id=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+#[hardwon("#21231: surface rowid replacement must invalidate the displaced selected member")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "external mutation regression inspects selection state"
+)]
+fn surface_rowid_replacement_refreshes_selected_member() {
+    let (_temp, store, writer, workspace, _) = roster_fixture();
+    writer.pragma_update(None, "foreign_keys", true).unwrap();
+    writer
+        .pragma_update(None, "recursive_triggers", false)
+        .unwrap();
+    writer.execute_batch(&format!("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(201,printf('%040x',201),'rust',0),(202,printf('%040x',202),'rust',0);
+      INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(201,'rust',0,'',0,0,0,0,0,0,0,0,0),(202,'rust',0,'',0,0,0,0,0,0,0,0,0);
+      INSERT INTO surface_sets(set_id,blob_id,generation,source_facts_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(201,201,0,1,'fixture',1,zeroblob(32),zeroblob(32)),(202,202,0,1,'fixture',1,zeroblob(32),zeroblob(32));
+      INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,projection_digest,valid_from) VALUES('{workspace}','rust',0,'source','src/b.rs',printf('%040x',202),printf('%064x',1),1);
+      INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role,member_no_facts_oid) VALUES(1,0,'src/b.rs','source',printf('%040x',202));")).unwrap();
+    let snapshot = WorkspaceSnapshotId {
+        workspace_id: WorkspaceId(workspace.clone()),
+        lang: "rust".into(),
+        generation: GenerationId::BOOTSTRAP,
+        revision: 1,
+    };
+    let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot)]);
+    check_fresh(&store, &snapshots);
+    {
+        let reader = store.read_conn_for_workspace(&snapshots).unwrap();
+        assert_eq!(reader.query_row("SELECT count(*) FROM temp.selected_unit_member_blobs WHERE summary_id=1 AND member_ordinal=0 AND blob_id=202", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+    let epoch: i64 = writer.query_row("SELECT epoch FROM workspace_selection_epochs WHERE workspace_id=?1 AND lang='rust' AND generation=0 AND revision=1", [&workspace], |r| r.get(0)).unwrap();
+    writer
+        .execute(
+            "UPDATE OR REPLACE surface_sets SET rowid=202 WHERE set_id=201",
+            [],
+        )
+        .unwrap();
+    let after: i64 = writer.query_row("SELECT epoch FROM workspace_selection_epochs WHERE workspace_id=?1 AND lang='rust' AND generation=0 AND revision=1", [&workspace], |r| r.get(0)).unwrap();
+    assert!(after > epoch);
+    check_fresh(&store, &snapshots);
+    let retained = store.read_conn_for_workspace(&snapshots).unwrap();
+    let fresh =
+        crate::cache_db::open_readonly_temp_connection(store.db_path.as_ref().unwrap()).unwrap();
+    ensure_revisioned_workspace_views(&fresh).unwrap();
+    fresh
+        .execute(
+            "INSERT INTO temp.selected_workspace_revisions VALUES(?1,'rust',0,1)",
+            [&workspace],
+        )
+        .unwrap();
+    fill_selected_rust_units(&fresh).unwrap();
+    let selected_members = |conn: &Connection| {
+        conn.prepare("SELECT summary_id,member_ordinal,blob_id FROM temp.selected_unit_member_blobs ORDER BY summary_id,member_ordinal,blob_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(selected_members(&retained), selected_members(&fresh));
 }

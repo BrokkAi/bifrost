@@ -185,58 +185,19 @@ impl StatementFactRows {
 
     pub fn estimated_retained_bytes(&self) -> usize {
         use crate::allocation_size::allocation_size;
+        use crate::hash::allocated_vec_slot_bytes;
         let mut bytes =
             allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
-                .saturating_add(allocation_size(
-                    self.statements
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<StatementFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.undecided
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<StatementFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.conditions
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<ConditionFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.loops
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<LoopFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.switches
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<SwitchFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.switch_cases
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<SwitchCaseFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.labels
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<LabelFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.gotos
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<GotoFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.enums
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<EnumFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    self.enumerators
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<EnumeratorFact>()),
-                ));
+                .saturating_add(allocated_vec_slot_bytes(&self.statements))
+                .saturating_add(allocated_vec_slot_bytes(&self.undecided))
+                .saturating_add(allocated_vec_slot_bytes(&self.conditions))
+                .saturating_add(allocated_vec_slot_bytes(&self.loops))
+                .saturating_add(allocated_vec_slot_bytes(&self.switches))
+                .saturating_add(allocated_vec_slot_bytes(&self.switch_cases))
+                .saturating_add(allocated_vec_slot_bytes(&self.labels))
+                .saturating_add(allocated_vec_slot_bytes(&self.gotos))
+                .saturating_add(allocated_vec_slot_bytes(&self.enums))
+                .saturating_add(allocated_vec_slot_bytes(&self.enumerators));
         for loop_fact in &self.loops {
             bytes = bytes.saturating_add(
                 loop_fact

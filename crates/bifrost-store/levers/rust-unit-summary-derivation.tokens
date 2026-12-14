@@ -87,3 +87,8 @@
 18682-rust-attested-incomplete-reuse
 17955-cargo-resolver-v1-features
 19912-roster-membership-excludes-configuration
+
+# #20438: a malformed Cargo configuration is content, not a membership gap. The
+# cargo and detached roster receipts stay complete for unchanged source, so a
+# warm store must rewrite them under the new meaning.
+20438-roster-membership-excludes-configuration-errors

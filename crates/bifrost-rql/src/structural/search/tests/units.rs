@@ -1854,6 +1854,7 @@ fn rust_call_intersect_decoded_prefix_matches_whole() {
         )
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    super::prepare_rust_resolution_for_test(&workspace);
     let files = seed_files_of(&workspace);
     let query = CodeQuery::from_sexp(
         "(result-detail full (intersect (language rust (call :callee (name \"target\"))) (language rust (call))))",
@@ -7115,6 +7116,7 @@ fn depth_probe_memo_hits_obey_call_answer_admission() {
         .file("src/lib.rs", "fn root() { middle(); }\nfn middle() { a(); b(); c(); }\nfn a() {}\nfn b() {}\nfn c() {}\n")
         .build();
     let workspace = project.workspace_analyzer(Default::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let analyzer = workspace.analyzer();
     let root = analyzer
         .declarations(&project.file("src/lib.rs"))
@@ -8058,6 +8060,7 @@ fn memory_budget_stops_configuration_join_during_output_insertion() {
         .file("config.json", r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6}"#)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let query = CodeQuery::from_sexp(r#"(correlate
         :relation (configuration-code :match same-project)
         :code (where "app.rs" (enclosing-decl (language rust (function))))
@@ -11057,4 +11060,168 @@ fn unit_merge_reclaims_owners_for_vector_admission() {
         drop(merged);
         assert_eq!(memory.local_live_bytes(), 0);
     }
+}
+
+#[test]
+fn value_transfer_evidence_is_located_at_the_selected_port() {
+    // Two actuals of one call: each row's detailed byte span and source hash
+    // are those of its own actual, not of the call event both share.
+    let source = "fn sink(a: i32, b: i32) {}\nfn f(x: i32, y: i32) { sink(x, y); }\n";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"evidence_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        r#"(result-detail full (value-transfers :port argument :depth 0 (procedure-of (function :name "f"))))"#,
+    )
+    .unwrap();
+    let whole = execute_code_query_detailed_eager_index_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    assert_eq!(whole.evidence.len(), 2, "{whole:#?}");
+    let slices: Vec<_> = whole
+        .evidence
+        .iter()
+        .map(|evidence| {
+            let span = evidence.byte_span.clone().expect("a located argument");
+            (
+                source[span].to_owned(),
+                evidence.source_slice_sha256.expect("a hashed slice"),
+            )
+        })
+        .collect();
+    let mut texts: Vec<_> = slices.iter().map(|(text, _)| text.as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["x", "y"], "{slices:?}");
+    assert_ne!(slices[0].1, slices[1].1);
+}
+
+#[test]
+fn invalidated_operands_withhold_rows_endpoints_and_native_prefixes() {
+    use crate::structural::search::units::{
+        reachability_operands::{
+            call_reachability_source_encode, withhold_invalidated_call_reachability_sink,
+            withhold_invalidated_call_reachability_source,
+        },
+        withhold_invalidated_intersect_prefix,
+    };
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "sample.py",
+            "def target():\n    pass\ndef caller():\n    target()\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let query = CodeQuery::from_sexp("(enclosing-decl (language python (function)))").unwrap();
+    let limits = CodeQueryExecutionLimits::default();
+    let scope = || CodeQueryExecutionScope::for_seed_files(&files, &files);
+    let source = execute_call_reachability_source(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        scope(),
+    );
+    let access = crate::engine_impl::test_backend_access();
+    assert!(
+        !source.result.rows.is_empty(),
+        "fixture must produce source rows: {:?}",
+        source.result
+    );
+    let source =
+        withhold_invalidated_call_reachability_source(access, workspace.analyzer(), None, source);
+    assert!(source.result.rows.is_empty());
+    assert!(matches!(
+        source.result.completion,
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+    assert!(
+        source
+            .result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == CodeQueryDiagnosticCode::SemanticProviderFailed)
+    );
+    assert!(call_reachability_source_encode(access, &source, &query.plan).is_err());
+    assert!(!source.native(access).reads_closed);
+    assert!(
+        source
+            .native(access)
+            .payload()
+            .operands
+            .iter()
+            .all(Vec::is_empty)
+    );
+    assert!(matches!(
+        source.result.reuse,
+        ReuseVerdict::ExecutionDependent(_)
+    ));
+    let mut operands = CallReachabilityOperands::default();
+    operands.insert_source(&query.plan, source);
+    let prepared = operands.sources().values().next().unwrap();
+    let execution = prepared
+        .execution()
+        .downcast_ref::<PlanExecution>()
+        .unwrap();
+    assert!(execution.rows.is_empty() && execution.is_truncated());
+    let sink = execute_call_reachability_sink(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        scope(),
+    );
+    assert!(
+        !sink.result.rows.is_empty() || !sink.endpoints.is_empty(),
+        "fixture must produce a sink: {sink:?}"
+    );
+    let sink = withhold_invalidated_call_reachability_sink(workspace.analyzer(), None, sink);
+    assert!(sink.result.rows.is_empty() && sink.endpoints.is_empty());
+    assert!(matches!(
+        sink.result.completion,
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+    assert!(matches!(
+        sink.result.reuse,
+        ReuseVerdict::ExecutionDependent(_)
+    ));
+    let intersection = CodeQuery::from_sexp("(intersect (enclosing-decl (language python (function))) (enclosing-decl (language python (function))))").unwrap();
+    let mut prefix = crate::structural::search::execute_intersect_prefix(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &intersection,
+        limits,
+        None,
+        scope(),
+    );
+    assert!(
+        prefix
+            .payload()
+            .operands
+            .iter()
+            .any(|rows| !rows.is_empty()),
+        "fixture must produce prefix rows"
+    );
+    withhold_invalidated_intersect_prefix(access, workspace.analyzer(), None, &mut prefix);
+    assert!(prefix.payload().operands.iter().all(Vec::is_empty) && !prefix.reads_closed);
+    assert!(matches!(
+        prefix.completion,
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+    assert!(matches!(prefix.reuse, ReuseVerdict::ExecutionDependent(_)));
 }

@@ -117,17 +117,9 @@ use brokk_bifrost_rql_api::structural::identifier_typos::IdentifierTypoTable;
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Whether a character is a Unicode bidirectional control character.
-pub const fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
-}
+pub use brokk_bifrost_rql_api::structural::terminal_text::{
+    escape_single_line, is_bidi_control, push_terminal_safe_char,
+};
 
 fn should_escape_text_character(character: char) -> bool {
     character.is_control() || is_bidi_control(character)
@@ -886,7 +878,7 @@ pub struct WarmBase {
 }
 
 #[doc(hidden)]
-pub const MAX_POLICIES_PER_BATCH: usize = 256;
+pub const MAX_POLICIES_PER_BATCH: usize = 1_024;
 
 /// Advisory expected policy evaluation times, in milliseconds.
 ///

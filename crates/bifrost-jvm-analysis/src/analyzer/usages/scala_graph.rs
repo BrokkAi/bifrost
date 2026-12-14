@@ -207,18 +207,27 @@ impl GraphUsageAnalyzer for ScalaUsageGraphStrategy {
         scan_scope: &UsageScanScope<'_>,
         max_usages: usize,
     ) -> GraphUsageOutcome {
-        brokk_bifrost_analysis::analyzer::usages::traits::dispatch_graph_usage_query::<
-            ScalaQueryResolver<'_>,
-        >(
+        crate::analyzer::usages::java_graph::guard_jvm_graph(
             analyzer,
             overloads,
             scan_scope,
             max_usages,
-            GraphUsageDispatchSpec {
-                target_language: Language::Scala,
-                unsupported_target: "target is not Scala",
-                missing_analyzer: "analyzer does not expose ScalaAnalyzer",
-                strategy: "ScalaUsageGraphStrategy",
+            "ScalaUsageGraphStrategy",
+            || {
+                brokk_bifrost_analysis::analyzer::usages::traits::dispatch_graph_usage_query::<
+                    ScalaQueryResolver<'_>,
+                >(
+                    analyzer,
+                    overloads,
+                    scan_scope,
+                    max_usages,
+                    GraphUsageDispatchSpec {
+                        target_language: Language::Scala,
+                        unsupported_target: "target is not Scala",
+                        missing_analyzer: "analyzer does not expose ScalaAnalyzer",
+                        strategy: "ScalaUsageGraphStrategy",
+                    },
+                )
             },
         )
     }

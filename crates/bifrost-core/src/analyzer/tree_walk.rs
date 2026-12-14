@@ -809,6 +809,40 @@ pub fn named_child_count_by_field(node: Node<'_>, field: &str) -> usize {
         .map_or(0, |field_node| field_node.named_child_count())
 }
 
+/// Whether a strict ancestor is an error or missing node.
+pub fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.is_error() || parent.is_missing() {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+/// Whether a strict named descendant is an error or missing node.
+pub fn has_recovery_descendant(root: Node<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.id() != root.id() && (node.is_error() || node.is_missing()) {
+            return true;
+        }
+        push_named_children_reversed(node, &mut stack);
+    }
+    false
+}
+
+/// Whether a strict ancestor has one of the given kinds.
+pub fn has_ancestor_of_kinds(mut node: Node<'_>, kinds: &[&str]) -> bool {
+    while let Some(parent) = node.parent() {
+        if kinds.contains(&parent.kind()) {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
 /// Push `node`'s named children onto a LIFO `stack` so that popping visits
 /// them in source order.
 ///
@@ -1586,9 +1620,7 @@ pub fn canonical_type_tokens_redirecting<'tree>(
                 tokens.push(source[node.byte_range()].to_owned());
             }
         } else {
-            for index in (0..node.child_count()).rev() {
-                pending.push(node.child(index).expect("child index in bounds"));
-            }
+            push_children_reversed(node, &mut pending);
         }
     }
     tokens

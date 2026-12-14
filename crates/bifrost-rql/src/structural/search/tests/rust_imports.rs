@@ -218,8 +218,9 @@ fn rust_import_refresh_refusal_is_scoped_to_the_demand() {
         )
         .file(
             "b/src/lib.rs",
-            "pub fn bad() {}\n#[cfg(custom_cfg)] pub fn unknown() {}\n",
+            "mod dep; use crate::dep::Thing; pub fn bad(_: Thing) {}\n#[cfg(custom_cfg)] pub fn unknown() {}\n",
         )
+        .file("b/src/dep.rs", "pub struct Thing;\n")
         .file(
             "c/Cargo.toml",
             "[package]\nname='c'\nversion='0.1.0'\nedition='2021'\n",
@@ -227,6 +228,24 @@ fn rust_import_refresh_refusal_is_scoped_to_the_demand() {
         .file("c/src/lib.rs", "pub fn empty() {}\n")
         .build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let identity = workspace
+        .analyzer()
+        .workspace_content_identity()
+        .expect("workspace identity");
+    let file_count = workspace.analyzer().analyzed_files().len();
+    let placement_capture =
+        crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let refresh = workspace
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, file_count, usize::MAX)
+        .expect("refresh");
+    drop(placement_capture);
+    assert!(
+        !refresh.durable
+            && refresh.work.recomputed_files == 0
+            && refresh.work.recomputed_edges == 0,
+        "uncertified surfaces decline before charging: {refresh:?}"
+    );
     let query = |name: &str, path: &str, step: &str| {
         CodeQuery::from_json(&json!({
             "languages": ["rust"], "where": [path],
@@ -253,8 +272,69 @@ fn rust_import_refresh_refusal_is_scoped_to_the_demand() {
     assert_eq!(file_paths(&auto), file_paths(&scan));
     assert!(file_paths(&auto).contains("a/src/dep.rs"));
     assert!(
-        import_refresh_work(&auto).0 > import_refresh_work(&scan).0,
-        "Auto must attempt the refused workspace refresh before resolving the demand"
+        import_refresh_work(&auto).0 == import_refresh_work(&scan).0,
+        "an unpublishable refresh must not charge extra file work"
+    );
+    let exact = execute_code_query_with_access_mode(
+        workspace.analyzer(),
+        &healthy,
+        CodeQueryExecutionLimits {
+            max_scanned_files: file_count,
+            ..CodeQueryExecutionLimits::default()
+        },
+        StructuralAccessMode::Auto,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        exact.result.completion(),
+        CodeQueryCompletion::Complete,
+        "{:?}",
+        exact.result
+    );
+    assert!(file_paths(&exact).contains("a/src/dep.rs"));
+    let chained = CodeQuery::from_json(&json!({
+        "languages": ["rust"], "where": ["a/src/lib.rs"],
+        "match": {"kind": "function", "name": "healthy"},
+        "steps": [{"op": "file_of"}, {"op": "imports_of"}, {"op": "importers_of"}],
+        "result_detail": "full"
+    }))
+    .unwrap();
+    let chained_scan = run(&chained, StructuralAccessMode::ScanOnly);
+    let chained_auto = run(&chained, StructuralAccessMode::Auto);
+    assert_eq!(file_paths(&chained_auto), file_paths(&chained_scan));
+    assert!(file_paths(&chained_auto).contains("a/src/lib.rs"));
+    assert_eq!(
+        chained_auto.result.completion(),
+        chained_scan.result.completion()
+    );
+    assert_eq!(
+        import_refresh_work(&chained_auto),
+        import_refresh_work(&chained_scan),
+        "declined refresh must not add file or edge work across steps"
+    );
+    let bad_auto = run(
+        &query("bad", "b/src/lib.rs", "imports_of"),
+        StructuralAccessMode::Auto,
+    );
+    assert!(
+        file_paths(&bad_auto).contains("b/src/dep.rs"),
+        "{:?}",
+        bad_auto.result
+    );
+    assert!(
+        matches!(bad_auto.result.completion(), CodeQueryCompletion::Incomplete { ref codes } if codes.contains(&CodeQueryDiagnosticCode::SemanticAnalysisPartial)),
+        "{:?}",
+        bad_auto.result
+    );
+    let reverse_auto = run(
+        &query("healthy", "a/src/lib.rs", "importers_of"),
+        StructuralAccessMode::Auto,
+    );
+    assert!(
+        matches!(reverse_auto.result.completion(), CodeQueryCompletion::Incomplete { ref codes } if codes.contains(&CodeQueryDiagnosticCode::SemanticAnalysisPartial)),
+        "{:?}",
+        reverse_auto.result
     );
     for query in [
         query("bad", "b/src/lib.rs", "imports_of"),
@@ -482,7 +562,12 @@ fn indexed_import_query(
         true,
     )
     .expect("run indexed import query");
-    assert_eq!(result.result.completion(), CodeQueryCompletion::Complete);
+    assert_eq!(
+        result.result.completion(),
+        CodeQueryCompletion::Complete,
+        "{:#?}",
+        result.result
+    );
     result
 }
 
@@ -580,6 +665,7 @@ fn persisted_rust_import_adjacency_refreshes_m5_reexport_origin() {
         AnalyzerConfig::default(),
     )
     .expect("build persisted Rust workspace");
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let store = workspace.store().expect("import graph store");
     let query = CodeQuery::from_json(&json!({
         "languages": ["rust"],
@@ -767,6 +853,7 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
         AnalyzerConfig::default(),
     )
     .expect("build persisted Rust workspace at content X");
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace_x);
     let initial_x = indexed_import_query(&workspace_x, &query);
     assert_eq!(
         file_paths(&initial_x),
@@ -789,6 +876,7 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
         AnalyzerConfig::default(),
     )
     .expect("build persisted Rust workspace at content Y");
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace_y);
     let store_y = workspace_y.store().expect("workspace Y store").clone();
 
     // Install the pre-M5 colliding declaration_member_ordinal and the older
@@ -854,6 +942,14 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
                     [old_derivation.as_slice()],
                 ).expect("install historical old-recipe roster receipts");
                 assert_eq!(receipts, 2, "the simulated X roster must be certified");
+                let routes = connection.execute(
+                    "INSERT INTO rust_package_route_publications
+                     SELECT workspace_id,lang,generation,revision,?1,complete
+                     FROM rust_package_route_publications
+                     WHERE revision=(SELECT MIN(valid_from) FROM resolution_unit_summary_versions WHERE lang='rust')",
+                    [old_derivation.as_slice()],
+                ).expect("install the historical old-recipe route publication");
+                assert_eq!(routes, 1);
                 for row in walk_rows {
                     connection
                         .execute(
@@ -878,7 +974,9 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
         // revision and recipe when projecting `function` declarations. Save Y's
         // marker while simulating X's concurrent read under the older recipe,
         // then restore Y's marker before Y resumes.
-        let saved: Vec<(String, i64, i64, Vec<u8>)> =
+        type ReconciliationMarker = (String, i64, i64, Vec<u8>);
+        type DiscoveryMarker = (String, i64, Vec<u8>, i64);
+        let (saved, discoveries): (Vec<ReconciliationMarker>, Vec<DiscoveryMarker>) =
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store_for_hook.as_ref()).conn.execute_fixture(move |conn| {
                 let rows = conn
                     .prepare(
@@ -904,15 +1002,21 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
                     (x_rev, old_derivation.as_slice()),
                 )
                 .unwrap();
-                rows
+                let discoveries = conn.prepare("SELECT workspace_id,generation,input_digest,publication_revision FROM rust_feature_discoveries")
+                    .unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                    .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+                conn.execute("UPDATE rust_feature_discoveries SET publication_revision=?1", [x_rev]).unwrap();
+                (rows, discoveries)
             });
         struct RestoreMarker {
             store: std::sync::Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
             saved: Vec<(String, i64, i64, Vec<u8>)>,
+            discoveries: Vec<(String, i64, Vec<u8>, i64)>,
         }
         impl Drop for RestoreMarker {
             fn drop(&mut self) {
                 let saved = self.saved.clone();
+                let discoveries = self.discoveries.clone();
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(self.store.as_ref()).conn.execute_fixture(move |conn| {
                     for (workspace_id, generation, revision, derivation_identity) in saved {
                         conn.execute(
@@ -923,12 +1027,16 @@ fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
                         )
                         .unwrap();
                     }
+                    for (workspace_id, generation, digest, revision) in discoveries {
+                        conn.execute("UPDATE rust_feature_discoveries SET publication_revision=?4 WHERE workspace_id=?1 AND generation=?2 AND input_digest=?3", (workspace_id, generation, digest, revision)).unwrap();
+                    }
                 });
             }
         }
         let _restore = RestoreMarker {
             store: store_for_hook.clone(),
             saved,
+            discoveries,
         };
         let swapped_x = indexed_import_query(&workspace_x, &query_for_hook);
         assert_eq!(
@@ -1562,6 +1670,203 @@ fn stored_import_graph_identity(
 
 #[test]
 #[hardwon(
+    "#3737: file graph and import queries must prepare deferred Rust before reusing evidence"
+)]
+fn rust_lazy_file_graph_then_import_queries() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='query_retry'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod dep; use crate::dep::Thing; pub fn seed(_: Thing) {}\n",
+        )
+        .file("src/dep.rs", "pub struct Thing; pub fn target() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    assert!(!workspace.analyzer().rust_declaration_placement_ready());
+    let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+    let first = brokk_bifrost_tools::file_graph::file_graph_with_cancellation(
+        workspace.analyzer(),
+        Default::default(),
+        &token,
+    )
+    .unwrap();
+    assert!(first.complete, "{first:?}");
+    assert!(workspace.analyzer().rust_declaration_placement_ready());
+    let forward = CodeQuery::from_json(&json!({"languages":["rust"], "where":["src/lib.rs"],
+        "match":{"kind":"function", "name":"seed"},
+        "steps":[{"op":"file_of"},{"op":"imports_of"}], "result_detail":"full"}))
+    .unwrap();
+    let imports = indexed_import_query(&workspace, &forward);
+    assert!(file_paths(&imports).contains("src/dep.rs"));
+    let reverse = indexed_import_query(&workspace, &importer_query_at("target", "src/dep.rs"));
+    assert!(file_paths(&reverse).contains("src/lib.rs"));
+    let second = brokk_bifrost_tools::file_graph::file_graph_with_cancellation(
+        workspace.analyzer(),
+        Default::default(),
+        &token,
+    )
+    .unwrap();
+    assert_eq!(first, second);
+}
+
+#[test]
+#[hardwon("#20700: incremental refresh must not publish a dirty uncertified importer")]
+fn rust_imports_incremental_refresh_rejects_uncertified_importer() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("Cargo.toml", "[package]\nname='guard_fixture'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='src/client.rs'\n")
+        .file("src/client.rs", "mod dep; use crate::dep::Thing; pub fn seed(_: Thing) {}\n")
+        .file("src/dep.rs", "pub struct Thing;\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
+    let old_identity = workspace.analyzer().workspace_content_identity().unwrap();
+    let initial = workspace
+        .analyzer()
+        .refresh_persisted_import_graph(old_identity, None, usize::MAX, usize::MAX)
+        .unwrap();
+    assert!(
+        initial.durable,
+        "fixture must start with a published graph: {initial:?}"
+    );
+    let store = workspace.store().unwrap();
+    let changed = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
+        .conn.execute_fixture(|connection| connection.execute(
+            "UPDATE rust_resolution_unit_summary_binding_completeness SET complete=0, gap_kind='fixture_incomplete', gap_subject='client' WHERE (summary_id,member_ordinal) IN (SELECT summary_id,member_ordinal FROM resolution_unit_summary_members WHERE rel_path='src/client.rs') AND complete=1", []).unwrap());
+    assert!(changed > 0, "client certificate must be changed");
+    let dep = project.file("src/dep.rs");
+    dep.write("pub struct Extra;\n").unwrap();
+    let updated = workspace.update(&BTreeSet::from([dep]));
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&updated);
+    // Updating the dependency can derive a new summary generation for the
+    // unchanged importer; make its selected certificate incomplete too.
+    let changed = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(updated.store().unwrap().as_ref())
+        .conn.execute_fixture(|connection| connection.execute(
+            "UPDATE rust_resolution_unit_summary_binding_completeness SET complete=0, gap_kind='fixture_incomplete', gap_subject='client' WHERE (summary_id,member_ordinal) IN (SELECT summary_id,member_ordinal FROM resolution_unit_summary_members WHERE rel_path='src/client.rs') AND complete=1", []).unwrap());
+    assert!(changed > 0, "updated client certificate must be changed");
+    let identity = updated.analyzer().workspace_content_identity().unwrap();
+    assert_ne!(identity, old_identity);
+    let outcome = updated
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
+        .unwrap();
+    assert!(
+        outcome.error.is_none()
+            && outcome.work.recomputed_files >= 2
+            && outcome.work.recomputed_imports > 0,
+        "must resolve dependency and dirty importer after surface preflight: {outcome:?}"
+    );
+    assert!(
+        !outcome.durable,
+        "uncertified importer must prevent publication: {outcome:?}"
+    );
+    assert!(
+        updated
+            .analyzer()
+            .read_persisted_import_adjacency(
+                identity,
+                PersistedImportDirection::Forward,
+                &[project.file("src/client.rs")],
+                usize::MAX
+            )
+            .unwrap()
+            .is_none()
+    );
+    let query = CodeQuery::from_json(&json!({ "languages":["rust"], "where":["src/client.rs"],
+        "match":{"kind":"function", "name":"seed"},
+        "steps":[{"op":"file_of"}, {"op":"imports_of"}], "result_detail":"full" }))
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        updated.analyzer(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::Auto,
+        true,
+    )
+    .unwrap();
+    assert!(
+        file_paths(&result).contains("src/dep.rs"),
+        "proven direct edge must survive: {:?}",
+        result.result
+    );
+    assert!(
+        matches!(result.result.completion(), CodeQueryCompletion::Incomplete { ref codes }
+        if codes.contains(&CodeQueryDiagnosticCode::SemanticAnalysisPartial)),
+        "{:?}",
+        result.result
+    );
+}
+
+#[test]
+#[hardwon(
+    "#20700: exhausted real import refresh must return a proven seed or an explicit budget gap"
+)]
+fn rust_imports_real_one_edge_refresh_budget_fails_closed() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='one_edge'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "mod dep; use crate::dep::Thing; pub fn seed(_: Thing) {}\n",
+        )
+        .file("src/dep.rs", "pub struct Thing;\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    assert!(stored_import_graph_identity(workspace.store().unwrap().as_ref()).is_none());
+    let identity = workspace.analyzer().workspace_content_identity().unwrap();
+    let placement_capture =
+        crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let outcome = workspace
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, usize::MAX, 0)
+        .unwrap();
+    drop(placement_capture);
+    assert!(
+        !outcome.durable,
+        "zero edge budget cannot publish: {outcome:?}"
+    );
+    assert!(stored_import_graph_identity(workspace.store().unwrap().as_ref()).is_none());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"], "where": ["src/lib.rs"],
+        "match": {"kind":"function", "name":"seed"},
+        "steps": [{"op":"file_of"}, {"op":"imports_of"}], "result_detail":"full"
+    }))
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        workspace.analyzer(),
+        &query,
+        CodeQueryExecutionLimits {
+            max_pipeline_rows: 1,
+            ..Default::default()
+        },
+        StructuralAccessMode::Auto,
+        true,
+    )
+    .unwrap();
+    let paths = file_paths(&result);
+    assert!(
+        paths.is_empty() || paths == BTreeSet::from(["src/dep.rs".to_owned()]),
+        "no false edges: {paths:?}"
+    );
+    assert!(
+        paths.contains("src/dep.rs")
+            || matches!(
+                result.result.completion(),
+                CodeQueryCompletion::Incomplete { ref codes } | CodeQueryCompletion::ProvenSubset { ref codes }
+                    if codes.contains(&CodeQueryDiagnosticCode::ImportGraphBudgetExhausted)
+                        || codes.contains(&CodeQueryDiagnosticCode::PipelineBudgetExhausted)
+            ),
+        "a missing seed edge requires an explicit budget gap: {:?}",
+        result.result
+    );
+}
+
+#[test]
+#[hardwon(
     "#14219: a refresh whose stale files exceeded the file allowance resolved and charged them without publishing, leaving the fallback no allowance"
 )]
 fn refresh_over_its_file_allowance_spends_nothing_and_a_fitting_one_publishes() {
@@ -1574,6 +1879,7 @@ fn refresh_over_its_file_allowance_spends_nothing_and_a_fitting_one_publishes() 
         .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
         .expect("body edit");
     let updated = workspace.update(&BTreeSet::from([facade]));
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&updated);
     let identity = updated
         .analyzer()
         .workspace_content_identity()
@@ -1655,6 +1961,7 @@ fn refresh_that_loses_every_publish_race_still_reports_its_work() {
         .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
         .expect("body edit");
     let updated = workspace.update(&BTreeSet::from([facade]));
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&updated);
     let store = updated.store().expect("store").clone();
 
     // A concurrent publisher moves the stored manifest before each of this refresh's
@@ -1746,10 +2053,13 @@ fn refresh_retry_with_a_changed_resolver_identity_publishes_nothing() {
         .analyzer()
         .workspace_content_identity()
         .expect("persisted workspace has a content identity");
+    let placement_capture =
+        crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(updated.analyzer());
     let outcome = updated
         .analyzer()
         .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
         .expect("refresh");
+    drop(placement_capture);
     assert!(
         !outcome.durable,
         "a retry under a different resolver identity must not publish: {outcome:?}"
@@ -1776,6 +2086,7 @@ fn stale_reexport_workspace() -> (BuiltInlineTestProject, WorkspaceAnalyzer) {
         .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
         .expect("body edit");
     let updated = workspace.update(&BTreeSet::from([facade]));
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&updated);
     (project, updated)
 }
 
@@ -2043,7 +2354,9 @@ fn revert_import_edits(
     for file in reverted_files {
         file.write("pub fn marker() {}\n").unwrap();
     }
-    first.update(reverted_files)
+    let reverted = first.update(reverted_files);
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&reverted);
+    reverted
 }
 
 fn refused_refresh_workspace() -> (
@@ -2083,6 +2396,7 @@ fn refused_refresh_workspace() -> (
         .unwrap();
     changed.insert(client);
     let first = base.update(&changed);
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&first);
     (project, first, reverted_files, stored_base)
 }
 

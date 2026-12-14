@@ -255,7 +255,7 @@ impl LanguageAdapter for RustAdapter {
         let Some(read) = analyzer.canonical_source_read(owner.source(), "rust") else {
             return Some(CrossFileChildren {
                 children: Vec::new(),
-                complete: true,
+                complete: false,
             });
         };
         use brokk_bifrost_analysis::analyzer::store::declaration_placements::DeclarationPlacementOverlayLookup;
@@ -365,10 +365,9 @@ impl LanguageAdapter for RustAdapter {
                     Ok(CrossFileChildren { children, complete })
                 },
             )
-            // A failed read keeps the previous behavior: no cross-file children.
             .unwrap_or(CrossFileChildren {
                 children: Vec::new(),
-                complete: true,
+                complete: false,
             }),
         )
     }

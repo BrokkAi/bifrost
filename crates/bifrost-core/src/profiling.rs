@@ -265,6 +265,27 @@ pub fn note_with(label: impl FnOnce() -> String) {
     note(label());
 }
 
+/// Whether the process asked for view-move diagnostics.
+///
+/// `BIFROST_VIEW_TRACE` is separate from `BIFROST_TIMING`: trace lines are
+/// emitted only when a workspace view moves or a JVM reader derives against
+/// it, so a functional test can enable them without paying for every timing
+/// span. An off spelling follows `timing_enabled`.
+pub fn view_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| timing_enabled(std::env::var_os("BIFROST_VIEW_TRACE").as_deref()))
+}
+
+/// One `[bifrost-view]` line, when [`view_trace_enabled`] is true.
+///
+/// The label closure runs only when enabled. `eprintln!` is deliberate: a
+/// diagnostic must not panic when the parent has already closed stderr.
+pub fn view_trace(label: impl FnOnce() -> String) {
+    if view_trace_enabled() {
+        eprintln!("[bifrost-view] {}", label());
+    }
+}
+
 /// Report owner-wide occupancy when this boundary finishes. Disabled timing
 /// does not enumerate regions, settle maintenance, or format diagnostics.
 /// Concurrent requests share these observations and cumulative counters. Region

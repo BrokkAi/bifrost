@@ -527,6 +527,12 @@ pub fn workspace_omission_digest(
                         bounded.resolver().is_some(),
                     )
                 }),
+                omission.directory_entries.as_ref().map(|entries| {
+                    entries
+                        .iter()
+                        .map(|path| path.as_os_str().as_encoded_bytes().to_vec())
+                        .collect::<Vec<_>>()
+                }),
             )
         })
         .collect();
@@ -538,7 +544,7 @@ pub fn workspace_omission_digest(
     hash.sequence(
         "omissions",
         &records,
-        |hash, (path, reason, target, bounded)| {
+        |hash, (path, reason, target, bounded, entries)| {
             hash.value(path);
             hash.value(format!("{reason:?}").as_bytes());
             match target {
@@ -554,6 +560,10 @@ pub fn workspace_omission_digest(
                 hash.value(&[u8::from(*resolver)]);
             } else {
                 hash.value(&[]);
+            }
+            if let Some(entries) = entries {
+                hash.value(b"directory-entries:v1");
+                hash.sequence("entries", entries, |hash, entry| hash.value(entry));
             }
         },
     );
@@ -2844,16 +2854,44 @@ mod owned_listing_receipt_regression {
     use crate::analyzer::project::{FileSetProject, Project};
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: directory-link certificates must not change legacy omission digests"
+    )]
     fn omission_receipt_changes_when_link_target_changes() {
         use super::workspace_omission_digest;
         use crate::analyzer::project::{WorkspaceFileOmission, WorkspaceFileOmissionReason};
+        use std::path::PathBuf;
+        use std::sync::Arc;
         let mut row = WorkspaceFileOmission {
+            directory_entries: None,
             path: "alias".into(),
             reason: WorkspaceFileOmissionReason::Symlink,
             link_target: Some("first".into()),
             bounded: None,
         };
         let before = workspace_omission_digest(true, &[row.clone()]);
+        // Preserve the original omission receipt when no additional evidence
+        // is present: old cached receipts must retain their byte identity.
+        assert_eq!(
+            before,
+            [
+                5, 162, 87, 184, 29, 174, 27, 195, 129, 34, 247, 174, 52, 84, 180, 213, 195, 15,
+                76, 154, 48, 213, 110, 133, 86, 152, 182, 241, 39, 241, 84, 35,
+            ]
+        );
+        row.directory_entries = Some(Arc::from([]));
+        assert_ne!(before, workspace_omission_digest(true, &[row.clone()]));
+        row.directory_entries = Some(Arc::from([PathBuf::from("a.txt")]));
+        let one = workspace_omission_digest(true, &[row.clone()]);
+        let mut uncertified = row.clone();
+        uncertified.directory_entries = None;
+        assert_ne!(
+            one,
+            workspace_omission_digest(true, &[uncertified, row.clone()])
+        );
+        row.directory_entries = Some(Arc::from([PathBuf::from("a.txt"), PathBuf::from("b.txt")]));
+        assert_ne!(one, workspace_omission_digest(true, &[row.clone()]));
+        row.directory_entries = None;
         row.link_target = Some("second".into());
         assert_ne!(before, workspace_omission_digest(true, &[row.clone()]));
         row.link_target = None;

@@ -1,8 +1,12 @@
 #[cfg(test)]
+type FileGraphPostDispatchHook = Box<dyn FnOnce(bool)>;
+
+#[cfg(test)]
 type PrePolicyEvaluationHook = Box<dyn FnOnce(&WorkspaceQueryScope)>;
 
 #[cfg(test)]
 thread_local! {
+    static FILE_GRAPH_POST_DISPATCH_HOOK: std::cell::RefCell<Option<FileGraphPostDispatchHook>> = const { std::cell::RefCell::new(None) };
     static TEST_RENDERED_OUTPUT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Runs once inside `execute_prepared_run_policy`, after the request has
     /// admitted and pinned its generation and before policy evaluation starts.
@@ -59,11 +63,9 @@ use crate::{
     },
     code_intelligence::CodeIntelligenceRuntime,
     code_quality::{
-        analyze_git_hotspots, compute_cognitive_complexity, compute_cyclomatic_complexity,
-        report_comment_density_for_code_unit, report_comment_density_for_files,
-        report_dead_code_and_unused_abstraction_smells, report_exception_handling_smells,
-        report_long_method_and_god_object_smells, report_secret_like_code,
-        report_structural_clone_smells, report_test_assertion_smells,
+        analyze_git_hotspots, compute_cognitive_complexity_with_cancellation,
+        compute_cyclomatic_complexity_with_cancellation,
+        report_dead_code_and_unused_abstraction_smells, report_secret_like_code,
     },
     cyclomatic_complexity_diff::{CyclomaticComplexityParams, cyclomatic_complexity_at_root},
     diff_analysis::{AnalyzeDiffParams, DiffAnalysisOptions, analyze_diff_at_root},
@@ -93,9 +95,8 @@ use crate::{
         get_definitions_by_location_with_cancellation,
         get_definitions_by_reference_with_cancellation, get_summaries_with_cancellation,
         get_symbol_ancestors, get_symbol_locations_with_cancellation,
-        get_symbol_sources_with_source_budget, get_type_by_location, list_symbols, refresh_result,
-        rename_symbol, scan_usages_by_location_with_cancellation,
-        scan_usages_by_reference_with_cancellation, search_symbols_with_cancellation,
+        get_symbol_sources_with_source_budget, get_type_by_location, refresh_result, rename_symbol,
+        scan_usages_by_location_with_cancellation, scan_usages_by_reference_with_cancellation,
         session_subset, symbol_source_candidate_files, usage_graph_with_cancellation,
     },
     searchtools_render::{RenderOptions, RenderText},
@@ -563,6 +564,23 @@ fn activate_legacy_configured_semantic_models_with_bootstrap<'a>(
 }
 
 #[cfg(test)]
+fn store_publication_witness(
+    store: &brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore,
+) -> (u64, i64) {
+    for attempt in 0..64 {
+        if let Some(stamp) = store.publication_stamp() {
+            return if stamp.1 != 0 { (0, stamp.1) } else { stamp };
+        }
+        if attempt < 8 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    panic!("store publication stamp did not become idle");
+}
+
+#[cfg(test)]
 mod workspace_semantic_model_configuration_tests {
     use super::*;
     use crate::analyzer::semantic_model::SemanticModelOverlayDisposition;
@@ -697,6 +715,10 @@ mod workspace_semantic_model_configuration_tests {
     }
 
     fn graph_fixture(authored_source: bool) -> GraphFixture {
+        graph_fixture_with_host_mode(authored_source, false)
+    }
+
+    fn graph_fixture_with_host_mode(authored_source: bool, hosted: bool) -> GraphFixture {
         use crate::analyzer::semantic_model::{
             CompilerOptions, DurablePackSource, DurablePackSourceKind, SourceFormat, compile_source,
         };
@@ -754,7 +776,13 @@ mod workspace_semantic_model_configuration_tests {
             )
         })
         .unwrap();
-        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let service = if hosted {
+            SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
+                root.clone(), HostActivationContext::library_none(), false, false,
+            ).unwrap()
+        } else {
+            SearchToolsService::new_manual_ephemeral(root.clone()).unwrap()
+        };
         GraphFixture {
             _temp: temp,
             root,
@@ -762,6 +790,277 @@ mod workspace_semantic_model_configuration_tests {
             source,
             model,
             service,
+        }
+    }
+
+    fn assert_model_source_leaves_rust_cold(hosted: bool) {
+        use crate::analyzer::semantic_model::SemanticModelLocation;
+        use crate::analyzer::store::test_support::with_store_resolution_read_audit;
+        let fixture = graph_fixture_with_host_mode(false, hosted);
+        let (overlay, _) = wait_for_graph_publication(&fixture.service);
+        let matches = overlay.symbols_named("workspace.GeneratedJobMaker");
+        let SemanticModelLocation::Model(location) = &matches.records[0].location else {
+            panic!("expected modeled location");
+        };
+        let snapshot = fixture.service.analyzer_snapshot().unwrap();
+        let store =
+            crate::analyzer::store::concrete_store_for_test(snapshot.store().unwrap().as_ref());
+        with_store_resolution_read_audit(store, true, |audit| {
+            let rust_epoch = store.rust_resolution_write_epoch();
+            let publication_witness = store_publication_witness(store);
+            assert!(rust_epoch.is_some());
+            let result = fixture
+                .service
+                .call_tool_value(
+                    "get_symbol_sources",
+                    serde_json::json!({"symbols":[location.uri]}),
+                )
+                .unwrap();
+            assert!(
+                result.to_string().contains("GeneratedJobMaker"),
+                "{result:?}"
+            );
+            let result = fixture
+                .service
+                .call_tool_value(
+                    "get_symbol_locations",
+                    serde_json::json!({"symbols":[location.uri]}),
+                )
+                .unwrap();
+            assert!(
+                !result["model_locations"].as_array().unwrap().is_empty(),
+                "{result:?}"
+            );
+            assert!(
+                result["not_found"]
+                    .as_array()
+                    .is_none_or(|items| items.is_empty()),
+                "{result:?}"
+            );
+            assert!(
+                result["incomplete"]
+                    .as_array()
+                    .is_none_or(|items| items.is_empty()),
+                "{result:?}"
+            );
+            assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+            assert_eq!(store_publication_witness(store), publication_witness);
+            assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+        });
+        let token = CancellationToken::new();
+        let pinned = snapshot.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn published_model_source_leaves_writable_rust_cold() {
+        if rerun_in_isolated_bootstrap_child("published_model_source_leaves_writable_rust_cold") {
+            return;
+        }
+        assert_model_source_leaves_rust_cold(false);
+    }
+
+    #[test]
+    fn carried_java_source_without_delegate_leaves_rust_cold() {
+        use crate::analyzer::packs_document::{
+            activate_workspace_semantic_sources_in_catalog, parse_workspace_packs_config,
+        };
+        let mut model: serde_json::Value = serde_json::from_str(WORKSPACE_PACK).unwrap();
+        model["schema_version"] = serde_json::json!(29);
+        model["compatibility"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bifrost");
+        model["carried_sources"] = serde_json::json!(["dependency/com/acme/Widget.java"]);
+        model["shards"][0]["payload"]["types"][0]["name"] = serde_json::json!("Widget");
+        model["shards"][0]["payload"]["types"][0]["locator"] = serde_json::json!({"kind":"source", "path":"dependency/com/acme/Widget.java", "symbol":"Widget"});
+        let (_temp, workspace) = workspace(&model.to_string());
+        let root = workspace.analyzer().project().root().to_path_buf();
+        let config = workspace_activation_config(&workspace);
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let token = CancellationToken::new();
+        let sources = WorkspaceActivationSources {
+            catalog_root: &root,
+            workspace_model_root: Some(&root),
+            config: Some(&packs),
+            intrinsic_shipped_models: false,
+        };
+        let activation = activate_workspace_semantic_sources_in_catalog(
+            &workspace,
+            &config,
+            &catalog,
+            sources,
+            &[],
+            &token,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(activation.outcome.complete(), "{:?}", activation.outcome);
+        let store =
+            crate::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref());
+        crate::analyzer::store::test_support::with_store_resolution_read_audit(
+            store,
+            true,
+            |audit| {
+                let rust_epoch = store.rust_resolution_write_epoch();
+                let publication_witness = store_publication_witness(store);
+                assert!(rust_epoch.is_some());
+                let selector = "dependency/com/acme/Widget.java#Widget".to_owned();
+                let result = brokk_bifrost_tools::searchtools::get_symbol_sources(
+                    workspace.analyzer(),
+                    SymbolLookupParams {
+                        symbols: vec![selector],
+                    },
+                );
+                let rendered = serde_json::to_value(&result).unwrap();
+                assert!(
+                    !result.sources.is_empty() && result.complete && result.incomplete.is_empty(),
+                    "{rendered:?}"
+                );
+                assert!(rendered.to_string().contains("Widget"), "{rendered:?}");
+                assert!(
+                    rendered["not_found"]
+                        .as_array()
+                        .is_none_or(|items| items.is_empty()),
+                    "{rendered:?}"
+                );
+                assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                assert_eq!(store_publication_witness(store), publication_witness);
+                assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+            },
+        );
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn published_model_source_leaves_hosted_rust_cold() {
+        if rerun_in_isolated_bootstrap_child("published_model_source_leaves_hosted_rust_cold") {
+            return;
+        }
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        assert_model_source_leaves_rust_cold(true);
+    }
+
+    #[test]
+    fn pinned_pending_model_preparation_does_not_follow_live_publication() {
+        use crate::analyzer::semantic_model::{
+            SemanticModelActivationRead, SemanticModelLocation, SemanticModelOverlayStatus,
+            SemanticModelWarmStage,
+        };
+        if rerun_in_isolated_bootstrap_child(
+            "pinned_pending_model_preparation_does_not_follow_live_publication",
+        ) {
+            return;
+        }
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let fixture = graph_fixture_with_host_mode(false, true);
+        let (overlay, _) = wait_for_graph_publication(&fixture.service);
+        let matched = overlay.symbols_named("workspace.GeneratedJobMaker");
+        let SemanticModelLocation::Model(location) = &matched.records[0].location else {
+            panic!("expected model URI");
+        };
+        let symbol = location.uri.clone();
+        let (snapshot, document_root, activation) = {
+            let guard = fixture.service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            (
+                Arc::clone(&session.snapshot),
+                Arc::clone(&session.document_root),
+                session.pack_activation(),
+            )
+        };
+        let pending = SemanticModelActivationRead::for_test(
+            None,
+            SemanticModelOverlayStatus::Pending {
+                stage: SemanticModelWarmStage::SelectedNotPublished,
+                pending_acquisitions: Vec::new(),
+                shipped_pack_acquisition: None,
+            },
+        );
+        let request = WorkspaceQueryScope::with_activation_read(
+            snapshot,
+            document_root,
+            activation,
+            pending,
+            None,
+        );
+        assert!(
+            request
+                .source_snapshot
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .is_some()
+        );
+        let err = SearchToolsService::run_workspace_rust_placement_retry(
+            &request,
+            None,
+            "get_symbol_sources",
+            |scope| {
+                get_symbol_sources_with_source_budget(
+                    scope.enter().analyzer(),
+                    SymbolLookupParams {
+                        symbols: vec![symbol.clone()],
+                    },
+                    GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+                    None,
+                )
+                .map_err(SearchToolsService::symbol_sources_budget_error)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.workspace_incomplete
+                .as_ref()
+                .map(|reason| reason.reason),
+            Some("resolution_not_prepared")
+        );
+        let err = SearchToolsService::run_workspace_rust_placement_retry(
+            &request,
+            None,
+            "get_symbol_locations",
+            |scope| {
+                Ok(get_symbol_locations_with_cancellation(
+                    scope.enter().analyzer(),
+                    SymbolLookupParams {
+                        symbols: vec![symbol.clone()],
+                    },
+                    None,
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.workspace_incomplete
+                .as_ref()
+                .map(|reason| reason.reason),
+            Some("resolution_not_prepared")
+        );
+        for name in ["get_symbol_locations", "get_symbol_sources"] {
+            let answer = fixture
+                .service
+                .call_tool_value(name, serde_json::json!({"symbols":[symbol]}))
+                .unwrap();
+            assert!(
+                answer.to_string().contains("GeneratedJobMaker"),
+                "{name}: {answer:?}"
+            );
         }
     }
 
@@ -1031,6 +1330,54 @@ mod workspace_semantic_model_configuration_tests {
                 Arc::ptr_eq(&original, &carried),
                 "an ordinary unrelated save must carry the publication"
             );
+            let pinned = analyzer.pin_current_view(&cancellation).unwrap();
+            assert!(matches!(
+                pinned
+                    .analyzer()
+                    .ensure_resolution_for_languages(
+                        &[Language::Rust],
+                        &cancellation,
+                        &cancellation
+                    )
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+            ));
+            std::fs::write(root.join("README.md"), "unrelated\n").unwrap();
+            let readme = BTreeSet::from([ProjectFile::new(root.clone(), "README.md")]);
+            let store =
+                crate::analyzer::store::concrete_store_for_test(analyzer.store().unwrap().as_ref());
+            let analyzer = crate::analyzer::store::test_support::with_store_resolution_read_audit(
+                store,
+                false,
+                |audit| {
+                    let updated = analyzer.update_with_activation_context(
+                        &readme,
+                        source.context(&config, sources, &[], &cancellation),
+                    );
+                    assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                    updated
+                },
+            );
+            assert!(Arc::ptr_eq(
+                &original,
+                &analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap()
+            ));
+            let pinned = analyzer.pin_current_view(&cancellation).unwrap();
+            assert!(matches!(
+                pinned
+                    .analyzer()
+                    .ensure_resolution_for_languages(
+                        &[Language::Rust],
+                        &cancellation,
+                        &cancellation
+                    )
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+            ));
             assert_eq!(
                 carried
                     .symbols_at_authored_path("src/late.rs")
@@ -1049,6 +1396,18 @@ mod workspace_semantic_model_configuration_tests {
                 .semantic_model_overlay_read()
                 .published()
                 .unwrap();
+            let pinned = analyzer.pin_current_view(&cancellation).unwrap();
+            assert!(matches!(
+                pinned
+                    .analyzer()
+                    .ensure_resolution_for_languages(
+                        &[Language::Rust],
+                        &cancellation,
+                        &cancellation
+                    )
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
             assert!(
                 Arc::ptr_eq(&original, &same_binding),
                 "an unrelated declaration at a locator path must preserve its binding"
@@ -1503,6 +1862,7 @@ mod workspace_semantic_model_configuration_tests {
         )
         .unwrap();
         let context = || source.context(&config, sources, &[], &cancellation);
+        prepare_rust_resolution_for_test(&analyzer);
         std::fs::write(root.join("src/lib.rs"), "pub struct Changed;\n").unwrap();
         // The pack's carried locator is not an indexed workspace definition.
         // An unrelated local file at that archive-entry path must not make
@@ -1923,6 +2283,8 @@ mod workspace_semantic_model_configuration_tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        prepare_rust_resolution_for_test(&updated);
+        prepare_rust_resolution_for_test(&cold);
         for path in ["src/lib.rs", "src/extra.rs"] {
             let file = ProjectFile::new(root.clone(), path);
             assert_eq!(
@@ -4206,6 +4568,13 @@ mod workspace_semantic_model_configuration_tests {
             std::fs::write(root.join("lib.rs"), "pub struct Before;\n").unwrap();
             let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
             let old = service.analyzer_snapshot().unwrap();
+            let token = CancellationToken::new();
+            assert!(matches!(
+                old.ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
+            assert!(old.analyzer().metrics().declaration_count > 0);
             let before = old.current_semantic_model_activation_read().unwrap();
             let result = if failed {
                 let unavailable = parent.path().join("unavailable");
@@ -4218,7 +4587,21 @@ mod workspace_semantic_model_configuration_tests {
                 service.call_tool_value("update_paths", serde_json::json!({"paths":["lib.rs"]}))
             };
             let current = Arc::clone(&service.session.read().unwrap().as_ref().unwrap().snapshot);
-            assert!(result.is_ok(), "{result:?}");
+            if failed {
+                // By design since #21152: refresh finishes its request scope, so
+                // a store failure while reading the refreshed counts is a typed
+                // error instead of a success with a count it cannot vouch for.
+                // The owner assertions below are what pin #14377.
+                let error = result.unwrap_err();
+                assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+                assert!(
+                    error
+                        .message
+                        .contains("Analyzer store failure while running `refresh`")
+                );
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
             assert_eq!(current.has_update_failure(), failed);
             assert_eq!(
                 session_binding::same_publication_owner(&old, &current),
@@ -6195,6 +6578,76 @@ mod workspace_semantic_model_configuration_tests {
     }
 
     #[test]
+    fn artifact_only_rust_overlay_keeps_resolution_cold_through_update() {
+        use crate::analyzer::packs_document::{
+            activate_workspace_semantic_sources_in_catalog, parse_workspace_packs_config,
+        };
+        use crate::analyzer::store::test_support::with_store_resolution_read_audit;
+
+        let (_temp, analyzer) = workspace(WORKSPACE_PACK);
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let config = workspace_activation_config(&analyzer);
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let token = CancellationToken::default();
+        let sources = WorkspaceActivationSources {
+            catalog_root: &root,
+            workspace_model_root: Some(&root),
+            config: Some(&packs),
+            intrinsic_shipped_models: false,
+        };
+        let store =
+            crate::analyzer::store::concrete_store_for_test(analyzer.store().unwrap().as_ref());
+        with_store_resolution_read_audit(store, false, |audit| {
+            let activation = activate_workspace_semantic_sources_in_catalog(
+                &analyzer,
+                &config,
+                &catalog,
+                sources,
+                &[],
+                &token,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(activation.outcome.complete(), "{:?}", activation.outcome);
+            let overlay = analyzer
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap();
+            assert!(
+                !overlay
+                    .symbols_named("workspace.GeneratedJobMaker")
+                    .records
+                    .is_empty()
+            );
+            let source = WorkspaceActivationUpdateSource::new(
+                Arc::clone(&catalog),
+                activation.registration_evidence,
+                Some(&packs),
+                analyzer.retention_budget(),
+            )
+            .unwrap();
+            std::fs::write(root.join("src/lib.rs"), "pub struct Changed;\n").unwrap();
+            let changed = BTreeSet::from([ProjectFile::new(root.clone(), "src/lib.rs")]);
+            let updated = analyzer.update_with_activation_context(
+                &changed,
+                source.context(&config, sources, &[], &token),
+            );
+            assert!(
+                updated
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .is_some()
+            );
+            assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+        });
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#14377: the legacy service catch republished over a restored late catalog binding refusal"
     )]
@@ -7145,7 +7598,7 @@ impl SearchToolsServiceError {
         }
     }
 
-    fn resolution_still_preparing(completed: usize, total: usize) -> Self {
+    pub(crate) fn resolution_still_preparing(completed: usize, total: usize) -> Self {
         Self {
             code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
             message: "resolution is still being prepared".to_owned(),
@@ -7166,7 +7619,7 @@ impl SearchToolsServiceError {
     /// A semantic read on a view that cannot write resolution (a read-only
     /// or hosted resident view) found analyzed files without it. The request
     /// fails closed rather than answering from missing rows.
-    fn resolution_not_prepared(missing_count: usize) -> Self {
+    pub(crate) fn resolution_not_prepared(missing_count: usize) -> Self {
         Self {
             code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
             message: "resolution is not prepared for this snapshot".to_owned(),
@@ -7225,7 +7678,7 @@ impl SearchToolsServiceError {
             .and_then(|incomplete| incomplete.retryable)
     }
 
-    fn invalid_params(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid_params(message: impl Into<String>) -> Self {
         Self {
             code: SearchToolsServiceErrorCode::InvalidParams,
             message: message.into(),
@@ -7258,7 +7711,7 @@ impl SearchToolsServiceError {
         }
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self {
             code: SearchToolsServiceErrorCode::Internal,
             message: message.into(),
@@ -7269,7 +7722,7 @@ impl SearchToolsServiceError {
         }
     }
 
-    fn deadline_exceeded(message: impl Into<String>) -> Self {
+    pub(crate) fn deadline_exceeded(message: impl Into<String>) -> Self {
         Self {
             code: SearchToolsServiceErrorCode::DeadlineExceeded,
             message: message.into(),
@@ -7553,7 +8006,7 @@ pub struct SearchToolsService {
     /// navigation-only toolset (`--mcp lsp`, `symbol`, `core`, `text`,
     /// `slopcop`) pays nothing for it.
     advertises_semantic_tools: bool,
-    advertises_resolution_tools: bool,
+    advertises_resolution_tools: HostedResolutionPreinstall,
     watcher_starter: WatcherStarter,
     diff_snapshot_object_dir: Option<PathBuf>,
     diff_scoring: DiffScoringSession,
@@ -9944,6 +10397,46 @@ pub(crate) fn tool_requires_resolution(name: &str) -> bool {
     )
 }
 
+/// Classifies tools needing Rust-only hosted preinstallation; dispatch prepares after decoding.
+pub(crate) fn tool_requires_rust_resolution(name: &str) -> bool {
+    matches!(
+        name,
+        "file_graph"
+            | "search_symbols"
+            | "get_symbol_locations"
+            | "get_symbol_sources"
+            | "get_summaries"
+            | "list_symbols"
+            | "list_function_sources"
+            | "get_symbols"
+            | "get_all_declarations"
+            | "get_file_outline"
+            | "get_skeleton"
+            | "classify_test_files"
+            | "compute_cyclomatic_complexity"
+            | "compute_cognitive_complexity"
+            | "report_comment_density_for_code_unit"
+            | "report_comment_density_for_files"
+            | "report_exception_handling_smells"
+            | "report_test_assertion_smells"
+            | "report_structural_clone_smells"
+            | "report_long_method_and_god_object_smells"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostedResolutionPreinstall {
+    None,
+    RustOnly,
+    All,
+}
+
+impl From<bool> for HostedResolutionPreinstall {
+    fn from(value: bool) -> Self {
+        if value { Self::All } else { Self::None }
+    }
+}
+
 /// Owns one workspace snapshot and its request-scoped analyzer memoization.
 /// Its lifetime also carries the query cleanup obligation.
 struct WorkspaceQueryScope {
@@ -11193,12 +11686,15 @@ impl WorkspaceQueryScope {
         cancellation: Option<&CancellationToken>,
     ) -> Self {
         let _attribution = self.context.enter();
-        let context = Arc::new(match cancellation {
-            Some(cancellation) => {
-                crate::analyzer::AnalyzerQueryContext::with_cancellation(cancellation.clone())
-            }
-            None => crate::analyzer::AnalyzerQueryContext::default(),
-        });
+        let context = Arc::new(
+            (match cancellation {
+                Some(cancellation) => {
+                    crate::analyzer::AnalyzerQueryContext::with_cancellation(cancellation.clone())
+                }
+                None => crate::analyzer::AnalyzerQueryContext::default(),
+            })
+            .with_fresh_request_cache_domain(),
+        );
         self.scope_snapshot_with_context(source_snapshot, context)
     }
 
@@ -11215,13 +11711,26 @@ impl WorkspaceQueryScope {
             }
             _ => self.pack_activation.clone(),
         };
-        let mut scope = Self::with_context(
+        let input = if self.has_source(&source_snapshot) {
+            self.context
+                .selected_semantic_model_input()
+                .unwrap_or_else(|| {
+                    crate::analyzer::semantic_model::SemanticModelInput::capture(
+                        source_snapshot.analyzer(),
+                    )
+                })
+        } else {
+            crate::analyzer::semantic_model::SemanticModelInput::capture(source_snapshot.analyzer())
+        };
+        let mut scope = Self::with_context_and_input(
             source_snapshot,
             Arc::clone(&self.document_root),
             pack_activation,
             context,
+            input,
         );
         scope.request_context = Arc::clone(&self.request_context);
+        scope.build_cancellation = self.build_cancellation.clone();
         scope
     }
 
@@ -12313,8 +12822,16 @@ impl WorkspaceSession {
                     && token.epoch() == installed.epoch()),
             "a resident pack snapshot must carry the installed generation"
         );
-        let same_selection =
-            Self::selected_revision_set(&self.snapshot) == Self::selected_revision_set(&next);
+        let source_selection = Self::selected_revision_set(&self.snapshot);
+        let candidate_selection = Self::selected_revision_set(&next);
+        assert!(
+            source_selection
+                .iter()
+                .filter(|key| key.lang == "rust")
+                .eq(candidate_selection.iter().filter(|key| key.lang == "rust")),
+            "pack activation must preserve the selected Rust snapshot"
+        );
+        let same_selection = source_selection == candidate_selection;
         let pins = Self::pin_snapshot(&next)?;
         let previous = std::mem::replace(&mut self.current_pins, pins);
         if !same_selection {
@@ -12496,7 +13013,11 @@ impl WorkspaceSession {
             Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>,
         >,
     ) -> Result<(), SearchToolsServiceError> {
-        let pins = match self.pin_source_snapshot(&analyzer) {
+        let pin_result = {
+            let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
+            self.pin_source_snapshot(&analyzer)
+        };
+        let pins = match pin_result {
             Ok(pins) => pins,
             Err(error) => return Err(self.abort_publication(fence, error)),
         };
@@ -12543,7 +13064,11 @@ impl WorkspaceSession {
         >,
         verified: Option<crate::analyzer::workspace::VerifiedPythonRuntimeRecovery>,
     ) -> Result<(), SearchToolsServiceError> {
-        let pins = match self.pin_source_snapshot(&analyzer) {
+        let pin_result = {
+            let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
+            self.pin_source_snapshot(&analyzer)
+        };
+        let pins = match pin_result {
             Ok(pins) => pins,
             Err(error) => return Err(self.abort_publication(fence, error)),
         };
@@ -12591,7 +13116,11 @@ impl WorkspaceSession {
             Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>,
         >,
     ) -> Result<(), SearchToolsServiceError> {
-        let pins = match self.pin_source_snapshot(speculative.workspace()) {
+        let pin_result = {
+            let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
+            self.pin_source_snapshot(speculative.workspace())
+        };
+        let pins = match pin_result {
             Ok(pins) => pins,
             Err(error) => return Err(self.abort_publication(fence, error)),
         };
@@ -13131,6 +13660,11 @@ impl WorkspaceSession {
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
         let started = Instant::now();
+        install_hosted_resolution(
+            &self.snapshot,
+            self.advertises_resolution_tools,
+            &self.hosted_semantic_ir_build_cancellation(),
+        )?;
         loop {
             let warm = Arc::clone(&self.semantic_packs);
             if self.refresh != PackRefresh::Idle {
@@ -13194,7 +13728,8 @@ impl WorkspaceSession {
         &self,
         workspace: &WorkspaceAnalyzer,
     ) -> Result<(), SearchToolsServiceError> {
-        if (!self.advertises_semantic_tools && !self.advertises_resolution_tools)
+        if (!self.advertises_semantic_tools
+            && self.advertises_resolution_tools == HostedResolutionPreinstall::None)
             || !brokk_bifrost_core::hosted_resident::enabled()
         {
             return Ok(());
@@ -14065,7 +14600,17 @@ mod pack_input_change_tests {
         brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
         let rule = root.join(".gitignore");
         std::fs::write(&rule, "missing\n").unwrap();
-        std::fs::File::open(&rule)
+        // Setting a modification time needs FILE_WRITE_ATTRIBUTES on Windows;
+        // a read-only handle is refused there.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.access_mode(0x100);
+        }
+        options
+            .open(&rule)
             .unwrap()
             .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
             .unwrap();
@@ -16975,7 +17520,7 @@ impl SearchToolsService {
         // Lifecycle tools bypass watcher delta application: refresh rebuilds
         // explicitly, activate replaces the whole workspace, and get is cheap.
         match name {
-            "refresh" => return self.handle_refresh(arguments),
+            "refresh" => return self.handle_refresh(arguments, cancellation),
             "update_paths" => return self.handle_update_paths(arguments, cancellation),
             "update_to_revision" => {
                 return self.handle_update_to_revision(arguments, cancellation);
@@ -17167,6 +17712,12 @@ impl SearchToolsService {
             return self.handle_flow_query(arguments, cancellation);
         }
 
+        if name == "file_graph" {
+            Self::decode_tool_params::<brokk_bifrost_tools::file_graph::FileGraphParams>(
+                arguments.clone(),
+            )?;
+        }
+        Self::prevalidate_search_tool_arguments(name, &arguments)?;
         let arguments =
             self.normalize_arguments_for_current_workspace(name, arguments, cancellation)?;
         if name == "get_symbol_sources" {
@@ -17192,12 +17743,8 @@ impl SearchToolsService {
             // this preserves the distinction between early cancellation and
             // an interrupted ranking.
             false
-        } else if name == "lsp" {
-            crate::searchtools::lsp::LspRequest::parse(&arguments)
-                .map(|request| request.operation.uses_position())
-                .unwrap_or(false)
         } else {
-            tool_requires_resolution(name)
+            name != "lsp" && tool_requires_resolution(name)
         };
         if needs_resolution {
             let preparation = Self::ensure_workspace_resolution_classified(
@@ -17218,313 +17765,536 @@ impl SearchToolsService {
                 match error {
                     WorkspaceResolutionError::CancelledOrPreparing(_)
                         if cancelled_tool
+                            && !snapshot.build_cancellation.is_cancelled()
                             && cancellation.is_some_and(CancellationToken::is_cancelled) => {}
                     error => return Err(error.into_error()),
                 }
             }
         }
-        if cancellation.is_some_and(CancellationToken::is_cancelled)
-            && !matches!(
-                name,
-                "search_symbols"
-                    | "most_relevant_files"
-                    | "blast_radius"
-                    | "missing_tests"
-                    | "scan_usages_by_reference"
-                    | "scan_usages_by_location"
-            )
-        {
-            return Err(SearchToolsServiceError::internal(
-                "analyzer request was cancelled or exceeded its request-wide time budget",
-            ));
+        // Classify file_graph cancellation before entering the retry wrapper;
+        // the general attempt check leaves this tool's classification alone.
+        if name == "file_graph" && cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(
+                if cancellation.is_some_and(CancellationToken::is_timed_out) {
+                    SearchToolsServiceError::deadline_exceeded("file graph request was cancelled")
+                } else {
+                    SearchToolsServiceError::internal("file graph request was cancelled")
+                },
+            );
         }
         let request = snapshot;
-        let snapshot = request.enter();
-        let result = (|| match name {
-            "search_symbols" => Self::decode_render_and_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params| {
-                    search_symbols_with_cancellation(workspace.analyzer(), params, cancellation)
-                },
-            ),
-            "get_symbol_locations" => Self::decode_render_and_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params| {
-                    get_symbol_locations_with_cancellation(
-                        workspace.analyzer(),
-                        params,
-                        cancellation,
-                    )
-                },
-            ),
-            "get_symbol_ancestors" => Self::decode_render_and_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params| get_symbol_ancestors(workspace.analyzer(), params),
-            ),
-            "get_summaries" => Self::decode_render_and_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params| {
-                    get_summaries_with_cancellation(workspace.analyzer(), params, cancellation)
-                },
-            ),
-            "list_symbols" => Self::decode_render_and_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params| list_symbols(workspace.analyzer(), params),
-            ),
-            "list_function_sources" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    brokk_bifrost_tools::function_sources::list_function_sources(
-                        workspace.analyzer(),
-                        params,
-                    )
-                })
-            }
-            "classify_test_files" => {
-                Self::decode_and_try_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    classify_test_files(workspace.analyzer(), params)
-                        .map_err(SearchToolsServiceError::internal)
-                })
-            }
-            "most_relevant_files" => {
-                let params: MostRelevantFilesParams = Self::decode_tool_params(arguments)?;
-                let uncancelled = CancellationToken::default();
-                let mut result = brokk_bifrost_tools::searchtools::most_relevant_files_with_cancellation_and_prepare(
-                    snapshot.analyzer(), params, cancellation.unwrap_or(&uncancelled), |wait| {
-                        match Self::ensure_workspace_resolution_classified(&request.source_snapshot, Some(&request.build_cancellation), Some(wait), name) {
-                            Ok(()) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Ready),
-                            Err(WorkspaceResolutionError::CancelledOrPreparing(_)) if cancellation.is_some_and(CancellationToken::is_cancelled) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Cancelled),
-                            Err(error) => Err(error.into_error()),
-                        }
-                    },
-                ).map_err(|error| match error {
-                    brokk_bifrost_tools::searchtools::MostRelevantFilesPreparationError::Prepare(error) => error,
-                    brokk_bifrost_tools::searchtools::MostRelevantFilesPreparationError::InvalidParams(message) => {
-                        if cancellation.is_some_and(CancellationToken::is_cancelled) { SearchToolsServiceError::internal(message) } else { SearchToolsServiceError::invalid_params(message) }
-                    },
-                })?;
-                snapshot
-                    .scope
-                    .enforce_read_completion(&mut result, cancellation);
-                Self::rendered_structured(result, render_options)
-            }
-            "blast_radius" => Self::decode_render_and_try_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params: BlastRadiusParams| {
-                    params.validate()?;
-                    let uncancelled = CancellationToken::default();
-                    blast_radius_at_root(
-                        workspace.analyzer().project().root(),
-                        Some(workspace.analyzer()),
-                        params,
-                        &DiffAnalysisOptions {
-                            snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
-                        },
-                        cancellation.unwrap_or(&uncancelled),
-                        &self.retention_budget,
-                    )
-                },
-            ),
-            "missing_tests" => Self::decode_render_and_try_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params: MissingTestsParams| {
-                    let uncancelled = CancellationToken::default();
-                    missing_tests_at_root(
-                        workspace.analyzer().project().root(),
-                        Some(workspace.analyzer()),
-                        params,
-                        &DiffAnalysisOptions {
-                            snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
-                        },
-                        cancellation.unwrap_or(&uncancelled),
-                        &self.retention_budget,
-                    )
-                },
-            ),
-            "scan_usages_by_reference" => {
-                Self::validate_scan_usages_by_reference_arguments(&arguments)?;
-                Self::decode_render_and_run(
-                    &snapshot,
-                    arguments,
-                    render_options,
-                    cancellation,
-                    |workspace, params| {
-                        let _scan_scope =
-                            crate::profiling::scope("searchtools.scan_usages_backend");
-                        scan_usages_by_reference_with_cancellation(
-                            workspace.analyzer(),
-                            params,
-                            cancellation.cloned().unwrap_or_default(),
+        let result = Self::run_workspace_rust_placement_retry(
+            &request,
+            cancellation,
+            name,
+            |request| {
+                if !matches!(
+                    name,
+                    "search_symbols"
+                        | "most_relevant_files"
+                        | "blast_radius"
+                        | "missing_tests"
+                        | "scan_usages_by_reference"
+                        | "scan_usages_by_location"
+                        | "file_graph"
+                ) && cancellation.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(SearchToolsServiceError::internal(
+                        "analyzer request was cancelled or exceeded its request-wide time budget",
+                    ));
+                }
+                let arguments = arguments.clone();
+                match name {
+                    "search_symbols" => {
+                        let entry = request.enter();
+                        Self::decode_render_and_run(
+                            &entry,
+                            arguments,
+                            render_options,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::searchtools::search_symbols_with_cancellation(
+                                    workspace.analyzer(),
+                                    params,
+                                    cancellation,
+                                )
+                            },
                         )
-                    },
-                )
-            }
-            "scan_usages_by_location" => {
-                Self::validate_scan_usages_by_location_arguments(&arguments)?;
-                Self::decode_render_and_run(
-                    &snapshot,
-                    arguments,
-                    render_options,
-                    cancellation,
-                    |workspace, params| {
-                        let _scan_scope =
-                            crate::profiling::scope("searchtools.scan_usages_backend");
-                        scan_usages_by_location_with_cancellation(
-                            workspace.analyzer(),
-                            params,
-                            cancellation.cloned().unwrap_or_default(),
+                    }
+                    "get_symbol_locations" => {
+                        let entry = request.enter();
+                        Self::decode_render_and_run(
+                            &entry,
+                            arguments,
+                            render_options,
+                            cancellation,
+                            |workspace, params| {
+                                get_symbol_locations_with_cancellation(
+                                    workspace.analyzer(),
+                                    params,
+                                    cancellation,
+                                )
+                            },
                         )
-                    },
+                    }
+                    "get_summaries" => {
+                        let entry = request.enter();
+                        Self::decode_render_and_run(
+                            &entry,
+                            arguments,
+                            render_options,
+                            cancellation,
+                            |workspace, params| {
+                                get_summaries_with_cancellation(
+                                    workspace.analyzer(),
+                                    params,
+                                    cancellation,
+                                )
+                            },
+                        )
+                    }
+                    "list_symbols" => {
+                        let entry = request.enter();
+                        Self::decode_render_and_run(
+                            &entry,
+                            arguments,
+                            render_options,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::searchtools::list_symbols(
+                                    workspace.analyzer(),
+                                    params,
+                                )
+                            },
+                        )
+                    }
+                    "list_function_sources" => {
+                        let entry = request.enter();
+                        Self::decode_and_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::function_sources::list_function_sources(
+                                    workspace.analyzer(),
+                                    params,
+                                )
+                            },
+                        )
+                    }
+                    "classify_test_files" => {
+                        let entry = request.enter();
+                        Self::decode_and_try_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                classify_test_files(workspace.analyzer(), params)
+                                    .map_err(SearchToolsServiceError::internal)
+                            },
+                        )
+                    }
+                    "lsp" => {
+                        let entry = request.enter();
+                        crate::mcp_lsp::call_lsp_with_build_cancellation(
+                            entry.analyzer(),
+                            &arguments,
+                            Some(&request.build_cancellation),
+                            cancellation,
+                        )
+                    }
+                    "compute_cyclomatic_complexity" => {
+                        let entry = request.enter();
+                        Self::decode_and_try_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                compute_cyclomatic_complexity_with_cancellation(
+                                    workspace.analyzer(),
+                                    params,
+                                    cancellation,
+                                )
+                                .map_err(SearchToolsServiceError::invalid_params)
+                            },
+                        )
+                    }
+                    "compute_cognitive_complexity" => {
+                        let entry = request.enter();
+                        Self::decode_and_try_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                compute_cognitive_complexity_with_cancellation(
+                                    workspace.analyzer(),
+                                    params,
+                                    cancellation,
+                                )
+                                .map_err(SearchToolsServiceError::invalid_params)
+                            },
+                        )
+                    }
+                    "report_comment_density_for_files" => {
+                        let entry = request.enter();
+                        Self::decode_and_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::code_quality::report_comment_density_for_files(
+                                    workspace.analyzer(),
+                                    params,
+                                )
+                            },
+                        )
+                    }
+                    "report_exception_handling_smells" => {
+                        let entry = request.enter();
+                        Self::decode_and_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::code_quality::report_exception_handling_smells(
+                                    workspace.analyzer(),
+                                    params,
+                                )
+                            },
+                        )
+                    }
+                    "report_test_assertion_smells" => {
+                        let entry = request.enter();
+                        Self::decode_and_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::code_quality::report_test_assertion_smells(
+                                    workspace.analyzer(),
+                                    params,
+                                )
+                            },
+                        )
+                    }
+                    "report_structural_clone_smells" => {
+                        let entry = request.enter();
+                        Self::decode_and_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::code_quality::report_structural_clone_smells(
+                                    workspace.analyzer(),
+                                    params,
+                                )
+                            },
+                        )
+                    }
+                    "report_long_method_and_god_object_smells" => {
+                        let entry = request.enter();
+                        Self::decode_and_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::code_quality::report_long_method_and_god_object_smells(workspace.analyzer(), params)
+                            },
+                        )
+                    }
+                    "report_comment_density_for_code_unit" => {
+                        let entry = request.enter();
+                        Self::decode_and_run(
+                            &entry,
+                            arguments,
+                            cancellation,
+                            |workspace, params| {
+                                brokk_bifrost_tools::code_quality::report_comment_density_for_code_unit(workspace.analyzer(), params)
+                            },
+                        )
+                    }
+                    _ => {
+                        let snapshot = request.enter();
+                        (|| match name {
+                            "get_symbol_ancestors" => Self::decode_render_and_run(
+                                &snapshot,
+                                arguments,
+                                render_options,
+                                cancellation,
+                                |workspace, params| {
+                                    get_symbol_ancestors(workspace.analyzer(), params)
+                                },
+                            ),
+                            "most_relevant_files" => {
+                                let params: MostRelevantFilesParams =
+                                    Self::decode_tool_params(arguments)?;
+                                let uncancelled = CancellationToken::default();
+                                let mut result = brokk_bifrost_tools::searchtools::most_relevant_files_with_cancellation_and_prepare(
+                                    snapshot.analyzer(), params, cancellation.unwrap_or(&uncancelled), |wait| {
+                                        match Self::ensure_workspace_resolution_classified(&request.source_snapshot, Some(&request.build_cancellation), Some(wait), name) {
+                                            Ok(()) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Ready),
+                                            Err(WorkspaceResolutionError::CancelledOrPreparing(_)) if !request.build_cancellation.is_cancelled() && cancellation.is_some_and(CancellationToken::is_cancelled) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Cancelled),
+                                            Err(error) => Err(error.into_error()),
+                                        }
+                                    },
+                                ).map_err(|error| match error {
+                                    brokk_bifrost_tools::searchtools::MostRelevantFilesPreparationError::Prepare(error) => error,
+                                    brokk_bifrost_tools::searchtools::MostRelevantFilesPreparationError::InvalidParams(message) => {
+                                        if cancellation.is_some_and(CancellationToken::is_cancelled) { SearchToolsServiceError::internal(message) } else { SearchToolsServiceError::invalid_params(message) }
+                                    },
+                                })?;
+                                snapshot
+                                    .scope
+                                    .enforce_read_completion(&mut result, cancellation);
+                                Self::rendered_structured(result, render_options)
+                            }
+                            "blast_radius" => Self::decode_render_and_try_run(
+                                &snapshot,
+                                arguments,
+                                render_options,
+                                cancellation,
+                                |workspace, params: BlastRadiusParams| {
+                                    params.validate()?;
+                                    let uncancelled = CancellationToken::default();
+                                    blast_radius_at_root(
+                                        workspace.analyzer().project().root(),
+                                        Some(workspace.analyzer()),
+                                        params,
+                                        &DiffAnalysisOptions {
+                                            snapshot_object_dir: self
+                                                .diff_snapshot_object_dir
+                                                .clone(),
+                                        },
+                                        cancellation.unwrap_or(&uncancelled),
+                                        &self.retention_budget,
+                                    )
+                                },
+                            ),
+                            "missing_tests" => Self::decode_render_and_try_run(
+                                &snapshot,
+                                arguments,
+                                render_options,
+                                cancellation,
+                                |workspace, params: MissingTestsParams| {
+                                    let uncancelled = CancellationToken::default();
+                                    missing_tests_at_root(
+                                        workspace.analyzer().project().root(),
+                                        Some(workspace.analyzer()),
+                                        params,
+                                        &DiffAnalysisOptions {
+                                            snapshot_object_dir: self
+                                                .diff_snapshot_object_dir
+                                                .clone(),
+                                        },
+                                        cancellation.unwrap_or(&uncancelled),
+                                        &self.retention_budget,
+                                    )
+                                },
+                            ),
+                            "scan_usages_by_reference" => Self::decode_render_and_run(
+                                &snapshot,
+                                arguments,
+                                render_options,
+                                cancellation,
+                                |workspace, params| {
+                                    let _scan_scope =
+                                        crate::profiling::scope("searchtools.scan_usages_backend");
+                                    scan_usages_by_reference_with_cancellation(
+                                        workspace.analyzer(),
+                                        params,
+                                        cancellation.cloned().unwrap_or_default(),
+                                    )
+                                },
+                            ),
+                            "scan_usages_by_location" => Self::decode_render_and_run(
+                                &snapshot,
+                                arguments,
+                                render_options,
+                                cancellation,
+                                |workspace, params| {
+                                    let _scan_scope =
+                                        crate::profiling::scope("searchtools.scan_usages_backend");
+                                    scan_usages_by_location_with_cancellation(
+                                        workspace.analyzer(),
+                                        params,
+                                        cancellation.cloned().unwrap_or_default(),
+                                    )
+                                },
+                            ),
+                            "get_definitions_by_location" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    get_definitions_by_location_with_cancellation(
+                                        workspace.analyzer(),
+                                        params,
+                                        cancellation,
+                                    )
+                                },
+                            ),
+                            "get_declarations_by_location" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    get_declarations_by_location_with_cancellation(
+                                        workspace.analyzer(),
+                                        params,
+                                        cancellation,
+                                    )
+                                },
+                            ),
+                            "get_definitions_by_reference" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    get_definitions_by_reference_with_cancellation(
+                                        workspace.analyzer(),
+                                        params,
+                                        cancellation,
+                                    )
+                                },
+                            ),
+                            "get_type_by_location" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    get_type_by_location(workspace.analyzer(), params)
+                                },
+                            ),
+                            "rename_symbol" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| rename_symbol(workspace.analyzer(), params),
+                            ),
+                            "usage_graph" => Self::decode_render_and_run(
+                                &snapshot,
+                                arguments,
+                                render_options,
+                                cancellation,
+                                |workspace, params| {
+                                    usage_graph_with_cancellation(
+                                        workspace.analyzer(),
+                                        params,
+                                        cancellation.cloned().unwrap_or_default(),
+                                    )
+                                },
+                            ),
+                            "file_graph" => Self::decode_and_try_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    let uncancelled = CancellationToken::default();
+                                    brokk_bifrost_tools::file_graph::file_graph_with_build_cancellation(
+                                        workspace.analyzer(), params, &request.build_cancellation, cancellation.unwrap_or(&uncancelled),
+                                    ).map_err(|error| match error {
+                                        brokk_bifrost_tools::file_graph::FileGraphError::Cancelled => {
+                                            if cancellation.is_some_and(CancellationToken::is_timed_out) {
+                                                SearchToolsServiceError::deadline_exceeded("file graph request was cancelled")
+                                            } else {
+                                                SearchToolsServiceError::internal("file graph request was cancelled")
+                                            }
+                                        }
+                                    })
+                                },
+                            ),
+                            "get_file_contents" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| get_file_contents(workspace.analyzer(), params),
+                            ),
+                            "find_files_containing" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    find_files_containing(workspace.analyzer(), params)
+                                },
+                            ),
+                            "search_file_contents" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    search_file_contents(workspace.analyzer(), params)
+                                },
+                            ),
+                            "report_dead_code_and_unused_abstraction_smells" => {
+                                Self::decode_and_run(
+                                    &snapshot,
+                                    arguments,
+                                    cancellation,
+                                    |workspace, params| {
+                                        report_dead_code_and_unused_abstraction_smells(
+                                            workspace.analyzer(),
+                                            params,
+                                        )
+                                    },
+                                )
+                            }
+                            "analyze_git_hotspots" => Self::decode_and_run(
+                                &snapshot,
+                                arguments,
+                                cancellation,
+                                |workspace, params| {
+                                    analyze_git_hotspots(workspace.analyzer(), params)
+                                },
+                            ),
+                            _ => Err(SearchToolsServiceError::unknown_tool(format!(
+                                "Unknown tool: {name}"
+                            ))),
+                        })()
+                    }
+                }
+            },
+        );
+        #[cfg(test)]
+        if name == "file_graph" {
+            FILE_GRAPH_POST_DISPATCH_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook(result.is_ok());
+                }
+            });
+        }
+        let result =
+            if name == "file_graph" && cancellation.is_some_and(CancellationToken::is_cancelled) {
+                result.and_then(|_| {
+                    if cancellation.is_some_and(CancellationToken::is_timed_out) {
+                        Err(SearchToolsServiceError::deadline_exceeded(
+                            "file graph request was cancelled",
+                        ))
+                    } else {
+                        Err(SearchToolsServiceError::internal(
+                            "file graph request was cancelled",
+                        ))
+                    }
+                })
+            } else {
+                result
+            };
+        let preserve_error = result.as_ref().err().is_some_and(|error| {
+            error.workspace_incomplete.is_some()
+                || matches!(
+                    error.code,
+                    SearchToolsServiceErrorCode::InvalidParams
+                        | SearchToolsServiceErrorCode::DeadlineExceeded
                 )
-            }
-            "get_definitions_by_location" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    get_definitions_by_location_with_cancellation(
-                        workspace.analyzer(),
-                        params,
-                        cancellation,
-                    )
-                })
-            }
-            "get_declarations_by_location" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    get_declarations_by_location_with_cancellation(
-                        workspace.analyzer(),
-                        params,
-                        cancellation,
-                    )
-                })
-            }
-            "get_definitions_by_reference" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    get_definitions_by_reference_with_cancellation(
-                        workspace.analyzer(),
-                        params,
-                        cancellation,
-                    )
-                })
-            }
-            "get_type_by_location" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    get_type_by_location(workspace.analyzer(), params)
-                })
-            }
-            "lsp" => crate::mcp_lsp::call_lsp(snapshot.analyzer(), &arguments, cancellation)
-                .map_err(SearchToolsServiceError::invalid_params),
-            "rename_symbol" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    rename_symbol(workspace.analyzer(), params)
-                })
-            }
-            "usage_graph" => Self::decode_render_and_run(
-                &snapshot,
-                arguments,
-                render_options,
-                cancellation,
-                |workspace, params| {
-                    usage_graph_with_cancellation(
-                        workspace.analyzer(),
-                        params,
-                        cancellation.cloned().unwrap_or_default(),
-                    )
-                },
-            ),
-            "get_file_contents" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    get_file_contents(workspace.analyzer(), params)
-                })
-            }
-            "find_files_containing" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    find_files_containing(workspace.analyzer(), params)
-                })
-            }
-            "search_file_contents" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    search_file_contents(workspace.analyzer(), params)
-                })
-            }
-            "compute_cyclomatic_complexity" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    compute_cyclomatic_complexity(workspace.analyzer(), params)
-                })
-            }
-            "compute_cognitive_complexity" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    compute_cognitive_complexity(workspace.analyzer(), params)
-                })
-            }
-            "report_comment_density_for_code_unit" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    report_comment_density_for_code_unit(workspace.analyzer(), params)
-                })
-            }
-            "report_comment_density_for_files" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    report_comment_density_for_files(workspace.analyzer(), params)
-                })
-            }
-            "report_exception_handling_smells" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    report_exception_handling_smells(workspace.analyzer(), params)
-                })
-            }
-            "report_test_assertion_smells" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    report_test_assertion_smells(workspace.analyzer(), params)
-                })
-            }
-            "report_structural_clone_smells" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    report_structural_clone_smells(workspace.analyzer(), params)
-                })
-            }
-            "report_long_method_and_god_object_smells" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    report_long_method_and_god_object_smells(workspace.analyzer(), params)
-                })
-            }
-            "report_dead_code_and_unused_abstraction_smells" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    report_dead_code_and_unused_abstraction_smells(workspace.analyzer(), params)
-                })
-            }
-            "analyze_git_hotspots" => {
-                Self::decode_and_run(&snapshot, arguments, cancellation, |workspace, params| {
-                    analyze_git_hotspots(workspace.analyzer(), params)
-                })
-            }
-            _ => Err(SearchToolsServiceError::unknown_tool(format!(
-                "Unknown tool: {name}"
-            ))),
-        })();
-        let result = if cancellation.is_some_and(CancellationToken::is_cancelled)
+        });
+        let result = if !preserve_error
+            && cancellation.is_some_and(CancellationToken::is_cancelled)
             && !matches!(
                 name,
                 "search_symbols"
                     | "most_relevant_files"
                     | "scan_usages_by_reference"
                     | "scan_usages_by_location"
+                    | "file_graph"
             ) {
             Err(SearchToolsServiceError::internal(format!(
                 "{name} was cancelled or exceeded its request-wide time budget"
@@ -17532,7 +18302,6 @@ impl SearchToolsService {
         } else {
             result
         };
-        drop(snapshot);
         request.finish(name, result)
     }
 
@@ -18157,10 +18926,27 @@ impl SearchToolsService {
         watcher_starter: WatcherStarter,
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
+        Self::new_ephemeral_with_strategy_and_config(
+            root,
+            update_strategy,
+            watcher_starter,
+            host,
+            AnalyzerConfig::default(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn new_ephemeral_with_strategy_and_config(
+        root: PathBuf,
+        update_strategy: UpdateStrategy,
+        watcher_starter: WatcherStarter,
+        host: Arc<HostActivationContext>,
+        config: AnalyzerConfig,
+    ) -> Result<Self, String> {
         let canonical = canonical_service_root(root)?;
         let file_listing = listing_cache_for(update_strategy, &canonical);
         let (project, workspace) =
-            build_ephemeral_workspace(canonical, file_listing.clone(), &host)?;
+            build_ephemeral_workspace_with_config(canonical, file_listing.clone(), &host, config)?;
         let root = project.root().to_path_buf();
         let session = assemble_session_manual(
             project,
@@ -18320,7 +19106,7 @@ impl SearchToolsService {
             startup_index_warm: StartupIndexWarm::OnDemand,
             hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
             advertises_semantic_tools: true,
-            advertises_resolution_tools: true,
+            advertises_resolution_tools: HostedResolutionPreinstall::All,
             watcher_starter,
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -18382,7 +19168,7 @@ impl SearchToolsService {
             production_watcher_starter(),
             host,
             advertises_semantic_tools,
-            advertises_resolution_tools,
+            advertises_resolution_tools.into(),
         )
     }
 
@@ -18420,7 +19206,7 @@ impl SearchToolsService {
             production_watcher_starter(),
             host,
             advertises_semantic_tools,
-            advertises_resolution_tools,
+            advertises_resolution_tools.into(),
         )
     }
 
@@ -18434,7 +19220,12 @@ impl SearchToolsService {
     }
 
     pub fn new_unbound_with_host_activation_context(host: Arc<HostActivationContext>) -> Self {
-        Self::new_unbound_with_strategy(UpdateStrategy::WatchFiles, host, true, true)
+        Self::new_unbound_with_strategy(
+            UpdateStrategy::WatchFiles,
+            host,
+            true,
+            HostedResolutionPreinstall::All,
+        )
     }
 
     /// [`Self::new_unbound_with_host_activation_context`] with the resolved
@@ -18449,7 +19240,7 @@ impl SearchToolsService {
             UpdateStrategy::WatchFiles,
             host,
             advertises_semantic_tools,
-            advertises_resolution_tools,
+            advertises_resolution_tools.into(),
         )
     }
 
@@ -18462,7 +19253,12 @@ impl SearchToolsService {
     pub fn new_unbound_manual_with_host_activation_context(
         host: Arc<HostActivationContext>,
     ) -> Self {
-        Self::new_unbound_with_strategy(UpdateStrategy::Manual, host, true, true)
+        Self::new_unbound_with_strategy(
+            UpdateStrategy::Manual,
+            host,
+            true,
+            HostedResolutionPreinstall::All,
+        )
     }
 
     /// [`Self::new_unbound_manual_with_host_activation_context`] with the
@@ -18477,8 +19273,40 @@ impl SearchToolsService {
             UpdateStrategy::Manual,
             host,
             advertises_semantic_tools,
-            advertises_resolution_tools,
+            advertises_resolution_tools.into(),
         )
+    }
+
+    pub(crate) fn new_for_host(
+        root: Option<PathBuf>,
+        watch_files: bool,
+        host: Arc<HostActivationContext>,
+        advertises_semantic_tools: bool,
+        preinstall: HostedResolutionPreinstall,
+    ) -> Result<Self, String> {
+        let strategy = if watch_files {
+            UpdateStrategy::WatchFiles
+        } else {
+            UpdateStrategy::Manual
+        };
+        match root {
+            Some(root) => {
+                Self::new_deferred_with_strategy_and_watcher_starter_and_semantic_tool_advertisement(
+                    root,
+                    strategy,
+                    production_watcher_starter(),
+                    host,
+                    advertises_semantic_tools,
+                    preinstall,
+                )
+            }
+            None => Ok(Self::new_unbound_with_strategy(
+                strategy,
+                host,
+                advertises_semantic_tools,
+                preinstall,
+            )),
+        }
     }
 
     // Hosted resident default (#16293): 4 GiB retained the bifrost corpus edit
@@ -18503,7 +19331,7 @@ impl SearchToolsService {
         update_strategy: UpdateStrategy,
         host: Arc<HostActivationContext>,
         advertises_semantic_tools: bool,
-        advertises_resolution_tools: bool,
+        advertises_resolution_tools: HostedResolutionPreinstall,
     ) -> Self {
         Self {
             activation_roots: Vec::new(),
@@ -18845,6 +19673,15 @@ impl SearchToolsService {
                     if lifetime.retiring.load(Ordering::Acquire) {
                         return Err("workspace preparation was revoked".to_owned());
                     }
+                    if hosted_resident {
+                        let build_token = lifetime.build_cancellation().unwrap_or_default();
+                        install_hosted_resolution(
+                            &workspace.0,
+                            advertises_resolution_tools,
+                            &build_token,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
                     lifetime.set_phase("activation");
                     let mut session = assemble_session_deferred(
                         project,
@@ -18924,7 +19761,7 @@ impl SearchToolsService {
             watcher_starter,
             host,
             true,
-            true,
+            HostedResolutionPreinstall::All,
         )
     }
 
@@ -18933,7 +19770,7 @@ impl SearchToolsService {
         watcher_starter: WatcherStarter,
         host: Arc<HostActivationContext>,
         advertises_semantic_tools: bool,
-        advertises_resolution_tools: bool,
+        advertises_resolution_tools: HostedResolutionPreinstall,
     ) -> Result<Self, String> {
         Self::new_deferred_with_strategy_and_watcher_starter_and_semantic_tool_advertisement(
             root,
@@ -18951,7 +19788,7 @@ impl SearchToolsService {
         watcher_starter: WatcherStarter,
         host: Arc<HostActivationContext>,
         advertises_semantic_tools: bool,
-        advertises_resolution_tools: bool,
+        advertises_resolution_tools: HostedResolutionPreinstall,
     ) -> Result<Self, String> {
         let _scope = profiling::scope("mcp_cold.workspace_binding");
         let canonical = canonical_service_root(root)?;
@@ -19417,6 +20254,7 @@ impl SearchToolsService {
             Ok(workspace) => workspace,
             Err(error) => return Err(session.abort_publication(fence, snapshot_pin_error(error))),
         };
+        drop(_candidate_reads);
         self.publish_recovered_root(session, workspace, fence, observation)
     }
 
@@ -19548,103 +20386,147 @@ impl SearchToolsService {
             })
     }
 
-    fn handle_refresh(&self, arguments: Value) -> Result<ToolOutput, SearchToolsServiceError> {
+    fn handle_refresh(
+        &self,
+        arguments: Value,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ToolOutput, SearchToolsServiceError> {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
             let _params = serde_json::from_value::<RefreshParams>(arguments).map_err(|err| {
                 SearchToolsServiceError::invalid_params(format!("Invalid tool arguments: {err}"))
             })?;
             let mut guard = self.write_session()?;
             let session = guard.as_mut().ok_or_else(Self::closed_error)?;
-            Self::with_pending_watcher_delta(session, |session, _delta| {
-                // `refresh` promises a from-disk rebuild: drop the cached workspace
-                // listing so `update_all`'s file discovery re-walks the tree and
-                // re-unions the git index instead of reusing a cached listing.
-                session
-                    .snapshot
-                    .analyzer()
-                    .project()
-                    .invalidate_cached_file_listing();
-                let observation = self.build_progress.begin(self.workspace_generation());
-                let fence = match session.snapshot.require_current_source_heads() {
-                    Ok(()) => session
+            let (response, _failure) =
+                Self::with_pending_watcher_delta(session, |session, _delta| {
+                    let refresh_response = |session: &WorkspaceSession| {
+                        (
+                            Arc::clone(&session.snapshot),
+                            Arc::clone(&session.document_root),
+                            session.pack_activation(),
+                            session
+                                .lifetime
+                                .as_ref()
+                                .and_then(|lifetime| lifetime.build_cancellation()),
+                        )
+                    };
+                    // `refresh` promises a from-disk rebuild: drop the cached workspace
+                    // listing so `update_all`'s file discovery re-walks the tree and
+                    // re-unions the git index instead of reusing a cached listing.
+                    session
                         .snapshot
-                        .require_matching_root_epochs()
-                        .and_then(|()| session.snapshot.begin_pending_candidate_fence()),
-                    Err(error) if error.is_stale_generation() => {
-                        session.snapshot.begin_current_root_fence()
+                        .analyzer()
+                        .project()
+                        .invalidate_cached_file_listing();
+                    let observation = self.build_progress.begin(self.workspace_generation());
+                    let fence = match session.snapshot.require_current_source_heads() {
+                        Ok(()) => session
+                            .snapshot
+                            .require_matching_root_epochs()
+                            .and_then(|()| session.snapshot.begin_pending_candidate_fence()),
+                        Err(error) if error.is_stale_generation() => {
+                            session.snapshot.begin_current_root_fence()
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                }
-                .map_err(snapshot_pin_error)?;
-                let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
-                let publication = match session.build_refresh_snapshot(&observation) {
-                    Ok(RefreshSnapshot::ListingFailed(speculative))
-                        if matches!(session.watcher, SessionWatcher::Disabled) =>
-                    {
-                        // Listing acquisition stopped before building delegates.
-                        // Keep the existing pins and expose the failed listing
-                        // to source tools without publishing a store candidate.
-                        let failure = snapshot_pin_error(
-                            speculative
-                                .workspace()
-                                .source_publication_error()
-                                .expect("failed listing")
-                                .clone(),
-                        );
-                        session.discard_publication(fence, &failure)?;
-                        assert_eq!(
-                            WorkspaceSession::selected_revision_set(&session.snapshot),
-                            WorkspaceSession::selected_revision_set(speculative.workspace()),
-                        );
-                        // The failed-listing candidate is still exposed to
-                        // source tools, so a hosted semantic toolset must have
-                        // its IR before the replacement becomes visible.
-                        session.preinstall_hosted_semantic_ir_for(speculative.workspace())?;
-                        let next = speculative.commit(&session.snapshot);
-                        session.snapshot.replace(Arc::new(next));
-                        session.revision = None;
-                        observation.complete();
-                        return Self::structured_only(refresh_result(session.snapshot.analyzer()));
+                    .map_err(snapshot_pin_error)?;
+                    let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
+                    let built = session.build_refresh_snapshot(&observation);
+                    drop(_candidate_reads);
+                    let publication = match built {
+                        Ok(RefreshSnapshot::ListingFailed(speculative))
+                            if matches!(session.watcher, SessionWatcher::Disabled) =>
+                        {
+                            // Listing acquisition stopped before building delegates.
+                            // Keep the existing pins and expose the failed listing
+                            // to source tools without publishing a store candidate.
+                            let failure = snapshot_pin_error(
+                                speculative
+                                    .workspace()
+                                    .source_publication_error()
+                                    .expect("failed listing")
+                                    .clone(),
+                            );
+                            session.discard_publication(fence, &failure)?;
+                            assert_eq!(
+                                WorkspaceSession::selected_revision_set(&session.snapshot),
+                                WorkspaceSession::selected_revision_set(speculative.workspace()),
+                            );
+                            // The failed-listing candidate is still exposed to
+                            // source tools, so a hosted semantic toolset must have
+                            // its IR before the replacement becomes visible.
+                            session.preinstall_hosted_semantic_ir_for(speculative.workspace())?;
+                            let next = speculative.commit(&session.snapshot);
+                            session.snapshot.replace(Arc::new(next));
+                            session.revision = None;
+                            observation.complete();
+                            return Ok(refresh_response(session));
+                        }
+                        Ok(
+                            RefreshSnapshot::Built(speculative)
+                            | RefreshSnapshot::ListingFailed(speculative),
+                        ) => {
+                            let revision = session
+                                .records_revisions
+                                .then(|| recorded_revision_of(speculative.workspace()))
+                                .flatten();
+                            session.publish_speculative_with_fence(speculative, revision, fence)
+                        }
+                        Ok(RefreshSnapshot::Rebuilt(next)) => {
+                            let revision = session
+                                .records_revisions
+                                .then(|| recorded_revision_of(&next))
+                                .flatten();
+                            session.publish_with_fence(Arc::new(next), revision, fence)
+                        }
+                        Err(error) => {
+                            Err(session.abort_publication(fence, snapshot_pin_error(error)))
+                        }
+                    };
+                    if let Err(error) = publication {
+                        session.pending_changes.requires_full_refresh = true;
+                        return Err(error);
                     }
-                    Ok(
-                        RefreshSnapshot::Built(speculative)
-                        | RefreshSnapshot::ListingFailed(speculative),
-                    ) => {
-                        let revision = session
-                            .records_revisions
-                            .then(|| recorded_revision_of(speculative.workspace()))
-                            .flatten();
-                        session.publish_speculative_with_fence(speculative, revision, fence)
+                    session.pack_candidate_lost_generation = false;
+                    if Self::snapshot_selection_failure(session).is_none() {
+                        session.pending_changes = Default::default();
                     }
-                    Ok(RefreshSnapshot::Rebuilt(next)) => {
-                        let revision = session
-                            .records_revisions
-                            .then(|| recorded_revision_of(&next))
-                            .flatten();
-                        session.publish_with_fence(Arc::new(next), revision, fence)
+                    observation.complete();
+                    if !session.snapshot.has_update_failure() {
+                        session.refresh_pack_activation();
+                        if self.hosted_resident {
+                            session.finish_hosted_whole_refresh()?;
+                        } else {
+                            session.schedule_index_warm();
+                        }
                     }
-                    Err(error) => Err(session.abort_publication(fence, snapshot_pin_error(error))),
-                };
-                if let Err(error) = publication {
-                    session.pending_changes.requires_full_refresh = true;
-                    return Err(error);
-                }
-                session.pack_candidate_lost_generation = false;
-                if Self::snapshot_selection_failure(session).is_none() {
-                    session.pending_changes = Default::default();
-                }
-                observation.complete();
-                if !session.snapshot.has_update_failure() {
-                    session.refresh_pack_activation();
-                    if self.hosted_resident {
-                        session.finish_hosted_whole_refresh()?;
-                    } else {
-                        session.schedule_index_warm();
-                    }
-                }
-                Self::structured_only(refresh_result(session.snapshot.analyzer()))
-            })
-            .map(|(value, _failure)| value)
+                    Ok(refresh_response(session))
+                })?;
+            drop(guard);
+            let (snapshot, document_root, activation, build_cancellation) = response;
+            let wait_cancellation = match (cancellation, build_cancellation.as_ref()) {
+                (Some(request), Some(build)) => request.combined_with(build),
+                (Some(request), None) => request.clone(),
+                (None, Some(build)) => build.clone(),
+                (None, None) => CancellationToken::default(),
+            };
+            let request = WorkspaceQueryScope::new_with_cancellation(
+                snapshot,
+                document_root,
+                activation,
+                build_cancellation,
+                Some(&wait_cancellation),
+            );
+            let result = Self::run_workspace_rust_placement_retry(
+                &request,
+                Some(&wait_cancellation),
+                "refresh",
+                |attempt| {
+                    let entry = attempt.enter();
+                    Self::structured_only(refresh_result(entry.analyzer()))
+                },
+            );
+            request.finish("refresh", result)
         })
     }
 
@@ -19768,6 +20650,9 @@ impl SearchToolsService {
                         return Err(session.abort_publication(fence, error));
                     }
                 };
+                // Publication establishes its own candidate scope. Drop the
+                // build scope before the fence commits and hosted warming runs.
+                drop(_candidate_reads);
                 // update_paths publishes before it certifies, as it always has.
                 let certification = self
                     .publish_fence_candidate(session, candidate, cancellation, fence)
@@ -20136,6 +21021,7 @@ impl SearchToolsService {
             for reason in &inventory.incomplete_reasons {
                 match reason {
                     QueryIncompleteReason::WorkspaceFileOmission(WorkspaceFileOmission {
+                        directory_entries: None,
                         link_target: _,
                         path,
                         reason: WorkspaceFileOmissionReason::Symlink,
@@ -21058,6 +21944,7 @@ impl SearchToolsService {
                     drop(pins);
                     return Err(session.abort_publication(fence_guard.take(), error));
                 }
+                drop(_candidate_reads);
                 if let Some(guard) = fence_guard.as_mut()
                     && let Err(error) = guard.commit_in_place()
                 {
@@ -21802,18 +22689,20 @@ impl SearchToolsService {
             SearchToolsServiceError::invalid_params(format!("Invalid tool arguments: {err}"))
         })?;
         let initial_snapshot = self.snapshot_for_query_with_cancellation(cancellation)?;
-        if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return Err(SearchToolsServiceError::internal(
-                "get_symbol_sources was cancelled or exceeded its request-wide time budget",
-            ));
-        }
-        let mut result = get_symbol_sources_with_source_budget(
-            initial_snapshot.enter().analyzer(),
-            params.clone(),
-            GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+        let mut result = Self::run_workspace_rust_placement_retry(
+            &initial_snapshot,
             cancellation,
-        )
-        .map_err(Self::symbol_sources_budget_error)?;
+            "get_symbol_sources",
+            |scope| {
+                get_symbol_sources_with_source_budget(
+                    scope.enter().analyzer(),
+                    params.clone(),
+                    GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+                    cancellation,
+                )
+                .map_err(Self::symbol_sources_budget_error)
+            },
+        )?;
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             result.complete = false;
             let output = Self::checked_symbol_sources_output(
@@ -21871,13 +22760,20 @@ impl SearchToolsService {
             {
                 let final_snapshot =
                     initial_snapshot.retry_scope_snapshot(final_snapshot, cancellation);
-                result = get_symbol_sources_with_source_budget(
-                    final_snapshot.enter().analyzer(),
-                    params,
-                    GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+                result = Self::run_workspace_rust_placement_retry(
+                    &final_snapshot,
                     cancellation,
-                )
-                .map_err(Self::symbol_sources_budget_error)?;
+                    "get_symbol_sources",
+                    |scope| {
+                        get_symbol_sources_with_source_budget(
+                            scope.enter().analyzer(),
+                            params.clone(),
+                            GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+                            cancellation,
+                        )
+                        .map_err(Self::symbol_sources_budget_error)
+                    },
+                )?;
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     result.complete = false;
                 }
@@ -22079,13 +22975,36 @@ impl SearchToolsService {
             .languages()
             .into_iter()
             .collect::<Vec<brokk_bifrost_analysis::analyzer::Language>>();
+        Self::ensure_workspace_resolution_languages_classified(
+            workspace,
+            &languages,
+            build_cancellation,
+            cancellation,
+            operation,
+        )
+    }
+
+    fn ensure_workspace_resolution_languages_classified(
+        workspace: &WorkspaceAnalyzer,
+        languages: &[brokk_bifrost_analysis::analyzer::Language],
+        build_cancellation: Option<&CancellationToken>,
+        cancellation: Option<&CancellationToken>,
+        operation: &str,
+    ) -> Result<(), WorkspaceResolutionError> {
         if languages.is_empty() {
             return Ok(());
+        }
+        if build_cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(WorkspaceResolutionError::Other(
+                SearchToolsServiceError::internal(format!(
+                    "{operation} resolution preparation was cancelled"
+                )),
+            ));
         }
         let build_cancellation = build_cancellation.cloned().unwrap_or_default();
         let wait_cancellation = cancellation.cloned().unwrap_or_default();
         match workspace.ensure_resolution_for_languages(
-            &languages,
+            languages,
             &build_cancellation,
             &wait_cancellation,
         ) {
@@ -22103,7 +23022,11 @@ impl SearchToolsService {
             )),
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
                 let message = format!("{operation} resolution preparation was cancelled");
-                if wait_cancellation.is_timed_out() {
+                if build_cancellation.is_cancelled() {
+                    Err(WorkspaceResolutionError::Other(
+                        SearchToolsServiceError::internal(message),
+                    ))
+                } else if wait_cancellation.is_timed_out() {
                     Err(WorkspaceResolutionError::CancelledOrPreparing(
                         SearchToolsServiceError::deadline_exceeded(message),
                     ))
@@ -22268,6 +23191,7 @@ impl SearchToolsService {
                 SearchToolsServiceError::internal("workspace refresh was cancelled"),
             ));
         }
+        drop(_candidate_reads);
         session.publish_speculative_with_fence(next, None, fence)?;
         if !session.snapshot.has_update_failure() {
             session.refresh_pack_activation();
@@ -22306,6 +23230,7 @@ impl SearchToolsService {
                         &changed_files,
                         cancellation,
                     );
+                    drop(_candidate_reads);
                     Self::publish_speculative_snapshot_update(
                         session,
                         snapshot,
@@ -22478,6 +23403,7 @@ impl SearchToolsService {
         let _candidate_reads = fence.as_ref().map(|guard| guard.enter_read_scope());
         let snapshot =
             Self::build_speculative_snapshot_update(session, &changed_files, cancellation);
+        drop(_candidate_reads);
         Self::publish_speculative_snapshot_update(
             session,
             snapshot,
@@ -22499,32 +23425,36 @@ impl SearchToolsService {
         fence: Option<Box<dyn brokk_bifrost_analysis::analyzer::workspace::PendingCandidateFence>>,
     ) -> Result<(), SearchToolsServiceError> {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return Err(session.abort_publication(
-                    fence,
-                    SearchToolsServiceError::internal("workspace publication was cancelled"),
-                ));
-            }
-            if let Err(error) = session.require_candidate_source_health(snapshot.workspace()) {
-                return Err(session.abort_publication(fence, error));
-            }
-            let refresh_packs = changed_files_refresh_global_pack_inputs(changed_files)
-                || session.pack_activation_scope_changed_for(snapshot.workspace());
-            if !refresh_packs
-                && let Err(error) = WorkspaceSession::refresh_updated_contexts_for(
-                    snapshot.workspace(),
-                    changed_files,
-                    cancellation,
-                )
-            {
-                return Err(session.abort_publication(fence, error));
-            }
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return Err(session.abort_publication(
-                    fence,
-                    SearchToolsServiceError::internal("workspace publication was cancelled"),
-                ));
-            }
+            let preparation = {
+                let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
+                (|| {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(SearchToolsServiceError::internal(
+                            "workspace publication was cancelled",
+                        ));
+                    }
+                    session.require_candidate_source_health(snapshot.workspace())?;
+                    let refresh_packs = changed_files_refresh_global_pack_inputs(changed_files)
+                        || session.pack_activation_scope_changed_for(snapshot.workspace());
+                    if !refresh_packs {
+                        WorkspaceSession::refresh_updated_contexts_for(
+                            snapshot.workspace(),
+                            changed_files,
+                            cancellation,
+                        )?;
+                    }
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(SearchToolsServiceError::internal(
+                            "workspace publication was cancelled",
+                        ));
+                    }
+                    Ok(refresh_packs)
+                })()
+            };
+            let refresh_packs = match preparation {
+                Ok(refresh_packs) => refresh_packs,
+                Err(error) => return Err(session.abort_publication(fence, error)),
+            };
             session.publish_speculative_with_fence(snapshot, None, fence)?;
             Self::refresh_after_snapshot_update(session, changed_files, refresh_packs);
             Ok(())
@@ -22562,6 +23492,92 @@ impl SearchToolsService {
             session.refresh_pack_activation();
         }
         session.schedule_index_warm();
+    }
+
+    fn run_workspace_rust_placement_retry<T>(
+        request: &WorkspaceQueryScope,
+        cancellation: Option<&CancellationToken>,
+        operation: &str,
+        mut attempt: impl FnMut(&WorkspaceQueryScope) -> Result<T, SearchToolsServiceError>,
+    ) -> Result<T, SearchToolsServiceError> {
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+        if !request
+            .source_snapshot
+            .analyzer()
+            .languages()
+            .contains(&Language::Rust)
+        {
+            return attempt(request);
+        }
+        let _attribution = request.context.enter();
+        brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
+            request.source_snapshot.analyzer(),
+            cancellation,
+            || {
+                let context = brokk_bifrost_analysis::analyzer::i_analyzer::current_query_context()
+                    .expect("placement attempt carries a query context");
+                let attempt_scope = request
+                    .scope_snapshot_with_context(Arc::clone(&request.source_snapshot), context);
+                attempt(&attempt_scope)
+            },
+            || {
+                Self::ensure_workspace_resolution_languages_classified(
+                    &request.source_snapshot,
+                    &[Language::Rust],
+                    Some(&request.build_cancellation),
+                    cancellation,
+                    operation,
+                )
+                .map(|()| ResolutionEnsureOutcome::Ready(Default::default()))
+            },
+            |outcome, first| {
+                use brokk_bifrost_analysis::analyzer::i_analyzer::RustPlacementRetryUnready;
+                // file_graph reports its own preparation refusal or invalidation in the attempt's graph.
+                if operation == "file_graph"
+                    && !request.build_cancellation.is_cancelled()
+                    && cancellation.is_none_or(|token| !token.is_cancelled())
+                {
+                    return (first, true);
+                }
+                let outcome = match outcome {
+                    RustPlacementRetryUnready::Ensure(outcome) => outcome,
+                    RustPlacementRetryUnready::InvalidatedAfterEnsure => {
+                        if request.build_cancellation.is_cancelled() {
+                            return (
+                                Err(SearchToolsServiceError::internal(format!(
+                                    "{operation} resolution preparation was cancelled"
+                                ))),
+                                false,
+                            );
+                        }
+                        if operation == "search_symbols"
+                            && cancellation.is_some_and(|t| t.is_cancelled() && !t.is_timed_out())
+                        {
+                            return (first, true);
+                        }
+                        return (
+                            Err(SearchToolsServiceError::resolution_still_preparing(0, 1)),
+                            false,
+                        );
+                    }
+                };
+                let Err(error) = outcome else {
+                    unreachable!("ready retries before refusal");
+                };
+                match error {
+                    WorkspaceResolutionError::CancelledOrPreparing(_)
+                        if operation == "search_symbols"
+                            && !request.build_cancellation.is_cancelled()
+                            && cancellation.is_some_and(|token| {
+                                token.is_cancelled() && !token.is_timed_out()
+                            }) =>
+                    {
+                        (first, true)
+                    }
+                    error => (Err(error.into_error()), false),
+                }
+            },
+        )
     }
 
     /// Run a search tool whose result reports read completion. Every search
@@ -22753,6 +23769,92 @@ impl SearchToolsService {
         serde_json::from_value::<P>(arguments).map_err(|err| {
             SearchToolsServiceError::invalid_params(format!("Invalid tool arguments: {err}"))
         })
+    }
+
+    /// Decode a generic tool's typed parameters and run its parameter-only
+    /// validation before workspace readiness, the settled query snapshot, or
+    /// resolution preparation. A malformed request must fail as
+    /// invalid-params without doing workspace preparation work (#19829).
+    /// Handler checks that need the workspace keep their existing precedence.
+    fn prevalidate_search_tool_arguments(
+        name: &str,
+        arguments: &Value,
+    ) -> Result<(), SearchToolsServiceError> {
+        macro_rules! decode {
+            ($params:ty) => {{
+                let _: $params = Self::decode_tool_params(arguments.clone())?;
+            }};
+        }
+        match name {
+            "search_symbols" => decode!(crate::searchtools::SearchSymbolsParams),
+            "get_symbol_locations" | "get_symbol_ancestors" => {
+                decode!(crate::searchtools::SymbolLookupParams)
+            }
+            "get_summaries" => decode!(crate::searchtools::SummariesParams),
+            "list_symbols" => decode!(crate::searchtools::FilePatternsParams),
+            "list_function_sources" => {
+                decode!(crate::function_sources::ListFunctionSourcesParams)
+            }
+            "classify_test_files" => decode!(crate::searchtools::ClassifyTestFilesParams),
+            "compute_cyclomatic_complexity" => {
+                decode!(crate::code_quality::ComputeCyclomaticComplexityParams)
+            }
+            "compute_cognitive_complexity" => {
+                decode!(crate::code_quality::ComputeCognitiveComplexityParams)
+            }
+            "report_comment_density_for_files" => {
+                decode!(crate::code_quality::ReportCommentDensityForFilesParams)
+            }
+            "report_exception_handling_smells" => {
+                decode!(crate::code_quality::ReportExceptionHandlingSmellsParams)
+            }
+            "report_test_assertion_smells" => {
+                decode!(crate::code_quality::ReportTestAssertionSmellsParams)
+            }
+            "report_structural_clone_smells" => {
+                decode!(crate::code_quality::ReportStructuralCloneSmellsParams)
+            }
+            "report_long_method_and_god_object_smells" => {
+                decode!(crate::code_quality::ReportLongMethodAndGodObjectSmellsParams)
+            }
+            "report_comment_density_for_code_unit" => {
+                decode!(crate::code_quality::ReportCommentDensityForCodeUnitParams)
+            }
+            "most_relevant_files" => decode!(crate::searchtools::MostRelevantFilesParams),
+            "blast_radius" => {
+                let params: BlastRadiusParams = Self::decode_tool_params(arguments.clone())?;
+                params
+                    .validate()
+                    .map_err(SearchToolsServiceError::invalid_params)?;
+            }
+            "missing_tests" => decode!(crate::blast_radius::MissingTestsParams),
+            "scan_usages_by_reference" => {
+                Self::validate_scan_usages_by_reference_arguments(arguments)?;
+                decode!(crate::searchtools::ScanUsagesByReferenceParams);
+            }
+            "scan_usages_by_location" => {
+                Self::validate_scan_usages_by_location_arguments(arguments)?;
+                decode!(crate::searchtools::ScanUsagesByLocationParams);
+            }
+            "get_definitions_by_location" | "get_declarations_by_location" => {
+                decode!(crate::searchtools::GetDefinitionParams)
+            }
+            "get_definitions_by_reference" => {
+                decode!(crate::searchtools::GetDefinitionByReferenceParams)
+            }
+            "get_type_by_location" => decode!(crate::searchtools::GetTypeParams),
+            "rename_symbol" => decode!(crate::searchtools::RenameSymbolParams),
+            "usage_graph" => decode!(crate::searchtools::UsageGraphParams),
+            "get_file_contents" => decode!(crate::file_tools::GetFileContentsParams),
+            "find_files_containing" => decode!(crate::file_tools::FindFilesContainingParams),
+            "search_file_contents" => decode!(crate::file_tools::SearchFileContentsParams),
+            "report_dead_code_and_unused_abstraction_smells" => {
+                decode!(crate::code_quality::ReportDeadCodeAndUnusedAbstractionSmellsParams)
+            }
+            "analyze_git_hotspots" => decode!(crate::code_quality::AnalyzeGitHotspotsParams),
+            _ => {}
+        }
+        Ok(())
     }
 
     fn policy_suppression_preflight(
@@ -23665,6 +24767,17 @@ impl SearchToolsService {
         let snapshot = {
             let guard = self.read_session()?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+            if session
+                .lifetime
+                .as_ref()
+                .and_then(|lifetime| lifetime.build_cancellation())
+                .is_some_and(|build| build.is_cancelled())
+                && cancellation.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(SearchToolsServiceError::internal(
+                    "workspace build was cancelled",
+                ));
+            }
             Arc::clone(&session.snapshot)
         };
         let project = snapshot.analyzer().project();
@@ -24013,17 +25126,27 @@ fn build_persisted_analyzer_with_budget(
 /// Test-only, with [`SearchToolsService::new_manual_ephemeral`]: the only chain
 /// that reaches it is gated the same way.
 #[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)]
 fn build_ephemeral_workspace(
     root: PathBuf,
     listing: Option<Arc<WorkspaceFileListingCache>>,
     host: &Arc<HostActivationContext>,
 ) -> Result<(Arc<dyn Project>, HostBoundWorkspace), String> {
+    build_ephemeral_workspace_with_config(root, listing, host, AnalyzerConfig::default())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn build_ephemeral_workspace_with_config(
+    root: PathBuf,
+    listing: Option<Arc<WorkspaceFileListingCache>>,
+    host: &Arc<HostActivationContext>,
+    config: AnalyzerConfig,
+) -> Result<(Arc<dyn Project>, HostBoundWorkspace), String> {
     let generation = new_session_generation_context();
     let _generation = generation.enter();
     let project = build_project(root, listing)?;
-    let workspace =
-        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::clone(&project), AnalyzerConfig::default())
-            .map_err(|error| format!("Failed to build ephemeral workspace: {error}"))?;
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(Arc::clone(&project), config)
+        .map_err(|error| format!("Failed to build ephemeral workspace: {error}"))?;
     Ok((project, HostBoundWorkspace::bind(workspace, host)?))
 }
 
@@ -24488,17 +25611,20 @@ fn assemble_session_attempt(
 /// any advertised tool can consume it. Pure source and text toolsets skip it.
 fn install_hosted_resolution(
     workspace: &WorkspaceAnalyzer,
-    advertises_resolution_tools: bool,
+    advertises_resolution_tools: HostedResolutionPreinstall,
     build_cancellation: &CancellationToken,
 ) -> Result<(), SearchToolsServiceError> {
-    if !advertises_resolution_tools {
-        return Ok(());
-    }
-    let languages = workspace
-        .analyzer()
-        .languages()
-        .into_iter()
-        .collect::<Vec<brokk_bifrost_analysis::analyzer::Language>>();
+    let available = workspace.analyzer().languages();
+    let languages = match advertises_resolution_tools {
+        HostedResolutionPreinstall::None => return Ok(()),
+        HostedResolutionPreinstall::RustOnly => {
+            if !available.contains(&Language::Rust) {
+                return Ok(());
+            }
+            vec![Language::Rust]
+        }
+        HostedResolutionPreinstall::All => available.into_iter().collect::<Vec<_>>(),
+    };
     let _scope = profiling::scope("mcp_hosted.resolution_preinstall");
     match workspace.ensure_resolution_for_languages_writable(
         &languages,
@@ -24524,6 +25650,21 @@ fn install_hosted_resolution(
             "hosted resolution pre-install failed: {error}"
         ))),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_rust_resolution_for_test(workspace: &WorkspaceAnalyzer) {
+    let token = CancellationToken::default();
+    let outcome = workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
 }
 
 fn install_hosted_semantic_ir(
@@ -24788,7 +25929,7 @@ fn unbound_test_service(
         startup_index_warm: StartupIndexWarm::AtStartup,
         hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
         advertises_semantic_tools: true,
-        advertises_resolution_tools: true,
+        advertises_resolution_tools: HostedResolutionPreinstall::All,
         watcher_starter,
         diff_snapshot_object_dir: None,
         diff_scoring: DiffScoringSession::default(),
@@ -25031,10 +26172,12 @@ mod watcher_startup_tests {
             })
             .unwrap();
         index.write().unwrap();
-        let service = SearchToolsService::new_ephemeral_with_strategy(
+        let service = SearchToolsService::new_ephemeral_with_strategy_and_config(
             root.clone(),
             UpdateStrategy::WatchFiles,
+            production_watcher_starter(),
             HostActivationContext::library_none(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
         )
         .unwrap();
         let arguments = json!({"patterns": [".*"], "include_tests": true, "limit": 100});
@@ -25114,7 +26257,14 @@ mod watcher_startup_tests {
         let actual = service
             .call_tool_value("search_symbols", arguments.clone())
             .unwrap();
-        let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let fresh = SearchToolsService::new_ephemeral_with_strategy_and_config(
+            root.clone(),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
         assert_eq!(
             actual,
             fresh
@@ -25168,7 +26318,14 @@ mod watcher_startup_tests {
         let actual = service
             .call_tool_value("search_symbols", arguments.clone())
             .unwrap();
-        let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let fresh = SearchToolsService::new_ephemeral_with_strategy_and_config(
+            root.clone(),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
         assert_eq!(
             actual,
             fresh
@@ -26611,6 +27768,28 @@ mod watcher_startup_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20348: expired complexity requests report a deadline")]
+    fn cyclomatic_and_cognitive_deadline_is_reported_by_service() {
+        let (_temp, root) = workspace("lib.rs", "pub fn answer() -> i32 { 1 }\n");
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        for name in [
+            "compute_cyclomatic_complexity",
+            "compute_cognitive_complexity",
+        ] {
+            let token = CancellationToken::new().with_timeout(Duration::ZERO);
+            let error = service
+                .call_tool_output_with_cancellation(
+                    name,
+                    json!({}),
+                    RenderOptions::default(),
+                    Some(&token),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, SearchToolsServiceErrorCode::DeadlineExceeded);
+        }
+    }
+
+    #[test]
     fn cyclomatic_complexity_returns_rendered_text_with_structured_result() {
         fn commit(repo: &git2::Repository) {
             let mut index = repo.index().unwrap();
@@ -27210,6 +28389,35 @@ mod watcher_startup_tests {
         assert_watcher_startup_failure_is_retained(&service, &calls);
     }
 
+    impl SearchToolsService {
+        pub(crate) fn held_workspace_for_readiness_test(
+            root: PathBuf,
+        ) -> (Self, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let starter: WatcherStarter = Arc::new(move |project, claimed_files| {
+                started_tx.send(()).expect("readiness test receives start");
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .expect("readiness test releases build");
+                ProjectChangeWatcher::start_polling_with_claimed_files_for_tests(
+                    project,
+                    claimed_files,
+                )
+            });
+            let service = Self::new_deferred_with_watcher_starter(
+                root,
+                starter,
+                HostActivationContext::library_none(),
+            )
+            .unwrap();
+            (service, started_rx, release_tx)
+        }
+    }
+
     #[test]
     fn profiled_query_charges_deferred_workspace_readiness_to_request_timing() {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
@@ -27544,6 +28752,59 @@ mod watcher_startup_tests {
         assert_eq!(
             result["report"]["diagnostics"][0]["code"],
             "policy-load-failed"
+        );
+    }
+
+    #[test]
+    fn run_policy_evaluates_more_than_256_distinct_policy_files() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace("Observed.js", "function target() {}\n");
+        let count = 257usize;
+        let mut policy_files = Vec::with_capacity(count);
+        let mut hints = serde_json::Map::with_capacity(count);
+        let mut deadlines = serde_json::Map::with_capacity(count);
+        std::fs::create_dir_all(root.join("policies")).unwrap();
+        for index in 0..count {
+            let id = format!("test.batch-{index:03}");
+            let rel = format!("policies/policy-{index:03}.rqlp");
+            std::fs::write(
+                root.join(&rel),
+                format!(
+                    r#"(policy
+  :schema-version 1
+  :id "{id}"
+  :name "Batch {index}"
+  :message "Avoid target"
+  :severity warning
+  :analysis (analysis :type match
+    :selector (rql :schema-version 1
+      (language javascript (function :name "target")))))"#
+                ),
+            )
+            .unwrap();
+            policy_files.push(rel);
+            hints.insert(id.clone(), json!(1));
+            deadlines.insert(id, json!(30_000));
+        }
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let result = service
+            .call_tool_value(
+                "run_policy",
+                json!({
+                    "policy_files": policy_files,
+                    "evaluation_date": "2026-09-03",
+                    "fail_on": "never",
+                    "policy_cost_hints": Value::Object(hints),
+                    "policy_deadlines_ms": Value::Object(deadlines),
+                }),
+            )
+            .expect("257 distinct valid policies must evaluate through MCP");
+        assert_eq!(result["status"], "clean");
+        let runs = result["report"]["runs"].as_array().expect("policy runs");
+        assert_eq!(runs.len(), count);
+        assert!(
+            runs.iter()
+                .all(|run| run["completion"]["type"] == "complete")
         );
     }
 
@@ -28397,6 +29658,93 @@ mod watcher_startup_tests {
             cancellation.phase().as_deref(),
             Some("executing search_symbols")
         );
+    }
+
+    #[test]
+    #[hardwon("#21152: MCP refresh under-counted Rust declarations on a cold lazy workspace")]
+    fn refresh_counts_cold_rust_declarations_after_preparation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace("lib.rs", "pub fn first() {}\npub fn second() {}\n");
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let response = service.call_tool_value("refresh", json!({})).unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let token = CancellationToken::new();
+        assert!(matches!(
+            snapshot
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        let count = snapshot.analyzer().metrics().declaration_count;
+        assert_eq!(count, 2);
+        assert_eq!(response["declarations"], count);
+    }
+
+    #[test]
+    #[hardwon("#21152: refresh returned a partial count after a declaration scan failure")]
+    fn refresh_reports_declaration_scan_failure() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace("sample.py", "def item():\n    pass\n");
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let response = service.call_tool_value("refresh", json!({})).unwrap();
+        assert_eq!(response["declarations"], 2);
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store =
+            crate::analyzer::store::concrete_store_for_test(snapshot.store().unwrap().as_ref());
+        store.inject_declaration_read_failure_for_test("sample.py");
+        let error = service.call_tool_value("refresh", json!({})).unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(
+            error
+                .message
+                .contains("Analyzer store failure while running `refresh`")
+        );
+        assert!(
+            error.message.contains("injected declaration read failure"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#21152: cold refresh held the session lock while waiting for Rust placement")]
+    fn refresh_waits_for_rust_without_holding_session_lock() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace("lib.rs", "pub fn first() {}\n");
+        let service = Arc::new(SearchToolsService::new_manual_ephemeral(root).unwrap());
+        let store = Arc::clone(service.analyzer_snapshot().unwrap().store().unwrap());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let _gate = brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate::pause(
+            &store,
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            },
+        );
+        let refreshing = Arc::clone(&service);
+        let refresh = std::thread::spawn(move || refreshing.call_tool_value("refresh", json!({})));
+        let started = started_rx.recv_timeout(Duration::from_secs(30));
+        let reading = Arc::clone(&service);
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            read_tx
+                .send(reading.call_tool_value("get_active_workspace", json!({})))
+                .unwrap();
+        });
+        let read = read_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).unwrap();
+        reader.join().unwrap();
+        let response = refresh.join().unwrap().unwrap();
+        assert!(
+            started.is_ok(),
+            "refresh did not reach placement preparation"
+        );
+        assert!(
+            read.unwrap().is_ok(),
+            "workspace read blocked behind refresh"
+        );
+        assert_eq!(response["declarations"], 1);
     }
 
     #[test]
@@ -29704,6 +31052,88 @@ mod watcher_startup_tests {
         .expect("the request must carry the activated profile with its live summary");
         assert_eq!(renamed.files.len(), 1);
         assert_eq!(renamed.files[0].edits.len(), 3);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21193: stale pack activation must not lose a pending non-Rust path"
+    )]
+    fn stale_pack_candidate_preserves_pending_rust_path_change() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace(
+            "Cargo.toml",
+            "[package]\nname='activation_path'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "#[path = \"missing.inc\"] mod missing; pub struct Local;\n",
+        )
+        .unwrap();
+        let (project, workspace) =
+            build_ephemeral_workspace(root.clone(), None, &HostActivationContext::library_none())
+                .unwrap();
+        let mut session = assemble_session(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &production_watcher_starter(),
+        )
+        .unwrap();
+        let token = CancellationToken::new();
+        let source = Arc::clone(&session.snapshot);
+        assert!(matches!(
+            source
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        let candidate = Arc::new(source.clone_for_pack_activation());
+        let warm = Arc::clone(&session.semantic_packs);
+        *warm.installed_snapshot.lock().unwrap() = Some((
+            Arc::downgrade(&source),
+            Arc::clone(&candidate),
+            None,
+            source.explicit_selection_generation(),
+        ));
+        std::fs::write(root.join("src/missing.inc"), "pub struct Generated;\n").unwrap();
+        let next = Arc::new(session.snapshot.update(&BTreeSet::from([ProjectFile::new(
+            root.clone(),
+            "src/missing.inc",
+        )])));
+        session.publish(next, None).unwrap();
+        assert!(Arc::ptr_eq(&session.semantic_packs, &warm));
+        session.settle_pack_stage(&warm).unwrap();
+        assert!(
+            warm.installed_snapshot.lock().unwrap().is_none(),
+            "the stale source fence must discard the candidate"
+        );
+        assert!(!Arc::ptr_eq(&session.snapshot, &candidate));
+        let updated = Arc::clone(&session.snapshot);
+        let snapshot = updated
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        brokk_bifrost_analysis::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(
+            &snapshot.workspace_id,
+        );
+        assert!(matches!(
+            updated
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert!(!brokk_bifrost_analysis::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test().is_empty(), "the pending path must reach Rust reconciliation");
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            updated.store().unwrap().as_ref(),
+        );
+        let scope: String = store.conn.execute(|conn| conn.query_row("SELECT t.broad_partial_scope FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND t.crate_name='activation_path'", [], |row| row.get(0)).unwrap());
+        assert_eq!(
+            scope, "global",
+            "the created module changes the Rust answer"
+        );
     }
 
     #[test]
@@ -31358,13 +32788,7 @@ mod watcher_startup_tests {
 
         // The session's background warmer is structural-only: a query-cold
         // snapshot scheduled on it stays query-cold.
-        let (_, fresh) = build_persisted_workspace(
-            root.clone(),
-            None,
-            UpdateStrategy::Manual,
-            &HostActivationContext::library_none(),
-        )
-        .unwrap();
+        let (_, fresh) = build_hermetic_persisted_workspace(root.clone()).unwrap();
         let fresh = Arc::new(fresh.0);
         assert!(!fresh.query_indexes_warm());
         warmer.schedule(fresh.clone());
@@ -31710,7 +33134,26 @@ mod watcher_startup_tests {
         )
         .unwrap();
         let hold = Arc::new(PackWarmHold::new());
-        let service = hosted_service_with_held_warm(root.clone(), Arc::clone(&hold));
+        // This test compares the resident configuration to the coordinator's
+        // production default, so both must use that same default.
+        let mut service = service_with_held_warm_then(
+            root.clone(),
+            Arc::clone(&hold),
+            |root| {
+                build_persisted_workspace(
+                    root,
+                    None,
+                    UpdateStrategy::Manual,
+                    &HostActivationContext::library_none(),
+                )
+            },
+            |session| {
+                session
+                    .prepare_for_hosted_serving(None)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        service.hosted_resident = true;
         let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
         hold.release_all();
         service.ensure_ready().unwrap();
@@ -31718,7 +33161,12 @@ mod watcher_startup_tests {
             let guard = service.session.read().unwrap();
             let session = guard.as_ref().unwrap();
             // The host retains this binding after the document is removed.
-            assert_ne!(session.snapshot.config(), Some(&AnalyzerConfig::default()));
+            let mut config = session.snapshot.config().unwrap().clone();
+            let bindings = &mut config.jvm.standard_library_discovery.source_toolchains;
+            assert_eq!(bindings.len(), 1);
+            assert!(bindings[0].jdk_home().ends_with("toolchains/jdk-21"));
+            bindings.clear();
+            assert_eq!(config, AnalyzerConfig::default());
             session.snapshot.persisted_store_path().unwrap()
         };
         std::fs::remove_file(root.join(".bifrost/jvm-toolchains.json")).unwrap();
@@ -32747,10 +34195,24 @@ mod watcher_startup_tests {
         }
     }
 
+    fn build_hermetic_persisted_workspace(
+        root: PathBuf,
+    ) -> Result<(Arc<dyn Project>, HostBoundWorkspace), String> {
+        let project = build_project(root, None)?;
+        let workspace = build_persisted_analyzer(
+            Arc::clone(&project),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+            UpdateStrategy::Manual,
+            None,
+            &HostActivationContext::library_none(),
+        )?;
+        Ok((project, workspace))
+    }
+
     /// A service whose deferred build assembles its session with the pack
     /// warm parked on `hold`, so a test decides when each warm stage runs.
     fn service_with_held_warm(root: PathBuf, hold: Arc<PackWarmHold>) -> SearchToolsService {
-        service_with_held_warm_then(root, hold, |_| Ok(()))
+        service_with_held_warm_then(root, hold, build_hermetic_persisted_workspace, |_| Ok(()))
     }
 
     /// [`service_with_held_warm`] for the hosted resident server (#15007): the
@@ -32758,11 +34220,16 @@ mod watcher_startup_tests {
     /// finishes, as `spawn_workspace_build` does, so readiness waits for the
     /// held warm's terminal outcome.
     fn hosted_service_with_held_warm(root: PathBuf, hold: Arc<PackWarmHold>) -> SearchToolsService {
-        let mut service = service_with_held_warm_then(root, hold, |session| {
-            session
-                .prepare_for_hosted_serving(None)
-                .map_err(|error| error.to_string())
-        });
+        let mut service = service_with_held_warm_then(
+            root,
+            hold,
+            build_hermetic_persisted_workspace,
+            |session| {
+                session
+                    .prepare_for_hosted_serving(None)
+                    .map_err(|error| error.to_string())
+            },
+        );
         service.hosted_resident = true;
         service
     }
@@ -32770,6 +34237,9 @@ mod watcher_startup_tests {
     fn service_with_held_warm_then(
         root: PathBuf,
         hold: Arc<PackWarmHold>,
+        build: impl FnOnce(PathBuf) -> Result<(Arc<dyn Project>, HostBoundWorkspace), String>
+        + Send
+        + 'static,
         finish: impl FnOnce(&mut WorkspaceSession) -> Result<(), String> + Send + 'static,
     ) -> SearchToolsService {
         let build_root = root.clone();
@@ -32778,12 +34248,7 @@ mod watcher_startup_tests {
             .name("bifrost-index-build".to_string())
             .spawn(
                 move || -> Result<(u64, PathBuf, WorkspaceSession), String> {
-                    let (project, workspace) = build_persisted_workspace(
-                        build_root.clone(),
-                        None,
-                        UpdateStrategy::Manual,
-                        &HostActivationContext::library_none(),
-                    )?;
+                    let (project, workspace) = build(build_root.clone())?;
                     let mut session = assemble_session_deferred_held(
                         project,
                         workspace,
@@ -33876,6 +35341,69 @@ mod analyzer_failure_boundary_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#13089: absent skipped configuration inputs must allow source queries without emitting bogus worktree deletions"
+    )]
+    fn sparse_skipped_configuration_refuses_worktree_diff_and_lists_function_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for dir in ["pkg", "vendor/lib", "docs"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (path, source) in [
+            ("pkg/__init__.py", ""),
+            ("pkg/a.py", "def existing():\n    return 1\n"),
+            ("vendor/lib/__init__.py", ""),
+            ("docs/package-lock.json", "{}\n"),
+        ] {
+            std::fs::write(root.join(path), source).unwrap();
+        }
+        let repo = git2::Repository::init(&root).unwrap();
+        let signature = git2::Signature::now("T", "t@example.com").unwrap();
+        crate::test_git_support::commit_all_without_parent(&repo, "initial", &signature);
+        let head = repo.head().unwrap().target().unwrap().to_string();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args([
+                    "update-index",
+                    "--skip-worktree",
+                    "vendor/lib/__init__.py",
+                    "docs/package-lock.json"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("vendor/lib/__init__.py")).unwrap();
+        std::fs::remove_file(root.join("docs/package-lock.json")).unwrap();
+        std::fs::write(root.join("pkg/b.py"), "def added():\n    return 1\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let err = service
+            .call_tool_value("analyze_diff", json!({"base": head}))
+            .expect_err("bundled libgit2 ignores SKIP_WORKTREE so PR 1 must fail loudly");
+        let message = err.to_string();
+        assert!(
+            message.contains("absent skip-worktree entry")
+                && (message.contains("docs/package-lock.json")
+                    || message.contains("vendor/lib/__init__.py")),
+            "{message}"
+        );
+        let sources = service
+            .call_tool_value("list_function_sources", json!({"paths": ["pkg/b.py"]}))
+            .unwrap();
+        assert!(
+            sources["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "added" && row["rel_path"] == "pkg/b.py"),
+            "{sources}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#13570: failed source publication installed the old revision and consumed pending paths"
     )]
     fn source_publication_failure_retains_manual_and_watched_paths() {
@@ -34141,6 +35669,50 @@ mod analyzer_failure_boundary_tests {
             service.workspace_generation(),
             generation,
             "manual recovery retries its pending paths rather than replacing the workspace"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21193: eager pack activation must retain the selected Rust snapshot"
+    )]
+    fn eager_pack_activation_installs_with_the_source_rust_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='eager_rust'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let (project, workspace) = build_ephemeral_workspace(
+            temp.path().to_path_buf(),
+            None,
+            &HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let source = WorkspaceSession::selected_revision_set(&workspace.0);
+        let rust: Vec<_> = source
+            .iter()
+            .filter(|key| key.lang == "rust")
+            .cloned()
+            .collect();
+        assert!(!rust.is_empty(), "the fixture must select Rust");
+        let session = assemble_session(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &production_watcher_starter(),
+        )
+        .unwrap();
+        let installed = WorkspaceSession::selected_revision_set(&session.snapshot);
+        assert_eq!(
+            rust,
+            installed
+                .into_iter()
+                .filter(|key| key.lang == "rust")
+                .collect::<Vec<_>>()
         );
     }
 
@@ -36133,6 +37705,7 @@ mod analyzer_failure_boundary_tests {
                 &HostActivationContext::library_none(),
             )
             .unwrap();
+            prepare_rust_resolution_for_test(&workspace.0);
             activate(&workspace.0);
             let document_root = Arc::new(WorkspaceRoot::open(&root).unwrap());
             let initial = WorkspaceQueryScope::new(
@@ -36159,6 +37732,7 @@ mod analyzer_failure_boundary_tests {
             let (_, refreshed) =
                 build_ephemeral_workspace(root, None, &HostActivationContext::library_none())
                     .unwrap();
+            prepare_rust_resolution_for_test(&refreshed.0);
             activate(&refreshed.0);
             let retry = initial.retry_scope_snapshot(Arc::new(refreshed.0), None);
             assert!(retry.context.read_completion().is_ok());
@@ -36574,7 +38148,7 @@ public partial class MudDialogContainer
             startup_index_warm: StartupIndexWarm::OnDemand,
             hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
             advertises_semantic_tools: true,
-            advertises_resolution_tools: true,
+            advertises_resolution_tools: HostedResolutionPreinstall::All,
             watcher_starter: production_watcher_starter(),
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -37535,9 +39109,1202 @@ mod client_roots_tests {
 }
 
 #[cfg(test)]
+mod search_request_ordering_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19829: malformed scan_usages arguments acquired a query snapshot and prepared resolution"
+    )]
+    fn malformed_scan_usages_arguments_are_rejected_before_preparation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = test_workspace("main.rs", "pub struct Target;\n");
+        let service = SearchToolsService::new_manual_persisted(root).unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store =
+            crate::analyzer::store::concrete_store_for_test(snapshot.store().unwrap().as_ref());
+        let resolution_epoch = store.rust_resolution_write_epoch();
+        let acquisitions = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&acquisitions);
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::AfterSettle {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        for (name, arguments) in [
+            (
+                "scan_usages_by_reference",
+                json!({"symbols": ["main.rs#Target", " "]}),
+            ),
+            (
+                "scan_usages_by_reference",
+                json!({"symbols": ["main.rs#Target"], "include_tests": "yes"}),
+            ),
+            (
+                "scan_usages_by_location",
+                json!({"targets": [{"path": "main.rs", "line": 1}], "max_duration_secs": "bad"}),
+            ),
+        ] {
+            let error = service
+                .call_tool_value(name, arguments)
+                .expect_err("malformed scope must be rejected");
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::InvalidParams,
+                "{name}: {error:?}"
+            );
+        }
+        assert_eq!(
+            acquisitions.load(Ordering::SeqCst),
+            0,
+            "a malformed request must not acquire the settled query snapshot"
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch(),
+            resolution_epoch,
+            "a malformed request must not prepare Rust resolution"
+        );
+    }
+}
+
+#[cfg(test)]
 mod search_symbols_cancellation_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn watched_non_rust_missing_sources_leave_rust_cold() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='watch_mixed'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Owner;\n").unwrap();
+        std::fs::write(
+            temp.path().join("sample.py"),
+            "class Owner:\n    def js(self):\n        return 1\n",
+        )
+        .unwrap();
+        let mut service =
+            SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        service.update_strategy = UpdateStrategy::WatchFiles;
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store =
+            crate::analyzer::store::concrete_store_for_test(snapshot.store().unwrap().as_ref());
+        let rust_snapshot = snapshot
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        let rust_epoch = store.rust_resolution_write_epoch();
+        assert!(rust_epoch.is_some());
+        let publication_witness = store_publication_witness(store);
+        for symbol in [
+            "sample.py#Owner.missing",
+            "sample.py::Owner.missing",
+            "src/missing.py::Widget",
+            "src/Missing.java",
+        ] {
+            let result = service
+                .call_tool_value("get_symbol_sources", json!({"symbols":[symbol]}))
+                .unwrap();
+            assert_eq!(result["complete"], true, "{symbol}: {result:?}");
+            assert!(
+                !result["not_found"].as_array().unwrap().is_empty(),
+                "{symbol}: {result:?}"
+            );
+            assert_eq!(store_publication_witness(store), publication_witness);
+            assert_eq!(
+                store.rust_resolution_write_epoch(),
+                rust_epoch,
+                "Rust publication during {symbol}"
+            );
+        }
+        let missing = service
+            .call_tool_value("get_summaries", json!({"targets":["src/Missing.java"]}))
+            .unwrap();
+        assert_eq!(
+            missing["not_found"].as_array().unwrap().len(),
+            1,
+            "{missing:?}"
+        );
+        assert_eq!(store_publication_witness(store), publication_witness);
+        assert_eq!(
+            store.rust_resolution_write_epoch(),
+            rust_epoch,
+            "missing summary: {missing:?}"
+        );
+        let qualified = service
+            .call_tool_value("get_summaries", json!({"targets":["sample.py::Owner.js"]}))
+            .unwrap();
+        assert!(qualified.to_string().contains("Owner.js"), "{qualified:?}");
+        assert_eq!(store_publication_witness(store), publication_witness);
+        assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+        assert!(!store.rust_resolution_context_ready(&rust_snapshot).unwrap());
+        let token = CancellationToken::new();
+        let pinned = snapshot.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    fn assert_invalid_naming_arguments_leave_rust_cold(service: &SearchToolsService) {
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            snapshot.store().unwrap().as_ref(),
+        );
+        let rust_epoch = store.rust_resolution_write_epoch();
+        let publication_witness = store_publication_witness(store);
+        assert!(rust_epoch.is_some());
+        for (name, args) in [
+            ("search_symbols", json!({})),
+            ("get_symbol_locations", json!({})),
+            ("list_symbols", json!({"file_patterns": 3})),
+            ("compute_cyclomatic_complexity", json!({"limit": 0})),
+        ] {
+            let error = service.call_tool_value(name, args).unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::InvalidParams,
+                "{name}: {error:?}"
+            );
+        }
+        assert_eq!(store_publication_witness(store), publication_witness);
+        assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+        let token = CancellationToken::new();
+        let pinned = snapshot.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn invalid_naming_arguments_leave_writable_rust_cold() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='invalid_naming'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        assert_invalid_naming_arguments_leave_rust_cold(&service);
+    }
+
+    #[test]
+    fn cancelled_build_is_not_retryable_naming_preparation() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='cancelled_build'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        service.analyzer_snapshot().unwrap();
+        {
+            let guard = service.session.read().unwrap();
+            let lifetime = guard.as_ref().unwrap().lifetime.as_ref().unwrap();
+            let token = CancellationToken::new();
+            token.cancel();
+            *lifetime.build_cancellation.lock().unwrap() = Some(token);
+        }
+        for (name, args) in [
+            ("list_symbols", json!({"file_patterns":["src/lib.rs"]})),
+            (
+                "lsp",
+                json!({"operation":"documentSymbol","filePath":"src/lib.rs","line":1,"character":1}),
+            ),
+            ("get_symbol_sources", json!({"symbols":["Marker"]})),
+            ("search_symbols", json!({"patterns":["Marker"]})),
+        ] {
+            for wait in [
+                CancellationToken::new(),
+                CancellationToken::new().with_timeout(Duration::ZERO),
+            ] {
+                let error = service
+                    .call_tool_output_with_cancellation(
+                        name,
+                        args.clone(),
+                        RenderOptions::default(),
+                        Some(&wait),
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    SearchToolsServiceErrorCode::Internal,
+                    "{name}: {error:?}"
+                );
+                assert!(error.workspace_incomplete.is_none(), "{name}: {error:?}");
+            }
+        }
+        // A deadline that expires during preparation must not hide a terminal
+        // build cancellation behind a retryable flight receipt.
+        let scope = service.snapshot_for_query().unwrap();
+        let expired = CancellationToken::new().with_timeout(Duration::ZERO);
+        let error = SearchToolsService::ensure_workspace_resolution_languages_classified(
+            &scope.source_snapshot,
+            &[Language::Rust],
+            Some(&scope.build_cancellation),
+            Some(&expired),
+            "list_symbols",
+        )
+        .unwrap_err()
+        .into_error();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(error.workspace_incomplete.is_none());
+    }
+
+    #[test]
+    fn inferred_cpp_header_requests_skip_cold_rust() {
+        const CHILD: &str = "BIFROST_CPP_HEADER_READ_ONLY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "searchtools_service::search_symbols_cancellation_tests::inferred_cpp_header_requests_skip_cold_rust", "--nocapture"])
+                .env(CHILD, "1").env_remove(brokk_bifrost_core::hosted_resident::ENV).output().unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='cpp_header'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct RustMarker;\n").unwrap();
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include \"my_header\"\nint main() { HeaderThing value; return value.count; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("my_header"),
+            "#pragma once\nstruct HeaderThing { int count; };\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(root, HostActivationContext::library_none(), false, false).unwrap();
+        service.ensure_ready().unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store =
+            crate::analyzer::store::concrete_store_for_test(snapshot.store().unwrap().as_ref());
+        crate::analyzer::store::test_support::with_store_resolution_read_audit(
+            store,
+            true,
+            |audit| {
+                let rust_epoch = store.rust_resolution_write_epoch();
+                let publication_witness = store_publication_witness(store);
+                assert!(rust_epoch.is_some());
+                for (name, args) in [
+                    ("list_symbols", json!({"file_patterns":["my_header"]})),
+                    ("get_summaries", json!({"targets":["my_header"]})),
+                    (
+                        "get_symbol_locations",
+                        json!({"symbols":["my_header#HeaderThing"]}),
+                    ),
+                ] {
+                    let result = service.call_tool_value(name, args).unwrap();
+                    assert!(
+                        result.to_string().contains("HeaderThing"),
+                        "{name}: {result:?}"
+                    );
+                    if name == "get_symbol_locations" {
+                        assert!(
+                            result["locations"]
+                                .as_array()
+                                .is_some_and(|rows| !rows.is_empty()),
+                            "{result:?}"
+                        );
+                        assert!(
+                            result["not_found"].as_array().is_some_and(Vec::is_empty),
+                            "{result:?}"
+                        );
+                    }
+                }
+                assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                assert_eq!(store_publication_witness(store), publication_witness);
+                assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+            },
+        );
+    }
+
+    #[test]
+    fn list_symbols_prepares_only_display_selected_files() {
+        const CHILD: &str = "BIFROST_SKIM_SELECTED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "searchtools_service::search_symbols_cancellation_tests::list_symbols_prepares_only_display_selected_files", "--nocapture"])
+                .env(CHILD, "1").env_remove(brokk_bifrost_core::hosted_resident::ENV).output().unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='skim'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        for n in 0..20 {
+            std::fs::write(
+                root.join(format!("A{n:02}.java")),
+                format!("class A{n:02} {{}}\n"),
+            )
+            .unwrap();
+        }
+        let service = SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(root, HostActivationContext::library_none(), false, false).unwrap();
+        service.ensure_ready().unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store =
+            crate::analyzer::store::concrete_store_for_test(snapshot.store().unwrap().as_ref());
+        crate::analyzer::store::test_support::with_store_resolution_read_audit(
+            store,
+            true,
+            |audit| {
+                let rust_epoch = store.rust_resolution_write_epoch();
+                let publication_witness = store_publication_witness(store);
+                assert!(rust_epoch.is_some());
+                let direct = brokk_bifrost_tools::searchtools::list_symbols(
+                    snapshot.analyzer(),
+                    brokk_bifrost_tools::searchtools::FilePatternsParams {
+                        file_patterns: vec!["**/*".into()],
+                    },
+                );
+                assert!(
+                    direct.complete
+                        && direct.truncated
+                        && direct.total_files == 21
+                        && direct.files.len() == 20,
+                    "{direct:?}"
+                );
+                assert!(
+                    direct.files.iter().all(|file| file.path.ends_with(".java")),
+                    "{direct:?}"
+                );
+                let result = service
+                    .call_tool_value("list_symbols", json!({"file_patterns":["**/*"]}))
+                    .unwrap();
+                assert_eq!(result["total_files"], 21, "{result:?}");
+                assert_eq!(result["truncated"], true, "{result:?}");
+                let files = result["files"].as_array().unwrap();
+                assert_eq!(files.len(), 20, "{result:?}");
+                assert!(
+                    files
+                        .iter()
+                        .all(|file| file["path"].as_str().unwrap().ends_with(".java")),
+                    "{result:?}"
+                );
+                assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                assert_eq!(store_publication_witness(store), publication_witness);
+                assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+            },
+        );
+        let error = service
+            .call_tool_value("list_symbols", json!({"file_patterns":["src/lib.rs"]}))
+            .unwrap_err();
+        assert_eq!(
+            error
+                .workspace_incomplete
+                .as_ref()
+                .map(|reason| reason.reason),
+            Some("resolution_not_prepared")
+        );
+        let token = CancellationToken::new();
+        let pinned = snapshot.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn hosted_quality_paths_refuse_selected_rust_without_writes() {
+        const CHILD: &str = "BIFROST_QUALITY_LITERAL_READ_ONLY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "searchtools_service::search_symbols_cancellation_tests::hosted_quality_paths_refuse_selected_rust_without_writes", "--nocapture"])
+                .env(CHILD, "1").env_remove(brokk_bifrost_core::hosted_resident::ENV).output().unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='literal_quality'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='lib.rs'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        std::fs::write(root.join("lib.rs"), "#[path=\"src/lib.rs\"] mod nested;\n").unwrap();
+        std::fs::write(
+            root.join("src/Thing.java"),
+            "class Thing { void run() {} }\nclass Other { void run() {} }\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(root, HostActivationContext::library_none(), false, false).unwrap();
+        service.ensure_ready().unwrap();
+        assert_invalid_naming_arguments_leave_rust_cold(&service);
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            snapshot.store().unwrap().as_ref(),
+        );
+        let rust_epoch = store.rust_resolution_write_epoch();
+        let publication_witness = store_publication_witness(store);
+        assert!(rust_epoch.is_some());
+        let java_paths = vec!["src/Thing.java".to_owned(); 200];
+        for paths in [java_paths.clone(), vec!["**/*.java".to_owned()]] {
+            let result = service
+                .call_tool_value(
+                    "compute_cyclomatic_complexity",
+                    json!({"file_paths":paths, "include_all":true}),
+                )
+                .unwrap();
+            let rows = result["functions"].as_array().expect("complexity rows");
+            assert!(
+                rows.iter().any(|row| row["fqn"]
+                    .as_str()
+                    .is_some_and(|name| name.contains("Thing"))),
+                "{result:?}"
+            );
+            assert_eq!(store_publication_witness(store), publication_witness);
+            assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+        }
+        let mut with_rust = java_paths;
+        with_rust.push("src/lib.rs".to_owned());
+        for paths in [
+            with_rust,
+            vec!["src/lib.rs".to_owned()],
+            vec!["*.rs".to_owned()],
+        ] {
+            let error = service
+                .call_tool_value(
+                    "compute_cyclomatic_complexity",
+                    json!({"file_paths":paths, "include_all":true}),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .workspace_incomplete
+                    .as_ref()
+                    .map(|reason| reason.reason),
+                Some("resolution_not_prepared"),
+                "{error:?}"
+            );
+            assert_eq!(store_publication_witness(store), publication_witness);
+            assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+        }
+        crate::analyzer::store::test_support::with_store_resolution_read_audit(
+            store,
+            true,
+            |audit| {
+                let rust_epoch = store.rust_resolution_write_epoch();
+                let publication_witness = store_publication_witness(store);
+                assert!(rust_epoch.is_some());
+                let result = service
+                    .call_tool_value(
+                        "report_comment_density_for_files",
+                        json!({
+                            "file_paths":["src/Thing.java", "src/lib.rs"], "max_top_level_rows":1
+                        }),
+                    )
+                    .unwrap();
+                let report = result["report"].as_str().unwrap();
+                assert!(
+                    report.contains("| Declaration |")
+                        && report.contains("| `")
+                        && report.contains("Thing"),
+                    "{report}"
+                );
+                assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                assert_eq!(store_publication_witness(store), publication_witness);
+                assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+            },
+        );
+        let error = service
+            .call_tool_value(
+                "report_comment_density_for_files",
+                json!({
+                    "file_paths":["src/Thing.java", "src/lib.rs"], "max_top_level_rows":5
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error
+                .workspace_incomplete
+                .as_ref()
+                .map(|reason| reason.reason),
+            Some("resolution_not_prepared")
+        );
+        let error = service
+            .call_tool_value("list_symbols", json!({"file_patterns":["src/lib.rs"]}))
+            .unwrap_err();
+        assert_eq!(
+            error
+                .workspace_incomplete
+                .as_ref()
+                .map(|value| value.reason),
+            Some("resolution_not_prepared")
+        );
+    }
+
+    #[test]
+    fn search_symbols_deadline_preserves_retryable_resolution_still_preparing() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='search_deadline'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        let store = service
+            .analyzer_snapshot()
+            .unwrap()
+            .store()
+            .unwrap()
+            .clone();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let _gate = brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate::pause(
+            &store,
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            },
+        );
+        let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wait_count = Arc::clone(&waits);
+        let _wait_gate =
+            brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate::before_wait(
+                &store,
+                move |token| {
+                    if wait_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
+                        token.timeout_now_for_test();
+                    }
+                },
+            );
+        let build = service
+            .snapshot_for_query()
+            .unwrap()
+            .build_cancellation
+            .clone();
+        let mut results = Vec::new();
+        let token = CancellationToken::new();
+        results.push(service.call_tool_output_with_cancellation(
+            "search_symbols",
+            json!({"patterns":["Marker"]}),
+            RenderOptions::default(),
+            Some(&token),
+        ));
+        let started = started_rx.recv_timeout(Duration::from_secs(10));
+        if started.is_ok() {
+            for _ in 0..2 {
+                let token = CancellationToken::new();
+                results.push(service.call_tool_output_with_cancellation(
+                    "search_symbols",
+                    json!({"patterns":["Marker"]}),
+                    RenderOptions::default(),
+                    Some(&token),
+                ));
+            }
+        }
+        if started.is_ok() {
+            release_tx.send(()).unwrap();
+        }
+        assert!(started.is_ok(), "resolution worker never reached its gate");
+        assert_eq!(results.len(), 3);
+        for result in results {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{error:?}"
+            );
+            let reason = error.workspace_incomplete.expect("typed preparing");
+            assert_eq!(reason.reason, "resolution_still_preparing");
+            assert_eq!(reason.retryable, Some(true));
+            assert!(reason.phase.contains("0/1"), "{:?}", reason.phase);
+        }
+        assert!(
+            !build.is_cancelled(),
+            "request deadlines must not cancel the build"
+        );
+        let ready = service
+            .call_tool_value("search_symbols", json!({"patterns":["Marker"]}))
+            .unwrap();
+        assert!(!ready["files"].as_array().unwrap().is_empty(), "{ready:?}");
+        assert!(!build.is_cancelled());
+    }
+
+    #[test]
+    fn expired_search_deadline_does_not_start_rust_preparation() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='expired_search'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store = snapshot.store().unwrap().clone();
+        let rust_epoch = store.rust_resolution_write_epoch();
+        let publication_witness = store_publication_witness(
+            crate::analyzer::store::concrete_store_for_test(store.as_ref()),
+        );
+        assert!(rust_epoch.is_some());
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_started = Arc::clone(&started);
+        let _gate = brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate::pause(
+            &store,
+            move || {
+                worker_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        let expired = CancellationToken::new().with_timeout(Duration::ZERO);
+        let error = service
+            .call_tool_output_with_cancellation(
+                "search_symbols",
+                json!({"patterns":["Marker"]}),
+                RenderOptions::default(),
+                Some(&expired),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::DeadlineExceeded);
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            store_publication_witness(crate::analyzer::store::concrete_store_for_test(
+                store.as_ref()
+            )),
+            publication_witness
+        );
+        assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+        let live = CancellationToken::new();
+        let pinned = snapshot.pin_current_view(&live).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &live, &live)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn lsp_symbol_deadline_reports_retryable_resolution_preparation() {
+        for operation in ["documentSymbol", "workspaceSymbol"] {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir(temp.path().join("src")).unwrap();
+            std::fs::write(
+                temp.path().join("Cargo.toml"),
+                "[package]\nname='lsp_deadline'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .unwrap();
+            std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+            let service =
+                SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+            let snapshot = service.analyzer_snapshot().unwrap();
+            let store = snapshot.store().unwrap().clone();
+            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let _gate = brokk_bifrost_analysis::analyzer::resolution_backfill::test_gate::pause(
+                &store,
+                move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                },
+            );
+            let token =
+                CancellationToken::new().with_timeout(std::time::Duration::from_millis(500));
+            let result = service.call_tool_output_with_cancellation("lsp", json!({"operation":operation,"filePath":"src/lib.rs","line":1,"character":1,"query":"Marker"}), RenderOptions::default(), Some(&token));
+            let started = started_rx.recv_timeout(std::time::Duration::from_secs(10));
+            if started.is_ok() {
+                release_tx.send(()).unwrap();
+            }
+            assert!(started.is_ok(), "resolution worker never reached its gate");
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{error:?}"
+            );
+            let reason = error
+                .workspace_incomplete
+                .as_ref()
+                .expect("typed preparing");
+            assert_eq!(reason.reason, "resolution_still_preparing");
+            assert_eq!(reason.retryable, Some(true));
+        }
+    }
+
+    fn assert_missing_java_anchor_is_complete(service: &SearchToolsService) {
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store =
+            crate::analyzer::store::concrete_store_for_test(snapshot.store().unwrap().as_ref());
+        crate::analyzer::store::test_support::with_store_resolution_read_audit(
+            store,
+            true,
+            |audit| {
+                let rust_epoch = store.rust_resolution_write_epoch();
+                let publication_witness = store_publication_witness(store);
+                assert!(rust_epoch.is_some());
+                for name in ["get_symbol_locations", "get_symbol_sources"] {
+                    let result = service
+                        .call_tool_value(name, json!({"symbols":["src/Missing.java#Marker"]}))
+                        .unwrap();
+                    assert!(
+                        result["incomplete"]
+                            .as_array()
+                            .is_none_or(|items| items.is_empty()),
+                        "{name}: {result:#}"
+                    );
+                    assert_eq!(
+                        result["not_found"].as_array().unwrap().len(),
+                        1,
+                        "{name}: {result:#}"
+                    );
+                }
+                assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                assert_eq!(store_publication_witness(store), publication_witness);
+                assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+            },
+        );
+        let token = CancellationToken::new();
+        let pinned = snapshot.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_java_anchor_in_rust_workspace_is_complete_not_found() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='missing_anchor'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        assert_missing_java_anchor_is_complete(&service);
+    }
+
+    #[test]
+    fn hosted_blank_selectors_leave_rust_cold() {
+        const CHILD: &str = "BIFROST_BLANK_SELECTORS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "searchtools_service::search_symbols_cancellation_tests::hosted_blank_selectors_leave_rust_cold", "--nocapture"])
+                .env(CHILD, "1").env_remove(brokk_bifrost_core::hosted_resident::ENV).output().unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='hosted_blank'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        std::fs::write(root.join("src/Foo.java"), "class Foo {}\n").unwrap();
+        std::fs::write(root.join("src/index.ts"), "export class TsProbe {}\n").unwrap();
+        std::fs::write(root.join("src/probe.js"), "export class JsProbe {}\n").unwrap();
+        std::fs::write(root.join("src/probe.h"), "struct HeaderProbe {};\n").unwrap();
+        std::fs::write(
+            root.join("src/widget.py"),
+            "class Widget:\n    def js(self):\n        return 42\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(root, HostActivationContext::library_none(), false, false).unwrap();
+        service.ensure_ready().unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            snapshot.store().unwrap().as_ref(),
+        );
+        crate::analyzer::store::test_support::with_store_resolution_read_audit(
+            store,
+            true,
+            |audit| {
+                let rust_epoch = store.rust_resolution_write_epoch();
+                let publication_witness = store_publication_witness(store);
+                assert!(rust_epoch.is_some());
+                for name in ["get_symbol_locations", "get_symbol_sources"] {
+                    let blank = service
+                        .call_tool_value(name, json!({"symbols":[" "]}))
+                        .unwrap();
+                    assert_eq!(store_publication_witness(store), publication_witness);
+                    assert_eq!(
+                        store.rust_resolution_write_epoch(),
+                        rust_epoch,
+                        "blank {name}"
+                    );
+                    assert!(
+                        blank["not_found"].as_array().is_none_or(|v| v.is_empty()),
+                        "{name}: {blank:#}"
+                    );
+                    let mixed = service
+                        .call_tool_value(name, json!({"symbols":[" ", "src/Foo.java#Foo"]}))
+                        .unwrap();
+                    assert_eq!(store_publication_witness(store), publication_witness);
+                    assert_eq!(
+                        store.rust_resolution_write_epoch(),
+                        rust_epoch,
+                        "mixed {name}"
+                    );
+                    assert!(
+                        mixed["not_found"].as_array().is_none_or(|v| v.is_empty()),
+                        "{name}: {mixed:#}"
+                    );
+                }
+                for pattern in [" ", "["] {
+                    service
+                        .call_tool_value("search_symbols", json!({"patterns":[pattern]}))
+                        .unwrap();
+                    assert_eq!(store_publication_witness(store), publication_witness);
+                    assert_eq!(
+                        store.rust_resolution_write_epoch(),
+                        rust_epoch,
+                        "search {pattern}"
+                    );
+                }
+                for target in [
+                    "src/Foo.java",
+                    "**/*.java",
+                    "*.java",
+                    "src/index.ts",
+                    "src/probe.js",
+                    "src/probe.h",
+                    "src/widget.py::Widget.js",
+                    "src/widget.py:Widget.js",
+                ] {
+                    let result = service
+                        .call_tool_value("get_symbol_sources", json!({"symbols":[target]}))
+                        .unwrap();
+                    assert_eq!(result["complete"], true, "{target}: {result:?}");
+                    assert!(
+                        !result["sources"].as_array().unwrap().is_empty(),
+                        "{target}: {result:?}"
+                    );
+                    assert!(
+                        result["not_found"]
+                            .as_array()
+                            .is_none_or(|items| items.is_empty()),
+                        "{target}: {result:?}"
+                    );
+                }
+                service
+                    .call_tool_value(
+                        "report_comment_density_for_code_unit",
+                        json!({"fq_name":" "}),
+                    )
+                    .unwrap();
+                assert!(audit.violations().is_empty(), "{:?}", audit.violations());
+                assert_eq!(store_publication_witness(store), publication_witness);
+                assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+            },
+        );
+        let error = service
+            .call_tool_value("get_symbol_sources", json!({"symbols":["**/*.rs"]}))
+            .unwrap_err();
+        assert_eq!(
+            error
+                .workspace_incomplete
+                .as_ref()
+                .map(|reason| reason.reason),
+            Some("resolution_not_prepared")
+        );
+        let token = CancellationToken::new();
+        let pinned = snapshot.pin_current_view(&token).unwrap();
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            crate::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_lookup_prefers_cpp_operator_over_matching_file_glob() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("operator.cpp"),
+            "struct Holder { int operator*() { return 1; } };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("Holder::operator_fixture.cpp"),
+            "int unrelated() { return 0; }\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        let result = service
+            .call_tool_value(
+                "get_symbol_sources",
+                json!({"symbols":["Holder::operator*"]}),
+            )
+            .unwrap();
+        assert_eq!(result["complete"], true, "{result:?}");
+        let sources = result["sources"].as_array().unwrap();
+        assert!(!sources.is_empty(), "{result:?}");
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.to_string().contains("operator*")),
+            "{result:?}"
+        );
+        assert!(
+            !sources
+                .iter()
+                .any(|source| source.to_string().contains("unrelated")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn hosted_read_only_rust_naming_refuses_unprepared_resolution() {
+        const CHILD: &str = "BIFROST_RUST_LAZY_READ_ONLY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "searchtools_service::search_symbols_cancellation_tests::hosted_read_only_rust_naming_refuses_unprepared_resolution", "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove(brokk_bifrost_core::hosted_resident::ENV)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='hosted_lazy'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        std::fs::write(root.join("README.md"), "notes\n").unwrap();
+        let service = SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(root, HostActivationContext::library_none(), false, false).unwrap();
+        service.ensure_ready().unwrap();
+        assert_missing_java_anchor_is_complete(&service);
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            snapshot.store().unwrap().as_ref(),
+        );
+        let rust_epoch = store.rust_resolution_write_epoch();
+        let publication_witness = store_publication_witness(store);
+        assert!(rust_epoch.is_some());
+        for (name, args) in [
+            ("search_symbols", json!({"patterns":["Marker"]})),
+            ("get_symbol_locations", json!({"symbols":["Marker"]})),
+            ("get_symbol_sources", json!({"symbols":["Marker"]})),
+            ("get_summaries", json!({"targets":["Marker"]})),
+            ("list_symbols", json!({"file_patterns":["src/lib.rs"]})),
+        ] {
+            let error = service.call_tool_value(name, args).unwrap_err();
+            assert_eq!(
+                error
+                    .workspace_incomplete
+                    .as_ref()
+                    .map(|value| value.reason),
+                Some("resolution_not_prepared"),
+                "{name}: {error:?}"
+            );
+        }
+        for operation in ["documentSymbol", "workspaceSymbol", "hover"] {
+            let error = service.call_tool_value("lsp", json!({"operation":operation,"filePath":"src/lib.rs","line":1,"character":1,"query":"Marker"})).unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable
+            );
+            let reason = error.workspace_incomplete.as_ref().unwrap();
+            assert_eq!(reason.reason, "resolution_not_prepared");
+            assert_eq!(reason.retryable, Some(false));
+        }
+        let blank = service.call_tool_value("lsp", json!({"operation":"workspaceSymbol","filePath":"src/lib.rs","line":1,"character":1,"query":"  "})).unwrap();
+        assert!(
+            blank.to_string().contains("No symbols found in workspace"),
+            "{blank:?}"
+        );
+        let unsupported = service
+            .call_tool_value(
+                "lsp",
+                json!({"operation":"hover","filePath":"README.md","line":1,"character":1}),
+            )
+            .unwrap();
+        assert!(
+            unsupported
+                .to_string()
+                .contains("No LSP server available for file type: .md"),
+            "{unsupported:?}"
+        );
+        let invalid = service
+            .call_tool_value(
+                "lsp",
+                json!({"operation":"hover","filePath":"src/missing.rs","line":1,"character":1}),
+            )
+            .unwrap_err();
+        assert_eq!(invalid.code, SearchToolsServiceErrorCode::InvalidParams);
+        assert!(invalid.message.contains("File does not exist"));
+        assert_eq!(store_publication_witness(store), publication_witness);
+        assert_eq!(
+            store.rust_resolution_write_epoch(),
+            rust_epoch,
+            "hosted reads must not publish"
+        );
+    }
+
+    #[test]
+    fn lsp_python_hover_preserves_cold_rust_on_writable_and_pinned_views() {
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='lsp_mixed'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct RustMarker;\n").unwrap();
+        std::fs::write(
+            temp.path().join("sample.py"),
+            "def greet():\n    return 1\n\ngreet()\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("README.md"), "readme\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let token = CancellationToken::new();
+        assert!(matches!(
+            snapshot
+                .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        let pinned = snapshot.pin_current_view(&token).unwrap();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            snapshot.store().unwrap().as_ref(),
+        );
+        let rust = snapshot
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        let rust_epoch = store.rust_resolution_write_epoch();
+        let publication_witness = store_publication_witness(store);
+        assert!(rust_epoch.is_some());
+        let args = json!({"operation":"hover","filePath":"sample.py","line":4,"character":2});
+        let answer = service.call_tool_value("lsp", args.clone()).unwrap();
+        assert!(answer.to_string().contains("greet"), "{answer:?}");
+        let answer = crate::mcp_lsp::call_lsp_with_build_cancellation(
+            pinned.analyzer().analyzer(),
+            &args,
+            Some(&token),
+            Some(&token),
+        )
+        .unwrap();
+        assert!(
+            matches!(&answer, ToolOutput::Text(text) if text.contains("greet")),
+            "{answer:?}"
+        );
+        let unsupported = service
+            .call_tool_value(
+                "lsp",
+                json!({"operation":"hover","filePath":"README.md","line":1,"character":1}),
+            )
+            .unwrap();
+        assert!(
+            unsupported
+                .to_string()
+                .contains("No LSP server available for file type: .md")
+        );
+        let error = service
+            .call_tool_value(
+                "lsp",
+                json!({"operation":"hover","filePath":"missing.rs","line":1,"character":1}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::InvalidParams);
+        assert!(error.message.contains("File does not exist"));
+        assert_eq!(store_publication_witness(store), publication_witness);
+        assert_eq!(store.rust_resolution_write_epoch(), rust_epoch);
+        assert!(!store.rust_resolution_context_ready(&rust).unwrap());
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+    }
 
     #[test]
     fn hosted_go_resolution_is_installed_before_publishing_read_only_view() {
@@ -37561,7 +40328,7 @@ mod search_symbols_cancellation_tests {
                 .unwrap(),
             ResolutionEnsureOutcome::NotPrepared { .. }
         ));
-        install_hosted_resolution(&workspace, true, &token).unwrap();
+        install_hosted_resolution(&workspace, HostedResolutionPreinstall::All, &token).unwrap();
         let after = workspace.pin_current_view(&token).unwrap();
         let stamp = workspace.store().unwrap().publication_stamp();
         assert!(matches!(
@@ -37594,7 +40361,7 @@ mod search_symbols_cancellation_tests {
                 .unwrap(),
             ResolutionEnsureOutcome::NotPrepared { .. }
         ));
-        install_hosted_resolution(&workspace, false, &token).unwrap();
+        install_hosted_resolution(&workspace, HostedResolutionPreinstall::None, &token).unwrap();
         assert!(matches!(
             before
                 .analyzer()
@@ -37602,7 +40369,7 @@ mod search_symbols_cancellation_tests {
                 .unwrap(),
             ResolutionEnsureOutcome::NotPrepared { .. }
         ));
-        install_hosted_resolution(&workspace, true, &token).unwrap();
+        install_hosted_resolution(&workspace, HostedResolutionPreinstall::All, &token).unwrap();
         let after = workspace.pin_current_view(&token).unwrap();
         let stamp = workspace.store().unwrap().publication_stamp();
         assert!(matches!(
@@ -37613,6 +40380,380 @@ mod search_symbols_cancellation_tests {
             ResolutionEnsureOutcome::Ready(_)
         ));
         assert_eq!(stamp, workspace.store().unwrap().publication_stamp());
+    }
+
+    #[test]
+    fn file_graph_dispatch_timeout_preserves_deadline_exceeded() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.py"), "def a(): pass\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        service
+            .call_tool_output("file_graph", json!({}), RenderOptions::default())
+            .unwrap();
+        let mut found = false;
+        for checks in 1..200 {
+            let token = CancellationToken::timeout_after_checks_for_test(checks);
+            if let Err(error) = service.call_tool_output_with_cancellation(
+                "file_graph",
+                json!({}),
+                RenderOptions::default(),
+                Some(&token),
+            ) && error.message == "file graph request was cancelled"
+            {
+                assert_eq!(
+                    error.code,
+                    SearchToolsServiceErrorCode::DeadlineExceeded,
+                    "{error:?}"
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no timeout reached file_graph dispatch");
+    }
+
+    #[test]
+    fn file_graph_post_dispatch_timeout_never_returns_success() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.py"), "def a(): pass\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        service
+            .call_tool_output("file_graph", json!({}), RenderOptions::default())
+            .unwrap();
+        let token = CancellationToken::timeout_after_checks_for_test(10_000);
+        let hook_token = token.clone();
+        FILE_GRAPH_POST_DISPATCH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |success| {
+                assert!(success, "graph must finish before timeout");
+                while !hook_token.is_cancelled() {}
+                assert!(hook_token.is_timed_out());
+            }))
+        });
+        let error = service
+            .call_tool_output_with_cancellation(
+                "file_graph",
+                json!({}),
+                RenderOptions::default(),
+                Some(&token),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::DeadlineExceeded,
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn file_graph_already_timed_out_returns_deadline_exceeded() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.py"), "def a(): pass\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        let token = CancellationToken::timeout_after_checks_for_test(0);
+        assert!(token.is_cancelled());
+        assert!(token.is_timed_out());
+        let error = service
+            .call_tool_output_with_cancellation(
+                "file_graph",
+                json!({}),
+                RenderOptions::default(),
+                Some(&token),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::DeadlineExceeded,
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn file_graph_rejects_arguments_and_leaves_java_resolution_cold() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("A.java"), "class A { void f() {} }\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        let workspace = service.analyzer_snapshot().unwrap();
+        let concrete = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let count = || {
+            concrete.conn.execute(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM resolution_fragment_interiors",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+        };
+        assert_eq!(count(), 0);
+        for arguments in [
+            json!({"paths": []}),
+            json!({"paths": null}),
+            json!({"paths": ["A.java"]}),
+            json!({"unknown": true}),
+        ] {
+            let error = service
+                .call_tool_output("file_graph", arguments, RenderOptions::default())
+                .unwrap_err();
+            assert_eq!(error.code, SearchToolsServiceErrorCode::InvalidParams);
+            assert_eq!(count(), 0);
+        }
+        let result = service
+            .call_tool_output("file_graph", json!({}), RenderOptions::default())
+            .unwrap()
+            .into_value();
+        assert_eq!(result["files"], json!(["A.java"]));
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: file_graph must retain other languages when Rust preparation fails"
+    )]
+    fn file_graph_rust_preparation_failure_keeps_other_language_edges() {
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname='mixed'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "pub mod child;\nuse crate::child::value;\npub fn f() { value(); }\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("src/child.rs"), "pub fn value() {}\n").unwrap();
+        std::fs::write(
+            temp.path().join("main.py"),
+            "import helper\nhelper.value()\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("helper.py"), "def value(): pass\n").unwrap();
+        git2::Repository::init(temp.path()).unwrap();
+        let service = SearchToolsService::new_for_host(
+            None,
+            false,
+            HostActivationContext::library_none(),
+            false,
+            HostedResolutionPreinstall::None,
+        )
+        .unwrap();
+        service
+            .bind_client_workspace(temp.path().canonicalize().unwrap())
+            .unwrap();
+        service.wait_workspace_ready(&|| false).unwrap();
+        let result = service
+            .call_tool_output("file_graph", json!({}), RenderOptions::default())
+            .unwrap()
+            .into_value();
+        assert_eq!(result["complete"], false, "{result}");
+        assert_eq!(
+            result["files"],
+            json!(["helper.py", "main.py", "src/child.rs", "src/lib.rs"])
+        );
+        assert!(
+            result["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["from"] == "main.py" && edge["to"] == "helper.py"),
+            "{result}"
+        );
+        assert_eq!(
+            result["incomplete"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["detail"] == "external provider is not prepared")
+                .count(),
+            1,
+            "{result}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: a concurrent Rust invalidation after the retry made MCP discard file_graph's partial graph"
+    )]
+    fn file_graph_invalidation_after_retry_keeps_partial_graph() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='mixed'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod child;\nuse crate::child::value;\npub fn f() { value(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/child.rs"), "pub fn value() {}\n").unwrap();
+        std::fs::write(root.join("main.py"), "import helper\nhelper.value()\n").unwrap();
+        std::fs::write(root.join("helper.py"), "def value(): pass\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        service.ensure_ready().unwrap();
+        let workspace = service.analyzer_snapshot().unwrap();
+        let request = WorkspaceQueryScope::with_context(
+            Arc::clone(&workspace),
+            Arc::new(WorkspaceRoot::open(&root).unwrap()),
+            SessionPackActivation::Settled,
+            Arc::new(crate::analyzer::AnalyzerQueryContext::root()),
+        );
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_prepare_for_test(&root, true);
+        let mut attempts = 0;
+        let result = SearchToolsService::run_workspace_rust_placement_retry(&request, None, "file_graph", |scope| {
+            attempts += 1;
+            if attempts == 2 {
+                // Withdraw the roster after the outer ensure, then refuse the tool's own re-prepare.
+                store.conn.execute_fixture(|conn| conn.execute("DELETE FROM rust_unit_manifest_binding_receipts", [])).unwrap();
+                store.advance_rust_resolution_write_epoch_for_test();
+                brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_prepare_for_test(&root, true);
+            }
+            let entry = scope.enter();
+            SearchToolsService::decode_and_try_run(&entry, json!({}), None, |workspace, params| {
+                brokk_bifrost_tools::file_graph::file_graph_with_build_cancellation(
+                    workspace.analyzer(), params, &scope.build_cancellation, &CancellationToken::new(),
+                ).map_err(|error| SearchToolsServiceError::internal(error.to_string()))
+            })
+        }).unwrap().into_value();
+        assert_eq!(attempts, 2);
+        assert_eq!(result["complete"], false, "{result}");
+        assert!(
+            result["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["from"] == "main.py" && edge["to"] == "helper.py"),
+            "{result}"
+        );
+        assert!(
+            result["incomplete"]
+                .to_string()
+                .contains("rust_import_resolution_not_prepared"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: a one-shot Rust preparation error must recover through the outer retry"
+    )]
+    fn file_graph_rust_preparation_store_error_recovers_through_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='mixed'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod child;\nuse crate::child::value;\npub fn f() { value(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/child.rs"), "pub fn value() {}\n").unwrap();
+        std::fs::write(root.join("main.py"), "import helper\nhelper.value()\n").unwrap();
+        std::fs::write(root.join("helper.py"), "def value(): pass\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        service.ensure_ready().unwrap();
+        let workspace = service.analyzer_snapshot().unwrap();
+        assert!(!workspace.analyzer().rust_declaration_placement_ready());
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_prepare_for_test(&root, true);
+        let result = service
+            .call_tool_output("file_graph", json!({}), RenderOptions::default())
+            .unwrap()
+            .into_value();
+        // The first preparation fails, but the outer retry succeeds.
+        assert_eq!(result["complete"], true, "{result}");
+        assert_eq!(
+            result["files"],
+            json!(["helper.py", "main.py", "src/child.rs", "src/lib.rs"])
+        );
+        assert!(
+            result["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["from"] == "main.py" && edge["to"] == "helper.py"),
+            "{result}"
+        );
+        assert!(
+            result["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["from"] == "src/lib.rs" && edge["to"] == "src/child.rs"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: the Rust import-certificate retry signal made MCP discard file_graph's partial graph"
+    )]
+    fn file_graph_repeated_rust_preparation_failure_keeps_partial_graph() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='mixed'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod child;\nuse crate::child::value;\npub fn f() { value(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/child.rs"), "pub fn value() {}\n").unwrap();
+        std::fs::write(root.join("main.py"), "import helper\nhelper.value()\n").unwrap();
+        std::fs::write(root.join("helper.py"), "def value(): pass\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        service.ensure_ready().unwrap();
+        let workspace = service.analyzer_snapshot().unwrap();
+        assert!(!workspace.analyzer().rust_declaration_placement_ready());
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_rust_context_prepares_for_test(
+            &root, true, 2,
+        );
+        let result = service
+            .call_tool_output("file_graph", json!({}), RenderOptions::default())
+            .unwrap()
+            .into_value();
+        assert_eq!(result["complete"], false, "{result}");
+        assert_eq!(
+            result["files"],
+            json!(["helper.py", "main.py", "src/child.rs", "src/lib.rs"])
+        );
+        assert!(
+            result["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["from"] == "main.py" && edge["to"] == "helper.py"),
+            "{result}"
+        );
+        assert_eq!(
+            result["incomplete"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("indexed reads failed")))
+                .count(),
+            1,
+            "{result}"
+        );
     }
 
     #[test]
@@ -37817,6 +40958,80 @@ mod search_symbols_cancellation_tests {
             );
             assert!(error.message.contains("cancelled"), "{tool}: {error:?}");
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3737: the Rust retry wrapper let cancelled first-level MCP tools run their handlers"
+    )]
+    fn cancelled_first_level_tool_does_not_observe_file() {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use brokk_bifrost_core::analyzer::project_reads::PathObservation;
+        use std::sync::atomic::AtomicUsize;
+        struct ObservedProject {
+            base: FilesystemProject,
+            observed: AtomicUsize,
+        }
+        impl Project for ObservedProject {
+            fn root(&self) -> &Path {
+                self.base.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.base.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.base.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.base.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.base.file_by_rel_path(path)
+            }
+            fn observe_rel_path(&self, path: &Path) -> PathObservation {
+                if path == Path::new("handler_probe.py") {
+                    self.observed.fetch_add(1, Ordering::SeqCst);
+                }
+                self.base.observe_rel_path(path)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("handler_probe.py"), "def target(): pass\n").unwrap();
+        let project = Arc::new(ObservedProject {
+            base: FilesystemProject::new(temp.path()).unwrap(),
+            observed: AtomicUsize::new(0),
+        });
+        let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            project.clone(),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let args = json!({"file_paths": ["handler_probe.py"]});
+        project.observed.store(0, Ordering::SeqCst);
+        let control = service
+            .call_tool_value("report_comment_density_for_files", args.clone())
+            .unwrap();
+        assert!(
+            project.observed.load(Ordering::SeqCst) > 0,
+            "control must observe the handler's file: {control:?}"
+        );
+        project.observed.store(0, Ordering::SeqCst);
+        let token = CancellationToken::cancel_after_checks_for_test(5);
+        let error = service
+            .call_tool_output_with_cancellation(
+                "report_comment_density_for_files",
+                args,
+                RenderOptions::default(),
+                Some(&token),
+            )
+            .unwrap_err();
+        assert!(token.cancel_after_checks_tripped_for_test());
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert_eq!(
+            project.observed.load(Ordering::SeqCst),
+            0,
+            "cancelled handler observed its file"
+        );
     }
 
     #[test]
@@ -38859,73 +42074,6 @@ mod recorded_revision_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#11173: a failed Rust context preparation must not replace the installed candidate"
-    )]
-    fn rust_context_failure_rejects_fenced_candidate_publication() {
-        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_prepare_for_test;
-
-        let (_temp, root, _environment, repo) = committed_workspace();
-        std::fs::create_dir(root.join("src")).unwrap();
-        let manifest = root.join("Cargo.toml");
-        std::fs::write(
-            &manifest,
-            "[package]\nname='context_gate'\nversion='0.1.0'\nedition='2021'\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub struct Local;\n").unwrap();
-        commit_all(&repo, "add Rust");
-        age_ignore_test_inputs(&root);
-        let service = service(&root);
-        let predecessor = service.analyzer_snapshot().unwrap();
-        let before = predecessor
-            .analyzer()
-            .selected_workspace_snapshots_for_reads()
-            .unwrap()["rust"]
-            .clone();
-        std::fs::write(
-            &manifest,
-            "# comment only\n[package]\nname='context_gate'\nversion='0.1.0'\nedition='2021'\n",
-        )
-        .unwrap();
-        fail_next_rust_context_prepare_for_test(&root, true);
-        let error = service
-            .call_tool_value("update_paths", json!({"paths":["Cargo.toml"]}))
-            .unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("injected Rust context preparation failure"),
-            "{error:?}"
-        );
-        let installed = service.analyzer_snapshot().unwrap();
-        assert!(
-            Arc::ptr_eq(&predecessor, &installed),
-            "failed candidate must not replace predecessor"
-        );
-        assert_eq!(
-            installed
-                .analyzer()
-                .selected_workspace_snapshots_for_reads()
-                .unwrap()["rust"],
-            before
-        );
-        service
-            .call_tool_value("update_paths", json!({"paths":["Cargo.toml"]}))
-            .unwrap();
-        let recovered = service.analyzer_snapshot().unwrap();
-        assert!(recovered.source_publication_error().is_none());
-        assert!(
-            recovered
-                .analyzer()
-                .selected_workspace_snapshots_for_reads()
-                .unwrap()["rust"]
-                .revision
-                > before.revision
-        );
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
         "#14696: Rust can commit candidate source facts before a Python delegate gets SQLite Busy"
     )]
     fn mixed_delegate_busy_rolls_back_committed_rust_candidate() {
@@ -39252,6 +42400,17 @@ mod recorded_revision_tests {
         age_ignore_test_inputs(&root);
         let service = service(&root);
         let predecessor = service.analyzer_snapshot().unwrap();
+        let token = CancellationToken::default();
+        let prepared = predecessor
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                prepared,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{prepared:?}"
+        );
         let db = predecessor.persisted_store_path().unwrap();
         let reader = rusqlite::Connection::open(&db).unwrap();
         let old = heads(&reader);
@@ -40546,7 +43705,16 @@ mod update_paths_fence_tests {
             )
             .fail_next_missing_analysis_read_for_test();
         }
-        service.call_tool_value("refresh", json!({})).unwrap();
+        // By design since #21152: refresh finishes its request scope, so the
+        // injected delegate failure is a typed error instead of a success with
+        // partial counts. The retry and recovery assertions below pin #14310.
+        let error = service.call_tool_value("refresh", json!({})).unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(
+            error
+                .message
+                .contains("injected missing-analysis readiness read failure")
+        );
         {
             let guard = service.read_session().unwrap();
             let session = guard.as_ref().unwrap();
@@ -41345,6 +44513,17 @@ mod update_paths_fence_tests {
             ]})
         );
         let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        for candidate in [&service, &fresh] {
+            let snapshot = candidate.analyzer_snapshot().unwrap();
+            let token = CancellationToken::new();
+            assert!(matches!(
+                snapshot
+                    .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
+            assert!(snapshot.analyzer().metrics().declaration_count > 0);
+        }
         assert_eq!(
             serde_json::to_value(refresh_result(
                 settled_snapshot(&service).enter().analyzer()
@@ -41376,6 +44555,7 @@ mod update_paths_fence_tests {
         brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         let has_declarations = || {
+            prepare_rust_resolution_for_test(&service.analyzer_snapshot().unwrap());
             settled_snapshot(&service)
                 .enter()
                 .analyzer()
@@ -41634,30 +44814,66 @@ mod update_paths_fence_tests {
         );
     }
 
+    // Keep these membership tests independent of host toolchain discovery while
+    // exercising the same listing cache and watcher strategies as the service.
+    fn fence_test_service(
+        root: PathBuf,
+        listing: Option<Arc<WorkspaceFileListingCache>>,
+        strategy: UpdateStrategy,
+    ) -> SearchToolsService {
+        let host = HostActivationContext::library_none();
+        let project = build_project(root, listing.clone()).unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::clone(&project),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let workspace = HostBoundWorkspace::bind(workspace, &host).unwrap();
+        let root = project.root().to_path_buf();
+        let watcher = production_watcher_starter();
+        let session = assemble_session_manual(
+            project,
+            workspace,
+            strategy,
+            StartupIndexWarm::OnDemand,
+            &watcher,
+        )
+        .unwrap();
+        SearchToolsService::with_session_state(
+            root,
+            Some(session),
+            listing,
+            strategy,
+            watcher,
+            host,
+        )
+    }
+
     #[test]
     #[hardwon("#14310: deleting a directory of unindexed files skipped the promised full refresh")]
     fn update_paths_fence_deleted_docs_directory_uses_published_listing() {
-        for cache_kind in ["uncached", "refilled"] {
-            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
-            std::fs::create_dir(root.join("docs")).unwrap();
-            std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
-            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
-            let listing = (cache_kind == "refilled")
-                .then(|| Arc::new(WorkspaceFileListingCache::new(root.clone())));
-            let service = if listing.is_some() {
-                SearchToolsService::new_synchronous(
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let services = [
+            (
+                "uncached",
+                fence_test_service(root.clone(), None, UpdateStrategy::Manual),
+            ),
+            (
+                "refilled",
+                fence_test_service(
                     root.clone(),
-                    listing.clone(),
+                    Some(Arc::clone(&listing)),
                     UpdateStrategy::Manual,
-                    production_watcher_starter(),
-                    HostActivationContext::library_none(),
-                )
-                .unwrap()
-            } else {
-                SearchToolsService::new_manual_ephemeral(root.clone()).unwrap()
-            };
-            let before = settled_snapshot(&service);
-            let file = ProjectFile::new(&root, "docs/guide.md");
+                ),
+            ),
+        ];
+        let file = ProjectFile::new(&root, "docs/guide.md");
+        for (_, service) in &services {
+            let before = settled_snapshot(service);
             assert!(
                 before
                     .enter()
@@ -41670,14 +44886,18 @@ mod update_paths_fence_tests {
             );
             assert!(before.enter().analyzer().indexed_blob_oid(&file).is_none());
             assert!(before.enter().analyzer().indexed_source_files().complete);
-            std::fs::remove_file(root.join("docs/guide.md")).unwrap();
-            std::fs::remove_dir(root.join("docs")).unwrap();
-            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
-            if let Some(listing) = listing {
-                // A watcher may refill this mutable cache before the fence.
-                listing.invalidate();
-                assert!(!listing.listing().unwrap().files().contains(&file));
-            }
+        }
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        std::fs::remove_dir(root.join("docs")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        // The mutable cache may have been refilled before the fence.
+        listing.invalidate();
+        assert!(!listing.listing().unwrap().files().contains(&file));
+        let fresh = fence_test_service(root, None, UpdateStrategy::Manual);
+        let expected =
+            serde_json::to_value(refresh_result(settled_snapshot(&fresh).enter().analyzer()))
+                .unwrap();
+        for (cache_kind, service) in &services {
             let actual = service
                 .call_tool_value("update_paths", json!({"paths":["docs"]}))
                 .unwrap();
@@ -41687,14 +44907,10 @@ mod update_paths_fence_tests {
                 "{cache_kind}"
             );
             assert_eq!(actual, json!({"applied_paths": ["docs"]}), "{cache_kind}");
-            let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
             assert_eq!(
-                serde_json::to_value(refresh_result(
-                    settled_snapshot(&service).enter().analyzer()
-                ))
-                .unwrap(),
-                serde_json::to_value(refresh_result(settled_snapshot(&fresh).enter().analyzer()))
+                serde_json::to_value(refresh_result(settled_snapshot(service).enter().analyzer()))
                     .unwrap(),
+                expected,
                 "{cache_kind}"
             );
         }
@@ -42379,7 +45595,16 @@ mod update_paths_fence_tests {
         let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
         let metrics = |service: &SearchToolsService| {
             let scope = service.snapshot_for_query().unwrap();
+            let token = CancellationToken::new();
+            assert!(matches!(
+                scope
+                    .source_snapshot
+                    .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
             let value = serde_json::to_value(refresh_result(scope.enter().analyzer())).unwrap();
+            assert!(value["declarations"].as_u64().unwrap() > 0);
             scope.finish("toolchain_absence", Ok(())).unwrap();
             value
         };
@@ -42876,70 +46101,88 @@ mod update_paths_fence_tests {
     #[hardwon("#13000: explicit ignore edits must produce the same membership as a fresh build")]
     fn update_paths_fence_ignore_families_equal_fresh_construction() {
         for strategy in [UpdateStrategy::Manual, UpdateStrategy::WatchFiles] {
-            for ignore in [
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            git2::Repository::init(&root).unwrap();
+            std::fs::create_dir(root.join("nested")).unwrap();
+            let ignores = [
                 ".gitignore",
                 ".bifrostignore",
                 ".git/info/exclude",
                 "nested/.gitignore",
-            ] {
-                let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
-                git2::Repository::init(&root).unwrap();
-                std::fs::create_dir(root.join("nested")).unwrap();
+            ];
+            // Distinct names keep each family's rules independent while the
+            // same session and its initially quiet receipt serve all four.
+            for (index, ignore) in ignores.iter().enumerate() {
                 let prefix = if ignore.starts_with("nested/") {
                     "nested/"
                 } else {
                     ""
                 };
-                let hidden = format!("{prefix}Right.java");
-                std::fs::write(root.join(&hidden), "class Right {}\n").unwrap();
                 std::fs::write(
-                    root.join(format!("{prefix}first.rb")),
-                    "class FirstLanguage\nend\n",
+                    root.join(format!("{prefix}Right{index}.java")),
+                    format!("class Right{index} {{}}\n"),
                 )
                 .unwrap();
-                std::fs::write(root.join(ignore), "Right.java\nfirst.rb\n").unwrap();
-                let service = SearchToolsService::new_ephemeral_with_strategy(
-                    root.clone(),
-                    strategy,
-                    HostActivationContext::library_none(),
+                std::fs::write(
+                    root.join(format!("{prefix}first{index}.rb")),
+                    format!("class FirstLanguage{index}\nend\n"),
                 )
                 .unwrap();
-                let rendered = |current: &SearchToolsService| {
-                    current
-                        .call_tool_value(
-                            "search_symbols",
-                            json!({"patterns": [".*"], "include_tests": true, "limit": 100}),
-                        )
-                        .unwrap()
+                std::fs::write(
+                    root.join(ignore),
+                    format!("Right{index}.java\nfirst{index}.rb\n"),
+                )
+                .unwrap();
+            }
+            // Unix ctime cannot be backdated. Establish a quiet receipt before
+            // starting the watcher, once for the entire shared fixture.
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let listing = listing_cache_for(strategy, &root);
+            let service = fence_test_service(root.clone(), listing, strategy);
+            let rendered = |current: &SearchToolsService| {
+                current
+                    .call_tool_value(
+                        "search_symbols",
+                        json!({"patterns": [".*"], "include_tests": true, "limit": 100}),
+                    )
+                    .unwrap()
+            };
+            settle_pack_warm(&service);
+            for (index, ignore) in ignores.iter().enumerate() {
+                let prefix = if ignore.starts_with("nested/") {
+                    "nested/"
+                } else {
+                    ""
                 };
-                settle_pack_warm(&service);
+                let hidden = format!("{prefix}Right{index}.java");
+                let class = format!("FirstLanguage{index}");
+                let ignored_rules = format!("Right{index}.java\nfirst{index}.rb\n");
                 let initial = rendered(&service);
-                assert!(
-                    !initial.to_string().contains("FirstLanguage"),
-                    "{ignore}: {initial}"
-                );
-                for rules in [Some(""), Some("Right.java\nfirst.rb\n"), None] {
+                assert!(!initial.to_string().contains(&class), "{ignore}: {initial}");
+                for rules in [Some(""), Some(ignored_rules.as_str()), None] {
+                    let edit_started = Instant::now();
                     match rules {
                         Some(rules) => std::fs::write(root.join(ignore), rules).unwrap(),
                         None => std::fs::remove_file(root.join(ignore)).unwrap(),
                     }
-                    // The still-existing hidden file must not exempt its removal
-                    // from M3's membership comparison. Wait out the racy
-                    // timestamp window instead of backdating the tree: a
-                    // WatchFiles service captures ignore inputs concurrently,
-                    // and changing a watched directory's mtime during that
-                    // capture correctly refuses the update (#15080).
-                    std::thread::sleep(Duration::from_millis(2100));
+                    // Build the fresh reference while the edit's timestamp settles.
+                    let fresh = fence_test_service(root.clone(), None, UpdateStrategy::Manual);
+                    let expected = rendered(&fresh);
+                    // The watcher may be capturing the tree during edits. Backdating
+                    // its inputs races that capture (#15080), and ctime cannot be
+                    // backdated, so let the racy timestamp window expire.
+                    std::thread::sleep(
+                        Duration::from_millis(2100).saturating_sub(edit_started.elapsed()),
+                    );
                     service
                         .call_tool_value("update_paths", json!({"paths": [ignore, hidden]}))
                         .unwrap();
                     settle_pack_warm(&service);
                     let actual = rendered(&service);
-                    let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
-                    assert_eq!(actual, rendered(&fresh), "{strategy:?} {ignore} {rules:?}");
+                    assert_eq!(actual, expected, "{strategy:?} {ignore} {rules:?}");
                     assert_eq!(
-                        actual.to_string().contains("FirstLanguage"),
-                        rules != Some("Right.java\nfirst.rb\n"),
+                        actual.to_string().contains(&class),
+                        rules != Some(ignored_rules.as_str()),
                         "{actual}"
                     );
                 }
@@ -43279,12 +46522,27 @@ mod update_paths_fence_tests {
             }
             let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
             let snapshot = service.analyzer_snapshot().unwrap();
+            let token = CancellationToken::new();
+            assert!(matches!(
+                snapshot
+                    .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
             let pinned = snapshot
                 .pin_current_view(&CancellationToken::new())
                 .unwrap();
+            assert!(matches!(
+                pinned
+                    .analyzer()
+                    .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
             let file = crate::analyzer::ProjectFile::new(root.clone(), ".cargo/config.toml");
             let project = pinned.analyzer().analyzer().project();
             let source = crate::analyzer::ProjectFile::new(root.clone(), "lib.rs");
+            assert!(!snapshot.analyzer().get_declarations(&source).is_empty());
             assert_eq!(
                 pinned.analyzer().analyzer().get_declarations(&source),
                 snapshot.analyzer().get_declarations(&source),
@@ -45675,6 +48933,7 @@ mod update_to_revision_tests {
         let service = SearchToolsService::new_manual_ephemeral(root.clone())
             .unwrap()
             .with_captured_revision();
+        prepare_rust_resolution_for_test(&service.analyzer_snapshot().unwrap());
         write(&root, "src/lib.rs", "pub fn race_after() {}\n");
         let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
         checkout_commit(&repo, commit2);
@@ -45749,6 +49008,7 @@ mod update_to_revision_tests {
         let service = SearchToolsService::new_manual_ephemeral(root.clone())
             .unwrap()
             .with_captured_revision();
+        prepare_rust_resolution_for_test(&service.analyzer_snapshot().unwrap());
         write(&root, "src/lib.rs", "pub fn step8_after() {}\n");
         let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
         checkout_commit(&repo, commit2);
@@ -45832,6 +49092,7 @@ mod update_to_revision_tests {
         let service = SearchToolsService::new_manual_ephemeral(root.clone())
             .unwrap()
             .with_captured_revision();
+        prepare_rust_resolution_for_test(&service.analyzer_snapshot().unwrap());
         let old_snapshot = {
             let guard = service.read_session().unwrap();
             Arc::clone(&guard.as_ref().unwrap().snapshot)
@@ -45872,6 +49133,8 @@ mod update_to_revision_tests {
         let in_flight_flag = Arc::clone(&in_flight_saw_v1);
         crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
             *slot = Some(Box::new(move || {
+                // The direct cross-language probe carries its capture into rayon.
+                let _scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(in_flight_snapshot.analyzer());
                 let found = in_flight_snapshot
                     .analyzer()
                     .search_definitions("javaV.*", false);
@@ -46056,6 +49319,7 @@ mod update_to_revision_tests {
         let service = SearchToolsService::new_manual_ephemeral(root.clone())
             .unwrap()
             .with_captured_revision();
+        prepare_rust_resolution_for_test(&service.analyzer_snapshot().unwrap());
         write(&root, "src/lib.rs", "pub fn home_race_after() {}\n");
         let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
         checkout_commit(&repo, commit2);

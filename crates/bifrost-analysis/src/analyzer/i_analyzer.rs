@@ -22,10 +22,23 @@ pub use brokk_bifrost_core::analyzer::query_token::{QueryScope, QueryToken};
 use brokk_bifrost_store_api::error::StoreError;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::any::Any;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// In-memory declaration placement witness for a selected workspace view.
+#[doc(hidden)]
+pub trait DeclarationPlacementReadiness: Send + Sync {
+    /// Never wait for a lock, access SQLite, or initiate preparation.
+    fn is_ready(
+        &self,
+        store: &crate::analyzer::store::AnalyzerStore,
+        snapshots: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+    ) -> bool;
+    fn invalidate_verified(&self);
+}
 
 /// Coverage of the selected Rust topologies that own or claim a source.
 #[doc(hidden)]
@@ -1369,11 +1382,268 @@ pub fn complete_independent_answer<T>(
     })
 }
 
+/// Run a declaration read once, preparing placement outside the read only when
+/// the first attempt reports that the selected Rust placement is unpublished.
+/// The first attempt isolates its completion, policy verdict and ledger. A cold
+/// attempt also isolates its memo domain until its result is retained.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum RustPlacementRetryUnready<E> {
+    Ensure(Result<crate::analyzer::resolution_backfill::ResolutionEnsureOutcome, E>),
+    InvalidatedAfterEnsure,
+}
+
+#[doc(hidden)]
+pub fn run_with_rust_placement_retry<T, E>(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&CancellationToken>,
+    mut attempt: impl FnMut() -> T,
+    ensure: impl FnOnce() -> Result<crate::analyzer::resolution_backfill::ResolutionEnsureOutcome, E>,
+    on_unready: impl FnOnce(RustPlacementRetryUnready<E>, T) -> (T, bool),
+) -> T {
+    if !analyzer
+        .languages()
+        .contains(&brokk_bifrost_core::analyzer::model::Language::Rust)
+    {
+        return attempt();
+    }
+    let retry_owner = analyzer.rust_placement_retry_owner();
+    if current_outer_handles_rust_placement_retry(retry_owner) {
+        return attempt();
+    }
+
+    let already_ready = analyzer.rust_declaration_placement_ready();
+    let parent_path_modules = carried_context::request_state::<AnalyzerRequestState>()
+        .map(|state| Arc::clone(&state.path_modules));
+    let local_path_modules = already_ready.then(|| {
+        Arc::new(PathModuleRequestFailures::child_of(
+            parent_path_modules.clone(),
+        ))
+    });
+    let parent_eval = carried_context::current_evaluation();
+    let local_eval = parent_eval
+        .as_ref()
+        .map(|_| Arc::new(carried_context::EvaluationExecution::default()));
+    let parent_policy = PolicyCompletionOwner::current();
+    let local_policy = parent_policy
+        .as_ref()
+        .map(|_| Arc::new(PolicyCompletionOwner::default()));
+    let parent_ledger = analyzer.current_thread_read_ledger();
+    let local_ledger = parent_ledger
+        .as_ref()
+        .map(|_| Arc::new(crate::analyzer::ReadLedger::new()));
+    let eval_guard = local_eval.as_ref().map(|value| value.install());
+    let policy_guard = local_policy
+        .as_ref()
+        .map(|value| value.install_quiet_verification());
+    let mut context = AnalyzerQueryContext::default().with_outer_rust_placement_retry(retry_owner);
+    if !already_ready {
+        context = context.with_fresh_request_cache_domain();
+    }
+    context.path_module_failures_override = local_path_modules.clone();
+    context.completion_boundary = Some(QueryCompletionBoundary::AdvisoryRead);
+    context.cancellation = cancellation.cloned();
+    context.read_ledger = local_ledger.clone();
+    context.shadowed_read_ledger = parent_ledger.clone();
+    let scope = AnalyzerQueryScope::with_context(analyzer, context);
+    let first = attempt();
+    let needs_retry = scope.observed_rust_placement_unpublished();
+    let completion = scope.captured_completion();
+    let (provider_stop_seen, provider_stop_work) = {
+        let captured = scope.context.lock_completion();
+        (
+            captured.provider_stop_seen,
+            captured.provider_stop_usage_work.clone(),
+        )
+    };
+    drop(scope);
+    drop(policy_guard);
+    drop(eval_guard);
+
+    let forward = || {
+        if let (Some(parent), Some(local)) = (&parent_path_modules, &local_path_modules) {
+            local.merge_into(parent);
+        }
+        if let (Some(parent), Some(local)) = (&parent_eval, &local_eval) {
+            parent.join(local.verdict());
+        }
+        if let (Some(parent), Some(local)) = (&parent_ledger, &local_ledger) {
+            forward_live_captured_query_reads(parent, local);
+        }
+        completion.replay_query_completion();
+        if provider_stop_seen || !provider_stop_work.is_empty() {
+            visit_completion_contexts(&QueryReadIncomplete::ProviderNotPrepared, |context| {
+                let mut completion = context.lock_completion();
+                completion.provider_stop_seen |= provider_stop_seen;
+                for (target, &(references, candidates)) in &provider_stop_work {
+                    let work = completion
+                        .provider_stop_usage_work
+                        .entry(target.clone())
+                        .or_default();
+                    work.0 = work.0.max(references);
+                    work.1 = work.1.max(candidates);
+                }
+            });
+        }
+        if let Some(local) = &local_policy {
+            for error in local.errors() {
+                let replayed = completion.causes.iter().any(|cause| {
+                    matches!(cause.reason().base_cause(), QueryReadIncomplete::StoreFailure(found) if found == error.error())
+                });
+                if !replayed {
+                    PolicyCompletionOwner::record(&error);
+                }
+            }
+        }
+    };
+    if !needs_retry {
+        forward_rust_placement_completion(forward);
+        return first;
+    }
+    retry_rust_placement_cold(
+        analyzer,
+        cancellation,
+        retry_owner,
+        already_ready,
+        first,
+        attempt,
+        ensure,
+        on_unready,
+        forward,
+    )
+}
+
+#[inline(never)]
+fn forward_rust_placement_completion(forward: impl FnOnce()) {
+    forward();
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn retry_rust_placement_cold<T, E>(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&CancellationToken>,
+    retry_owner: usize,
+    already_ready: bool,
+    first: T,
+    mut attempt: impl FnMut() -> T,
+    ensure: impl FnOnce() -> Result<crate::analyzer::resolution_backfill::ResolutionEnsureOutcome, E>,
+    on_unready: impl FnOnce(RustPlacementRetryUnready<E>, T) -> (T, bool),
+    forward: impl FnOnce(),
+) -> T {
+    use crate::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+    match ensure() {
+        Ok(ResolutionEnsureOutcome::Ready(_)) => {
+            drop(first);
+            let mut context =
+                AnalyzerQueryContext::default().with_outer_rust_placement_retry(retry_owner);
+            if already_ready {
+                context = context.with_fresh_request_cache_domain();
+            }
+            context.cancellation = cancellation.cloned();
+            let second_scope = AnalyzerQueryScope::with_context(analyzer, context);
+            let second = attempt();
+            let still_unpublished = second_scope.observed_rust_placement_unpublished();
+            drop(second_scope);
+            if still_unpublished {
+                on_unready(RustPlacementRetryUnready::InvalidatedAfterEnsure, second).0
+            } else {
+                second
+            }
+        }
+        outcome => {
+            let (result, should_forward) =
+                on_unready(RustPlacementRetryUnready::Ensure(outcome), first);
+            if should_forward {
+                forward_rust_placement_completion(forward);
+            }
+            result
+        }
+    }
+}
+
+/// Run one plain memo fill and report whether a Provider stop prevents retaining it.
+///
+/// The nested completion capture keeps the typed cause on the enclosing frame;
+/// unlike a cache refusal alone, it also makes the current answer incomplete.
+#[doc(hidden)]
+pub fn capture_provider_stop_during<T>(
+    analyzer: &dyn IAnalyzer,
+    build: impl FnOnce() -> T,
+) -> (T, bool) {
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+    let value = build();
+    // This scope owns a fresh completion frame, so an earlier sibling stop
+    // on an enclosing frame cannot make this fill appear stopped.
+    let stopped_during = scope.context.lock_completion().provider_stop_seen;
+    (value, stopped_during)
+}
+
+/// Attach already-spent usage work to the provider stop on each active read frame.
+#[doc(hidden)]
+pub fn record_provider_stop_usage_work(
+    analyzer: &dyn IAnalyzer,
+    target: &CodeUnit,
+    references: usize,
+    candidates: usize,
+) {
+    analyzer.record_query_incomplete(QueryReadIncomplete::ProviderNotPrepared);
+    visit_completion_contexts(&QueryReadIncomplete::ProviderNotPrepared, |context| {
+        let mut completion = context.lock_completion();
+        let work = completion
+            .provider_stop_usage_work
+            .entry(target.clone())
+            .or_default();
+        work.0 = work.0.max(references);
+        work.1 = work.1.max(candidates);
+    });
+}
+
+/// The current capture's count-only receipt for this stopped usage target.
+#[doc(hidden)]
+pub fn provider_stop_usage_work(target: &CodeUnit) -> (usize, usize) {
+    current_query_context()
+        .and_then(|context| {
+            context
+                .lock_completion()
+                .provider_stop_usage_work
+                .get(target)
+                .copied()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether an enclosing frame has recorded an unprepared provider.
+#[doc(hidden)]
+pub fn provider_stop_recorded() -> bool {
+    for context in current_query_contexts() {
+        if context.lock_completion().provider_stop_seen {
+            return true;
+        }
+        if completion_delivery_stops_at(&context, true) {
+            break;
+        }
+    }
+    false
+}
+
 /// Owns analyzer caches shared by retained fills in one request.
 #[derive(Debug)]
 pub(crate) struct RequestCacheDomain {
     pub(crate) id: u64,
     registries: Mutex<DomainRegistries>,
+}
+
+impl RequestCacheDomain {
+    fn new() -> Arc<Self> {
+        static NEXT_DOMAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_DOMAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(id, 0, "request cache domain identity exhausted");
+        Arc::new(Self {
+            id,
+            registries: Mutex::new(DomainRegistries::default()),
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1571,6 +1841,17 @@ pub(crate) fn request_workspace_snapshots(
     snapshots.ok_or(RequestWorkspaceSelectionError::MissingSelection)
 }
 
+/// Inspect the already bound request selection without waiting on request locks.
+pub(crate) fn try_request_workspace_snapshots(
+    source: &Arc<arc_swap::ArcSwap<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>>,
+) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
+    let request = current_outer_request()?;
+    let selection = request
+        .try_workspace_selection::<RequestWorkspaceSelection>(Arc::as_ptr(source) as usize)?;
+    debug_assert!(Arc::ptr_eq(&selection.owner, source));
+    Some(Arc::clone(&selection.snapshots))
+}
+
 /// Refuse reuse when a request row read cannot name certified selection inputs.
 /// Its process-local binding must never enter a receipt.
 pub fn refuse_request_row_read_reuse() {
@@ -1706,6 +1987,9 @@ enum QueryCompletionBoundary {
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct AnalyzerQueryContext {
+    outer_rust_placement_retry_owner: Option<usize>,
+    path_module_failures_override: Option<Arc<PathModuleRequestFailures>>,
+    rust_placement_unpublished_observed: Option<Arc<std::sync::atomic::AtomicBool>>,
     generation_snapshot:
         Option<Option<brokk_bifrost_core::budgeted_value_cache::GenerationSnapshot>>,
     resident_generation_required: Option<bool>,
@@ -2209,6 +2493,8 @@ struct QueryCompletion {
     coverage: super::query_content::CauseCoverage,
     store_events: Vec<super::query_content::StoreCompletionEvent>,
     proof_attempt: bool,
+    provider_stop_seen: bool,
+    provider_stop_usage_work: HashMap<CodeUnit, (usize, usize)>,
 }
 
 impl QueryCompletion {
@@ -2250,6 +2536,12 @@ impl QueryCompletion {
     /// Record an already-interned cause. Its keys were computed when it was
     /// first created; nothing here recomputes them.
     fn record_interned(&mut self, cause: Arc<CapturedCause>) {
+        if matches!(
+            cause.reason().base_cause(),
+            QueryReadIncomplete::ProviderNotPrepared
+        ) {
+            self.provider_stop_seen = true;
+        }
         if self.captured.is_some()
             && matches!(
                 cause.reason().base_cause(),
@@ -2279,6 +2571,53 @@ impl QueryCompletion {
 }
 
 impl AnalyzerQueryContext {
+    /// Give this boundary ownership of the outer declaration-placement retry.
+    #[doc(hidden)]
+    pub fn with_outer_rust_placement_retry(mut self, owner: usize) -> Self {
+        self.outer_rust_placement_retry_owner = Some(owner);
+        self.rust_placement_unpublished_observed =
+            Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        self.completion = Mutex::new(QueryCompletion::capturing());
+        self
+    }
+
+    /// Isolate per-request memo entries from an earlier attempt.
+    #[doc(hidden)]
+    pub fn with_fresh_request_cache_domain(mut self) -> Self {
+        self.request_cache_domain = Some(RequestCacheDomain::new());
+        self.retained_fill_domain = Arc::default();
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn observed_rust_placement_unpublished(&self) -> bool {
+        self.rust_placement_unpublished_observed
+            .as_ref()
+            .is_some_and(|observed| observed.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[doc(hidden)]
+    pub fn has_rust_placement_unpublished(&self) -> bool {
+        self.observed_rust_placement_unpublished() || self.captured_rust_placement_unpublished()
+    }
+
+    // The attempt-wide flag can reflect an earlier, unrelated read. A result
+    // verdict must use only the stop captured by its own derivation.
+    fn captured_rust_placement_unpublished(&self) -> bool {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        let completion = self.lock_completion();
+        completion.captured.as_ref().is_some_and(|captured| {
+            captured.items.iter().any(|cause| {
+                matches!(
+                    cause.reason().base_cause(),
+                    QueryReadIncomplete::ProofStopped {
+                        stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                        ..
+                    }
+                )
+            })
+        })
+    }
     pub(crate) fn same_outer_request(&self, request: &Arc<OuterRequest>) -> bool {
         Arc::ptr_eq(&self.outer_request, request)
     }
@@ -2345,6 +2684,8 @@ impl AnalyzerQueryContext {
         Self {
             enclosing: None,
             outer_request,
+            outer_rust_placement_retry_owner: None,
+            rust_placement_unpublished_observed: None,
             retained_fill_domain: Arc::default(),
             fill_local_memos: None,
             quiet_verification: in_quiet_read_verification(),
@@ -2424,9 +2765,81 @@ impl AnalyzerQueryContext {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ALLOW_UNCONSUMED_RUST_PLACEMENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Allows an intentional unscoped cold-placement probe on this thread only.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn allow_unconsumed_rust_placement_stop_for_test() -> RustPlacementProbeGuard {
+    ALLOW_UNCONSUMED_RUST_PLACEMENT.with(|depth| depth.set(depth.get() + 1));
+    RustPlacementProbeGuard(std::marker::PhantomData)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct RustPlacementProbeGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for RustPlacementProbeGuard {
+    fn drop(&mut self) {
+        ALLOW_UNCONSUMED_RUST_PLACEMENT.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn assert_rust_placement_stop_consumed() {
+    if ALLOW_UNCONSUMED_RUST_PLACEMENT.with(|depth| depth.get() > 0) {
+        return;
+    }
+    let observed = !in_quiet_read_verification()
+        && current_query_context()
+            .is_some_and(|context| context.rust_placement_unpublished_observed.is_some());
+    let reason = QueryReadIncomplete::ProofStopped {
+        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished,
+        ),
+        scope: QueryReadIncomplete::GLOBAL_STOP,
+    };
+    let mut captured = false;
+    visit_completion_contexts(&reason, |context| {
+        captured |= context.lock_completion().captured.is_some();
+    });
+    assert!(
+        observed || captured,
+        "unconsumed RustPlacementUnpublished stop; contexts: {:#?}; backtrace: {}",
+        current_query_contexts().collect::<Vec<_>>(),
+        std::backtrace::Backtrace::force_capture()
+    );
+}
+
+/// Notify the current retry attempt without crossing completion boundaries.
+pub(crate) fn observe_rust_placement_unpublished() {
+    #[cfg(any(test, feature = "test-support"))]
+    assert_rust_placement_stop_consumed();
+    if !in_quiet_read_verification()
+        && let Some(observed) = current_query_context()
+            .and_then(|context| context.rust_placement_unpublished_observed.clone())
+    {
+        observed.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[doc(hidden)]
+pub fn current_outer_handles_rust_placement_retry(owner: usize) -> bool {
+    current_query_contexts().any(|context| context.outer_rust_placement_retry_owner == Some(owner))
+}
+
 impl Default for AnalyzerQueryContext {
     fn default() -> Self {
         Self {
+            path_module_failures_override: None,
+            outer_rust_placement_retry_owner: current_query_context()
+                .and_then(|context| context.outer_rust_placement_retry_owner),
+            rust_placement_unpublished_observed: current_query_context()
+                .and_then(|context| context.rust_placement_unpublished_observed.clone()),
             generation_snapshot: None,
             resident_generation_required: None,
             outer_request: current_query_context()
@@ -3162,6 +3575,13 @@ impl AnalyzerQueryContext {
         input: crate::analyzer::semantic_model::SemanticModelInput,
     ) -> Self {
         Self {
+            outer_rust_placement_retry_owner: self.outer_rust_placement_retry_owner,
+            rust_placement_unpublished_observed: self.rust_placement_unpublished_observed.clone(),
+            completion: if self.outer_rust_placement_retry_owner.is_some() {
+                Mutex::new(QueryCompletion::capturing())
+            } else {
+                Mutex::default()
+            },
             outer_request: Arc::clone(&self.outer_request),
             request_cache_domain: self.request_cache_domain.clone(),
             retained_fill_domain: self.retained_fill_domain.clone(),
@@ -3169,6 +3589,13 @@ impl AnalyzerQueryContext {
             semantic_model_input: Some(input),
             ..Self::default()
         }
+    }
+
+    #[doc(hidden)]
+    pub fn selected_semantic_model_input(
+        &self,
+    ) -> Option<crate::analyzer::semantic_model::SemanticModelInput> {
+        self.semantic_model_input.clone()
     }
 
     pub fn for_semantic_model_activation_read(
@@ -3666,7 +4093,13 @@ pub fn current_captured_proof_stop() -> Option<QueryReadIncomplete> {
                     .items
                     .iter()
                     .map(|cause| cause.reason())
-                    .filter(|reason| matches!(reason, QueryReadIncomplete::ProofStopped { .. }))
+                    .filter(|reason| {
+                        matches!(
+                            reason.base_cause(),
+                            QueryReadIncomplete::ProofStopped { .. }
+                                | QueryReadIncomplete::ProviderNotPrepared
+                        )
+                    })
                     .cloned()
                     .reduce(|first, next| {
                         QueryReadIncomplete::merge_optional(Some(first), Some(next)).unwrap()
@@ -3683,7 +4116,9 @@ pub fn record_proof_incomplete_on_current_contexts(reason: QueryReadIncomplete) 
     // replay key survives into the receipt; completed_proof reads it as a stop.
     assert!(matches!(
         reason,
-        QueryReadIncomplete::ProofStopped { .. } | QueryReadIncomplete::GapOrigin(_)
+        QueryReadIncomplete::ProofStopped { .. }
+            | QueryReadIncomplete::ProviderNotPrepared
+            | QueryReadIncomplete::GapOrigin(_)
     ));
     if current_query_contexts().any(|context| context.lock_completion().proof_attempt) {
         record_query_incomplete_on_current_contexts(reason);
@@ -3730,6 +4165,16 @@ pub fn record_current_query_incomplete(reason: QueryReadIncomplete) {
 
 #[doc(hidden)]
 pub(crate) fn record_query_incomplete_on_current_contexts(reason: QueryReadIncomplete) {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+    if matches!(
+        reason.base_cause(),
+        QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+            ..
+        }
+    ) {
+        observe_rust_placement_unpublished();
+    }
     // One interned cause for every enclosing scope: its keys are computed at
     // most once however deeply captures nest.
     record_cause_on_current_contexts(&CapturedCause::new(reason));
@@ -3842,6 +4287,7 @@ pub(crate) fn incomplete_evaluation_cause(
         | QueryReadIncomplete::SemanticEvidenceGap(_)
         | QueryReadIncomplete::RouteEvidenceGap(_)
         | QueryReadIncomplete::StoreFailure(_)
+        | QueryReadIncomplete::ProviderNotPrepared
         | QueryReadIncomplete::GapOrigin(_) => ExecutionCause::Other,
         QueryReadIncomplete::Attributed(_) => {
             unreachable!("base_cause unwraps the attribution")
@@ -4270,26 +4716,6 @@ pub fn rust_deref_model_snapshot(
     }
 }
 
-/// The identity of the semantic-model inputs `analyzer`'s current request
-/// reads: the snapshot the request pinned, or the current publication when it
-/// pinned none, or `None` when it reads no models. Records no read (#14951).
-///
-/// A memo keyed by this and the analyzer input epoch must read the epoch
-/// FIRST: a publication replaces the snapshot and then advances the epoch, so
-/// an identity read after the epoch belongs to that epoch or to a later one,
-/// whose advance retires the entry.
-#[doc(hidden)]
-pub fn request_model_input_identity(
-    analyzer: &dyn IAnalyzer,
-) -> Option<crate::analyzer::semantic::StableDigest> {
-    active_query_model_or_snapshot(analyzer.active_query_semantic_model_snapshot(), || {
-        analyzer
-            .snapshot_caches()
-            .and_then(AnalyzerSnapshotCaches::active_semantic_model_snapshot)
-    })
-    .map(|snapshot| snapshot.input_identity())
-}
-
 /// The active semantic models `analyzer`'s current request sees: the snapshot
 /// the request pinned, or the current publication when it pinned none, or an
 /// explicit absence bound to `analyzer`'s host-aware no-model digest. Records
@@ -4416,45 +4842,83 @@ pub fn pin_request_model_view(
     // Choosing a model view is a model dependency: an epoch-only fill that
     // reaches a model-keyed lookup must fail the guard warm or cold.
     brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
-    // Pending models have no identity: a model-free view would serve them a
-    // warm answer without the native read that reports them pending. Checked
-    // before the pin, which would otherwise freeze the absence.
-    if matches!(
-        effective_semantic_model_overlay(analyzer),
-        crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead::Pending(_)
-    ) {
+    use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+    use crate::analyzer::semantic_model::{SemanticModelInput, SemanticModelOverlayStatus};
+    let admissible =
+        |overlay: &SemanticModelOverlayRead,
+         read: &Option<crate::analyzer::semantic_model::SemanticModelActivationRead>| {
+            !matches!(
+                overlay,
+                SemanticModelOverlayRead::Pending(_) | SemanticModelOverlayRead::Unavailable(_)
+            ) && read.as_ref().is_none_or(|read| read.is_model_complete())
+        };
+    let (overlay, _, _, read) = unattributed_semantic_model_state_for_memo_with_seq(analyzer);
+    if !admissible(&overlay, &read) {
         return Err(IncompatibleSelectedModelSnapshot);
     }
     let pin = AnalyzerQueryScope::pin_selected_model_snapshot(analyzer)?;
-    // Again under the pin: an activation can select models between the check
-    // above and the pin without publishing a snapshot or advancing the epoch,
-    // and the key, the frozen selection and the fill must agree.
-    if matches!(
-        effective_semantic_model_overlay(analyzer),
-        crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead::Pending(_)
-    ) {
+    let (overlay, snapshot, _, read) =
+        unattributed_semantic_model_state_for_memo_with_seq(analyzer);
+    if !admissible(&overlay, &read) {
         return Err(IncompatibleSelectedModelSnapshot);
     }
-    // An inner frozen overlay can override the overlay of an outer snapshot
-    // pin, which the pin above accepts as it is. The identity names only the
-    // snapshot's own overlay, so any other effective overlay is unnameable.
-    if let Some(overlay) = analyzer.active_query_semantic_model_overlay() {
-        let snapshot = analyzer.active_query_semantic_model_snapshot().flatten();
-        let own = snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.semantic_model_overlay());
-        let same = match (overlay.as_ref(), own) {
+    // The fixed activation, snapshot and overlay must describe one view even
+    // when independent outer overrides supplied them.
+    let same_snapshot = read.as_ref().map_or(snapshot.is_none(), |read| {
+        match (read.snapshot(), snapshot.as_ref()) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
             (None, None) => true,
-            (Some(effective), Some(own)) => Arc::ptr_eq(effective, own),
             _ => false,
-        };
-        if !same {
-            return Err(IncompatibleSelectedModelSnapshot);
         }
+    });
+    let own_overlay = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.semantic_model_overlay());
+    let same_overlay = match (&overlay, own_overlay) {
+        (SemanticModelOverlayRead::Published(effective), Some(own)) => Arc::ptr_eq(effective, own),
+        (SemanticModelOverlayRead::NotSelected, None) => true,
+        _ => false,
+    };
+    let same_overlay_override =
+        analyzer
+            .active_query_semantic_model_overlay()
+            .is_none_or(|effective| match (effective.as_ref(), own_overlay) {
+                (Some(effective), Some(own)) => Arc::ptr_eq(effective, own),
+                (None, None) => true,
+                _ => false,
+            });
+    if !same_snapshot || !same_overlay || !same_overlay_override {
+        return Err(IncompatibleSelectedModelSnapshot);
     }
+    let identity = match (analyzer.active_query_semantic_model_input(), read) {
+        (Some(SemanticModelInput::ModelFree), None) => None,
+        (_, Some(read)) => {
+            let mut digest = crate::analyzer::semantic::LengthDelimitedDigest::new(
+                b"bifrost-request-model-view:v1",
+            );
+            match read.status() {
+                SemanticModelOverlayStatus::Ready => digest.push(b"ready"),
+                SemanticModelOverlayStatus::NoModels => digest.push(b"no_models"),
+                SemanticModelOverlayStatus::Pending { .. }
+                | SemanticModelOverlayStatus::Partial { .. }
+                | SemanticModelOverlayStatus::Unavailable { .. } => {
+                    return Err(IncompatibleSelectedModelSnapshot);
+                }
+            }
+            match snapshot.as_ref() {
+                None => digest.push(b"none"),
+                Some(snapshot) => {
+                    digest.push(b"some");
+                    digest.push(snapshot.input_identity().as_bytes());
+                }
+            }
+            Some(digest.finish())
+        }
+        _ => return Err(IncompatibleSelectedModelSnapshot),
+    };
     Ok(RequestModelView {
         _pin: pin,
-        identity: request_model_input_identity(analyzer),
+        identity,
     })
 }
 
@@ -4690,6 +5154,31 @@ pub struct WorkspaceListingOmissions {
     supplied: Option<(std::path::PathBuf, Arc<BTreeSet<ProjectFile>>)>,
 }
 
+pub struct HidingSourceOmission<'a> {
+    pub omission: Cow<'a, WorkspaceFileOmission>,
+    pub via_symlink_dir: Option<&'a std::path::Path>,
+}
+
+#[cfg(test)]
+mod certified_hiding_source_tests {
+    use super::*;
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: a certified empty directory link has no virtual source omissions"
+    )]
+    fn certified_empty_directory_link_expands_to_no_rows() {
+        let row = WorkspaceFileOmission {
+            path: "link".into(),
+            reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+            link_target: Some("empty".into()),
+            bounded: None,
+            directory_entries: Some(Arc::from([])),
+        };
+        let listing = WorkspaceListingOmissions::new(None, Arc::new(vec![row]));
+        assert_eq!(listing.hiding_source().count(), 0);
+    }
+}
+
 impl WorkspaceListingOmissions {
     fn new(
         listed: Option<Arc<BTreeSet<ProjectFile>>>,
@@ -4710,6 +5199,7 @@ impl WorkspaceListingOmissions {
     fn unknown() -> Self {
         Self {
             omissions: Arc::new(vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: std::path::PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::Unknown,
@@ -4749,10 +5239,29 @@ impl WorkspaceListingOmissions {
 
     /// The omissions that may have hidden a source: every reason that may hide
     /// source anywhere, and a known path the listing did not supply.
-    pub fn hiding_source(&self) -> impl Iterator<Item = &WorkspaceFileOmission> + '_ {
+    pub fn hiding_source(&self) -> impl Iterator<Item = HidingSourceOmission<'_>> + '_ {
         self.omissions
             .iter()
             .filter(|omission| self.may_hide_source(omission))
+            .flat_map(
+                |omission| match omission.certified_directory_entry_paths() {
+                    Some(entries) => Box::new(entries.map(move |path| HidingSourceOmission {
+                        omission: Cow::Owned(WorkspaceFileOmission {
+                            path,
+                            reason: WorkspaceFileOmissionReason::NotSupplied,
+                            link_target: None,
+                            bounded: None,
+                            directory_entries: None,
+                        }),
+                        via_symlink_dir: Some(&omission.path),
+                    }))
+                        as Box<dyn Iterator<Item = HidingSourceOmission<'_>>>,
+                    None => Box::new(std::iter::once(HidingSourceOmission {
+                        omission: Cow::Borrowed(omission),
+                        via_symlink_dir: None,
+                    })),
+                },
+            )
     }
 
     fn may_hide_source(&self, omission: &WorkspaceFileOmission) -> bool {
@@ -4784,6 +5293,21 @@ impl WorkspaceListingOmissions {
 }
 
 pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
+    /// Non-blocking placement readiness hint; never records a read failure.
+    #[doc(hidden)]
+    fn rust_declaration_placement_ready(&self) -> bool {
+        true
+    }
+
+    #[doc(hidden)]
+    fn rust_placement_retry_owner(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
+
+    fn file_dispatch_language(&self, file: &ProjectFile) -> crate::analyzer::Language {
+        brokk_bifrost_core::analyzer::common::language_for_file(file)
+    }
+
     /// Whether this language can discover children declared in another file.
     fn supports_cross_file_children(&self, _language: crate::analyzer::Language) -> bool {
         false
@@ -4796,12 +5320,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         _build: &crate::CancellationToken,
         _wait: &crate::CancellationToken,
     ) -> Result<crate::analyzer::ResolutionEnsureOutcome, crate::analyzer::store::StoreError> {
-        if self.analyzer_store_for_reads().is_some()
-            && self
-                .languages()
-                .into_iter()
-                .any(crate::analyzer::language_defers_resolution)
-        {
+        if self.analyzer_store_for_reads().is_some() {
             Ok(crate::analyzer::ResolutionEnsureOutcome::NotPrepared { missing_count: 1 })
         } else {
             Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(
@@ -6175,6 +6694,15 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// already-warm analyzer generation is free. The default warms nothing.
     fn warm_query_indexes(&self) {}
 
+    /// Warm the JVM external inventory ahead of a policy request.
+    #[doc(hidden)]
+    fn warm_jvm_external_inventory(&self) {}
+
+    #[doc(hidden)]
+    fn allows_jvm_external_inventory_writes(&self) -> bool {
+        !brokk_bifrost_core::hosted_resident::enabled()
+    }
+
     /// [`Self::warm_query_indexes`], returning only when every publication
     /// the warm makes has committed: nothing it starts outlives the call. The
     /// hosted resident server runs it on a snapshot before installing it, so
@@ -6512,6 +7040,22 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         } else {
             SearchSymbolCandidates::complete(candidates, inspected)
         }
+    }
+
+    fn search_symbol_candidates_for_languages(
+        &self,
+        languages: &[crate::analyzer::Language],
+        patterns: &SearchSymbolPatternBatch,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SearchSymbolCandidates {
+        if !self
+            .languages()
+            .iter()
+            .any(|language| languages.contains(language))
+        {
+            return SearchSymbolCandidates::complete(Vec::new(), 0);
+        }
+        self.search_symbol_candidates(patterns, cancellation)
     }
 
     /// The physical parts of a declaration the language spells in several
@@ -7523,8 +8067,94 @@ type PathModuleFailureCell = Arc<Mutex<Option<StoreError>>>;
 
 /// Scalar failures belong to one request, including its transported work.
 /// This finite language-keyed map never lives in a shared QueryReadCache.
-#[derive(Default)]
-struct PathModuleRequestFailures(Mutex<HashMap<crate::Language, PathModuleFailureCell>>);
+#[derive(Debug, Default)]
+struct PathModuleRequestFailures {
+    parent: Option<Arc<PathModuleRequestFailures>>,
+    cells: Mutex<HashMap<crate::Language, PathModuleFailureCell>>,
+}
+
+impl PathModuleRequestFailures {
+    fn child_of(parent: Option<Arc<Self>>) -> Self {
+        Self {
+            parent,
+            cells: Mutex::default(),
+        }
+    }
+
+    fn cell_for(&self, language: crate::Language) -> PathModuleFailureCell {
+        if let Some(cell) = self
+            .cells
+            .lock()
+            .expect("request path-module failure lock poisoned")
+            .get(&language)
+            .cloned()
+        {
+            return cell;
+        }
+        let mut ancestor = self.parent.as_deref();
+        let mut inherited = None;
+        while let Some(parent) = ancestor {
+            let cell = parent
+                .cells
+                .lock()
+                .expect("request path-module failure lock poisoned")
+                .get(&language)
+                .cloned();
+            if let Some(cell) = cell {
+                inherited = cell
+                    .lock()
+                    .expect("request path-module cell poisoned")
+                    .clone();
+                if inherited.is_some() {
+                    break;
+                }
+            }
+            ancestor = parent.parent.as_deref();
+        }
+        let mut cells = self
+            .cells
+            .lock()
+            .expect("request path-module failure lock poisoned");
+        Arc::clone(
+            cells
+                .entry(language)
+                .or_insert_with(|| Arc::new(Mutex::new(inherited))),
+        )
+    }
+
+    fn merge_into(&self, parent: &Self) {
+        let cells = {
+            let cells = self
+                .cells
+                .lock()
+                .expect("request path-module failure lock poisoned");
+            if cells.is_empty() {
+                return;
+            }
+            cells.clone()
+        };
+        for (language, cell) in cells {
+            let Some(error) = cell
+                .lock()
+                .expect("request path-module cell poisoned")
+                .clone()
+            else {
+                continue;
+            };
+            let target = {
+                let mut cells = parent
+                    .cells
+                    .lock()
+                    .expect("request path-module failure lock poisoned");
+                Arc::clone(cells.entry(language).or_default())
+            };
+            let mut target = target.lock().expect("request path-module cell poisoned");
+            if target.is_none() {
+                *target = Some(error);
+            }
+        }
+    }
+}
 
 /// Query ancestry and path failures travel together without manufacturing a
 /// read-routing frame for ordinary scopes. Nested states share only the
@@ -7707,13 +8337,45 @@ impl ReadAttribution {
     }
 }
 
+/// Run pre-request build work without attributing its reads or failures to the caller.
+#[doc(hidden)]
+pub fn run_isolated_build_phase_preparation<T>(
+    analyzer: &dyn IAnalyzer,
+    activation: Option<crate::analyzer::semantic_model::SemanticModelInput>,
+    cancellation: Option<&CancellationToken>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct RestoreIncompleteEpoch(u64);
+    impl Drop for RestoreIncompleteEpoch {
+        fn drop(&mut self) {
+            THREAD_READ_INCOMPLETE_EPOCH.with(|epoch| epoch.set(self.0));
+        }
+    }
+    let _epoch = RestoreIncompleteEpoch(THREAD_READ_INCOMPLETE_EPOCH.with(std::cell::Cell::get));
+    let effective_cancellation = cancellation.cloned().or_else(current_query_cancellation);
+    let execution = Arc::new(carried_context::EvaluationExecution::default());
+    let _execution = execution.install();
+    let completion = Arc::new(PolicyCompletionOwner::default());
+    let _completion = completion.install();
+    let _attribution = ReadAttribution::for_build_phase().install();
+    let mut context = AnalyzerQueryContext::default();
+    debug_assert!(context.enclosing.is_none());
+    context.semantic_model_input = activation;
+    context.cancellation = effective_cancellation;
+    let _request = AnalyzerQueryScope::with_context(analyzer, context);
+    let result = f();
+    completion.acknowledge();
+    result
+}
+
 /// Restores the previous attribution on the installing thread.
 pub struct ReadAttributionGuard {
     _guard: Option<CarriedContextGuard>,
     _request_state: carried_context::RequestStateGuard,
 }
 
-fn current_query_context() -> Option<Arc<AnalyzerQueryContext>> {
+#[doc(hidden)]
+pub fn current_query_context() -> Option<Arc<AnalyzerQueryContext>> {
     carried_context::request_state::<AnalyzerRequestState>().and_then(|state| state.context.clone())
 }
 
@@ -7762,16 +8424,21 @@ fn query_attribution(context: &Arc<AnalyzerQueryContext>) -> ReadAttributionGuar
         AttributionFrame::Ledgers(ledgers)
     });
     let parent = carried_context::request_state::<AnalyzerRequestState>();
-    let path_modules = parent
-        .filter(|state| {
-            state
-                .context
-                .as_ref()
-                .and_then(|parent| parent.request_cache_domain())
-                == context.request_cache_domain()
-        })
-        .map(|state| Arc::clone(&state.path_modules))
-        .unwrap_or_default();
+    let path_modules = context
+        .path_module_failures_override
+        .clone()
+        .unwrap_or_else(|| {
+            parent
+                .filter(|state| {
+                    state
+                        .context
+                        .as_ref()
+                        .and_then(|parent| parent.request_cache_domain())
+                        == context.request_cache_domain()
+                })
+                .map(|state| Arc::clone(&state.path_modules))
+                .unwrap_or_default()
+        });
     // A scoped frame's verdict destinations are exactly its read destinations.
     // Metadata scopes inherit that frame; empty and transported frames mask it.
     ReadAttributionGuard {
@@ -7807,12 +8474,7 @@ pub(crate) fn path_module_request_failure_cell(
     language: crate::Language,
 ) -> Option<PathModuleFailureCell> {
     let state = carried_context::request_state::<AnalyzerRequestState>()?;
-    let mut cells = state
-        .path_modules
-        .0
-        .lock()
-        .expect("request path-module failure lock poisoned");
-    Some(Arc::clone(cells.entry(language).or_default()))
+    Some(state.path_modules.cell_for(language))
 }
 
 pub(super) fn innermost_read_ledger() -> Option<Arc<crate::analyzer::ReadLedger>> {
@@ -8080,20 +8742,12 @@ impl<'a> AnalyzerQueryScope<'a> {
     /// Retained fills share request memos isolated from the ordinary request domain.
     #[doc(hidden)]
     pub fn for_retained_fill(analyzer: &'a dyn IAnalyzer) -> Self {
-        static NEXT_DOMAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut context = AnalyzerQueryContext::default();
         context.fill_local_memos = Some(FillLocalMemos::default());
         context.request_cache_domain = Some(
             context
                 .retained_fill_domain
-                .get_or_init(|| {
-                    let id = NEXT_DOMAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    assert_ne!(id, 0, "request cache domain identity exhausted");
-                    Arc::new(RequestCacheDomain {
-                        id,
-                        registries: Mutex::new(DomainRegistries::default()),
-                    })
-                })
+                .get_or_init(RequestCacheDomain::new)
                 .clone(),
         );
         Self::with_context(analyzer, context)
@@ -8259,6 +8913,27 @@ impl<'a> AnalyzerQueryScope<'a> {
             .collect()
     }
 
+    #[doc(hidden)]
+    pub fn has_rust_placement_unpublished(&self) -> bool {
+        self.context.has_rust_placement_unpublished()
+    }
+
+    #[doc(hidden)]
+    pub fn observed_rust_placement_unpublished(&self) -> bool {
+        self.context.observed_rust_placement_unpublished()
+    }
+
+    /// The Rust placement stop captured by this scope's own derivation, if any.
+    /// The attempt-wide flag is deliberately not consulted: it may describe an
+    /// earlier, unrelated read in the same attempt.
+    pub fn captured_rust_placement_stop(
+        &self,
+    ) -> Option<brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop> {
+        self.context.captured_rust_placement_unpublished().then_some(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementUnpublished,
+        )
+    }
+
     /// Number of distinct captured causes, without cloning or sorting them.
     #[doc(hidden)]
     pub fn captured_read_incompleteness_count(&self) -> usize {
@@ -8305,7 +8980,6 @@ impl<'a> AnalyzerQueryScope<'a> {
         causes
     }
 
-    #[cfg(test)]
     pub(crate) fn captured_completion(&self) -> super::query_content::CapturedCompletion {
         let causes = self.captured_causes();
         let completion = self.context.lock_completion();
@@ -10987,6 +11661,201 @@ fn autocomplete_rank(code_unit: &CodeUnit) -> usize {
 }
 
 #[cfg(test)]
+mod request_model_view_activation_tests {
+    use super::*;
+    use crate::analyzer::semantic_model::overlay::test_support::overlay;
+    use crate::analyzer::semantic_model::{
+        ActiveSemanticModelSnapshot, SemanticModelActivationRead, SemanticModelInput,
+        SemanticModelOverlayStatus as Status, SemanticModelWarmStage as Stage,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    struct MismatchedAnalyzer {
+        inner: crate::analyzer::MultiAnalyzer,
+        read: SemanticModelActivationRead,
+        snapshot: Arc<ActiveSemanticModelSnapshot>,
+        overlay: crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
+    }
+    impl super::CodeUnitIndex for MismatchedAnalyzer {
+        fn project(&self) -> &dyn crate::analyzer::Project {
+            self.inner.project()
+        }
+        fn languages(&self) -> std::collections::BTreeSet<crate::Language> {
+            std::collections::BTreeSet::from([crate::Language::Rust])
+        }
+        fn all_declarations(&self) -> Box<dyn Iterator<Item = super::CodeUnit> + '_> {
+            self.inner.all_declarations()
+        }
+        fn search_definitions(
+            &self,
+            pattern: &str,
+            auto_quote: bool,
+        ) -> std::collections::BTreeSet<super::CodeUnit> {
+            self.inner.search_definitions(pattern, auto_quote)
+        }
+        fn enclosing_code_unit(
+            &self,
+            file: &super::ProjectFile,
+            range: &super::Range,
+        ) -> Option<super::CodeUnit> {
+            self.inner.enclosing_code_unit(file, range)
+        }
+        fn enclosing_code_unit_for_lines(
+            &self,
+            file: &super::ProjectFile,
+            start: usize,
+            end: usize,
+        ) -> Option<super::CodeUnit> {
+            self.inner.enclosing_code_unit_for_lines(file, start, end)
+        }
+        fn get_skeleton(&self, unit: &super::CodeUnit) -> Option<String> {
+            self.inner.get_skeleton(unit)
+        }
+        fn get_skeleton_header(&self, unit: &super::CodeUnit) -> Option<String> {
+            self.inner.get_skeleton_header(unit)
+        }
+        fn get_sources(
+            &self,
+            unit: &super::CodeUnit,
+            comments: bool,
+        ) -> std::collections::BTreeSet<String> {
+            self.inner.get_sources(unit, comments)
+        }
+    }
+    impl super::IAnalyzer for MismatchedAnalyzer {
+        fn update_with_listing(
+            &self,
+            _files: &std::collections::BTreeSet<super::ProjectFile>,
+            _listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Self {
+            unimplemented!()
+        }
+        fn update_all(&self) -> Self {
+            unimplemented!()
+        }
+        fn is_access_expression(
+            &self,
+            file: &super::ProjectFile,
+            start: usize,
+            end: usize,
+        ) -> bool {
+            self.inner.is_access_expression(file, start, end)
+        }
+        fn find_nearest_declaration(
+            &self,
+            file: &super::ProjectFile,
+            start: usize,
+            end: usize,
+            ident: &str,
+        ) -> Option<super::DeclarationInfo> {
+            self.inner.find_nearest_declaration(file, start, end, ident)
+        }
+        fn active_query_semantic_model_input(&self) -> Option<SemanticModelInput> {
+            Some(SemanticModelInput::Activation(self.read.clone()))
+        }
+        fn active_query_semantic_model_snapshot(
+            &self,
+        ) -> Option<Option<Arc<ActiveSemanticModelSnapshot>>> {
+            Some(Some(self.snapshot.clone()))
+        }
+        fn active_query_semantic_model_overlay_read(
+            &self,
+        ) -> Option<crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead> {
+            Some(self.overlay.clone())
+        }
+    }
+
+    #[test]
+    #[hardwon("#21304: frozen snapshot and overlay overrides may disagree with the activation")]
+    fn request_view_refuses_mismatched_snapshot_and_overlay() {
+        use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+        let first =
+            ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::new(overlay(vec![], vec![])));
+        let second =
+            ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::new(overlay(vec![], vec![])));
+        let read = SemanticModelActivationRead::for_test(Some(first.clone()), Status::Ready);
+        let mut analyzer = MismatchedAnalyzer {
+            inner: crate::analyzer::MultiAnalyzer::default(),
+            read,
+            snapshot: first.clone(),
+            overlay: SemanticModelOverlayRead::Published(
+                second.semantic_model_overlay().unwrap().clone(),
+            ),
+        };
+        assert!(matches!(
+            pin_request_model_view(&analyzer),
+            Err(IncompatibleSelectedModelSnapshot)
+        ));
+        analyzer.snapshot = second;
+        assert!(matches!(
+            pin_request_model_view(&analyzer),
+            Err(IncompatibleSelectedModelSnapshot)
+        ));
+        analyzer.snapshot = first.clone();
+        analyzer.overlay =
+            SemanticModelOverlayRead::Published(first.semantic_model_overlay().unwrap().clone());
+        assert!(pin_request_model_view(&analyzer).is_ok());
+    }
+
+    #[test]
+    #[hardwon("#21304: incomplete activation retained or aliased a memoized model view")]
+    fn request_view_accepts_only_complete_distinct_activation_inputs() {
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let snapshot =
+            ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::new(overlay(vec![], vec![])));
+        let pin = |input| {
+            let _scope = AnalyzerQueryScope::with_semantic_model_input(&analyzer, input);
+            pin_request_model_view(&analyzer).map(|view| view.identity())
+        };
+        let input = |snapshot, status| {
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(snapshot, status))
+        };
+        let pending = || Status::Pending {
+            stage: Stage::SelectedNotPublished,
+            pending_acquisitions: vec![],
+            shipped_pack_acquisition: None,
+        };
+        let unavailable = || Status::Unavailable {
+            reason: "failed".into(),
+            budget: None,
+        };
+        let partial = || Status::Partial {
+            reasons: vec!["partial".into()],
+        };
+        for status in [pending(), unavailable(), partial()] {
+            assert!(matches!(
+                pin(input(None, status.clone())),
+                Err(IncompatibleSelectedModelSnapshot)
+            ));
+            assert!(matches!(
+                pin(input(Some(snapshot.clone()), status)),
+                Err(IncompatibleSelectedModelSnapshot)
+            ));
+        }
+        assert_eq!(pin(SemanticModelInput::ModelFree).unwrap(), None);
+        let no_models = input(None, Status::NoModels);
+        let empty = input(Some(snapshot.clone()), Status::NoModels);
+        let ready = input(Some(snapshot), Status::Ready);
+        let a = pin(no_models.clone()).unwrap().unwrap();
+        let b = pin(empty).unwrap().unwrap();
+        let c = pin(ready).unwrap().unwrap();
+        assert_eq!(a, pin(no_models).unwrap().unwrap());
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        // A Ready read whose snapshot has no declaration overlay reads as
+        // Unavailable: an incomplete view, not a settled absence.
+        let overlayless = ActiveSemanticModelSnapshot::for_test_with_active_models_only(Arc::new(
+            crate::analyzer::semantic_model::ResolvedActiveSemanticModels::default(),
+        ));
+        assert!(matches!(
+            pin(input(Some(overlayless), Status::Ready)),
+            Err(IncompatibleSelectedModelSnapshot)
+        ));
+    }
+}
+
+#[cfg(test)]
 mod host_activation_context_tests {
     use super::*;
     use crate::analyzer::semantic_model::{
@@ -11023,6 +11892,559 @@ mod host_activation_context_tests {
 
 #[cfg(test)]
 mod read_ledger_scope_tests {
+    struct ColdPlacementAnalyzer(crate::analyzer::MultiAnalyzer, bool);
+
+    impl super::CodeUnitIndex for ColdPlacementAnalyzer {
+        fn project(&self) -> &dyn crate::analyzer::Project {
+            self.0.project()
+        }
+        fn languages(&self) -> std::collections::BTreeSet<crate::Language> {
+            std::collections::BTreeSet::from([crate::Language::Rust])
+        }
+        fn all_declarations(&self) -> Box<dyn Iterator<Item = super::CodeUnit> + '_> {
+            self.0.all_declarations()
+        }
+        fn search_definitions(
+            &self,
+            pattern: &str,
+            auto_quote: bool,
+        ) -> std::collections::BTreeSet<super::CodeUnit> {
+            self.0.search_definitions(pattern, auto_quote)
+        }
+        fn enclosing_code_unit(
+            &self,
+            file: &super::ProjectFile,
+            range: &super::Range,
+        ) -> Option<super::CodeUnit> {
+            self.0.enclosing_code_unit(file, range)
+        }
+        fn enclosing_code_unit_for_lines(
+            &self,
+            file: &super::ProjectFile,
+            start: usize,
+            end: usize,
+        ) -> Option<super::CodeUnit> {
+            self.0.enclosing_code_unit_for_lines(file, start, end)
+        }
+        fn get_skeleton(&self, unit: &super::CodeUnit) -> Option<String> {
+            self.0.get_skeleton(unit)
+        }
+        fn get_skeleton_header(&self, unit: &super::CodeUnit) -> Option<String> {
+            self.0.get_skeleton_header(unit)
+        }
+        fn get_sources(
+            &self,
+            unit: &super::CodeUnit,
+            comments: bool,
+        ) -> std::collections::BTreeSet<String> {
+            self.0.get_sources(unit, comments)
+        }
+    }
+    impl super::IAnalyzer for ColdPlacementAnalyzer {
+        fn update_with_listing(
+            &self,
+            files: &std::collections::BTreeSet<super::ProjectFile>,
+            listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Self {
+            Self(self.0.update_with_listing(files, listing), self.1)
+        }
+        fn update_all(&self) -> Self {
+            Self(self.0.update_all(), self.1)
+        }
+        fn is_access_expression(
+            &self,
+            file: &super::ProjectFile,
+            start: usize,
+            end: usize,
+        ) -> bool {
+            self.0.is_access_expression(file, start, end)
+        }
+        fn find_nearest_declaration(
+            &self,
+            file: &super::ProjectFile,
+            start: usize,
+            end: usize,
+            ident: &str,
+        ) -> Option<super::DeclarationInfo> {
+            self.0.find_nearest_declaration(file, start, end, ident)
+        }
+        fn rust_declaration_placement_ready(&self) -> bool {
+            self.1
+        }
+        fn begin_query(&self, context: &std::sync::Arc<super::AnalyzerQueryContext>) {
+            self.0.begin_query(context);
+        }
+        fn end_query(&self, context: &std::sync::Arc<super::AnalyzerQueryContext>) {
+            self.0.end_query(context);
+        }
+        fn record_query_incomplete(&self, reason: super::QueryReadIncomplete) {
+            self.0.record_query_incomplete(reason);
+        }
+        fn current_thread_read_ledger(
+            &self,
+        ) -> Option<std::sync::Arc<crate::analyzer::ReadLedger>> {
+            self.0.current_thread_read_ledger()
+        }
+    }
+
+    #[test]
+    fn placement_retry_refuses_second_unpublished_attempt() {
+        use super::*;
+        use crate::analyzer::{MultiAnalyzer, resolution_backfill::ResolutionEnsureOutcome};
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        let analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        let mut attempts = 0;
+        let result = run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                attempts += 1;
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
+                });
+                "raw"
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default())),
+            |outcome, second| {
+                assert!(matches!(
+                    outcome,
+                    RustPlacementRetryUnready::InvalidatedAfterEnsure
+                ));
+                assert_eq!(second, "raw");
+                ("refused", false)
+            },
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(result, "refused");
+    }
+
+    #[test]
+    fn placement_retry_is_scoped_to_its_analyzer_owner() {
+        use super::*;
+        use crate::analyzer::{MultiAnalyzer, resolution_backfill::ResolutionEnsureOutcome};
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        let outer_analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        let endpoint = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        assert_ne!(
+            outer_analyzer.rust_placement_retry_owner(),
+            endpoint.rust_placement_retry_owner()
+        );
+        let stop = || QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        };
+        let outer_scope = AnalyzerQueryScope::capturing_read_incompleteness(&outer_analyzer);
+        let (mut outer_attempts, mut endpoint_attempts, mut endpoint_ensures) = (0, 0, 0);
+        run_with_rust_placement_retry(
+            &outer_analyzer,
+            None,
+            || {
+                outer_attempts += 1;
+                run_with_rust_placement_retry(
+                    &endpoint,
+                    None,
+                    || {
+                        endpoint_attempts += 1;
+                        if endpoint_attempts == 1 {
+                            endpoint.record_query_incomplete(stop());
+                        }
+                    },
+                    || {
+                        endpoint_ensures += 1;
+                        Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default()))
+                    },
+                    |_, _| panic!("endpoint should become ready"),
+                );
+            },
+            || -> Result<ResolutionEnsureOutcome, StoreError> { panic!("outer should not retry") },
+            |_, _| panic!("outer should not refuse"),
+        );
+        assert_eq!(
+            (outer_attempts, endpoint_attempts, endpoint_ensures),
+            (1, 2, 1)
+        );
+        assert!(outer_scope.captured_read_incompleteness().is_empty());
+
+        let mut outer_attempts = 0;
+        run_with_rust_placement_retry(
+            &outer_analyzer,
+            None,
+            || {
+                outer_attempts += 1;
+                run_with_rust_placement_retry(
+                    &endpoint,
+                    None,
+                    || endpoint.record_query_incomplete(stop()),
+                    || {
+                        Ok::<_, StoreError>(ResolutionEnsureOutcome::NotPrepared {
+                            missing_count: 1,
+                        })
+                    },
+                    |_, value| (value, true),
+                );
+            },
+            || -> Result<ResolutionEnsureOutcome, StoreError> {
+                panic!("replayed endpoint stop must not retry outer")
+            },
+            |_, _| panic!("outer should not refuse"),
+        );
+        assert_eq!(outer_attempts, 1);
+        assert!(
+            outer_scope.has_rust_placement_unpublished(),
+            "endpoint refusal remains visible"
+        );
+
+        let mut same_attempts = 0;
+        run_with_rust_placement_retry(
+            &outer_analyzer,
+            None,
+            || {
+                same_attempts += 1;
+                run_with_rust_placement_retry(
+                    &outer_analyzer,
+                    None,
+                    || {
+                        if same_attempts == 1 {
+                            outer_analyzer.record_query_incomplete(stop());
+                        }
+                    },
+                    || -> Result<ResolutionEnsureOutcome, StoreError> {
+                        panic!("same owner must not prepare twice")
+                    },
+                    |_, _| panic!("same owner"),
+                );
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default())),
+            |_, _| panic!("outer ready"),
+        );
+        assert_eq!(same_attempts, 2);
+    }
+
+    #[test]
+    fn placement_retry_isolates_and_replays_provider_stop_work() {
+        use super::*;
+        use crate::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        use crate::analyzer::{CodeUnit, CodeUnitType, MultiAnalyzer, ProjectFile};
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+
+        let analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        let target = CodeUnit::new(
+            ProjectFile::new(
+                std::env::temp_dir(),
+                std::path::PathBuf::from("Target.java"),
+            ),
+            CodeUnitType::Class,
+            "pkg",
+            "Target",
+        );
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        record_provider_stop_usage_work(&analyzer, &target, 2, 1);
+        let mut attempts = 0;
+        run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    assert!(
+                        !provider_stop_recorded(),
+                        "probe must not see its outer provider stop"
+                    );
+                    record_provider_stop_usage_work(&analyzer, &target, 9, 7);
+                    observe_rust_placement_unpublished();
+                    analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                        stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
+                    });
+                }
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default())),
+            |_, _| panic!("ready"),
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            provider_stop_usage_work(&target),
+            (2, 1),
+            "discarded work leaked"
+        );
+        drop(outer);
+
+        let _outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                record_provider_stop_usage_work(&analyzer, &target, 9, 7);
+            },
+            || panic!("retained attempt needs no ensure"),
+            |_: RustPlacementRetryUnready<StoreError>, _| panic!("retained"),
+        );
+        assert!(provider_stop_recorded());
+        assert_eq!(provider_stop_usage_work(&target), (9, 7));
+    }
+
+    #[test]
+    fn discarded_rust_placement_attempt_isolated_from_policy_and_memos() {
+        use super::*;
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
+
+        let analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), false);
+        let evaluation = Arc::new(carried_context::EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let policy = Arc::new(PolicyCompletionOwner::default());
+        let _policy = policy.install();
+        let ledger = Arc::new(crate::analyzer::ReadLedger::new());
+        let mut context = AnalyzerQueryContext::with_read_ledger(Arc::clone(&ledger));
+        context.completion = Mutex::new(QueryCompletion::capturing());
+        let outer = AnalyzerQueryScope::with_context(&analyzer, context);
+        let outer_memo = path_module_request_failure_cell(crate::Language::Rust).unwrap();
+        let mut domains = Vec::new();
+        let value = run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                domains.push(current_request_cache_domain());
+                let memo = path_module_request_failure_cell(crate::Language::Rust).unwrap();
+                if domains.len() == 1 {
+                    *memo.lock().unwrap() = Some(StoreError::new("discarded memo"));
+                    analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                        stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
+                    });
+                    current_query_context()
+                        .unwrap()
+                        .record_store_error(StoreError::new("discarded attempt"));
+                } else {
+                    assert!(
+                        memo.lock().unwrap().is_none(),
+                        "attempt one memo leaked into the retry"
+                    );
+                }
+                42
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default())),
+            |_, _| panic!("ready ensure should retry"),
+        );
+        assert_eq!(value, 42);
+        assert_eq!(domains.len(), 2);
+        assert!(domains[0].is_some());
+        assert_ne!(domains[0], domains[1]);
+        assert_eq!(evaluation.verdict(), ReuseVerdict::Content);
+        assert_eq!(ledger.execution_dependences(), 0);
+        assert!(policy.errors().is_empty());
+        assert!(outer.captured_read_incompleteness().is_empty());
+        assert!(outer.store_error().is_none());
+        assert!(outer_memo.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn ready_rust_placement_preserves_request_cache_domain_and_isolates_midflight_retry() {
+        use super::*;
+        use crate::analyzer::{MultiAnalyzer, resolution_backfill::ResolutionEnsureOutcome};
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
+        let analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        let evaluation = Arc::new(carried_context::EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let policy = Arc::new(PolicyCompletionOwner::default());
+        let _policy = policy.install();
+        let ledger = Arc::new(crate::analyzer::ReadLedger::new());
+        let mut context = AnalyzerQueryContext::with_read_ledger(Arc::clone(&ledger));
+        context.completion = Mutex::new(QueryCompletion::capturing());
+        let outer = AnalyzerQueryScope::with_context(&analyzer, context);
+        let outer_memo = path_module_request_failure_cell(crate::Language::Rust).unwrap();
+        let js_cell = path_module_request_failure_cell(crate::Language::JavaScript).unwrap();
+        let _held = js_cell.lock().unwrap();
+        let mut domains = Vec::new();
+        let result = run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                domains.push(current_request_cache_domain());
+                let memo = path_module_request_failure_cell(crate::Language::Rust).unwrap();
+                if domains.len() == 1 {
+                    assert!(!Arc::ptr_eq(&memo, &outer_memo));
+                    *memo.lock().unwrap() = Some(StoreError::new("discarded memo"));
+                    analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                        stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
+                    });
+                    current_query_context()
+                        .unwrap()
+                        .record_store_error(StoreError::new("discarded"));
+                } else {
+                    assert!(memo.lock().unwrap().is_none());
+                }
+                42
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default())),
+            |_, _| panic!("ready"),
+        );
+        assert_eq!(result, 42);
+        assert_eq!(domains[0], None);
+        assert!(domains[1].is_some());
+        assert_eq!(evaluation.verdict(), ReuseVerdict::Content);
+        assert_eq!(ledger.execution_dependences(), 0);
+        assert!(policy.errors().is_empty());
+        assert!(outer.captured_read_incompleteness().is_empty());
+        assert!(outer.store_error().is_none());
+        assert!(outer_memo.lock().unwrap().is_none());
+        run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                let memo = path_module_request_failure_cell(crate::Language::Rust).unwrap();
+                *memo.lock().unwrap() = Some(StoreError::new("retained"));
+            },
+            || panic!("retained attempt does not ensure"),
+            |_: RustPlacementRetryUnready<StoreError>, _| panic!("retained"),
+        );
+        assert!(
+            outer_memo
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("retained")
+        );
+        run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                let memo = path_module_request_failure_cell(crate::Language::Rust).unwrap();
+                assert!(
+                    memo.lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .to_string()
+                        .contains("retained")
+                );
+            },
+            || panic!("retained attempt does not ensure"),
+            |_: RustPlacementRetryUnready<StoreError>, _| panic!("retained"),
+        );
+    }
+
+    #[test]
+    fn nested_candidate_scope_notifies_outer_placement_retry() {
+        use super::*;
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        let analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let mut attempts = 0;
+        let answer = run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                attempts += 1;
+                let result = complete_independent_answer(&analyzer, || {
+                    if attempts == 1 {
+                        observe_rust_placement_unpublished();
+                        analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                            stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                            scope: QueryReadIncomplete::GLOBAL_STOP,
+                        });
+                    }
+                    attempts
+                })
+                .unwrap();
+                if attempts == 1 {
+                    assert!(result.is_err());
+                }
+                attempts
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default())),
+            |_, _| panic!("ready ensure should retry"),
+        );
+        assert_eq!(answer, 2);
+        assert!(outer.captured_read_incompleteness().is_empty());
+    }
+
+    #[test]
+    fn retained_retry_attempt_forwards_unrelated_completion_and_policy_failure() {
+        use super::*;
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+        let analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        let policy = Arc::new(PolicyCompletionOwner::default());
+        let _policy = policy.install();
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let answer = run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                    scope: QueryReadIncomplete::GLOBAL_STOP,
+                });
+                analyzer.record_query_incomplete(QueryReadIncomplete::SemanticModelsPending);
+                current_query_context()
+                    .unwrap()
+                    .record_store_error(StoreError::new("retained attempt"));
+                7
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::NotPrepared { missing_count: 1 }),
+            |_, answer| (answer, true),
+        );
+        assert_eq!(answer, 7);
+        assert!(outer.has_rust_placement_unpublished());
+        assert!(
+            outer
+                .captured_read_incompleteness()
+                .contains(&QueryReadIncomplete::SemanticModelsPending)
+        );
+        assert_eq!(
+            outer.store_error(),
+            Some(StoreError::new("retained attempt"))
+        );
+        assert_eq!(policy.errors().len(), 1);
+    }
+
+    #[test]
+    fn successful_rust_retry_preserves_unrelated_second_attempt_failure() {
+        use super::*;
+        use crate::analyzer::MultiAnalyzer;
+        use crate::analyzer::resolution_backfill::ResolutionEnsureOutcome;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+
+        let analyzer = ColdPlacementAnalyzer(MultiAnalyzer::default(), true);
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let mut attempts = 0;
+        let result = run_with_rust_placement_retry(
+            &analyzer,
+            None,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                        stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+                        scope: QueryReadIncomplete::GLOBAL_STOP,
+                    });
+                } else {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::SemanticModelsPending);
+                }
+                attempts
+            },
+            || Ok::<_, StoreError>(ResolutionEnsureOutcome::Ready(Default::default())),
+            |_, _| panic!("ready ensure must retry"),
+        );
+        assert_eq!(result, 2);
+        assert!(!scope.has_rust_placement_unpublished());
+        assert!(
+            scope
+                .captured_read_incompleteness()
+                .contains(&QueryReadIncomplete::SemanticModelsPending)
+        );
+    }
 
     fn cache_build_forwards_direct_completion_and_waiter_replay() {
         use super::{AnalyzerQueryScope, QueryReadIncomplete, current_query_context};
@@ -13084,6 +14506,60 @@ mod read_ledger_scope_tests {
     /// request (#11936): every nested scope of the request shares it, so the
     /// first selection holds for the request, and the next request's root
     /// starts with an empty table, so admission runs again.
+    #[test]
+    fn provider_stop_capture_is_scoped_and_propagates_to_parent() {
+        use super::{
+            AnalyzerQueryScope, IAnalyzer, QueryReadIncomplete, capture_provider_stop_during,
+        };
+        use crate::analyzer::MultiAnalyzer;
+        let analyzer = MultiAnalyzer::default();
+        let parent = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (_, stopped) = capture_provider_stop_during(&analyzer, || {
+            analyzer.record_query_incomplete(QueryReadIncomplete::ProviderNotPrepared);
+        });
+        assert!(stopped);
+        let (_, sibling_stopped) = capture_provider_stop_during(&analyzer, || {});
+        assert!(
+            !sibling_stopped,
+            "a previous sibling stop is not this fill's stop"
+        );
+        assert!(
+            parent
+                .captured_read_incompleteness()
+                .iter()
+                .any(|cause| matches!(
+                    cause.base_cause(),
+                    QueryReadIncomplete::ProviderNotPrepared
+                ))
+        );
+    }
+
+    #[test]
+    fn provider_stop_usage_work_is_scoped_by_capture_and_target() {
+        use super::{
+            AnalyzerQueryScope, provider_stop_usage_work, record_provider_stop_usage_work,
+        };
+        use crate::analyzer::{CodeUnit, CodeUnitType, MultiAnalyzer, ProjectFile};
+        let analyzer = MultiAnalyzer::default();
+        let path = ProjectFile::new(
+            std::env::temp_dir(),
+            std::path::PathBuf::from("Target.java"),
+        );
+        let target = CodeUnit::new(path, CodeUnitType::Class, "pkg", "Target");
+        let parent = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        {
+            let _child = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            record_provider_stop_usage_work(&analyzer, &target, 7, 3);
+            assert_eq!(provider_stop_usage_work(&target), (7, 3));
+        }
+        assert_eq!(provider_stop_usage_work(&target), (7, 3));
+        {
+            let _sibling = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert_eq!(provider_stop_usage_work(&target), (0, 0));
+        }
+        drop(parent);
+    }
+
     #[test]
     fn a_new_root_query_starts_an_empty_selection_table() {
         use super::{AnalyzerQueryScope, candidate_overlay_query_context};
@@ -17149,3 +18625,45 @@ mod request_listing_transport_tests {
 }
 
 pub(crate) mod gap_sweep_receipts;
+
+#[cfg(test)]
+mod rust_placement_scope_contract_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+
+    fn stop() -> QueryReadIncomplete {
+        QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Provider(ProviderProofStop::RustPlacementUnpublished),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        }
+    }
+
+    #[test]
+    fn detector_requires_a_sink_or_explicit_probe_guard() {
+        assert!(std::panic::catch_unwind(observe_rust_placement_unpublished).is_err());
+        {
+            let _guard = allow_unconsumed_rust_placement_stop_for_test();
+            observe_rust_placement_unpublished();
+        }
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let _scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        observe_rust_placement_unpublished();
+    }
+
+    #[test]
+    fn own_capture_is_precise_and_still_reaches_retry_owner() {
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let outer = AnalyzerQueryScope::with_context(
+            &analyzer,
+            AnalyzerQueryContext::default().with_outer_rust_placement_retry(0),
+        );
+        record_query_incomplete_on_current_contexts(stop());
+        assert!(outer.observed_rust_placement_unpublished());
+        let inner = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        assert!(inner.captured_rust_placement_stop().is_none());
+        record_query_incomplete_on_current_contexts(stop());
+        assert!(inner.captured_rust_placement_stop().is_some());
+        assert!(outer.captured_rust_placement_stop().is_some());
+        assert!(outer.observed_rust_placement_unpublished());
+    }
+}

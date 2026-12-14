@@ -445,6 +445,18 @@ fn route_summary_targets_with_cancellation(
             continue;
         }
 
+        if is_non_rust_selector_target(
+            analyzer,
+            target,
+            split_path_qualified_definition_selector(analyzer, target).as_ref(),
+        ) || matches!(
+            split_path_qualified_definition_selector(analyzer, target),
+            Some(PathQualifiedSelector::Resolved { .. })
+        ) {
+            symbol_targets.push(target.to_string());
+            continue;
+        }
+
         if let Some(listing) = package_listing(analyzer, target) {
             let key = (listing.kind, listing.target.clone());
             if listed_containers.insert(key) {
@@ -746,28 +758,52 @@ fn summarize_symbol_targets_with_cancellation(
             split_workspace_definition_selector(analyzer, &target),
             DefinitionSelector::FileAnchored { .. }
         );
+        let keep_going = || {
+            !cancellation
+                .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
+        };
+        let budget = FuzzyResolveBudget::new(&keep_going, SYMBOL_TOOL_MAX_RESOLUTION_CANDIDATES);
+        let non_rust_qualified = is_non_rust_path_qualified_selector(
+            analyzer,
+            &target,
+            split_path_qualified_definition_selector(analyzer, &target).as_ref(),
+        );
+        let non_rust_file_target = is_non_rust_source_file_target(&target);
         if !file_anchored && (target.contains('/') || target.contains('\\')) {
-            match resolve_selectable_definitions(
+            match resolve_selectable_definitions_bounded(
                 analyzer,
                 token,
                 &target,
-                exact_codeunit_resolution,
+                budget,
+                |analyzer, lookup| exact_codeunit_resolution_bounded(analyzer, lookup, budget),
             ) {
-                SelectableDefinitionResolution::Resolved(code_units) => {
-                    extend_symbol_summaries(
-                        analyzer,
-                        &target,
-                        code_units,
-                        &mut summaries,
-                        &mut not_found,
-                    );
+                Err(FuzzyResolveStop::TooManyCandidates { total, limit }) => {
+                    too_broad.push(too_broad_resolution_candidates(&target, total, limit));
                     continue;
                 }
-                SelectableDefinitionResolution::Ambiguous(item) => {
-                    ambiguous.push(item);
-                    continue;
-                }
-                SelectableDefinitionResolution::NotFound(_) => {}
+                Err(FuzzyResolveStop::Cancelled) => break,
+                Ok(resolution) => match resolution {
+                    SelectableDefinitionResolution::Resolved(code_units) => {
+                        extend_symbol_summaries(
+                            analyzer,
+                            &target,
+                            code_units,
+                            &mut summaries,
+                            &mut not_found,
+                        );
+                        continue;
+                    }
+                    SelectableDefinitionResolution::Ambiguous(item) => {
+                        ambiguous.push(item);
+                        continue;
+                    }
+                    SelectableDefinitionResolution::NotFound(item) => {
+                        if non_rust_qualified {
+                            not_found.push(item);
+                            continue;
+                        }
+                    }
+                },
             }
         }
         if !file_anchored
@@ -777,43 +813,46 @@ fn summarize_symbol_targets_with_cancellation(
             not_found.push(file_not_found_input(target));
             continue;
         }
-        if looks_like_explicit_source_file_target(&target) {
-            match resolve_selectable_definitions(
+        if looks_like_explicit_source_file_target(&target) || non_rust_file_target {
+            match resolve_selectable_definitions_bounded(
                 analyzer,
                 token,
                 &target,
-                exact_codeunit_resolution,
+                budget,
+                |analyzer, lookup| exact_codeunit_resolution_bounded(analyzer, lookup, budget),
             ) {
-                SelectableDefinitionResolution::Resolved(code_units) => {
-                    extend_symbol_summaries(
-                        analyzer,
-                        &target,
-                        code_units,
-                        &mut summaries,
-                        &mut not_found,
-                    );
+                Err(FuzzyResolveStop::TooManyCandidates { total, limit }) => {
+                    too_broad.push(too_broad_resolution_candidates(&target, total, limit));
                     continue;
                 }
-                SelectableDefinitionResolution::Ambiguous(item) => {
-                    ambiguous.push(item);
-                    continue;
-                }
-                SelectableDefinitionResolution::NotFound(_) => {
-                    // Literal and pattern routing has already proved this is not
-                    // a workspace file. Exact symbols, including slash-bearing
-                    // Go names, had precedence above. Do not send an explicit
-                    // missing source path through workspace-wide fuzzy lookup
-                    // (#1430).
-                    not_found.push(file_not_found_input(target));
-                    continue;
-                }
+                Err(FuzzyResolveStop::Cancelled) => break,
+                Ok(resolution) => match resolution {
+                    SelectableDefinitionResolution::Resolved(code_units) => {
+                        extend_symbol_summaries(
+                            analyzer,
+                            &target,
+                            code_units,
+                            &mut summaries,
+                            &mut not_found,
+                        );
+                        continue;
+                    }
+                    SelectableDefinitionResolution::Ambiguous(item) => {
+                        ambiguous.push(item);
+                        continue;
+                    }
+                    SelectableDefinitionResolution::NotFound(_) => {
+                        // Literal and pattern routing has already proved this is not
+                        // a workspace file. Exact symbols, including slash-bearing
+                        // Go names, had precedence above. Do not send an explicit
+                        // missing source path through workspace-wide fuzzy lookup
+                        // (#1430).
+                        not_found.push(file_not_found_input(target));
+                        continue;
+                    }
+                },
             }
         }
-        let keep_going = || {
-            !cancellation
-                .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
-        };
-        let budget = FuzzyResolveBudget::new(&keep_going, SYMBOL_TOOL_MAX_RESOLUTION_CANDIDATES);
         let resolution = resolve_selectable_definitions_bounded(
             analyzer,
             token,
@@ -901,6 +940,19 @@ pub fn get_summaries(analyzer: &dyn IAnalyzer, params: SummariesParams) -> Summa
 }
 
 pub fn get_summaries_with_cancellation(
+    analyzer: &dyn IAnalyzer,
+    params: SummariesParams,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> SummaryResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        cancellation,
+        || get_summaries_once(analyzer, params.clone(), cancellation),
+        |_, _| {},
+    )
+}
+
+fn get_summaries_once(
     analyzer: &dyn IAnalyzer,
     params: SummariesParams,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
@@ -1432,6 +1484,20 @@ fn summarize_routed_targets_with_cancellation(
 }
 
 pub fn list_symbols(analyzer: &dyn IAnalyzer, params: FilePatternsParams) -> SkimFilesResult {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || list_symbols_once(analyzer, params.clone()),
+        |result, detail| {
+            result.files.clear();
+            result.complete = false;
+            result.incomplete_reason = Some(SummaryIncompleteReason::StructureUnavailable);
+            result.note = Some(detail);
+        },
+    )
+}
+
+fn list_symbols_once(analyzer: &dyn IAnalyzer, params: FilePatternsParams) -> SkimFilesResult {
     // No fan-out budget: this tool answers with `total_files` and a "showing X
     // of Y" note computed from the whole match set, so cutting the expansion
     // short would make it report a number it did not measure. It still resolves
@@ -1849,6 +1915,18 @@ fn most_relevant_files_with_ranker<E: From<String>>(
 /// This is an internal retrieval primitive for semantic search. The public
 /// `most_relevant_files` tool keeps its history-plus-import behavior.
 pub fn most_relevant_files_history_only(
+    analyzer: &dyn IAnalyzer,
+    params: MostRelevantFilesParams,
+) -> Result<MostRelevantFilesResult, String> {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || most_relevant_files_history_only_once(analyzer, params.clone()),
+        |answer, detail| *answer = Err(detail),
+    )
+}
+
+fn most_relevant_files_history_only_once(
     analyzer: &dyn IAnalyzer,
     params: MostRelevantFilesParams,
 ) -> Result<MostRelevantFilesResult, String> {

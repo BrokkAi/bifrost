@@ -54,6 +54,17 @@ mod source_projection;
 mod knowledge;
 pub use knowledge::CppKnowledge;
 
+/// Allocation allowance for one C++ cache hash table: C++'s existing
+/// `2 * size_of::<T>() + 1` bytes per slot. This keeps the C++ eviction
+/// accounting unchanged; the shared `allocated_table_slot_bytes` estimate
+/// would give different byte counts.
+#[doc(hidden)]
+pub fn allocated_cpp_table_bytes<T>(capacity: usize) -> usize {
+    brokk_bifrost_core::allocation_size::allocation_size(
+        capacity.saturating_mul(2 * std::mem::size_of::<T>() + 1),
+    )
+}
+
 #[cfg(test)]
 mod grammar_test_support;
 

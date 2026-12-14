@@ -50,6 +50,10 @@ impl FactReferenceSiteMetadata {
             "reference site range must be ordered"
         );
         assert!(
+            site_kind.permits_receiver_origin(callable_receiver_origin),
+            "convention reference cannot have a super receiver"
+        );
+        assert!(
             callable_receiver_origin.is_none_or(|origin| {
                 origin.is_reference_valid(namespace, site_kind, unqualified)
             }),
@@ -178,7 +182,9 @@ impl FactReferenceSiteMetadata {
         if matches!(self.namespace, ResolutionNamespace::Callable)
             && matches!(
                 self.site_kind,
-                ResolutionSiteKind::CallableReference | ResolutionSiteKind::MemberReference
+                ResolutionSiteKind::CallableReference
+                    | ResolutionSiteKind::MemberReference
+                    | ResolutionSiteKind::ConventionReference
             )
         {
             self.receiver_origin()
@@ -2489,6 +2495,15 @@ pub struct SelectedUniverseEntry {
 /// direction flag: forward and reverse candidate indexes have different SQL
 /// shapes.
 pub trait BatchResolutionFragmentSource {
+    /// The committed Go publication for a demanded binder's remote mount.
+    /// None means no such publication is known, not proof of absence.
+    fn go_import_publication(
+        &self,
+        _definition: SemanticId,
+    ) -> StoreResult<Option<super::selected_context::GoRemoteImportPublication>> {
+        Ok(None)
+    }
+
     /// Whether a selected source declares the root. A source without an
     /// exhaustive selected inventory returns `NotReady`, which keeps the
     /// ordinary reference route.
@@ -3347,6 +3362,87 @@ mod tests {
                 ResolutionAnswer::new(Vec::new(), Vec::new(), ResolutionCompletion::Complete);
             assert!(batch.answer(reference).unwrap().targets().is_empty());
         }
+    }
+
+    #[test]
+    fn convention_reference_metadata_admits_callable_receiver_origin() {
+        let explicit = FactReferenceSiteMetadata::new(
+            ResolutionSiteId::new(1),
+            ResolutionNamespace::Callable,
+            ResolutionSiteKind::ConventionReference,
+            0,
+            1,
+            false,
+            None,
+            Some(ResolutionCallableReceiverOrigin::CurrentInstance),
+        );
+        assert_eq!(
+            explicit.site_kind(),
+            ResolutionSiteKind::ConventionReference
+        );
+        assert!(explicit.is_callable_reference());
+        assert_eq!(
+            explicit.callable_receiver_origin(),
+            Some(ResolutionCallableReceiverOrigin::CurrentInstance)
+        );
+        let implicit = FactReferenceSiteMetadata::new(
+            ResolutionSiteId::new(1),
+            ResolutionNamespace::Callable,
+            ResolutionSiteKind::ConventionReference,
+            0,
+            1,
+            true,
+            None,
+            Some(ResolutionCallableReceiverOrigin::Implicit),
+        );
+        assert_eq!(
+            implicit.site_kind(),
+            ResolutionSiteKind::ConventionReference
+        );
+        let unqualified_none = FactReferenceSiteMetadata::new(
+            ResolutionSiteId::new(1),
+            ResolutionNamespace::Callable,
+            ResolutionSiteKind::ConventionReference,
+            0,
+            1,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            unqualified_none.site_kind(),
+            ResolutionSiteKind::ConventionReference
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "convention reference cannot have a super receiver")]
+    fn convention_reference_metadata_rejects_super_receiver() {
+        FactReferenceSiteMetadata::new(
+            ResolutionSiteId::new(1),
+            ResolutionNamespace::Callable,
+            ResolutionSiteKind::ConventionReference,
+            0,
+            1,
+            false,
+            None,
+            Some(ResolutionCallableReceiverOrigin::Super),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "receiver origin requires a callable or field reference")]
+    fn convention_reference_value_metadata_rejects_receiver_origin() {
+        let _ = FactReferenceSiteMetadata::new(
+            ResolutionSiteId::new(1),
+            ResolutionNamespace::Value,
+            ResolutionSiteKind::ConventionReference,
+            0,
+            1,
+            false,
+            None,
+            Some(ResolutionCallableReceiverOrigin::ExplicitExpression),
+        );
     }
 
     #[test]

@@ -649,6 +649,20 @@ mod tests {
     use crate::analyzer::{AnalyzerConfig, TestProject};
     use brokk_bifrost_test_macros::hardwon;
 
+    fn prepare_rust_for_test(workspace: &crate::analyzer::WorkspaceAnalyzer) {
+        let token = crate::cancellation::CancellationToken::new();
+        let outcome = workspace
+            .ensure_resolution_for_languages(&[crate::analyzer::Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
+
     fn rust_fixture(source: &str) -> (tempfile::TempDir, WorkspaceAnalyzer, ProjectFile) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -662,6 +676,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        prepare_rust_for_test(&workspace);
         (temp, workspace, file)
     }
 
@@ -1502,6 +1517,7 @@ mod tests {
         let (_temp, workspace, file) = rust_fixture(
             "struct Record { field: i32 } enum Choice { One, Two } fn empty() {} fn also_empty() {}",
         );
+        prepare_rust_for_test(&workspace);
         assert!(workspace.analyzer().get_declarations(&file).len() > 1);
         let limits = CodeQueryExecutionLimits {
             max_fact_nodes: rust_facts(&workspace, &file).nodes().len(),

@@ -57,7 +57,9 @@ use brokk_bifrost_analysis::analyzer::store::structural_vocabulary::{
     StructuralFormatIdentity, structural_format_identity,
 };
 
-use brokk_bifrost_analysis::analyzer::semantic::structural_identity::StructuralNodeIndex;
+use brokk_bifrost_analysis::analyzer::semantic::structural_identity::{
+    StructuralNodeIndex, record_source_point, source_point,
+};
 
 use brokk_bifrost_analysis::analyzer::semantic::structural_identity::StructuralNodeIndexOutcome;
 
@@ -1937,16 +1939,12 @@ fn lower_procedure<'tree, 'targets>(
         builder.prospective_work().nested_entries,
     );
 
-    if spec.properties.is_async {
-        context.session.record_gap(
-            &mut builder,
-            entry,
-            SemanticGapSubject::Procedure,
-            SemanticCapability::AsyncSuspendResume,
-            SemanticGapKind::Unsupported,
-            "coroutine construction, scheduling, and event-loop behavior are not fully modeled",
-        )?;
-    }
+    // An async body is lowered like any other: each `await` is the shared
+    // suspend/resume scaffold, whose suspend publishes memory interference for
+    // the tasks the event loop may run there. Callers see a coroutine
+    // construction (`ProcedureInvocationKind::Deferred`), and only a direct
+    // await activates the body (#18156). Forms whose suspension is not lowered
+    // (`async for`, `async with`, async comprehensions) keep point gaps.
     if spec.properties.is_generator {
         context.session.record_gap(
             &mut builder,
@@ -5767,11 +5765,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "return_statement" => {
                 let values = runtime_expression_children(node);
-                let terminal = if values.is_empty() {
-                    entry
-                } else {
-                    self.session.add_node_point(builder, node, Vec::new())?
-                };
                 let route = builder
                     .resolve_completion(
                         scope,
@@ -5782,13 +5775,40 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             "return completion has no matching structured continuation".into(),
                         )
                     })?;
-                // Evaluate the expression before cleanup, but publish its saved
-                // value only if cleanup preserves this return. An abrupt cleanup
-                // can replace or cancel it without reaching this continuation.
-                let completion = if builder.cleanup_regions(&route).next().is_none() {
-                    terminal
-                } else {
+                let has_cleanup = builder.cleanup_regions(&route).next().is_some();
+                let terminal = if values.is_empty() {
+                    entry
+                } else if has_cleanup {
                     self.session.add_node_point(builder, node, Vec::new())?
+                } else {
+                    source_point(
+                        &mut self.session,
+                        builder,
+                        node,
+                        Vec::new(),
+                        self.structural_node_index,
+                    )?
+                };
+                // Cleanup can replace this return before its saved value is published.
+                let completion = if has_cleanup {
+                    source_point(
+                        &mut self.session,
+                        builder,
+                        node,
+                        Vec::new(),
+                        self.structural_node_index,
+                    )?
+                } else {
+                    if values.is_empty() {
+                        record_source_point(
+                            &mut self.session,
+                            builder,
+                            node,
+                            entry,
+                            self.structural_node_index,
+                        )?;
+                    }
+                    terminal
                 };
                 match values.as_slice() {
                     [] => self.publish_none_return(builder, completion)?,
@@ -5847,9 +5867,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "raise_statement" => {
                 let values = runtime_expression_children(node);
                 let terminal = if values.is_empty() {
+                    record_source_point(
+                        &mut self.session,
+                        builder,
+                        node,
+                        entry,
+                        self.structural_node_index,
+                    )?;
                     entry
                 } else {
-                    self.session.add_node_point(builder, node, Vec::new())?
+                    source_point(
+                        &mut self.session,
+                        builder,
+                        node,
+                        Vec::new(),
+                        self.structural_node_index,
+                    )?
                 };
                 let value = if let [source_node] = values.as_slice() {
                     let source = self.expression_value(
@@ -6351,7 +6384,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
         }
         match node.kind() {
-            "call" if self.proven_builtin_str_call(node) => {
+            "call" if !self.lowers_to_call_site(node) => {
                 self.builtin_str_expression(builder, node, entry, next, scope, stack)
             }
             "call" => self.call_expression(builder, node, entry, next, scope, stack),
@@ -6522,7 +6555,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 } else {
                     Some(self.loaded_member_read_claims(builder, node, result, scope, stack)?)
                 };
-                let load = self.session.add_node_point(builder, node, Vec::new())?;
+                let load = source_point(
+                    &mut self.session,
+                    builder,
+                    node,
+                    Vec::new(),
+                    self.structural_node_index,
+                )?;
                 let reached_load = match claims {
                     Some(claims) => {
                         self.session
@@ -6844,6 +6883,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     _ => false,
                 }
             });
+        // An assignment identity is meaningful only at its single binding write.
+        // Chained and destructuring assignments have multiple write points.
+        let single_binding = node.kind() == "assignment"
+            && bindings.len() == 1
+            && bindings[0].kind() == "identifier";
         let boundary = self.session.add_node_point(builder, node, Vec::new())?;
         let completion = if let Some(source_node) = source_node
             && !bindings.is_empty()
@@ -6865,6 +6909,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     PYTHON_UNKNOWN_UNPACK_ELEMENT,
                     scope,
                     stack,
+                )?;
+            }
+            if single_binding
+                && let Some(point) = completion
+                && builder
+                    .assignment_points_since(point)
+                    .any(|(_, write)| write == point)
+            {
+                record_source_point(
+                    &mut self.session,
+                    builder,
+                    node,
+                    point,
+                    self.structural_node_index,
                 )?;
             }
             if node.kind() == "named_expression"
@@ -9250,6 +9308,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.proven_builtin_call(call, "str", self.builtin_proofs.str)
     }
 
+    /// Whether `node` lowers to a semantic call site. A proven builtin `str`
+    /// call lowers to its argument-to-result flow instead.
+    fn lowers_to_call_site(&self, node: Node<'tree>) -> bool {
+        node.kind() == "call" && !self.proven_builtin_str_call(node)
+    }
+
     /// Lower a proven builtin `str(...)` call as a modeled boundary instead of
     /// an unresolved call site: each argument value flows to the call result,
     /// matching how the binary-operator lowering propagates operand values.
@@ -10027,9 +10091,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), PythonLoweringError> {
         let values = runtime_expression_children(node);
         let boundary = if values.is_empty() {
+            record_source_point(
+                &mut self.session,
+                builder,
+                node,
+                entry,
+                self.structural_node_index,
+            )?;
             entry
         } else {
-            self.session.add_node_point(builder, node, Vec::new())?
+            source_point(
+                &mut self.session,
+                builder,
+                node,
+                Vec::new(),
+                self.structural_node_index,
+            )?
         };
         if let Some(value_node) = values.first() {
             let value = self.expression_value(
@@ -10122,7 +10199,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let arguments = call_arguments(node);
         // A no-return annotation imported from another module is not a file-local proof.
         // Selected ICFG resolution may remove the normal transfer later.
-        let invoke = self.session.add_node_point(builder, node, Vec::new())?;
+        let invoke = source_point(
+            &mut self.session,
+            builder,
+            node,
+            Vec::new(),
+            self.structural_node_index,
+        )?;
         let normal = self.session.add_node_point(builder, node, Vec::new())?;
         let exceptional = self.session.add_node_point(builder, node, Vec::new())?;
         let callee = self.expression_value(builder, function, SemanticValueKind::Callable)?;
@@ -10437,6 +10520,22 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .add_await_scaffold(builder, awaited, result, |session, builder| {
                 session.add_node_mapping(builder, node)
             })?;
+        // Only `await f(...)` lowered as a call site can be a direct await
+        // whose callee body the analysis enters at this resume (#18156); the
+        // call binding opens every other callee's awaited result. Awaiting
+        // any other operand, a builtin lowered without a call site included,
+        // runs a stored or shared coroutine or an arbitrary awaitable's
+        // `__await__` that is not lowered here, so its result stays open.
+        if awaited_node.is_none_or(|awaited_node| !self.lowers_to_call_site(awaited_node)) {
+            self.session.record_gap(
+                builder,
+                normal,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::AsyncSuspendResume,
+                SemanticGapKind::Unsupported,
+                "awaiting a value other than a direct call result is not lowered",
+            )?;
+        }
         self.session.add_target_edge(builder, normal, next)?;
         self.abrupt(
             builder,
@@ -12700,6 +12799,72 @@ mod tests {
     use brokk_bifrost_core::analyzer::project::TestProject;
 
     use brokk_bifrost_core::text_utils::compute_line_starts;
+
+    #[test]
+    fn strict_temporary_census_fixture_family() {
+        let fixtures = [
+            (
+                "expressions",
+                "def f(a, b):\n    return (a + b) * (a - b)\n",
+            ),
+            (
+                "comprehensions",
+                "def f(xs):\n    return [x * 2 for x in xs if x], {x: x + 1 for x in xs}\n",
+            ),
+            // #20390: captured free-name reads lack Value gaps; scope inventory needs mangling awareness.
+            (
+                "closures",
+                "def f(xs):\n    g = lambda y: y + 1\n    def h(z):\n        return z * 2\n    return g(xs) + h(xs)\n",
+            ),
+            (
+                "exceptions",
+                "def f(resource):\n    try:\n        with resource as item:\n            return item.read()\n    except ValueError as error:\n        raise error\n    finally:\n        cleanup()\n",
+            ),
+            (
+                "conditionals",
+                "def f(a, b, c):\n    if a and b:\n        x = a if c else b\n    elif c or b:\n        x = c\n    else:\n        x = b\n    return x\n",
+            ),
+            (
+                "assignments",
+                "def f(obj, xs, pair):\n    a, b = pair\n    a += b\n    obj.value = a\n    xs[0] = b\n    return obj.value + xs[0]\n",
+            ),
+            (
+                "loops",
+                "def f(xs):\n    for x in xs:\n        if x: continue\n        break\n    while xs:\n        xs.pop()\n        if xs: break\n    return xs\n",
+            ),
+            (
+                "class",
+                "class C:\n    def method(self, x):\n        return self.value(x)\n",
+            ),
+        ];
+        let mut failures = Vec::new();
+        let mut procedure_counts = Vec::new();
+        for (name, source) in fixtures {
+            let procedures = lower_fixture_all(source);
+            procedure_counts.push((name, procedures.len()));
+            for procedure in procedures {
+                let reads = procedure.strict_temporary_census();
+                if !reads.is_empty() {
+                    failures.push((name, format!("{:?}", procedure.locator), reads));
+                }
+            }
+        }
+        // Every lowered callable, nested ones included, must reach the census.
+        assert_eq!(
+            procedure_counts,
+            [
+                ("expressions", 1),
+                ("comprehensions", 1),
+                ("closures", 3),
+                ("exceptions", 1),
+                ("conditionals", 1),
+                ("assignments", 1),
+                ("loops", 1),
+                ("class", 1),
+            ]
+        );
+        assert!(failures.is_empty(), "uncovered reads: {failures:#?}");
+    }
 
     #[test]
     fn module_prepass_traversal_is_not_resident_admission() {

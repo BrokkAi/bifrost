@@ -215,9 +215,19 @@ fn distinct_may_evidence_is_retained_once_per_reason() {
             value: UnitRowScalar::String(reason.into()),
         });
     }
-    let result = evaluate(
-        &counting_plan(AssertCardinality::AtMost(0)),
+    let plan = counting_plan(AssertCardinality::AtMost(0));
+    let withheld = evaluate(&plan, &[("arg", &rows, RelationCoverage::exhaustive())]);
+    assert!(withheld.violations.is_empty());
+    assert_eq!(withheld.unmet_obligations.len(), 1);
+    assert!(withheld.unmet_obligations[0].withheld_may_evidence);
+    assert_eq!(
+        withheld.unmet_obligations[0].reasons,
+        vec![PolicyIncompleteReason::CapabilityIncomplete]
+    );
+    let result = evaluate_with_may_evidence(
+        &plan,
         &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
     );
     assert_eq!(
         result.violations[0].certainty,

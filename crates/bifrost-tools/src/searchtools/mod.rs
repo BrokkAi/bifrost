@@ -555,7 +555,7 @@ pub const SYMBOL_TOOL_MAX_RESOLUTION_CANDIDATES: usize = 200;
 
 const SCAN_USAGES_PATH_SELECTOR_MATCH_LIMIT: usize = 5;
 
-const SCAN_USAGES_SCOPE_PATH_LIMIT: usize = 5;
+pub(crate) const SCAN_USAGES_SCOPE_PATH_LIMIT: usize = 5;
 
 const SCAN_USAGES_SCOPE_PATH_MAX_BYTES: usize = 256;
 
@@ -774,6 +774,8 @@ pub struct ActiveWorkspaceResult {
 
 pub use brokk_bifrost_analysis::analyzer::session_subset;
 
+/// Requires prepared Rust placement. MCP's `handle_refresh` wraps this read
+/// in the Rust placement retry.
 pub fn refresh_result(analyzer: &dyn IAnalyzer) -> RefreshResult {
     let mut languages: Vec<_> = analyzer
         .languages()

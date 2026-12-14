@@ -26,7 +26,8 @@ mod jvm_extraction_tests {
             .file(CALLER, SOURCE)
             .file(TARGET, "package p; public class Target {}")
             .build();
-        let project = fixture.project_dyn();
+        // Verified dependency selection requires a stamped project.
+        let project = fixture.certified_project_dyn();
         let context = ephemeral_store_context(project.as_ref()).unwrap();
         let store = std::sync::Arc::clone(&context.store);
         let analyzer = JavaAnalyzer::new_with_config_store_context(
@@ -131,7 +132,8 @@ mod jvm_extraction_tests {
                 .file(caller_path, source)
                 .file(target_path, "package fixture; public class Target {}")
                 .build();
-            let analyzer = JavaAnalyzer::new(fixture.project_dyn());
+            // Verified dependency selection requires a stamped project.
+            let analyzer = JavaAnalyzer::new(fixture.certified_project_dyn());
             crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
             let file = fixture.file(caller_path);
             let (start_byte, end_byte) = token_range(source, "Target target", "Target");

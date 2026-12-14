@@ -85,6 +85,9 @@ pub struct UnitSummaryReconciliation {
     #[doc(hidden)]
     pub failed_causes: Vec<(String, UnitSummaryFailureCause)>,
     pub cancelled: bool,
+    /// The Rust candidate's final publication is staged for its fence commit.
+    #[doc(hidden)]
+    pub candidate_final_publication_staged: bool,
     /// Wall time of the whole pass: the time the writer job holds the writer.
     pub elapsed: std::time::Duration,
     /// Time inside unit transactions, in total and for the longest one: the
@@ -111,4 +114,26 @@ pub struct UnitSummaryReconciliation {
     /// Window width the batch driver chose for this pass.
     #[doc(hidden)]
     pub batch_window_units: usize,
+}
+
+impl UnitSummaryReconciliation {
+    /// Whether a Rust attempt completed with only terminal unit failures.
+    pub fn rust_attempt_is_terminal(&self) -> bool {
+        use brokk_bifrost_core::analyzer::store_error::StoreErrorKind;
+        !self.cancelled
+            && self.failed.len() == self.failed_causes.len()
+            && self.failed_causes.iter().all(|(_, cause)| {
+                matches!(
+                    cause,
+                    UnitSummaryFailureCause::FixpointExhausted
+                        | UnitSummaryFailureCause::Other(
+                            StoreErrorKind::Corrupt
+                                | StoreErrorKind::ValueTooLarge
+                                | StoreErrorKind::RustDerivationVerifyMismatch
+                                | StoreErrorKind::UnsupportedReadKey
+                                | StoreErrorKind::IncompatibleEpoch
+                        )
+                )
+            })
+    }
 }

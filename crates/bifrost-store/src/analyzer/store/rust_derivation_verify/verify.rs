@@ -17,7 +17,7 @@
 //!
 //! The helper takes the candidate's connection and rows, whatever produced
 //! them, so a later incremental path calls the same function.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
 #[cfg(any(test, feature = "test-support"))]
@@ -38,7 +38,7 @@ use super::parity::{
 use crate::CancellationToken;
 use crate::analyzer::store::cache_budget::StoreCacheBudget;
 use crate::analyzer::store::rust_crates::derivation::{
-    ExportDerivationContext, ExportRows, derive_exports_native,
+    ExportDerivationContext, ExportRows, FrozenNativeSelection, derive_exports_native,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::analyzer::store::rust_crates::target_kind;
@@ -324,7 +324,7 @@ pub(in crate::analyzer::store::rust_crates) struct FreshDerivation<'a> {
     pub gaps: &'a [Gap],
     pub gate_decisions: &'a [ItemMacroDecision],
     pub cfg: &'a str,
-    pub scheduled: &'a HashSet<CrateKey>,
+    pub selection: &'a FrozenNativeSelection<'a>,
     pub budget: &'a StoreCacheBudget,
     pub cancellation: &'a CancellationToken,
 }
@@ -372,10 +372,10 @@ pub(in crate::analyzer::store::rust_crates) fn derive_verified(
     // A second connection: the candidate's TEMP state stays untouched, which a
     // retained state needs. It pins the same revisions and selection, but its
     // physical SQLite snapshot can contain newer publications.
-    let dedicated = DedicatedCrateDerivationConnection::open(store)?;
-    dedicated.prepare_pass_temp(store)?;
-    copy_live_selection(conn, &dedicated.conn)?;
-    let snapshot = dedicated.begin_pinned_snapshot_and_select(store, fresh.snapshots)?;
+    let factory = store.rust_connection_factory();
+    let dedicated = DedicatedCrateDerivationConnection::open(&factory)?;
+    dedicated.prepare_pass_temp(&factory)?;
+    let snapshot = dedicated.begin_pinned_snapshot_and_select(&factory, fresh.snapshots)?;
     let mut provider_charge =
         RowCharges::new(store.retention_budget(), &fresh.budget.rust_staged_memory);
     // Workspace revision rows are pinned and completed source facts are sealed,
@@ -393,6 +393,7 @@ pub(in crate::analyzer::store::rust_crates) fn derive_verified(
             &dedicated.conn,
             &fresh.snapshots["rust"],
             &providers,
+            fresh.selection,
             fresh.cancellation,
         )?;
         eprintln!(
@@ -438,7 +439,7 @@ pub(in crate::analyzer::store::rust_crates) fn derive_verified(
             request: budget.rust_verification.clone(),
             snapshot: &fresh.snapshots["rust"],
             budget: &budget,
-            scheduled: fresh.scheduled,
+            selection: fresh.selection,
             #[cfg(any(test, feature = "test-support"))]
             publication_events: &budget.rust_publication_events,
             #[cfg(any(test, feature = "test-support"))]
@@ -447,6 +448,8 @@ pub(in crate::analyzer::store::rust_crates) fn derive_verified(
             s1_events: &budget.rust_s1_events,
         },
     )?;
+    #[cfg(any(test, feature = "test-support"))]
+    super::super::super::rust_crates::derivation::assert_native_temp_clean(&dedicated.conn)?;
     // A test can perturb only the candidate's recorded read set. This acts
     // after derivation so it cannot change the publications under comparison.
     #[cfg(any(test, feature = "test-support"))]
@@ -491,7 +494,7 @@ pub(in crate::analyzer::store::rust_crates) fn derive_verified(
     // unavailable state of a selected provider without an admitted summary.
     // Content is compared by the interface digests; the raw summary id is not
     // an input, so republishing identical content does not move a consumer.
-    let parameters = summary_parameters(&fresh.snapshots["rust"], &providers);
+    let parameters = summary_parameters(&fresh.snapshots["rust"], &providers, fresh.selection);
     if !evidence_rows_equal(
         conn,
         &dedicated.conn,
@@ -504,6 +507,7 @@ pub(in crate::analyzer::store::rust_crates) fn derive_verified(
             &dedicated.conn,
             &fresh.snapshots["rust"],
             &providers,
+            fresh.selection,
             fresh.cancellation,
         )?;
         eprintln!(
@@ -693,9 +697,9 @@ const SUMMARY_STAMPS: &str = concat!(
     // Both the pinned handoff slot and the latest live summary the readers can
     // observe. A publication between attempts changes the second even when the
     // copied slot still says unavailable; with no publication they agree.
-    "SELECT unhex(requested.value),live.unit_id,(SELECT rust_versions.summary_id ",
+    "SELECT unhex(requested.value->>0),requested.value->>1,(SELECT rust_versions.summary_id ",
     crate::analyzer::store::rust_crates::derivation::selected_summary_publication_joins!(
-        prefix: "FROM", unit: "live.crate_key", summary: "live.summary_id",
+        prefix: "FROM", unit: "CASE WHEN requested.value->>1 IS NOT NULL THEN unhex(requested.value->>0) END", summary: "requested.value->>2",
         workspace: "?1", generation: "?2", revision: "?3", derivation_identity: "?4",
         profile_digest: "zeroblob(32)", producer_epoch: "(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang = 'rust')"
     ),
@@ -703,7 +707,7 @@ const SUMMARY_STAMPS: &str = concat!(
         JOIN resolution_unit_summaries AS latest_summaries
           ON latest_summaries.summary_id=latest.summary_id
         WHERE latest.workspace_id=?1 AND latest.lang='rust' AND latest.generation=?2
-          AND latest.unit_key=live.crate_key AND latest.profile_digest=zeroblob(32)
+          AND latest.unit_key=CASE WHEN requested.value->>1 IS NOT NULL THEN unhex(requested.value->>0) END AND latest.profile_digest=zeroblob(32)
           AND latest.valid_from<=?3 AND (latest.valid_until IS NULL OR ?3<latest.valid_until)
           AND latest_summaries.publication_state='complete'
           AND (latest_summaries.lang<>'rust' OR EXISTS(SELECT 1 FROM rust_resolution_unit_summary_walk_state WHERE summary_id=latest.summary_id))
@@ -718,7 +722,7 @@ const SUMMARY_STAMPS: &str = concat!(
         profile_digest: "zeroblob(32)", producer_epoch: "(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang = 'rust')"
     ),
     ") ORDER BY latest.valid_from DESC LIMIT 1)
-      FROM json_each(?5) AS requested LEFT JOIN temp.rust_schedule_live live ON live.crate_key=unhex(requested.value) ORDER BY requested.value"
+      FROM json_each(?5) AS requested ORDER BY requested.value->>0"
 );
 
 fn evidence_rows_equal(
@@ -759,6 +763,7 @@ fn evidence_rows_equal(
 fn summary_parameters(
     snapshot: &super::super::super::WorkspaceSnapshotId,
     providers: &BTreeSet<CrateKey>,
+    selection: &FrozenNativeSelection<'_>,
 ) -> Vec<Value> {
     vec![
         Value::Text(snapshot.workspace_id.as_str().to_owned()),
@@ -772,7 +777,14 @@ fn summary_parameters(
             serde_json::to_string(
                 &providers
                     .iter()
-                    .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+                    .map(|key| {
+                        let slot = selection.slot(key);
+                        serde_json::json!([
+                            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(key),
+                            selection.unit_id(key),
+                            slot.summary_id()
+                        ])
+                    })
                     .collect::<Vec<_>>(),
             )
             .expect("provider keys serialize"),
@@ -796,9 +808,10 @@ fn log_snapshot_inputs(
     right: &Connection,
     snapshot: &super::super::super::WorkspaceSnapshotId,
     providers: &BTreeSet<CrateKey>,
+    selection: &FrozenNativeSelection<'_>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    let parameters = summary_parameters(snapshot, providers);
+    let parameters = summary_parameters(snapshot, providers, selection);
     for (label, conn) in [("candidate", left), ("fresh", right)] {
         for (name, sql, values) in [
             ("sources", SOURCE_STAMPS, &[][..]),
@@ -824,21 +837,6 @@ fn log_snapshot_inputs(
                 eprintln!("  {values:?}");
             }
         }
-    }
-    Ok(())
-}
-
-/// The scheduler's live topology selection of the unit, which a pass copies
-/// from the schedule connection when it starts. Copied, not asked again: a
-/// concurrent schedule change must not make the two attempts differ.
-fn copy_live_selection(from: &Connection, to: &Connection) -> Result<()> {
-    let rows: Vec<(Vec<u8>, i64, Option<i64>)> = from
-        .prepare_cached("SELECT crate_key, unit_id, summary_id FROM temp.rust_schedule_live")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut insert = to.prepare_cached("INSERT INTO temp.rust_schedule_live VALUES(?1, ?2, ?3)")?;
-    for (key, topology, summary) in rows {
-        insert.execute(rusqlite::params![key, topology, summary])?;
     }
     Ok(())
 }
@@ -1085,6 +1083,61 @@ impl<'a> Side<'a> {
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+
+    #[test]
+    fn frozen_summary_stamps_keep_absent_and_unavailable_slots_distinct() {
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("w".into()),
+            lang: "rust".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let present = [1; 32];
+        let unavailable = [2; 32];
+        let absent = [3; 32];
+        let scheduled = [present, unavailable].into_iter().collect();
+        let slots = [
+            (
+                present,
+                (
+                    11,
+                    crate::analyzer::store::rust_unit_summaries::LiveSummarySlot::Admitted(21),
+                ),
+            ),
+            (
+                unavailable,
+                (
+                    12,
+                    crate::analyzer::store::rust_unit_summaries::LiveSummarySlot::Unavailable,
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let selection = FrozenNativeSelection::new(&slots, None, None, &scheduled);
+        let providers = [present, unavailable, absent].into_iter().collect();
+        let parameters = summary_parameters(&snapshot, &providers, &selection);
+        let rows = conn
+            .prepare_cached(SUMMARY_STAMPS)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(parameters), |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (present.to_vec(), Some(11)),
+                (unavailable.to_vec(), Some(12)),
+                (absent.to_vec(), None),
+            ]
+        );
+    }
 
     #[test]
     fn spooled_scans_stop_after_midstream_cancellation() {

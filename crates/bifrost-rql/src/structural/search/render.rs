@@ -530,6 +530,9 @@ pub(super) fn render_pipeline_item(
         PipelineValue::ContractCase(value) => CodeQueryResultValue::ContractCase {
             value: Box::new(value.row.clone()),
         },
+        PipelineValue::ValueTransfer(value) => CodeQueryResultValue::ValueTransfer {
+            value: Box::new(value.row.clone()),
+        },
         PipelineValue::GuardedPath(value) => CodeQueryResultValue::GuardedPath {
             value: Box::new(value.row.clone()),
         },
@@ -1005,6 +1008,7 @@ pub(super) fn render_trace_value_ref(
         PipelineTraceValue::BranchRelation(value) => branch_relations::result_ref(value),
         PipelineTraceValue::GuardedPath(value) => value.result_ref(),
         PipelineTraceValue::ContractCase(value) => value.result_ref(),
+        PipelineTraceValue::ValueTransfer(value) => value.result_ref(),
         PipelineTraceValue::LoopRelation(value) => loop_relations::result_ref(value),
         PipelineTraceValue::Directive(value) => directives::result_ref(value),
         PipelineTraceValue::CppExpression(value) => cpp_expressions::result_ref(value),

@@ -87,9 +87,23 @@ parameter transfer, caller-visible effects and return transfer deferred. A SQL
 builder argument sink identifies the supplied data; it does not assert that a
 database operation completed.
 
-Locals owned by the future survive suspension. Awaited outputs remain unknown
-until an activation contract supplies them, and reads of shared or heap-reachable
-memory after suspension are unknown unless exclusivity is proved. A generic
+A direct await is the activation contract. When an await's operand is the
+result of one call and nothing else reads that future, the body runs between
+the suspend and the normal resume. Composition then binds the actuals, heap
+effects and normal return of an async-body callee, and the caller's partial
+flow delivers the call's result port at the resume value rather than at the
+future. The future itself carries nothing. A call binding names the call's
+result value, which is the future, so the binding producer marks that result
+`AwaitResumeDelivery` instead of binding the return to it: consumers of native
+bindings stay incomplete there, and composition binds the return at the resume
+itself. A directly awaited callee that is not an async body returns a future
+whose poll is not modeled. Neither its return nor a call model's result
+transfer reaches the awaited output, and that result port stays incomplete. A
+future that is stored, shared or awaited later keeps the deferred construction.
+
+Locals owned by the future survive suspension. Other awaited outputs remain
+unknown, and reads of shared or heap-reachable memory after suspension are
+unknown unless exclusivity is proved. A generic
 `MemoryInterference` event expresses that mutation in Rust, Python, C# and
 JavaScript/TypeScript. Memory and call-summary consumers retain uncertainty;
 existing Rust closed-local ownership proofs preserve exclusive heap contents.

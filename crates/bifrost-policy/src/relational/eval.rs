@@ -22,7 +22,163 @@
 
 #[path = "replay.rs"]
 mod replay;
-pub(crate) use replay::{ReplayConstraints, ReplayInput, replay_candidate_ir};
+#[cfg(test)]
+pub(crate) use replay::replay_candidate_ir;
+pub(crate) use replay::{ReplayConstraints, ReplayInput, replay_candidate_ir_with_may_evidence};
+
+/// Whether relational assertion witnessing publishes explicit `may` evidence as
+/// `FindingCertainty::Possible` violations or withholds it as an unmet
+/// obligation (matching `on-unknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MayEvidencePolicy {
+    WithholdAsObligation,
+    PublishAsPossible,
+}
+
+impl MayEvidencePolicy {
+    pub(crate) const fn from_verdict(verdict: crate::definition::UnknownVerdict) -> Self {
+        match verdict {
+            crate::definition::UnknownVerdict::TreatMayAsFinding => Self::PublishAsPossible,
+            crate::definition::UnknownVerdict::Abstain
+            | crate::definition::UnknownVerdict::WarnUnreliable
+            | crate::definition::UnknownVerdict::FailClosed => Self::WithholdAsObligation,
+        }
+    }
+}
+
+fn evidence_is_witnessed(
+    witness_sound: bool,
+    may_reasons: &MayEvidence,
+    may_evidence: MayEvidencePolicy,
+) -> (bool, bool) {
+    let may_blocked = witness_sound
+        && matches!(may_evidence, MayEvidencePolicy::WithholdAsObligation)
+        && may_reasons.has_may();
+    (witness_sound && !may_blocked, may_blocked)
+}
+
+const fn is_monotone_non_decreasing_fold(op: IrAggregateOp) -> bool {
+    match op {
+        IrAggregateOp::Count
+        | IrAggregateOp::CountDistinct
+        | IrAggregateOp::Max
+        | IrAggregateOp::Any => true,
+        IrAggregateOp::Min
+        | IrAggregateOp::All
+        | IrAggregateOp::SetEqual
+        | IrAggregateOp::Subset
+        | IrAggregateOp::OrderedEqual => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefiniteLowerBoundVerdict {
+    Violated(u64),
+    Satisfied,
+}
+
+pub(super) const fn cardinality_satisfied_by(cardinality: AssertCardinality, actual: u64) -> bool {
+    match cardinality {
+        AssertCardinality::Exactly(count) => actual == count as u64,
+        AssertCardinality::AtLeast(count) => actual >= count as u64,
+        AssertCardinality::AtMost(count) => actual <= count as u64,
+    }
+}
+
+fn definite_lower_bound_verdict(
+    cardinality: AssertCardinality,
+    witness_sound: bool,
+    definite_lower_bound: Option<u64>,
+) -> Option<DefiniteLowerBoundVerdict> {
+    if !witness_sound {
+        return None;
+    }
+    let definite_value = definite_lower_bound?;
+    if exceeds_upper_bound(cardinality, definite_value) {
+        Some(DefiniteLowerBoundVerdict::Violated(definite_value))
+    } else if matches!(cardinality, AssertCardinality::AtLeast(_))
+        && cardinality_satisfied_by(cardinality, definite_value)
+    {
+        Some(DefiniteLowerBoundVerdict::Satisfied)
+    } else {
+        None
+    }
+}
+
+/// Strong and weak reference counts stored alongside `T` inside `Arc`'s
+/// heap allocation.
+const ARC_INNER_HEADER_BYTES: usize = 2 * size_of::<usize>();
+
+const fn shared_reason_payload_bytes(text_len: usize) -> usize {
+    ARC_INNER_HEADER_BYTES
+        .saturating_add(size_of::<SharedCertaintyReason>())
+        .saturating_add(text_len)
+}
+
+#[derive(Debug)]
+pub(super) struct SharedCertaintyReason {
+    reason: CertaintyReason,
+    _reservation: MemoryReservation,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ViolationReasonReservation {
+    _reservation: Option<Arc<MemoryReservation>>,
+}
+
+impl ViolationReasonReservation {
+    fn new(reservation: MemoryReservation) -> Self {
+        Self {
+            _reservation: (reservation.bytes() > 0).then(|| Arc::new(reservation)),
+        }
+    }
+}
+
+impl PartialEq for ViolationReasonReservation {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ViolationReasonReservation {}
+
+#[derive(Debug, Clone, Default)]
+pub(super) enum MayEvidence {
+    #[default]
+    Definite,
+    Withheld,
+    Possible(Vec<Arc<SharedCertaintyReason>>),
+}
+
+impl MayEvidence {
+    fn is_definite(&self) -> bool {
+        matches!(self, Self::Definite)
+    }
+    fn has_may(&self) -> bool {
+        !self.is_definite()
+    }
+    fn handle_bytes(&self) -> usize {
+        match self {
+            Self::Possible(reasons) => reasons.capacity() * size_of::<Arc<SharedCertaintyReason>>(),
+            _ => 0,
+        }
+    }
+    fn finding_reason_bytes(&self) -> usize {
+        match self {
+            Self::Possible(reasons) => reasons
+                .iter()
+                .map(|shared| crate::retained::RetainedSize::retained_size(&shared.reason))
+                .fold(0usize, usize::saturating_add),
+            _ => 0,
+        }
+    }
+    fn to_finding_reasons(&self) -> Vec<CertaintyReason> {
+        match self {
+            Self::Possible(reasons) => reasons.iter().map(|reason| reason.reason.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
 
 use brokk_bifrost_analysis::CancellationToken;
 use brokk_bifrost_core::execution_memory_budget::{
@@ -71,6 +227,9 @@ pub struct RelationalAssertionViolation {
     pub group: RowGroupName,
     pub key: Vec<Option<RowScalar>>,
     pub actual: u64,
+    /// True when `actual` is a proved definite lower bound (additional `may`
+    /// rows were withheld) rather than the exact aggregate value.
+    pub is_lower_bound: bool,
     pub certainty: FindingCertainty,
     /// Bounded contributing tuples of the violated group. Each tuple lists its
     /// rows in binding declaration order.
@@ -121,6 +280,9 @@ pub struct RelationalAssertionEvaluation {
     pub memory_budget_refused: bool,
     /// Row-engine work beyond the CodeQuery scans that produced the inputs.
     pub work: RelationalEvaluationWork,
+    /// Keeps owned `Possible` violation reason bytes charged to
+    /// `ExecutionMemoryBudget` until the evaluation (and its violations) drop.
+    violation_reason_reservation: ViolationReasonReservation,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -219,13 +381,22 @@ struct EvalTuple {
     witness_gap: Option<Arc<RelationCoverage>>,
     // Independent of coverage and kept across every operator, including rows
     // omitted from the bounded representative list.
-    may_reasons: Vec<CertaintyReason>,
+    may_evidence: MayEvidence,
     /// Owner-specific completeness on the final certified group only.
     owner_exhaustive: Option<bool>,
 }
 
 /// One materialized relation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
+struct AggregateEvidence {
+    contributors: Vec<Vec<RelationalViolationRow>>,
+    may_evidence: MayEvidence,
+    /// For monotone non-decreasing folds under `WithholdAsObligation` where
+    /// matching rows mix definite and `may` tuples, the fold value and bounded
+    /// contributors derived strictly from the definite matching tuples.
+    definite_lower_bound: Option<(u64, Vec<Vec<RelationalViolationRow>>)>,
+}
+
 struct EvalRelation {
     /// The columns actually materialized, in value order. Columns no operator
     /// reads are not materialized at all, which keeps a wide row domain from
@@ -251,18 +422,26 @@ struct EvalRelation {
     unknown_inputs: UnknownInputEvidence,
     file_partitioned: Option<FilePartitionedEvalState>,
     _memory_reservation: MemoryReservation,
-    /// Per-tuple, per-aggregate bounded representative contributors for grouped
-    /// relations (`None` on non-grouped relations so base/filter/join tuples
-    /// carry zero extra memory). Indexed by `[tuple_index][aggregate_index]`,
-    /// holding contributors only from tuples matching that aggregate's `:where`
-    /// predicates (falling back to the group's input tuples only when `:where`
-    /// matches no tuple, so absence assertions still retain the group subject).
-    aggregate_contributors: Option<Vec<Vec<Vec<Vec<RelationalViolationRow>>>>>,
+    /// Per-tuple, per-aggregate bounded evidence for grouped relations (`None`
+    /// on non-grouped relations so base/filter/join tuples carry zero extra
+    /// memory). Indexed by `[tuple_index][aggregate_index]`.
+    aggregate_evidence: Option<Vec<Vec<AggregateEvidence>>>,
 }
 
 impl EvalRelation {
     fn index_of(&self, column: &IrColumn) -> Option<usize> {
         index_of_column(self.layout.iter(), column)
+    }
+
+    fn aggregate_evidence(
+        &self,
+        tuple_index: usize,
+        aggregate_index: Option<usize>,
+    ) -> Option<&AggregateEvidence> {
+        self.aggregate_evidence
+            .as_ref()?
+            .get(tuple_index)?
+            .get(aggregate_index?)
     }
 }
 
@@ -400,7 +579,7 @@ fn eval_tuple_bytes(tuple: &EvalTuple) -> usize {
             .sum::<usize>()
         + tuple.contributors.capacity() * size_of::<Vec<RelationalViolationRow>>()
         + contributors_bytes(&tuple.contributors)
-        + tuple.may_reasons.capacity() * size_of::<CertaintyReason>()
+        + tuple.may_evidence.handle_bytes()
 }
 
 fn scoped_heap_bytes(value: &Option<RowScalar>, scope: Option<&Arc<str>>) -> usize {
@@ -499,7 +678,15 @@ pub(crate) fn evaluate_plan_ir_with_budget_and_file_inputs(
     memory_budget: Arc<ExecutionMemoryBudget>,
     file_inputs: Option<&HashMap<&str, FilePartitionedInput<'_>>>,
 ) -> EvalResult<RelationalAssertionEvaluation> {
-    evaluate_plan_ir_with_owner_inputs(plan, inputs, cancellation, memory_budget, file_inputs, None)
+    evaluate_plan_ir_with_owner_inputs(
+        plan,
+        inputs,
+        cancellation,
+        memory_budget,
+        file_inputs,
+        None,
+        MayEvidencePolicy::WithholdAsObligation,
+    )
 }
 
 pub(crate) fn evaluate_plan_ir_with_owner_inputs(
@@ -509,6 +696,7 @@ pub(crate) fn evaluate_plan_ir_with_owner_inputs(
     memory_budget: Arc<ExecutionMemoryBudget>,
     file_inputs: Option<&HashMap<&str, FilePartitionedInput<'_>>>,
     owner_proof: Option<&OwnerJoinProof>,
+    may_evidence: MayEvidencePolicy,
 ) -> EvalResult<RelationalAssertionEvaluation> {
     // A syntactically eligible plan alone is not evidence. With no certified
     // owner receipt, keep the original coverage transfer rules unchanged.
@@ -526,6 +714,7 @@ pub(crate) fn evaluate_plan_ir_with_owner_inputs(
         cancellation,
         file_inputs,
         owner_proof,
+        may_evidence,
     };
     match evaluate_plan(plan, inputs, &mut state) {
         Err(RelationalAssertionEvaluationError::Cancelled) => {
@@ -551,6 +740,7 @@ pub(crate) fn evaluate_plan_ir_with_owner_inputs(
                 limit_exceeded: state.limit_exceeded,
                 memory_budget_refused: state.memory_budget_refused,
                 work: state.work,
+                violation_reason_reservation: ViolationReasonReservation::default(),
             })
         }
         result => result,
@@ -615,10 +805,17 @@ fn evaluate_plan(
         relations.push((last_use[relation.id.index()] != relation.id.index()).then_some(evaluated));
     }
 
+    let mut last_assertion_use = vec![None; plan.relations.len()];
+    for (assertion_index, assertion) in plan.assertions.iter().enumerate() {
+        last_assertion_use[assertion.relation.index()] = Some(assertion_index);
+    }
+
     let mut violations = Vec::new();
+    let mut violation_reason_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+    let mut violation_reason_budget_refused = false;
     let mut obligations = Obligations::default();
     let mut vacuous_assertions = Vec::new();
-    for assertion in &plan.assertions {
+    for (assertion_index, assertion) in plan.assertions.iter().enumerate() {
         state.check_cancelled()?;
         let Some(Some(relation)) = relations.get(assertion.relation.index()) else {
             return Err(RelationalAssertionEvaluationError::MissingAggregate {
@@ -683,9 +880,37 @@ fn evaluate_plan(
                     aggregate: assertion.aggregate.as_str().to_string(),
                 });
             };
-            let bounded = u32::try_from(actual).unwrap_or(u32::MAX);
-            let satisfied = assertion.cardinality.satisfied_by(bounded);
-            let witnessed = tuple.witness_sound;
+            let satisfied = cardinality_satisfied_by(assertion.cardinality, actual);
+            let aggregate_entry = relation.aggregate_evidence(tuple_index, aggregate_index);
+            let may_reasons =
+                aggregate_entry.map_or(&tuple.may_evidence, |entry| &entry.may_evidence);
+            let definite_lower =
+                aggregate_entry.and_then(|entry| entry.definite_lower_bound.as_ref());
+            if let Some(verdict) = definite_lower_bound_verdict(
+                assertion.cardinality,
+                tuple.witness_sound,
+                definite_lower.map(|(value, _)| *value),
+            ) {
+                match verdict {
+                    DefiniteLowerBoundVerdict::Satisfied => continue,
+                    DefiniteLowerBoundVerdict::Violated(definite_actual) => {
+                        let (_, representatives) =
+                            definite_lower.expect("lower bound present when verdict resolved");
+                        violations.push(RelationalAssertionViolation {
+                            assertion: assertion.id.clone(),
+                            group: assertion.group.clone(),
+                            key,
+                            actual: definite_actual,
+                            is_lower_bound: true,
+                            certainty: FindingCertainty::Definite,
+                            representatives: representatives.clone(),
+                        });
+                        continue;
+                    }
+                }
+            }
+            let (witnessed, may_blocked) =
+                evidence_is_witnessed(tuple.witness_sound, may_reasons, state.may_evidence);
             let row_file = tuple.row_file.as_deref();
             let file_coverage = relation
                 .file_partitioned
@@ -703,7 +928,7 @@ fn evaluate_plan(
             };
 
             if let Some(kind) =
-                verdict_obligation(assertion, aggregates, witnessed, exhaustive, bounded)
+                verdict_obligation(assertion, aggregates, witnessed, exhaustive, actual)
             {
                 // The partition travels with the evidence that blocked the
                 // verdict: an anti join blocked by its right relation reports
@@ -720,7 +945,7 @@ fn evaluate_plan(
                         relation.witness_partition.clone(),
                     )
                 };
-                let (reasons, partition) = match kind {
+                let (mut reasons, partition) = match kind {
                     RelationalObligationKind::VerdictRequiresWitnessedRows => {
                         (witness_reasons, witness_partition)
                     }
@@ -739,46 +964,76 @@ fn evaluate_plan(
                         )
                     }
                 };
-                obligations.push(RelationalObligation::new(
+                if may_blocked {
+                    reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
+                }
+                let mut obligation = RelationalObligation::new(
                     assertion.id.clone(),
                     kind,
                     assertion.group.clone(),
                     key,
                     partition,
                     reasons,
-                ));
+                );
+                if may_blocked {
+                    obligation = obligation.with_may_evidence_withheld();
+                }
+                obligations.push(obligation);
                 continue;
             }
             if satisfied {
                 continue;
             }
-            let representatives = aggregate_index
-                .and_then(|index| {
-                    relation
-                        .aggregate_contributors
-                        .as_ref()?
-                        .get(tuple_index)?
-                        .get(index)
-                })
-                .cloned()
+            let certainty = if may_reasons.is_definite() {
+                FindingCertainty::Definite
+            } else {
+                assert_eq!(
+                    state.may_evidence,
+                    MayEvidencePolicy::PublishAsPossible,
+                    "relational assertion evaluation must withhold explicit may evidence unless PublishAsPossible is active"
+                );
+                if violation_reason_reservation
+                    .reserve(may_reasons.finding_reason_bytes())
+                    .is_err()
+                {
+                    violation_reason_budget_refused = true;
+                    obligations.push(RelationalObligation::new(
+                        assertion.id.clone(),
+                        RelationalObligationKind::VerdictRequiresWitnessedRows,
+                        assertion.group.clone(),
+                        key,
+                        relation
+                            .coverage
+                            .partition()
+                            .clone()
+                            .union(relation.witness_partition.clone()),
+                        vec![PolicyIncompleteReason::ExecutionMemoryBudget],
+                    ));
+                    continue;
+                }
+                FindingCertainty::Possible {
+                    reasons: may_reasons.to_finding_reasons(),
+                }
+            };
+            let representatives = aggregate_entry
+                .map(|entry| entry.contributors.clone())
                 .unwrap_or_else(|| tuple.contributors.clone());
             violations.push(RelationalAssertionViolation {
                 assertion: assertion.id.clone(),
                 group: assertion.group.clone(),
                 key,
                 actual,
-                certainty: if tuple.may_reasons.is_empty() {
-                    FindingCertainty::Definite
-                } else {
-                    FindingCertainty::Possible {
-                        reasons: tuple.may_reasons.clone(),
-                    }
-                },
+                is_lower_bound: false,
+                certainty,
                 representatives,
             });
         }
+        if last_assertion_use[assertion.relation.index()] == Some(assertion_index) {
+            relations[assertion.relation.index()] = None;
+        }
     }
 
+    state.memory_budget_refused |= violation_reason_budget_refused;
     state.check_cancelled()?;
     let exhaustive = inputs.iter().all(|input| input.coverage.is_exhaustive())
         && evaluated_exhaustively
@@ -788,6 +1043,7 @@ fn evaluate_plan(
         .iter()
         .flat_map(|input| input.coverage.incomplete_reasons())
         .chain(evaluated_reasons)
+        .chain(obligations.truncated_reasons)
         .collect::<Vec<_>>();
     if state.limit_exceeded {
         incomplete_reasons.push(PolicyIncompleteReason::PipelineRowBudget);
@@ -808,6 +1064,7 @@ fn evaluate_plan(
         limit_exceeded: state.limit_exceeded,
         memory_budget_refused: state.memory_budget_refused,
         work: state.work,
+        violation_reason_reservation: ViolationReasonReservation::new(violation_reason_reservation),
     })
 }
 
@@ -818,7 +1075,7 @@ fn verdict_obligation(
     aggregates: &[IrAggregate],
     witnessed: bool,
     exhaustive: bool,
-    actual: u32,
+    actual: u64,
 ) -> Option<RelationalObligationKind> {
     let requires_exhaustive_fold = aggregates.iter().any(|aggregate| {
         aggregate.output == assertion.column
@@ -837,7 +1094,7 @@ fn verdict_obligation(
     if !witnessed {
         return Some(RelationalObligationKind::VerdictRequiresWitnessedRows);
     }
-    let absence = if assertion.cardinality.satisfied_by(actual) {
+    let absence = if cardinality_satisfied_by(assertion.cardinality, actual) {
         states_upper_bound(assertion.cardinality)
     } else {
         !exceeds_upper_bound(assertion.cardinality, actual)
@@ -859,9 +1116,11 @@ const fn states_upper_bound(cardinality: AssertCardinality) -> bool {
 
 /// Whether an unsatisfied cardinality was unsatisfied by having too many rows,
 /// which is positive evidence rather than an absence claim.
-const fn exceeds_upper_bound(cardinality: AssertCardinality, actual: u32) -> bool {
+const fn exceeds_upper_bound(cardinality: AssertCardinality, actual: u64) -> bool {
     match cardinality {
-        AssertCardinality::AtMost(bound) | AssertCardinality::Exactly(bound) => actual > bound,
+        AssertCardinality::AtMost(bound) | AssertCardinality::Exactly(bound) => {
+            actual > bound as u64
+        }
         AssertCardinality::AtLeast(_) => false,
     }
 }
@@ -871,6 +1130,7 @@ struct Obligations {
     retained: Vec<RelationalObligation>,
     truncated: bool,
     omitted: u64,
+    truncated_reasons: BTreeSet<PolicyIncompleteReason>,
 }
 
 impl Obligations {
@@ -878,6 +1138,7 @@ impl Obligations {
         if self.retained.len() == MAX_RETAINED_RELATIONAL_OBLIGATIONS {
             self.truncated = true;
             self.omitted = self.omitted.saturating_add(1);
+            self.truncated_reasons.extend(obligation.reasons);
             return;
         }
         self.retained.push(obligation);
@@ -897,6 +1158,7 @@ struct EvalState<'a> {
     work: RelationalEvaluationWork,
     file_inputs: Option<&'a HashMap<&'a str, FilePartitionedInput<'a>>>,
     owner_proof: Option<&'a OwnerJoinProof>,
+    may_evidence: MayEvidencePolicy,
 }
 
 impl EvalState<'_> {
@@ -1111,6 +1373,14 @@ fn evaluate_relation(
             let mut tuples = Vec::new();
             for tuple in &source.tuples {
                 state.check_cancelled()?;
+                let mut candidate = MemoryReservation::new(Arc::clone(&state.memory_budget));
+                if candidate
+                    .reserve(tuple.may_evidence.handle_bytes())
+                    .is_err()
+                {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break;
+                }
                 let projected = EvalTuple {
                     row_file: tuple.row_file.clone(),
                     values: sources
@@ -1124,13 +1394,23 @@ fn evaluate_relation(
                     contributors: tuple.contributors.clone(),
                     witness_sound: tuple.witness_sound,
                     witness_gap: tuple.witness_gap.clone(),
-                    may_reasons: tuple.may_reasons.clone(),
+                    may_evidence: tuple.may_evidence.clone(),
                     owner_exhaustive: tuple.owner_exhaustive,
                 };
-                if reservation.reserve(eval_tuple_bytes(&projected)).is_err() {
+                candidate.release(
+                    candidate
+                        .bytes()
+                        .saturating_sub(projected.may_evidence.handle_bytes()),
+                );
+                let handle_charge = candidate.bytes();
+                if candidate
+                    .reserve(eval_tuple_bytes(&projected).saturating_sub(handle_charge))
+                    .is_err()
+                {
                     coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
                     break;
                 }
+                candidate.take_into(&mut reservation);
                 tuples.push(projected);
             }
             let scoped = sources.iter().map(|index| source.scoped[*index]).collect();
@@ -1144,7 +1424,7 @@ fn evaluate_relation(
                 unknown_inputs: source.unknown_inputs,
                 file_partitioned,
                 _memory_reservation: reservation,
-                aggregate_contributors: None,
+                aggregate_evidence: None,
             })
         }
         IrRelationOp::Filter { input, predicates } => {
@@ -1198,13 +1478,16 @@ fn evaluate_relation(
                         partitioned.record_unknown(tuple.row_file.clone());
                     }
                 } else if matches {
-                    if reservation.reserve(eval_tuple_bytes(tuple)).is_err() {
+                    let mut candidate = MemoryReservation::new(Arc::clone(&state.memory_budget));
+                    if candidate.reserve(eval_tuple_bytes(tuple)).is_err() {
                         coverage =
                             state.truncate_relation_for_memory(coverage, &mut file_partitioned);
                         break;
                     }
                     let mut tuple = tuple.clone();
+                    candidate.release(candidate.bytes().saturating_sub(eval_tuple_bytes(&tuple)));
                     tuple.witness_sound &= !grouped_incomplete;
+                    candidate.take_into(&mut reservation);
                     tuples.push(tuple);
                 }
             }
@@ -1218,7 +1501,7 @@ fn evaluate_relation(
                 unknown_inputs,
                 file_partitioned,
                 _memory_reservation: reservation,
-                aggregate_contributors: None,
+                aggregate_evidence: None,
             })
         }
         IrRelationOp::Join {
@@ -1331,6 +1614,18 @@ fn load_rows(
             .zip(&values)
             .map(|(&scoped, value)| (scoped && value.is_some()).then(|| Arc::clone(&path)))
             .collect();
+        let mut candidate_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+        let Ok(may_evidence) = row_may_evidence(
+            item,
+            undecided_selections,
+            state.may_evidence,
+            &state.memory_budget,
+            &mut candidate_reservation,
+        ) else {
+            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+            break;
+        };
+        let evidence_bytes = candidate_reservation.bytes();
         let tuple = EvalTuple {
             row_file,
             values,
@@ -1341,13 +1636,17 @@ fn load_rows(
             }]],
             witness_sound: true,
             witness_gap: None,
-            may_reasons: row_may_reasons(item, undecided_selections),
+            may_evidence,
             owner_exhaustive: None,
         };
-        if reservation.reserve(eval_tuple_bytes(&tuple)).is_err() {
+        if candidate_reservation
+            .reserve(eval_tuple_bytes(&tuple).saturating_sub(evidence_bytes))
+            .is_err()
+        {
             coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
             break;
         }
+        candidate_reservation.take_into(&mut reservation);
         tuples.push(tuple);
     }
     if !unknown_inputs.is_empty() {
@@ -1363,7 +1662,7 @@ fn load_rows(
         unknown_inputs,
         file_partitioned,
         _memory_reservation: reservation,
-        aggregate_contributors: None,
+        aggregate_evidence: None,
     })
 }
 
@@ -1549,13 +1848,14 @@ fn evaluate_join(
                 unknown_inputs,
                 file_partitioned,
                 _memory_reservation: MemoryReservation::empty(),
-                aggregate_contributors: None,
+                aggregate_evidence: None,
             });
         }
         entry.or_default().push(right_tuple);
     }
 
     let mut joined_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+    let mut join_scratch_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
     let mut joined = Vec::new();
     'left: for tuple in &left.tuples {
         state.check_cancelled()?;
@@ -1599,6 +1899,18 @@ fn evaluate_join(
                         .cloned()
                         .unwrap_or_default(),
                 );
+                let mut candidate_reservation =
+                    MemoryReservation::new(Arc::clone(&state.memory_budget));
+                let Ok(may_reasons) = try_merge_may_evidence(
+                    [tuple, *right_tuple],
+                    &mut candidate_reservation,
+                    &mut join_scratch_reservation,
+                    state.may_evidence,
+                ) else {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'left;
+                };
+                let may_reasons_reserved = candidate_reservation.bytes();
                 let joined_tuple = EvalTuple {
                     row_file: (tuple.row_file == right_tuple.row_file)
                         .then(|| tuple.row_file.clone())
@@ -1611,16 +1923,17 @@ fn evaluate_join(
                         tuple.witness_gap.clone(),
                         right_tuple.witness_gap.clone(),
                     ),
-                    may_reasons: merge_may_reasons([tuple, *right_tuple]),
+                    may_evidence: may_reasons,
                     owner_exhaustive: None,
                 };
-                if joined_reservation
-                    .reserve(eval_tuple_bytes(&joined_tuple))
+                if candidate_reservation
+                    .reserve(eval_tuple_bytes(&joined_tuple).saturating_sub(may_reasons_reserved))
                     .is_err()
                 {
                     coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
                     break 'left;
                 }
+                candidate_reservation.take_into(&mut joined_reservation);
                 joined.push(joined_tuple);
             }
         }
@@ -1688,32 +2001,55 @@ fn evaluate_join(
                     witness_sound &= right_is_exhaustive;
                 }
             }
+            let mut candidate_reservation =
+                MemoryReservation::new(Arc::clone(&state.memory_budget));
+            let include_matches = kind == IrJoinKind::Semi
+                && matches
+                    .is_some_and(|rows| rows.iter().all(|row| !row.may_evidence.is_definite()));
+            let may_reasons = if include_matches {
+                let Ok(reasons) = try_merge_may_evidence(
+                    std::iter::once(tuple).chain(matches.into_iter().flatten().copied()),
+                    &mut candidate_reservation,
+                    &mut join_scratch_reservation,
+                    state.may_evidence,
+                ) else {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'left;
+                };
+                reasons
+            } else if tuple.may_evidence.is_definite() {
+                MayEvidence::Definite
+            } else {
+                let Ok(reasons) = try_merge_may_evidence(
+                    std::iter::once(tuple),
+                    &mut candidate_reservation,
+                    &mut join_scratch_reservation,
+                    state.may_evidence,
+                ) else {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'left;
+                };
+                reasons
+            };
+            let may_reasons_reserved = candidate_reservation.bytes();
             let joined_tuple = EvalTuple {
                 row_file: tuple.row_file.clone(),
                 values,
                 scopes,
                 contributors: tuple.contributors.clone(),
-                may_reasons: if kind == IrJoinKind::Semi
-                    && matches
-                        .is_some_and(|rows| rows.iter().all(|row| !row.may_reasons.is_empty()))
-                {
-                    merge_may_reasons(
-                        std::iter::once(tuple).chain(matches.into_iter().flatten().copied()),
-                    )
-                } else {
-                    tuple.may_reasons.clone()
-                },
+                may_evidence: may_reasons,
                 witness_sound,
                 witness_gap,
                 owner_exhaustive: None,
             };
-            if joined_reservation
-                .reserve(eval_tuple_bytes(&joined_tuple))
+            if candidate_reservation
+                .reserve(eval_tuple_bytes(&joined_tuple).saturating_sub(may_reasons_reserved))
                 .is_err()
             {
                 coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
                 break 'left;
             }
+            candidate_reservation.take_into(&mut joined_reservation);
             joined.push(joined_tuple);
         }
     }
@@ -1730,7 +2066,7 @@ fn evaluate_join(
         unknown_inputs,
         file_partitioned,
         _memory_reservation: joined_reservation,
-        aggregate_contributors: None,
+        aggregate_evidence: None,
     })
 }
 
@@ -1925,6 +2261,16 @@ fn evaluate_group(
 
     let mut layout = by.to_vec();
     layout.extend(aggregates.iter().map(|aggregate| aggregate.output.clone()));
+    let retain_tuple_evidence = group_needs_tuple_evidence(plan, relation_id, by.len(), &layout);
+    let asserted_aggregates = aggregates
+        .iter()
+        .map(|aggregate| {
+            plan.assertions.iter().any(|assertion| {
+                assertion.relation == relation_id && assertion.column == aggregate.output
+            })
+        })
+        .collect::<Vec<_>>();
+    let any_asserted_aggregate = asserted_aggregates.iter().any(|&asserted| asserted);
 
     state.work.produced_groups = state
         .work
@@ -1944,24 +2290,30 @@ fn evaluate_group(
     });
     let mut reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
     let mut tuples = Vec::new();
-    let mut aggregate_contributors = Vec::new();
+    let mut aggregate_evidence = Vec::new();
     'groups: for (key, rows) in grouped {
         state.check_cancelled()?;
         let mut group_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
-        let per_aggregate_header_bytes = size_of::<Vec<Vec<Vec<RelationalViolationRow>>>>()
-            + aggregates.len() * size_of::<Vec<Vec<RelationalViolationRow>>>();
-        if group_reservation
-            .reserve(per_aggregate_header_bytes)
-            .is_err()
-        {
-            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
-            break 'groups;
+        if any_asserted_aggregate {
+            let per_aggregate_header_bytes = size_of::<Vec<AggregateEvidence>>()
+                + aggregates.len() * size_of::<AggregateEvidence>();
+            if group_reservation
+                .reserve(per_aggregate_header_bytes)
+                .is_err()
+            {
+                coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                break 'groups;
+            }
         }
         let key_bytes = join_key_bytes(&key);
         let (mut values, mut scopes): (Vec<_>, Vec<_>) = key.into_iter().unzip();
         scopes.extend(aggregates.iter().map(|_| None));
-        let mut per_aggregate = Vec::with_capacity(aggregates.len());
-        for aggregate in aggregates {
+        let mut per_aggregate = if any_asserted_aggregate {
+            Vec::with_capacity(aggregates.len())
+        } else {
+            Vec::new()
+        };
+        for (aggregate_index, aggregate) in aggregates.iter().enumerate() {
             state.check_cancelled()?;
             let mut fold_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
             if fold_reservation
@@ -1977,7 +2329,12 @@ fn evaluate_group(
                     matching.push(*tuple);
                 }
             }
-            let value = match fold_matching(input, &matching, aggregate, &mut fold_reservation) {
+            let value = match fold_matching(
+                input,
+                matching.iter().copied(),
+                aggregate,
+                &state.memory_budget,
+            ) {
                 Ok(value) => value,
                 Err(FoldError::Evaluation(error)) => return Err(error),
                 Err(FoldError::Memory) => {
@@ -1986,26 +2343,136 @@ fn evaluate_group(
                 }
             };
             values.push(Some(RowScalar::Integer(value)));
+            if !asserted_aggregates[aggregate_index] {
+                if any_asserted_aggregate {
+                    per_aggregate.push(AggregateEvidence::default());
+                }
+                continue;
+            }
             // Collect contributors only from tuples that satisfied this
             // aggregate's `:where` predicates (#15250). When `:where` filters
             // out every tuple in the group (e.g. an `(at-least 1)` or
-            // `(exactly 1)` violation with count 0), fall back to the group's
-            // input tuples so the violation still retains its subject row.
-            let source_tuples = if matching.is_empty() {
-                rows.tuples.as_slice()
+            // `(exactly 1)` violation with count 0), prefer definite group
+            // tuples when any exist so a `Definite` empty-aggregate verdict
+            // never reports a `may` tuple as its subject, and preserve `may`
+            // reasons only when the group itself exists solely via `may` tuples.
+            let (source_tuples, only_definite, agg_may_reasons) = if matching.is_empty() {
+                let has_definite = rows
+                    .tuples
+                    .iter()
+                    .any(|tuple| tuple.may_evidence.is_definite());
+                let has_may = rows
+                    .tuples
+                    .iter()
+                    .any(|tuple| !tuple.may_evidence.is_definite());
+                if has_definite {
+                    (rows.tuples.as_slice(), has_may, MayEvidence::Definite)
+                } else {
+                    let Ok(reasons) = try_merge_may_evidence(
+                        rows.tuples.iter().copied(),
+                        &mut group_reservation,
+                        &mut fold_reservation,
+                        state.may_evidence,
+                    ) else {
+                        coverage =
+                            state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                        break 'groups;
+                    };
+                    (rows.tuples.as_slice(), false, reasons)
+                }
             } else {
-                matching.as_slice()
+                let Ok(reasons) = try_merge_may_evidence(
+                    matching.iter().copied(),
+                    &mut group_reservation,
+                    &mut fold_reservation,
+                    state.may_evidence,
+                ) else {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'groups;
+                };
+                (matching.as_slice(), false, reasons)
             };
-            let Ok(aggregate_rows) = collect_contributors(
-                source_tuples,
-                binding_order,
-                state.limits.max_representative_tuples,
-                &mut group_reservation,
-            ) else {
-                coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
-                break 'groups;
-            };
-            per_aggregate.push(aggregate_rows);
+            let aggregate_rows =
+                if matches!(state.may_evidence, MayEvidencePolicy::WithholdAsObligation)
+                    && agg_may_reasons.has_may()
+                {
+                    // Withholding never emits a `Possible` violation from these
+                    // rows; any definite lower-bound violation uses
+                    // `definite_lower_bound`'s definite contributors instead.
+                    Vec::new()
+                } else {
+                    let Ok(rows) = collect_contributors(
+                        source_tuples
+                            .iter()
+                            .copied()
+                            .filter(|tuple| !only_definite || tuple.may_evidence.is_definite()),
+                        binding_order,
+                        state.limits.max_representative_tuples,
+                        &mut group_reservation,
+                    ) else {
+                        coverage =
+                            state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                        break 'groups;
+                    };
+                    rows
+                };
+            let definite_lower_bound =
+                if matches!(state.may_evidence, MayEvidencePolicy::WithholdAsObligation)
+                    && agg_may_reasons.has_may()
+                    && is_monotone_non_decreasing_fold(aggregate.op)
+                    && matching
+                        .iter()
+                        .any(|tuple| tuple.may_evidence.is_definite())
+                {
+                    let definite_value = match fold_matching(
+                        input,
+                        matching
+                            .iter()
+                            .copied()
+                            .filter(|tuple| tuple.may_evidence.is_definite()),
+                        aggregate,
+                        &state.memory_budget,
+                    ) {
+                        Ok(value) => value,
+                        Err(FoldError::Evaluation(error)) => return Err(error),
+                        Err(FoldError::Memory) => {
+                            coverage =
+                                state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                            break 'groups;
+                        }
+                    };
+                    let needs_definite_rows = plan.assertions.iter().any(|assertion| {
+                        assertion.relation == relation_id
+                            && assertion.column == aggregate.output
+                            && exceeds_upper_bound(assertion.cardinality, definite_value)
+                    });
+                    let definite_rows = if needs_definite_rows {
+                        let Ok(rows) = collect_contributors(
+                            matching
+                                .iter()
+                                .copied()
+                                .filter(|tuple| tuple.may_evidence.is_definite()),
+                            binding_order,
+                            state.limits.max_representative_tuples,
+                            &mut group_reservation,
+                        ) else {
+                            coverage =
+                                state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                            break 'groups;
+                        };
+                        rows
+                    } else {
+                        Vec::new()
+                    };
+                    Some((definite_value, definite_rows))
+                } else {
+                    None
+                };
+            per_aggregate.push(AggregateEvidence {
+                contributors: aggregate_rows,
+                may_evidence: agg_may_reasons,
+                definite_lower_bound,
+            });
         }
         let row_file = rows
             .tuples
@@ -2066,16 +2533,37 @@ fn evaluate_group(
             None
         };
         let before_tuple_contributors = group_reservation.bytes();
-        let Ok(contributors) = collect_contributors(
-            &rows.tuples,
-            binding_order,
-            state.limits.max_representative_tuples,
-            &mut group_reservation,
-        ) else {
-            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
-            break 'groups;
+        let contributors = if retain_tuple_evidence {
+            let Ok(contributors) = collect_contributors(
+                rows.tuples.iter().copied(),
+                binding_order,
+                state.limits.max_representative_tuples,
+                &mut group_reservation,
+            ) else {
+                coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                break 'groups;
+            };
+            contributors
+        } else {
+            Vec::new()
         };
         let tuple_contributors_reserved = group_reservation.bytes() - before_tuple_contributors;
+        let before_tuple_may_reasons = group_reservation.bytes();
+        let may_reasons = if retain_tuple_evidence {
+            let Ok(reasons) = try_merge_may_evidence(
+                rows.tuples.iter().copied(),
+                &mut group_reservation,
+                &mut scratch_reservation,
+                state.may_evidence,
+            ) else {
+                coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                break 'groups;
+            };
+            reasons
+        } else {
+            MayEvidence::Definite
+        };
+        let tuple_may_reasons_reserved = group_reservation.bytes() - before_tuple_may_reasons;
         let tuple = EvalTuple {
             row_file,
             values,
@@ -2083,20 +2571,23 @@ fn evaluate_group(
             contributors,
             witness_sound,
             witness_gap,
-            may_reasons: merge_may_reasons(rows.tuples.iter().copied()),
+            may_evidence: may_reasons,
             owner_exhaustive,
         };
         // The key values have moved into the output tuple.
         scratch_reservation.release(key_bytes);
-        let tuple_remaining_bytes =
-            eval_tuple_bytes(&tuple).saturating_sub(tuple_contributors_reserved);
+        let tuple_remaining_bytes = eval_tuple_bytes(&tuple)
+            .saturating_sub(tuple_contributors_reserved)
+            .saturating_sub(tuple_may_reasons_reserved);
         if group_reservation.reserve(tuple_remaining_bytes).is_err() {
             coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
             break;
         }
         group_reservation.take_into(&mut reservation);
         tuples.push(tuple);
-        aggregate_contributors.push(per_aggregate);
+        if any_asserted_aggregate {
+            aggregate_evidence.push(per_aggregate);
+        }
         let member_bytes = size_of_val(rows.tuples.as_slice());
         drop(rows);
         scratch_reservation.release(member_bytes);
@@ -2118,25 +2609,51 @@ fn evaluate_group(
         unknown_inputs,
         file_partitioned,
         _memory_reservation: reservation,
-        aggregate_contributors: Some(aggregate_contributors),
+        aggregate_evidence: any_asserted_aggregate.then_some(aggregate_evidence),
     })
 }
 
-fn collect_contributors(
-    tuples: &[&EvalTuple],
+fn group_needs_tuple_evidence(
+    plan: &RelationalPlanIr,
+    relation_id: IrRelationId,
+    key_width: usize,
+    layout: &[IrColumn],
+) -> bool {
+    let used_by_relation = plan.relations.iter().any(|relation| match &relation.op {
+        IrRelationOp::Source { .. } => false,
+        IrRelationOp::Project { input, .. }
+        | IrRelationOp::Filter { input, .. }
+        | IrRelationOp::Group { input, .. } => *input == relation_id,
+        IrRelationOp::Join { left, right, .. } => *left == relation_id || *right == relation_id,
+    });
+    if used_by_relation {
+        return true;
+    }
+    plan.assertions.iter().any(|assertion| {
+        assertion.relation == relation_id
+            && layout
+                .iter()
+                .position(|column| column == &assertion.column)
+                .is_none_or(|index| index < key_width)
+    })
+}
+
+fn collect_contributors<'a>(
+    tuples: impl IntoIterator<Item = &'a EvalTuple> + Clone,
     binding_order: &HashMap<String, usize>,
     limit: usize,
     reservation: &mut MemoryReservation,
 ) -> Result<Vec<Vec<RelationalViolationRow>>, MemoryBudgetExceeded> {
     let count = tuples
-        .iter()
+        .clone()
+        .into_iter()
         .flat_map(|tuple| tuple.contributors.iter())
         .take(limit)
         .count();
     reservation.reserve(count * size_of::<Vec<RelationalViolationRow>>())?;
     let mut collected = Vec::with_capacity(count);
     for contributor in tuples
-        .iter()
+        .into_iter()
         .flat_map(|tuple| tuple.contributors.iter())
         .take(limit)
     {
@@ -2177,12 +2694,13 @@ impl From<MemoryBudgetExceeded> for FoldError {
 }
 
 /// Fold one group's `:where`-matching rows into the integer an assertion compares.
-fn fold_matching(
+fn fold_matching<'a>(
     relation: &EvalRelation,
-    matching: &[&EvalTuple],
+    matching: impl IntoIterator<Item = &'a EvalTuple> + Clone,
     aggregate: &IrAggregate,
-    reservation: &mut MemoryReservation,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
 ) -> Result<u64, FoldError> {
+    let mut scratch = MemoryReservation::new(Arc::clone(memory_budget));
     let value_index = aggregate
         .value
         .as_ref()
@@ -2197,15 +2715,22 @@ fn fold_matching(
     let values = || {
         value_index.into_iter().flat_map(|index| {
             matching
-                .iter()
+                .clone()
+                .into_iter()
                 .map(move |tuple| tuple.values[index].as_ref())
         })
     };
     Ok(match aggregate.op {
-        IrAggregateOp::Count => matching.len() as u64,
+        IrAggregateOp::Count => matching.clone().into_iter().count() as u64,
         IrAggregateOp::CountDistinct => {
             let index = value_index.expect("validated count-distinct value");
-            distinct_values(matching, index, relation.scoped[index], reservation)?.len() as u64
+            distinct_values(
+                matching.clone(),
+                index,
+                relation.scoped[index],
+                &mut scratch,
+            )?
+            .len() as u64
         }
         IrAggregateOp::Min => integers(values()).min().unwrap_or(0),
         IrAggregateOp::Max => integers(values()).max().unwrap_or(0),
@@ -2224,8 +2749,8 @@ fn fold_matching(
                 .index_of(right)
                 .expect("validated right set column");
             let same_file = relation.scoped[left_index] && relation.scoped[right_index];
-            let left = distinct_values(matching, left_index, same_file, reservation)?;
-            let right = distinct_values(matching, right_index, same_file, reservation)?;
+            let left = distinct_values(matching.clone(), left_index, same_file, &mut scratch)?;
+            let right = distinct_values(matching.clone(), right_index, same_file, &mut scratch)?;
             u64::from(match aggregate.op {
                 IrAggregateOp::SetEqual => left == right,
                 IrAggregateOp::Subset => left.is_subset(&right),
@@ -2248,17 +2773,27 @@ fn fold_matching(
                 }
             })?;
             let same_file = relation.scoped[left_value] && relation.scoped[right_value];
-            let left =
-                ordered_sequence(relation, matching, &sequences.left, same_file, reservation)?;
-            let right =
-                ordered_sequence(relation, matching, &sequences.right, same_file, reservation)?;
+            let left = ordered_sequence(
+                relation,
+                matching.clone(),
+                &sequences.left,
+                same_file,
+                &mut scratch,
+            )?;
+            let right = ordered_sequence(
+                relation,
+                matching.clone(),
+                &sequences.right,
+                same_file,
+                &mut scratch,
+            )?;
             u64::from(left.is_some() && left == right)
         }
     })
 }
 
-fn distinct_values(
-    tuples: &[&EvalTuple],
+fn distinct_values<'a>(
+    tuples: impl IntoIterator<Item = &'a EvalTuple>,
     index: usize,
     same_file: bool,
     reservation: &mut MemoryReservation,
@@ -2301,9 +2836,9 @@ type OrderedSequence = Vec<(u64, ScopedValue)>;
 /// not defined and the answer is `None`, which the caller reads as "parity is
 /// not proven" rather than as "the lists differ in a specific way". A row whose
 /// position is absent is undecidable for the same reason.
-fn ordered_sequence(
+fn ordered_sequence<'a>(
     relation: &EvalRelation,
-    tuples: &[&EvalTuple],
+    tuples: impl IntoIterator<Item = &'a EvalTuple>,
     sequence: &IrOrderedSequence,
     same_file: bool,
     reservation: &mut MemoryReservation,
@@ -2601,10 +3136,13 @@ fn row_field(
 /// label the filter did not name, such as an open `region_first` on a proven
 /// unreachable statement, or one that only passed a presence test, leaves the
 /// row decided.
-fn row_may_reasons(
+fn row_may_evidence(
     row: &UnitRowItem,
     undecided_selections: &[(String, String)],
-) -> Vec<CertaintyReason> {
+    policy: MayEvidencePolicy,
+    budget: &Arc<ExecutionMemoryBudget>,
+    handles: &mut MemoryReservation,
+) -> Result<MayEvidence, MemoryBudgetExceeded> {
     use brokk_bifrost_rql_api::structural::search::unit_rows::UnitRowScalar;
     let field = |name| {
         row.fields
@@ -2612,53 +3150,162 @@ fn row_may_reasons(
             .find(|field| field.name.as_ref() == name)
             .map(|field| &field.value)
     };
-    let reason = || {
-        row.evidence
-            .as_ref()
-            .and_then(|evidence| evidence.reason.as_deref())
-            .or_else(|| match field("reason") {
-                Some(UnitRowScalar::String(reason) | UnitRowScalar::ConstrainedEnum(reason)) => {
-                    Some(reason.as_ref())
-                }
-                _ => None,
-            })
-    };
+    let detail = row
+        .evidence
+        .as_ref()
+        .and_then(|evidence| evidence.reason.as_deref())
+        .or_else(|| match field("reason") {
+            Some(UnitRowScalar::String(reason) | UnitRowScalar::ConstrainedEnum(reason)) => {
+                Some(reason.as_ref())
+            }
+            _ => None,
+        });
+    let mut may = false;
     let mut reasons = Vec::new();
+    let mut add =
+        |label: Option<(&str, &str)>, detail: Option<&str>| -> Result<(), MemoryBudgetExceeded> {
+            may = true;
+            if policy == MayEvidencePolicy::WithholdAsObligation {
+                return Ok(());
+            }
+            let len = match label {
+                Some((name, value)) => name
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(value.len())
+                    .saturating_add(detail.map_or(0, |s| 2usize.saturating_add(s.len()))),
+                None => detail.unwrap_or("explicit may row").len(),
+            };
+            let payload = budget.try_reserve(shared_reason_payload_bytes(len))?;
+            if reasons.len() == reasons.capacity() {
+                let old = reasons.capacity();
+                let next = old.max(1).saturating_mul(2);
+                handles.reserve(next.saturating_mul(size_of::<Arc<SharedCertaintyReason>>()))?;
+                reasons.reserve_exact(next - reasons.len());
+                handles.release(old.saturating_mul(size_of::<Arc<SharedCertaintyReason>>()));
+                if reasons.capacity() > next {
+                    handles.reserve(
+                        (reasons.capacity() - next)
+                            .saturating_mul(size_of::<Arc<SharedCertaintyReason>>()),
+                    )?;
+                }
+            }
+            let mut text = String::with_capacity(len);
+            if let Some((name, value)) = label {
+                text.push_str(name);
+                text.push('=');
+                text.push_str(value);
+                if let Some(detail) = detail {
+                    text.push_str(": ");
+                    text.push_str(detail);
+                }
+            } else {
+                text.push_str(detail.unwrap_or("explicit may row"));
+            }
+            reasons.push(Arc::new(SharedCertaintyReason {
+                reason: CertaintyReason::MayEvidence { reason: text },
+                _reservation: payload,
+            }));
+            Ok(())
+        };
     if let Some(UnitRowScalar::ConstrainedEnum(certainty)) = field("certainty")
         && matches!(certainty.as_ref(), "may" | "possible")
     {
-        reasons.push(CertaintyReason::MayEvidence {
-            reason: reason().unwrap_or("explicit may row").to_string(),
-        });
+        add(None, detail)?;
     }
     for value in &row.fields {
         let UnitRowScalar::ConstrainedEnum(label) = &value.value else {
             continue;
         };
-        let selected = undecided_selections
+        if undecided_selections
             .iter()
-            .any(|(name, selected)| **name == *value.name && **selected == **label);
-        if selected {
-            let selected = format!("{}={label}", value.name);
-            reasons.push(CertaintyReason::MayEvidence {
-                reason: match reason() {
-                    Some(reason) => format!("{selected}: {reason}"),
-                    None => selected,
-                },
-            });
+            .any(|(name, selected)| **name == *value.name && **selected == **label)
+        {
+            add(Some((&value.name, label)), detail)?;
         }
     }
-    reasons
+    if !may {
+        Ok(MayEvidence::Definite)
+    } else if policy == MayEvidencePolicy::WithholdAsObligation {
+        Ok(MayEvidence::Withheld)
+    } else {
+        Ok(MayEvidence::Possible(reasons))
+    }
 }
 
-fn merge_may_reasons<'a>(tuples: impl IntoIterator<Item = &'a EvalTuple>) -> Vec<CertaintyReason> {
-    let mut reasons = tuples
-        .into_iter()
-        .flat_map(|tuple| tuple.may_reasons.iter().cloned())
-        .collect::<Vec<_>>();
-    reasons.sort();
-    reasons.dedup();
-    reasons
+fn try_merge_may_evidence<'a>(
+    tuples: impl IntoIterator<Item = &'a EvalTuple>,
+    output_reservation: &mut MemoryReservation,
+    scratch_reservation: &mut MemoryReservation,
+    policy: MayEvidencePolicy,
+) -> Result<MayEvidence, MemoryBudgetExceeded> {
+    if policy == MayEvidencePolicy::WithholdAsObligation {
+        return Ok(
+            if tuples.into_iter().any(|tuple| tuple.may_evidence.has_may()) {
+                MayEvidence::Withheld
+            } else {
+                MayEvidence::Definite
+            },
+        );
+    }
+    let scratch_before = scratch_reservation.bytes();
+    let output_before = output_reservation.bytes();
+    let result = (|| {
+        let mut seen = HashSet::<&CertaintyReason>::new();
+        let mut seen_charge = 0usize;
+        let mut reasons = Vec::<Arc<SharedCertaintyReason>>::new();
+        for tuple in tuples {
+            if let MayEvidence::Possible(shared) = &tuple.may_evidence {
+                for reason in shared {
+                    if seen.contains(&reason.reason) {
+                        continue;
+                    }
+                    if seen.len() == seen.capacity() {
+                        let new_charge = seen
+                            .len()
+                            .saturating_add(1)
+                            .checked_next_power_of_two()
+                            .unwrap_or(usize::MAX)
+                            .saturating_mul(4 * (size_of::<&CertaintyReason>() + 1))
+                            .saturating_add(64);
+                        scratch_reservation.reserve(new_charge)?;
+                        seen.reserve(1);
+                        scratch_reservation.release(seen_charge);
+                        seen_charge = new_charge;
+                    }
+                    seen.insert(&reason.reason);
+                    if reasons.len() == reasons.capacity() {
+                        let old = reasons.capacity();
+                        let next = old.max(1).saturating_mul(2);
+                        output_reservation.reserve(
+                            next.saturating_mul(size_of::<Arc<SharedCertaintyReason>>()),
+                        )?;
+                        reasons.reserve_exact(next - reasons.len());
+                        output_reservation
+                            .release(old.saturating_mul(size_of::<Arc<SharedCertaintyReason>>()));
+                        if reasons.capacity() > next {
+                            output_reservation.reserve(
+                                (reasons.capacity() - next)
+                                    .saturating_mul(size_of::<Arc<SharedCertaintyReason>>()),
+                            )?;
+                        }
+                    }
+                    reasons.push(Arc::clone(reason));
+                }
+            }
+        }
+        reasons.sort_unstable_by(|a, b| a.reason.cmp(&b.reason));
+        Ok(if reasons.is_empty() {
+            MayEvidence::Definite
+        } else {
+            MayEvidence::Possible(reasons)
+        })
+    })();
+    scratch_reservation.release(scratch_reservation.bytes() - scratch_before);
+    if result.is_err() {
+        output_reservation.release(output_reservation.bytes() - output_before);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2710,10 +3357,209 @@ mod nilness_certainty_tests {
             provenance_truncated: false,
         };
         assert_eq!(
-            row_may_reasons(&row, &[]),
+            row_may_evidence(
+                &row,
+                &[],
+                MayEvidencePolicy::PublishAsPossible,
+                &ExecutionMemoryBudget::unlimited(),
+                &mut MemoryReservation::empty()
+            )
+            .unwrap()
+            .to_finding_reasons(),
             vec![CertaintyReason::MayEvidence {
                 reason: "nil_path_condition_undecided".into()
             }]
+        );
+    }
+}
+
+#[cfg(test)]
+mod reservation_regression_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20974: shared may payloads remain charged until the last handle drops"
+    )]
+    fn shared_may_reason_charge_outlives_source() {
+        use brokk_bifrost_rql_api::structural::DetailedCodeQueryDomain;
+        use brokk_bifrost_rql_api::structural::search::unit_rows::{UnitRowField, UnitRowScalar};
+        let reason_text = "x".repeat(128);
+        let row = UnitRowItem {
+            domain: DetailedCodeQueryDomain::NilnessOperation,
+            path: "main.go".into(),
+            range: None,
+            evidence: None,
+            coverage: None,
+            fields: vec![
+                UnitRowField {
+                    name: "certainty".into(),
+                    value: UnitRowScalar::ConstrainedEnum("possible".into()),
+                },
+                UnitRowField {
+                    name: "reason".into(),
+                    value: UnitRowScalar::String(reason_text.clone().into()),
+                },
+            ],
+            projected_field_names: Vec::new(),
+            unknown_fields: Vec::new(),
+            terminal: None,
+            provenance: Vec::new(),
+            provenance_truncated: false,
+        };
+        let expected_payload = shared_reason_payload_bytes(reason_text.len());
+        let short_budget = ExecutionMemoryBudget::new(expected_payload - 1, None);
+        let mut short_handles = MemoryReservation::new(Arc::clone(&short_budget));
+        assert!(
+            row_may_evidence(
+                &row,
+                &[],
+                MayEvidencePolicy::PublishAsPossible,
+                &short_budget,
+                &mut short_handles,
+            )
+            .is_err()
+        );
+
+        let budget = ExecutionMemoryBudget::new(1024 * 1024, None);
+        let mut source_handles = MemoryReservation::new(Arc::clone(&budget));
+        let source = row_may_evidence(
+            &row,
+            &[],
+            MayEvidencePolicy::PublishAsPossible,
+            &budget,
+            &mut source_handles,
+        )
+        .unwrap();
+        let mut retained_handles = MemoryReservation::new(Arc::clone(&budget));
+        retained_handles.reserve(source.handle_bytes()).unwrap();
+        let retained = source.clone();
+        drop(source);
+        drop(source_handles);
+        assert_eq!(
+            budget.local_live_bytes(),
+            expected_payload + retained_handles.bytes()
+        );
+        drop(retained);
+        assert_eq!(budget.local_live_bytes(), retained_handles.bytes());
+        drop(retained_handles);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20974: rejected join candidates must release may reason charges"
+    )]
+    fn rejected_join_candidate_releases_reason_charge() {
+        use super::super::ir::{IrLimits, IrRelation};
+        let schema = IrSchema::default();
+        let relation = |id, left, right| IrRelation {
+            id: IrRelationId(id),
+            name: format!("r{id}"),
+            schema: schema.clone(),
+            op: IrRelationOp::Join {
+                left: IrRelationId(left),
+                right: IrRelationId(right),
+                kind: IrJoinKind::Inner,
+                on: Vec::new(),
+            },
+        };
+        let plan = RelationalPlanIr {
+            relations: vec![relation(0, 0, 0), relation(1, 0, 0), relation(2, 0, 1)],
+            assertions: Vec::new(),
+            limits: IrLimits::default(),
+        };
+        let budget = ExecutionMemoryBudget::new(64 * 1024, None);
+        let tuple = |value, may_evidence| EvalTuple {
+            row_file: None,
+            values: vec![Some(RowScalar::String(value))],
+            scopes: vec![None],
+            contributors: vec![Vec::new()],
+            witness_sound: true,
+            witness_gap: None,
+            may_evidence,
+            owner_exhaustive: None,
+        };
+        let make_relation = |tuples| EvalRelation {
+            layout: Vec::new(),
+            scoped: Vec::new(),
+            tuples,
+            coverage: RelationCoverage::exhaustive(),
+            witness_reasons: Vec::new(),
+            witness_partition: CoveragePartition::query_scope(),
+            unknown_inputs: UnknownInputEvidence::default(),
+            file_partitioned: None,
+            _memory_reservation: MemoryReservation::empty(),
+            aggregate_evidence: None,
+        };
+        let left = make_relation(vec![tuple("left".into(), MayEvidence::Definite)]);
+        let right = make_relation(vec![
+            tuple("small".into(), MayEvidence::Definite),
+            tuple(
+                "v".repeat(128 * 1024),
+                MayEvidence::Possible(vec![Arc::new(SharedCertaintyReason {
+                    _reservation: budget
+                        .try_reserve(shared_reason_payload_bytes(4096))
+                        .unwrap(),
+                    reason: CertaintyReason::MayEvidence {
+                        reason: "r".repeat(4096),
+                    },
+                })]),
+            ),
+        ]);
+        let mut state = EvalState {
+            memory_budget: Arc::clone(&budget),
+            cancellation: None,
+            limits: IrLimits::default(),
+            comparisons: 0,
+            limit_exceeded: false,
+            relation_wide_limit_exceeded: false,
+            memory_budget_refused: false,
+            work: RelationalEvaluationWork::default(),
+            file_inputs: None,
+            owner_proof: None,
+            may_evidence: MayEvidencePolicy::PublishAsPossible,
+        };
+        let joined = evaluate_join(
+            &plan,
+            &left,
+            &right,
+            IrRelationId(2),
+            IrJoinKind::Inner,
+            &[],
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.memory_budget_refused);
+        assert_eq!(joined.tuples.len(), 1);
+        assert_eq!(
+            joined._memory_reservation.bytes(),
+            eval_tuple_bytes(&joined.tuples[0])
+        );
+        assert_eq!(
+            budget.local_live_bytes(),
+            joined._memory_reservation.bytes() + shared_reason_payload_bytes(4096)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20974: a definite count above u32 must still exceed a u32 maximum"
+    )]
+    fn definite_lower_bound_above_u32_max() {
+        let value = u64::from(u32::MAX) + 1;
+        for cardinality in [
+            AssertCardinality::AtMost(u32::MAX),
+            AssertCardinality::Exactly(u32::MAX),
+        ] {
+            assert_eq!(
+                definite_lower_bound_verdict(cardinality, true, Some(value)),
+                Some(DefiniteLowerBoundVerdict::Violated(value))
+            );
+        }
+        assert_eq!(
+            definite_lower_bound_verdict(AssertCardinality::AtLeast(u32::MAX), true, Some(value)),
+            Some(DefiniteLowerBoundVerdict::Satisfied)
         );
     }
 }

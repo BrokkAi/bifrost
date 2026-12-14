@@ -65,6 +65,7 @@ mod rust_departing_root_tests {
             .build();
         let file = fixture.file("src/lib.rs");
         let analyzer = RustAnalyzer::new(fixture.certified_project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.analyzer_store().as_ref(),
         );
@@ -124,6 +125,7 @@ mod rust_departing_root_tests {
             );
         }
         let updated = analyzer.update_all();
+        crate::engine_tests::ensure_test_analyzer_resolution(&updated);
         assert!(complete(), "ordinary sync must publish the repair");
         assert_eq!(read().unwrap().unwrap(), expected);
         let scope = AnalyzerQueryScope::new(&updated);
@@ -254,6 +256,8 @@ include!("part.rs");
             3,
             "fixture includes a replayed impl: {items:?}"
         );
+        // Parsed facts carry native scopes into resolution preparation; store
+        // source-inventory readback intentionally leaves this field empty.
         assert_eq!(items.native_impl_scopes.len(), 2);
         let mut expected = items
             .impls

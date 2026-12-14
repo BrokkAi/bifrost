@@ -13,7 +13,7 @@ use crate::evaluator::PolicyEvaluationContext;
 use crate::finding::{PolicyIncompleteReason, PolicySourceLocation};
 use crate::relational::{
     RelationCoverage, RelationalAssertionEvaluationError, ReplayConstraints, ReplayInput,
-    RowScalar, lower_relational_assertion_plan, replay_candidate_ir,
+    RowScalar, lower_relational_assertion_plan,
 };
 use crate::resolved::LoadedPolicy;
 use brokk_bifrost_rql_api::engine::wrappers::{
@@ -201,8 +201,16 @@ pub(super) fn explain_relational_candidate(
             );
             Ok(ReplayInput { rows, coverage })
         };
-        let replay =
-            replay_candidate_ir(&ir, seed, &candidate_rows, &mut load, context.cancellation);
+        let replay = crate::relational::replay_candidate_ir_with_may_evidence(
+            &ir,
+            seed,
+            &candidate_rows,
+            &mut load,
+            context.cancellation,
+            crate::relational::MayEvidencePolicy::from_verdict(
+                policy.definition().on_unknown.verdict,
+            ),
+        );
         match replay {
             Ok(replay) => {
                 root.outcome = replay.outcome;

@@ -2479,7 +2479,15 @@ pub mod jvm_extraction_tests {
                 ],
                 &[],
             );
-            assert_java_provider_visibility(&fixture, same_package_wins);
+            let completion = assert_java_definition_visibility(
+                &fixture,
+                &fixture.provider_facts,
+                &fixture.source_rows[1].rel_path,
+                same_package_wins,
+            );
+            if same_package_wins {
+                assert_eq!(completion, ResolutionCompletion::Complete, "{imports}");
+            }
             assert_java_definition_visibility(
                 &fixture,
                 &fixture.decoy_facts,

@@ -303,6 +303,118 @@ impl CallArgumentConversionProver for RustCallArgumentConversionProver {
         self.unknown_conversion_may_run_user_code(analyzer, sources, Some(actual), None, proof)
     }
 
+    /// A formal whose type is the callee's own type parameter, which no earlier
+    /// expectation fixes, takes its type from the actual: Rust has no expected
+    /// type to coerce to, so no Deref impl runs. The model counterpart of
+    /// `formal_is_inferred_from_actual` for source formals. The return type and
+    /// earlier formals can fix the parameter before this actual is checked, and
+    /// so can a turbofish or a function value bound earlier, so the call must
+    /// name the callee by a plain path.
+    fn model_formal_is_inferred_from_actual(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        sources: &CallConversionCache,
+        actual: ConversionSyntax<'_>,
+        signature: &crate::analyzer::semantic_model::Signature,
+        formal_index: usize,
+        proof: Option<
+            &dyn brokk_bifrost_analysis::analyzer::usages::call_conversion::ConversionProofRequest,
+        >,
+    ) -> bool {
+        use crate::analyzer::semantic_model::TypeRef;
+        let Some(formal) = signature.parameters.get(formal_index) else {
+            return false;
+        };
+        let earlier = &signature.parameters[..formal_index];
+        let TypeRef::TypeParameter { name } = &formal.r#type else {
+            return false;
+        };
+        // An absent or unknown type may hide a use of the parameter that fixes
+        // it before the actual is seen, so either keeps the conversion open.
+        // A bound on the parameter itself constrains it without fixing it; any
+        // other bound naming it, such as `I: Iterator<Item = T>`, can fix it
+        // through a type the expected return type fixes.
+        let (Some(returns), Some(bounds)) = (&signature.returns, &signature.bounds) else {
+            return false;
+        };
+        let target = TypeRef::TypeParameter { name: name.clone() };
+        let other_bounds = bounds.iter().filter(|bound| bound.subject != target);
+        if other_bounds
+            .clone()
+            .any(|bound| !bound.bound.bounds.is_empty())
+        {
+            return false;
+        }
+        let bound_types = other_bounds.flat_map(|bound| {
+            [&bound.subject, &bound.bound.trait_type].into_iter().chain(
+                bound
+                    .bound
+                    .associated_types
+                    .iter()
+                    .map(|binding| &binding.r#type),
+            )
+        });
+        let mut fixed_earlier = false;
+        brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(
+            std::iter::once(returns)
+                .chain(earlier.iter().map(|formal| &formal.r#type))
+                .chain(bound_types),
+            |ty| {
+                fixed_earlier |= match ty {
+                    TypeRef::Unknown => true,
+                    TypeRef::TypeParameter { name: other } => other == name,
+                    _ => false,
+                };
+            },
+        );
+        if fixed_earlier || !signature.type_parameters.contains(name) {
+            return false;
+        }
+        let Some(parsed) = sources.source(analyzer, actual.file) else {
+            return false;
+        };
+        let reference = CallConversionContext::reference(sources);
+        let reference = reference.with_proof(proof);
+        let reference = reference.with_source(actual.file, &parsed);
+        let context = RustTypeContext {
+            operation_source: None,
+            selected: None,
+            analyzer,
+            sources: &reference,
+            file: actual.file,
+            source: actual.source,
+            root: parsed.logical_root(actual.node),
+        };
+        if context.supported_macro_context(actual.node).is_err() {
+            return false;
+        }
+        let Some(arguments) = parsed
+            .logical_parent(actual.node)
+            .filter(|node| node.kind() == "arguments")
+        else {
+            return false;
+        };
+        let Some(function) = parsed
+            .logical_parent(arguments)
+            .filter(|node| node.kind() == "call_expression")
+            .and_then(|call| call.child_by_field_name("function"))
+        else {
+            return false;
+        };
+        match function.kind() {
+            "scoped_identifier" => {
+                crate::analyzer::rust::semantic::rust_plain_scoped_callee(function)
+            }
+            "identifier" => {
+                let name = rust_node_text(function, actual.source).trim();
+                reference
+                    .lexical_binding(analyzer, actual.file, function, actual.source, name)
+                    .is_none()
+            }
+            _ => false,
+        }
+    }
+
     /// Deref coercion is the one argument coercion that runs user code (a
     /// `Deref` impl). It needs a reference actual and an expected reference
     /// type, possibly an element of an expected tuple or array. Unsizing,
@@ -5549,6 +5661,19 @@ impl RustTypeContext<'_, '_> {
             start_line: invocation.start_position().row + 1,
             end_line: invocation.end_position().row + 1,
         };
+        let source_witness = parsed
+            .prepared_macro_source()
+            .filter(|_| {
+                self.source.as_ptr() == parsed.source.as_ptr()
+                    && self.source.len() == parsed.source.len()
+            })
+            .map(|prepared| {
+                brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchSourceWitness::new(
+                    std::sync::Arc::clone(&parsed.source),
+                    self.file.clone(),
+                    prepared.prepared.source_oid(),
+                )
+            });
         let mut special_dispatch_memos =
             brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos::default(
             );
@@ -5558,6 +5683,7 @@ impl RustTypeContext<'_, '_> {
                 token,
                 file: self.file,
                 source: self.source,
+                source_witness: source_witness.as_ref(),
                 tree,
                 macro_inventory: Some(parsed.macro_inventory(tree)),
                 macro_source: parsed.prepared_macro_source(),
@@ -6258,6 +6384,7 @@ mod tests {
                     tree,
                     macro_inventory: Some(parsed.macro_inventory(tree)),
                     macro_source: parsed.prepared_macro_source(),
+                    source_witness: None,
                     macro_proof_request: None,
                     call_span: &range,
                     member_selection: None,
@@ -6396,6 +6523,7 @@ fn sink(_: &str) {}"#;
                     token: scope.token(),
                     file: &file,
                     source: &source,
+                    source_witness: None,
                     tree,
                     macro_inventory: Some(parsed.macro_inventory(tree)),
                     macro_source: parsed.prepared_macro_source(),
@@ -7735,6 +7863,7 @@ fn sink(_: &str) {}"#;
             std::fs::write(extra.abs_path(), added).unwrap();
             analyzer =
                 analyzer.update_with_listing(&std::collections::BTreeSet::from([extra]), None);
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             let (warm, warm_reads) = capture_query_reads(&analyzer, || {
                 selected_fixture_type_with_analyzer(&analyzer, source)
             });
@@ -7780,6 +7909,7 @@ fn sink(_: &str) {}"#;
                 &std::collections::BTreeSet::from([alias_file.clone()]),
                 None,
             );
+            crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
             let warm = selected_fixture_type_with_analyzer(&analyzer, source).unwrap();
             let (_cold_temp, cold_analyzer) = super::super::test_support::project(&[
                 ("src/lib.rs", source),
@@ -9640,6 +9770,52 @@ fn sink(_: &str) {}"#;
                 "locator":{"kind":"artifact","path":"fixture/external.rs","symbol":name}}));
         }
         pack
+    }
+
+    #[test]
+    fn type_proof_source_refuses_open_prelude_routes() {
+        use brokk_bifrost_analysis::analyzer::store::language_support::{
+            SelectedTypeHeadSource, SelectedTypeProofRead,
+        };
+        let source = "pub fn f() {}";
+        let (_fixture, analyzer) = super::super::test_support::certified_project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='route_open'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='../../../unavailable.rs'\n",
+            ),
+            ("src/lib.rs", source),
+        ]);
+        let file = super::super::test_support::analyzed_file(&analyzer, "src/lib.rs");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let cache = CallConversionCache::default();
+        let sources = CallConversionContext::reference(&cache);
+        let context = RustTypeContext {
+            operation_source: None,
+            selected: None,
+            analyzer: &analyzer,
+            sources: &sources,
+            file: &file,
+            source,
+            root: tree.root_node(),
+        };
+        let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let result = context.prelude_type(&file, "String").unwrap();
+        assert!(
+            matches!(result, SelectedTypeProofRead::Unavailable)
+                || !scope.captured_read_incompleteness().is_empty()
+        );
+        assert!(
+            !scope.captured_read_incompleteness().is_empty(),
+            "the prelude production path must record open route evidence"
+        );
+        assert!(matches!(
+            context.standard_type_root(&file, "std").unwrap(),
+            SelectedTypeProofRead::Unavailable
+        ));
     }
 
     fn with_external_nominal_context<R>(

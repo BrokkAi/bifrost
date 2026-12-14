@@ -475,6 +475,81 @@ mod native_demand_installer_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20473: a cancelled Go import projection must retain a latched stale operation"
+    )]
+    fn go_unindexed_import_projection_stale_precedes_cancellation() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "go",
+                Language::Go,
+            ),
+        ];
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture opens")
+        };
+        let prepared = GoPreparedImportContext {
+            stage: crate::analyzer::resolution::go_external_authority::GoPreparationStage::Full,
+            context: operation
+                .empty_contexts(&ResolutionCompletion::Complete)
+                .unwrap(),
+            demand: brokk_bifrost_resolution::operation::stage::GoDemandContext {
+                context_id: 1,
+                import_packages: Default::default(),
+                context_completions: Default::default(),
+                import_name_completions: Default::default(),
+                modeled_imports: Default::default(),
+            },
+            source_import_refusals: Vec::new(),
+            package_inventory: Default::default(),
+            blueprint: None,
+            diagnostic_view: None,
+        };
+        operation
+            .ready
+            .latch_stale(SelectedResolutionStale::MountInventoryChanged);
+        cancellation.cancel();
+        let locator = SelectedSemanticLocator::for_reference_range("go", "fixture.go", 0, 1);
+        let outcome = operation
+            .resolve_go_unindexed_import_bounded(
+                prepared,
+                &locator,
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                BoundedResolution::Complete {
+                    value: SelectedResolutionOperationOutcome::Stale(
+                        SelectedResolutionStale::MountInventoryChanged
+                    ),
+                    ..
+                }
+            ),
+            "latched stale must outrank cancellation: {outcome:?}"
+        );
+    }
+
+    #[test]
     fn native_demand_installer_runs_generic_points_and_retains_only_one_caller() {
         let _rules = neutral_fixture::demand_installer_fixture(Language::Go, &FakeInstaller);
         let (store, workspace, snapshots) =
@@ -1089,6 +1164,8 @@ mod jvm_model_services_tests {
 
     struct JarInventoryOnlyAnalyzerServices {
         providers: Vec<String>,
+        stopped: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
     }
 
     impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal
@@ -1131,8 +1208,17 @@ mod jvm_model_services_tests {
         fn external_inventory_providers(
             &self,
             _models: &ResolvedActiveSemanticModels,
-        ) -> Vec<String> {
-            self.providers.clone()
+        ) -> std::result::Result<
+            Vec<String>,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        > {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(brokk_bifrost_resolution::operation::services::ExternalInventoryStop::NotPrepared)
+            } else {
+                Ok(self.providers.clone())
+            }
         }
 
         fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
@@ -1142,6 +1228,84 @@ mod jvm_model_services_tests {
         fn model_authority(&self) -> Option<Arc<dyn SelectedModelAuthority + Send + Sync>> {
             None
         }
+    }
+
+    #[test]
+    fn unprepared_jvm_provider_selection_is_incomplete_and_never_memoized() {
+        use std::sync::atomic::Ordering;
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(
+                AnalyzerStore::open_ephemeral().unwrap(), Language::Java,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Java);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "java",
+                Language::Java,
+            ),
+        ];
+        let services = JarInventoryOnlyAnalyzerServices {
+            providers: vec!["jar:healthy.jar".into()],
+            stopped: true.into(),
+            calls: 0.into(),
+        };
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("Java selected operation opens");
+        };
+        let typed = operation.ready.typed_source();
+        assert!(
+            typed.external_inventory_generation().is_err(),
+            "unavailable provider is not a missing inventory"
+        );
+        let before = services.calls.load(Ordering::Relaxed);
+        for _ in 0..2 {
+            assert_eq!(
+                operation.jvm_import_context_snapshot_key(Language::Java, "Use.java").unwrap(),
+                Err(brokk_bifrost_resolution::operation::services::ExternalInventoryStop::NotPrepared),
+            );
+            assert!(operation.jvm_external_provider_ids.get().is_none());
+        }
+        assert_eq!(
+            services.calls.load(Ordering::Relaxed) - before,
+            2,
+            "each lookup retries provider selection"
+        );
+        services.stopped.store(false, Ordering::Relaxed);
+        assert!(
+            operation
+                .jvm_import_context_snapshot_key(Language::Java, "Use.java")
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(
+            operation.jvm_external_provider_ids().unwrap(),
+            ["jar:healthy.jar"]
+        );
+        let after = services.calls.load(Ordering::Relaxed);
+        assert_eq!(
+            operation.jvm_external_provider_ids().unwrap(),
+            ["jar:healthy.jar"]
+        );
+        assert_eq!(
+            services.calls.load(Ordering::Relaxed),
+            after,
+            "successful selection is memoized"
+        );
     }
 
     #[test]
@@ -1166,6 +1330,8 @@ mod jvm_model_services_tests {
         ];
         let services = JarInventoryOnlyAnalyzerServices {
             providers: vec!["jar:example-1.0.jar".to_owned()],
+            stopped: false.into(),
+            calls: 0.into(),
         };
         let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
             .open_selected_resolution_operation(
@@ -1218,7 +1384,11 @@ mod jvm_model_services_tests {
                 .is_some()
         );
         assert_eq!(
-            operation.ready.selected_jvm_external_providers().unwrap(),
+            operation
+                .ready
+                .selected_jvm_external_providers()
+                .unwrap()
+                .unwrap(),
             vec!["jar:example-1.0.jar".to_owned()]
         );
     }

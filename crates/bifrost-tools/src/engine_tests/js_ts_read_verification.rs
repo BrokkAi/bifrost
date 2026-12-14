@@ -884,6 +884,9 @@ mod js_ts_extraction_tests {
             let swapped = build(format!("{header}{second}{first}"));
             let changed = build(format!("{header}{}{second}", first.replace("x", "renamed")));
             let base_analyzer = base.workspace_analyzer(AnalyzerConfig::default());
+            if language == Language::Rust {
+                crate::engine_tests::prepare_rust_resolution(&base_analyzer);
+            }
             let base_unit = base_analyzer
                 .analyzer()
                 .declarations(&base.file(path))
@@ -897,6 +900,9 @@ mod js_ts_extraction_tests {
             for (project, expect_change) in [(&shifted, false), (&swapped, true), (&changed, true)]
             {
                 let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+                if language == Language::Rust {
+                    crate::engine_tests::prepare_rust_resolution(&analyzer);
+                }
                 let changed_facts = ChangedFacts::between(&base_analyzer, &analyzer);
                 assert!(
                     changed_facts.is_complete(),

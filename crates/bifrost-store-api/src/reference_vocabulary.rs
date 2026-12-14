@@ -31,6 +31,13 @@ pub struct EdgeSite {
     pub ast_id: Option<String>,
     /// The declaration lexically enclosing the site, when known.
     pub enclosing: Option<CodeUnit>,
+    /// The producing resolution site kind, when the producer recorded it.
+    /// `Some(ConventionReference)` marks a site whose range spells some
+    /// other token, not the target's name: it carries no editable name
+    /// range, exact rename refuses it, and usage hits built from the edge
+    /// are implied-by-syntax. `None` means the producer recorded no kind
+    /// (ordinary spelled rows).
+    pub site_kind: Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind>,
 }
 
 /// Why one callable receiver cannot yet be assigned to an edge channel.
@@ -45,6 +52,8 @@ pub enum FactReferenceReceiverGap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WithheldReferenceReason {
     IncompleteBinding,
+    /// The selected target is not proven eligible for this convention.
+    ConventionEligibilityUnproven,
     /// The binding is closed, but its callable receiver is undecided, so
     /// another receiver member may still be reached.
     UndecidedCallableReceiver,
@@ -62,6 +71,7 @@ impl WithheldReferenceReason {
     pub fn edge_reason(self) -> EdgeIncompleteReason {
         match self {
             Self::IncompleteBinding
+            | Self::ConventionEligibilityUnproven
             | Self::UndecidedCallableReceiver
             | Self::LegacyUnprovenSite => EdgeIncompleteReason::ForwardResolutionIncomplete,
             Self::ReceiverAdmission(_) | Self::UnclassifiedOwnerRelation => {
@@ -77,6 +87,9 @@ impl WithheldReferenceReason {
     pub fn message(self) -> &'static str {
         match self {
             Self::IncompleteBinding => "The reference binding is incomplete.",
+            Self::ConventionEligibilityUnproven => {
+                "The convention reference target eligibility is not proven."
+            }
             Self::UndecidedCallableReceiver => "The callable receiver is undecided.",
             Self::UnclassifiedOwnerRelation => {
                 "The relation between the reference owner and the target is unknown."
@@ -104,6 +117,14 @@ pub struct WithheldReference {
     pub site: EdgeSite,
     pub callee: WithheldCallee,
     pub reason: WithheldReferenceReason,
+    /// Whether the projector positively resolved the reference owner to
+    /// exactly the declaration in `site.enclosing`: `true` only when the
+    /// owner named that graph declaration. Root-owned rows are `false`
+    /// because their enclosing value is containment-derived, as are
+    /// inferred and unresolved owners. Consumers that attribute a call
+    /// to the enclosing caller must require this; the `reason` alone
+    /// does not say whether the owner evidence is positive.
+    pub owner_resolved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

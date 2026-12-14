@@ -17,6 +17,332 @@ use crate::query::{
     QueryRowPredicateOperand,
 };
 
+const MAX_OCCURRENCE_SPELLING_BYTES: usize = 256;
+
+pub(super) struct OccurrenceTargetSummary {
+    primary: Option<(usize, usize, CodeQueryRange)>,
+    spelling: String,
+    observations: usize,
+    unplaced_observations: usize,
+    retained_charge: Option<(MemoryReservation, Arc<ExecutionMemoryBudget>)>,
+}
+
+fn write_bounded_spelling(out: &mut String, spelling: &str) {
+    out.clear();
+    brokk_bifrost_core::bounded_output::write_bounded_single_line(
+        out,
+        spelling,
+        MAX_OCCURRENCE_SPELLING_BYTES,
+    )
+    .expect("String fmt::Write is infallible");
+    debug_assert!(out.len() <= MAX_OCCURRENCE_SPELLING_BYTES);
+}
+
+fn bounded_spelling(spelling: &str) -> String {
+    let mut out = String::with_capacity(MAX_OCCURRENCE_SPELLING_BYTES);
+    write_bounded_spelling(&mut out, spelling);
+    out
+}
+
+impl OccurrenceTargetSummary {
+    #[cfg(test)]
+    pub(super) fn with_capacity() -> Self {
+        Self {
+            primary: None,
+            spelling: String::with_capacity(MAX_OCCURRENCE_SPELLING_BYTES),
+            observations: 0,
+            unplaced_observations: 0,
+            retained_charge: None,
+        }
+    }
+
+    fn with_reservation(
+        reservation: MemoryReservation,
+        memory_budget: Arc<ExecutionMemoryBudget>,
+    ) -> Self {
+        Self {
+            primary: None,
+            spelling: String::with_capacity(MAX_OCCURRENCE_SPELLING_BYTES),
+            observations: 0,
+            unplaced_observations: 0,
+            retained_charge: Some((reservation, memory_budget)),
+        }
+    }
+
+    pub(super) fn record(&mut self, span: Option<(usize, usize, CodeQueryRange)>, spelling: &str) {
+        self.observations = self.observations.saturating_add(1);
+        if let Some((start, end, range)) = span {
+            match self.primary {
+                None => {
+                    self.primary = Some((start, end, range));
+                    write_bounded_spelling(&mut self.spelling, spelling);
+                }
+                Some((current_start, current_end, _))
+                    if (start, end) < (current_start, current_end) =>
+                {
+                    self.primary = Some((start, end, range));
+                    write_bounded_spelling(&mut self.spelling, spelling);
+                }
+                Some((current_start, current_end, _))
+                    if (start, end) == (current_start, current_end) =>
+                {
+                    let candidate = bounded_spelling(spelling);
+                    if candidate < self.spelling {
+                        self.spelling = candidate;
+                    }
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.unplaced_observations = self.unplaced_observations.saturating_add(1);
+            if self.primary.is_none() {
+                if self.unplaced_observations == 1 {
+                    write_bounded_spelling(&mut self.spelling, spelling);
+                } else {
+                    let candidate = bounded_spelling(spelling);
+                    if candidate < self.spelling {
+                        self.spelling = candidate;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) type OccurrenceTargetGroups = BTreeMap<
+    (ProjectFile, &'static str, Option<DerivationExecutionCause>),
+    OccurrenceTargetSummary,
+>;
+
+pub(super) fn occurrence_target_gap_site(
+    file: &ProjectFile,
+    status: &str,
+    start_byte: usize,
+    end_byte: usize,
+    spelling: &str,
+    range: &CodeQueryRange,
+) -> Option<GapSite> {
+    let path = WorkspaceRelativePath::try_from_path(file.rel_path()).ok()?;
+    let location = brokk_bifrost_rql_api::structural::results::gap_site_location(
+        None, range, start_byte, end_byte,
+    );
+    let cause = brokk_bifrost_core::bounded_prose!(
+        "occurrence target resolution is {status} at {}:{} for `{spelling}` ({})",
+        range.start_line,
+        range.start_column,
+        path.as_str()
+    );
+    GapSite::site(path, location, cause.as_str())
+}
+
+pub(super) fn occurrence_target_group_bytes(
+    groups: &OccurrenceTargetGroups,
+    file: &ProjectFile,
+) -> usize {
+    let path_bytes = rel_path_string(file).len();
+    let group_bytes = btree_node_charge(groups)
+        .saturating_add(file.retained_parts().2)
+        .saturating_add(MAX_OCCURRENCE_SPELLING_BYTES);
+    let retained_bytes = std::mem::size_of::<CodeQueryDiagnostic>()
+        .saturating_add(
+            brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES.saturating_mul(2),
+        )
+        .saturating_add(path_bytes.saturating_mul(2))
+        .saturating_add(std::mem::size_of::<String>() + std::mem::size_of::<usize>())
+        .saturating_add(UndecidedCallSites::allocation_overhead());
+    group_bytes.saturating_add(retained_bytes)
+}
+
+pub(super) fn record_occurrence_target_undecided(
+    groups: &mut OccurrenceTargetGroups,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    row: &brokk_bifrost_analysis::analyzer::structural::occurrence_rows::OccurrenceRow,
+    analyzer: &dyn IAnalyzer,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    reuse: &mut ReuseVerdict,
+) -> bool {
+    let file = &row.file;
+    let range = &row.range;
+    let status = occurrences::target_status_label(&row.target);
+    let spelling = row.effective_spelling();
+    let path = WorkspaceRelativePath::try_from_path(file.rel_path()).ok();
+    let valid_span = range.start_byte < range.end_byte
+        && path.is_some()
+        && range.start_line > 0
+        && range.end_line > 0
+        && row.start_column > 0
+        && row.end_column > 0
+        && (range.start_line, row.start_column) < (range.end_line, row.end_column);
+    let exact_range = valid_span.then_some(CodeQueryRange {
+        start_line: range.start_line,
+        start_column: row.start_column,
+        end_line: range.end_line,
+        end_column: row.end_column,
+    });
+    GapCapture::record_gap_site(
+        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+        exact_range.as_ref().and_then(|exact| {
+            occurrence_target_gap_site(
+                file,
+                status,
+                range.start_byte,
+                range.end_byte,
+                spelling,
+                exact,
+            )
+        }),
+    );
+    let key = (file.clone(), status, occurrence_target_execution_cause(row));
+    let group = if let Some(group) = groups.get_mut(&key) {
+        group
+    } else {
+        let bytes = occurrence_target_group_bytes(groups, file);
+        let mut reservation = MemoryReservation::new(memory_budget.clone());
+        if let Err(exceeded) = reserve_query_bytes(seed_cache, &mut reservation, bytes) {
+            push_memory_budget_diagnostic(
+                diagnostics,
+                exceeded,
+                "pipeline_occurrence_target_sites",
+            );
+            flush_occurrence_target_sites(groups, analyzer, diagnostics, reuse);
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            return false;
+        }
+        groups.entry(key).or_insert_with(|| {
+            OccurrenceTargetSummary::with_reservation(reservation, memory_budget.clone())
+        })
+    };
+    group.record(
+        exact_range.map(|exact| (range.start_byte, range.end_byte, exact)),
+        spelling,
+    );
+    true
+}
+
+pub(super) fn flush_occurrence_target_sites(
+    groups: &mut OccurrenceTargetGroups,
+    analyzer: &dyn IAnalyzer,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    reuse: &mut ReuseVerdict,
+) {
+    while let Some(((file, status, cause), group)) = groups.pop_first() {
+        if cause.is_some() {
+            // dual-write: reuse
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+        }
+        let path = rel_path_string(&file);
+        let source = group.primary.and_then(|(start, end, range)| {
+            let path = WorkspaceRelativePath::try_from_path(file.rel_path()).ok()?;
+            (start < end
+                && range.start_line > 0
+                && range.start_column > 0
+                && range.end_line > 0
+                && range.end_column > 0
+                && (range.start_line, range.start_column) < (range.end_line, range.end_column))
+                .then(|| CodeQuerySourceSpan {
+                    path: path.as_str().to_owned(),
+                    range,
+                    start_byte: start,
+                    end_byte: end,
+                })
+        });
+        let message = match group.primary {
+            Some((_, _, range)) if group.observations == 1 && group.unplaced_observations == 0 => {
+                brokk_bifrost_core::bounded_prose!(
+                    "occurrence target resolution is {status} at {}:{} for `{}` ({path})",
+                    range.start_line,
+                    range.start_column,
+                    group.spelling
+                )
+            }
+            Some((_, _, range)) if group.unplaced_observations == 0 => {
+                brokk_bifrost_core::bounded_prose!(
+                    "occurrence target resolution is {status} ({} observations; first at {}:{} for `{}` in {path})",
+                    group.observations,
+                    range.start_line,
+                    range.start_column,
+                    group.spelling
+                )
+            }
+            Some((_, _, range)) => brokk_bifrost_core::bounded_prose!(
+                "occurrence target resolution is {status} ({} observations, {} unplaced; first at {}:{} for `{}` in {path})",
+                group.observations,
+                group.unplaced_observations,
+                range.start_line,
+                range.start_column,
+                group.spelling
+            ),
+            None => {
+                let fallback = if group.spelling.is_empty() {
+                    "unknown"
+                } else {
+                    group.spelling.as_str()
+                };
+                if group.observations == 1 {
+                    brokk_bifrost_core::bounded_prose!(
+                        "occurrence target resolution is {status} for `{fallback}` ({path})"
+                    )
+                } else {
+                    brokk_bifrost_core::bounded_prose!(
+                        "occurrence target resolution is {status} ({} unplaced observations; first for `{fallback}` in {path})",
+                        group.observations
+                    )
+                }
+            }
+        };
+        let mut diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: if cause.is_none() {
+                DiagnosticOriginPaths::single_file(&file)
+            } else {
+                DiagnosticOriginPaths::Global
+            },
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            call_relation_facts: None,
+            undecided_call_sites: Default::default(),
+            uses_omissions: Vec::new(),
+            incompleteness: cause.map_or(Incompleteness::Content, Incompleteness::Operational),
+            related: Vec::new(),
+            source: None,
+            code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            impact: CodeQueryDiagnosticImpact::Incomplete,
+            branch: Vec::new(),
+            language: "workspace",
+            message,
+            exhausted_roots: Vec::new(),
+            withheld_rows_path: None,
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
+        });
+        diagnostic.source = source;
+        let mut diagnostic = super::QueryExecutionState::diagnostic(analyzer, diagnostic, cause);
+        if let Some((mut reservation, memory_budget)) = group.retained_charge {
+            let actual_retained = retained_diagnostic_bytes(&diagnostic)
+                .saturating_add(UndecidedCallSites::allocation_overhead());
+            debug_assert!(
+                actual_retained <= reservation.bytes(),
+                "occurrence diagnostic retained bytes ({actual_retained}) exceeded admission reservation ({})",
+                reservation.bytes()
+            );
+            reservation.release(reservation.bytes().saturating_sub(actual_retained));
+            diagnostic.undecided_call_sites = UndecidedCallSites::freeze_charged(
+                BTreeMap::new(),
+                false,
+                reservation,
+                memory_budget,
+            );
+        }
+        diagnostics.push(diagnostic);
+    }
+}
+
 // A completed write footprint is backed by the recorded RuntimeRootWrite
 // authority, reverified against workspace membership and parsed files. Dynamic
 // keys and accessor hazards are syntax facts of the recorded artifact; an
@@ -1529,6 +1855,12 @@ fn retained_diagnostic_bytes(diagnostic: &CodeQueryDiagnostic) -> usize {
                 .saturating_sub(diagnostic.message.len()),
         )
         .saturating_add(origin_bytes)
+        .saturating_add(
+            diagnostic
+                .source
+                .as_ref()
+                .map_or(0, |source| source.path.capacity()),
+        )
         .saturating_add(
             diagnostic
                 .withheld_rows_path
@@ -3206,6 +3538,7 @@ pub(super) fn apply_plan_step(
                     | PipelineValue::Directive(_)
                     | PipelineValue::CppExpression(_)
                     | PipelineValue::ContractCase(_)
+                    | PipelineValue::ValueTransfer(_)
                     | PipelineValue::GuardedPath(_)
                     | PipelineValue::LoopRelation(_)
                     | PipelineValue::FailureHandlerState(_)
@@ -3325,6 +3658,7 @@ pub(super) fn apply_plan_step(
                                 | PipelineValue::Directive(_)
                                 | PipelineValue::CppExpression(_)
                                 | PipelineValue::ContractCase(_)
+                                | PipelineValue::ValueTransfer(_)
                                 | PipelineValue::GuardedPath(_)
                                 | PipelineValue::LoopRelation(_)
                                 | PipelineValue::FailureHandlerState(_)
@@ -3457,6 +3791,7 @@ pub(super) fn apply_plan_step(
                         | PipelineValue::Directive(_)
                         | PipelineValue::CppExpression(_)
                         | PipelineValue::ContractCase(_)
+                        | PipelineValue::ValueTransfer(_)
                         | PipelineValue::GuardedPath(_)
                         | PipelineValue::LoopRelation(_)
                         | PipelineValue::FailureHandlerState(_)
@@ -6739,6 +7074,17 @@ fn apply_pipeline_step_general<'a>(
     mut producer_unknown: Option<&mut bool>,
 ) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     let mut guarded_path_sink = guarded_paths::DiagnosticSink::default();
+    if let QueryStep::ValueTransfers {
+        direction, port, ..
+    } = step
+    {
+        guarded_paths::value_transfers::diagnose_unimplemented_combination(
+            *direction,
+            *port,
+            diagnostics,
+            &mut guarded_path_sink,
+        );
+    }
     let max_pipeline_rows = limits.max_pipeline_rows;
     let mut python_fact_diagnostics = PythonFactDiagnostics::new(diagnostics);
     let mut resolved_value_failed_languages = BTreeSet::new();
@@ -7045,6 +7391,7 @@ fn apply_pipeline_step_general<'a>(
     }
     let mut undecided_reservation = MemoryReservation::new(memory_budget.clone());
     let mut undecided_predicate_sites: BTreeMap<_, UndecidedPredicateSites> = BTreeMap::new();
+    let mut occurrence_target_groups = OccurrenceTargetGroups::new();
     let window_result_contract_candidates = matches!(step, QueryStep::ResultContractCalls);
     let window_native_cpp_dispatch = matches!(step, QueryStep::CallResultObligations);
     let sort_result_contract_rows = window_result_contract_candidates
@@ -7515,6 +7862,12 @@ fn apply_pipeline_step_general<'a>(
             break;
         }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            flush_occurrence_target_sites(
+                &mut occurrence_target_groups,
+                analyzer,
+                diagnostics,
+                reuse,
+            );
             if window_semantic_artifacts {
                 semantic
                     .as_mut()
@@ -9037,17 +9390,18 @@ fn apply_pipeline_step_general<'a>(
             (PipelineValue::File(file), QueryStep::ImportsOf) => {
                 let graph = import_graph.expect("import graph exists for import steps");
                 match graph.imports_of(file) {
-                    ImportSourceRead::Complete(imports) => imports
-                        .into_iter()
-                        .map(PipelineValue::File)
-                        .map(pipeline_expansion)
-                        .collect(),
+                    ImportSourceRead::Complete(imports) | ImportSourceRead::Incomplete(imports) => {
+                        imports
+                            .into_iter()
+                            .map(PipelineValue::File)
+                            .map(pipeline_expansion)
+                            .collect()
+                    }
                     ImportSourceRead::Unsupported => {
                         unsupported_languages
                             .insert(crate::analyzer::common::language_for_file(file));
                         Vec::new()
                     }
-                    ImportSourceRead::Incomplete => Vec::new(),
                 }
             }
             (PipelineValue::StructuralMatch(seed), QueryStep::PythonUnsafeCyclicImport) => {
@@ -10840,17 +11194,17 @@ fn apply_pipeline_step_general<'a>(
                         })
                         .collect(),
                     OccurrenceTarget::Unresolved(_) if value.row.target.is_undecided() => {
-                        diagnostics.push(incomplete_diagnostic(
-                            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
-                            occurrence_target_execution_cause(&value.row)
-                                .map_or(Incompleteness::Content, Incompleteness::Operational),
-                            "workspace",
-                            brokk_bifrost_core::bounded_prose!(
-                                "occurrence target resolution is {}",
-                                occurrences::target_status_label(&value.row.target)
-                            ),
-                            Vec::new(),
-                        ));
+                        if !record_occurrence_target_undecided(
+                            &mut occurrence_target_groups,
+                            memory_budget,
+                            seed_cache,
+                            &value.row,
+                            analyzer,
+                            diagnostics,
+                            reuse,
+                        ) {
+                            row_exhausted = true;
+                        }
                         Vec::new()
                     }
                     OccurrenceTarget::None
@@ -11634,6 +11988,30 @@ fn apply_pipeline_step_general<'a>(
                     diagnostics,
                 )
             }
+            (
+                seed,
+                QueryStep::ValueTransfers {
+                    direction,
+                    port,
+                    depth,
+                },
+            ) => guarded_paths::value_transfers::execute_value_transfers(
+                analyzer,
+                token,
+                semantic.as_mut(),
+                budget,
+                limits,
+                cancellation,
+                diagnostics,
+                &mut guarded_path_sink,
+                seed,
+                *direction,
+                *port,
+                *depth,
+            )
+            .into_iter()
+            .map(pipeline_expansion)
+            .collect(),
             (seed, QueryStep::ContractCases { kind, depth }) => {
                 guarded_paths::contract_cases::execute_contract_cases(
                     analyzer,
@@ -12567,6 +12945,7 @@ fn apply_pipeline_step_general<'a>(
         drop(ranks);
         apply_order_in_place(&mut output, order);
     }
+    flush_occurrence_target_sites(&mut occurrence_target_groups, analyzer, diagnostics, reuse);
     for (
         (ordinal, field, path, withheld_rows_path, origin_path, execution_cause, ambiguity),
         UndecidedPredicateSites {
@@ -13737,7 +14116,10 @@ mod selector_gap_capture_tests {
         let mut diagnostics = Vec::new();
         let mut refused = false;
         for index in 0..100 {
-            let file = ProjectFile::new("/fixture", format!("dir/{index:04}/long_source_name.py"));
+            let file = ProjectFile::new(
+                brokk_bifrost_core::test_support::absolute_test_root("fixture"),
+                format!("dir/{index:04}/long_source_name.py"),
+            );
             let mut diagnostic = super::super::incomplete_diagnostic(
                 CodeQueryDiagnosticCode::SemanticResultsOmitted,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),

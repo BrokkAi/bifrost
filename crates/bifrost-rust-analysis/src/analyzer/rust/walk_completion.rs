@@ -9,8 +9,8 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, CapturedC
 use brokk_bifrost_analysis::analyzer::store::reader_binding::ReaderBinding;
 use brokk_bifrost_core::allocation_size::allocation_size;
 #[cfg(test)]
-use brokk_bifrost_rust::usage_walks::walk_completion_digest;
-use brokk_bifrost_rust::usage_walks::{
+use brokk_bifrost_rust::route_cache::walk_completion_digest;
+use brokk_bifrost_rust::route_cache::{
     LeafCompletion, WalkCauseKey, WalkCompletion, WalkCompletionReceipt,
     sorted_walk_completion_digest,
 };
@@ -173,12 +173,89 @@ mod tests {
     use brokk_bifrost_core::analyzer::model::Language;
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
     use brokk_bifrost_rust::graph_support::with_usage_read_frame;
-    use brokk_bifrost_rust::usage_walks::{RustUsageWalks, Walked};
+    use brokk_bifrost_rust::route_cache::Walked;
+    use brokk_bifrost_rust::usage_walks::RustUsageWalks;
+
+    // Give the independent walk cache the same already-certified placement as
+    // its source analyzer, without reconciling away synthetic summary gaps.
+    fn scratch_with_fresh_walk_caches(analyzer: &RustAnalyzer) -> RustAnalyzer {
+        let mut scratch = RustAnalyzer::from_inner(analyzer.inner.clone());
+        scratch.resolution_context = std::sync::Arc::clone(&analyzer.resolution_context);
+        scratch.verified_rust_write_epoch =
+            std::sync::Arc::clone(&analyzer.verified_rust_write_epoch);
+        scratch.install_declaration_placement_readiness();
+        scratch
+    }
+
+    #[test]
+    fn owner_proof_prelude_replays_walker_reads() {
+        use brokk_bifrost_rust::owner_proof::RustOwnerProof;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='route_parity'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub fn f() {}")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        super::super::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
+            workspace.analyzer(),
+        )
+        .unwrap();
+        let file = project.file("src/lib.rs");
+        let scope = AnalyzerQueryScope::new(analyzer);
+        with_usage_read_frame(analyzer, || {
+            use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+            use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKind;
+            let proof = RustOwnerProof::new(analyzer, scope.token()).unwrap();
+            let walks = RustUsageWalks::new(analyzer, scope.token()).unwrap();
+            let capture = |read: &dyn Fn() -> bool| {
+                capture_query_reads(analyzer, || QueryReadReceipt::capture(analyzer, read))
+            };
+            let ((cold, cold_receipt), cold_reads) = capture(&|| {
+                proof
+                    .implicit_prelude_contains_type(&file, "String")
+                    .unwrap()
+            });
+            assert!(cold, "the production syntax path ran");
+            assert!(
+                cold_reads.keys().iter().any(|key| matches!(key,
+                    ReadKey::Lookup { kind: LookupKind::Derivation(id), .. }
+                        if id.0 == super::super::route_kinds::RustUnitRoutes::ID.0
+                )),
+                "cold proof must record its unit route read: {:?}",
+                cold_reads.keys()
+            );
+            let route_hits = analyzer.walk_caches.route_memo_hits();
+            let ((warm, warm_receipt), warm_reads) = capture(&|| {
+                proof
+                    .implicit_prelude_contains_type(&file, "String")
+                    .unwrap()
+            });
+            assert!(
+                analyzer.walk_caches.route_memo_hits() > route_hits,
+                "warm proof must hit the route memo"
+            );
+            let ((legacy, legacy_receipt), legacy_reads) = capture(&|| {
+                walks
+                    .implicit_prelude_contains_type(&file, "String")
+                    .unwrap()
+            });
+            assert!(warm && legacy);
+            assert_eq!(cold_receipt.digest(), warm_receipt.digest());
+            assert_eq!(cold_receipt.digest(), legacy_receipt.digest());
+            assert_eq!(cold_reads.digest(), warm_reads.digest());
+            assert_eq!(cold_reads.digest(), legacy_reads.digest());
+            assert_eq!(cold_reads.channels(), warm_reads.channels());
+            assert_eq!(cold_reads.channels(), legacy_reads.channels());
+        });
+    }
 
     fn normalized(
         answer: &brokk_bifrost_core::hash::HashMap<
             String,
-            Vec<brokk_bifrost_rust::usage::RustOriginRoute>,
+            Vec<brokk_bifrost_rust::rust_paths::RustOriginRoute>,
         >,
     ) -> Vec<(String, Vec<String>)> {
         let mut rows = answer
@@ -458,6 +535,7 @@ mod tests {
             .file("src/leaf_c.rs", "pub struct C;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
         )
@@ -499,7 +577,7 @@ mod tests {
                 receipt
             })
         };
-        let scratch = RustAnalyzer::from_inner(analyzer.inner.clone());
+        let scratch = scratch_with_fresh_walk_caches(analyzer);
         let scope = AnalyzerQueryScope::new(&scratch);
         let cold = with_usage_read_frame(&scratch, || {
             capture(&scratch, &mut || {}).unwrap();
@@ -545,6 +623,7 @@ mod tests {
             .file("src/closed.rs", "pub struct Closed;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
         )
@@ -599,7 +678,7 @@ mod tests {
                 (value, receipt, reads, open_receipt, open_reads)
             })
         };
-        let scratch = RustAnalyzer::from_inner(analyzer.inner.clone());
+        let scratch = scratch_with_fresh_walk_caches(analyzer);
         let scope = AnalyzerQueryScope::new(&scratch);
         let ((cold_value, cold_receipt), cold_reads) = with_usage_read_frame(&scratch, || {
             capture(&scratch, &mut || {}).unwrap();
@@ -627,7 +706,7 @@ mod tests {
             cold_reads.digest(),
             "the alias replays only its own reachable named reads"
         );
-        let scratch_open = RustAnalyzer::from_inner(analyzer.inner.clone());
+        let scratch_open = scratch_with_fresh_walk_caches(analyzer);
         let scope = AnalyzerQueryScope::new(&scratch_open);
         let ((open_value, open_receipt), open_reads) = with_usage_read_frame(&scratch_open, || {
             capture(&scratch_open, &mut || {}).unwrap();
@@ -662,6 +741,7 @@ mod tests {
             .file("src/b.rs", "pub use crate::a::*; pub struct B;\n")
             .build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
         )
@@ -768,7 +848,7 @@ mod tests {
         assert_eq!(normalized(&first), normalized(&next));
         drop(scope);
         {
-            let scratch = RustAnalyzer::from_inner(analyzer.inner.clone());
+            let scratch = scratch_with_fresh_walk_caches(analyzer);
             let scratch_scope = AnalyzerQueryScope::new(&scratch);
             with_usage_read_frame(&scratch, || {
                 let walks = RustUsageWalks::new(&scratch, scratch_scope.token()).unwrap();
@@ -778,7 +858,7 @@ mod tests {
                     walks.bindings_at(&alias_file, &module).unwrap()
                 });
                 let normalize =
-                    |bindings: &[brokk_bifrost_rust::usage_walks::RustModuleBinding]| {
+                    |bindings: &[brokk_bifrost_rust::route_cache::RustModuleBinding]| {
                         let mut rows = bindings
                             .iter()
                             .map(|binding| format!("{binding:?}"))
@@ -851,7 +931,7 @@ mod tests {
             changed.1
         );
         drop(scope); // End this operation before mutating its inventory again.
-        let scratch = RustAnalyzer::from_inner(analyzer.inner.clone());
+        let scratch = scratch_with_fresh_walk_caches(analyzer);
         let scope = AnalyzerQueryScope::new(&scratch);
         with_usage_read_frame(&scratch, || {
             let walks = RustUsageWalks::new(&scratch, scope.token()).unwrap();
@@ -903,7 +983,7 @@ mod tests {
         );
         assert_eq!(restored.2, first_digest);
         assert_eq!(restored.0, normalized(&first));
-        let scratch = RustAnalyzer::from_inner(analyzer.inner.clone());
+        let scratch = scratch_with_fresh_walk_caches(analyzer);
         assert_eq!(
             restored,
             read_restored(&scratch),
@@ -933,7 +1013,7 @@ mod tests {
                 );
                 (first, receipt.incomplete_reasons().to_vec())
             });
-            let scratch = RustAnalyzer::from_inner(analyzer.inner.clone());
+            let scratch = scratch_with_fresh_walk_caches(analyzer);
             let scratch_scope = AnalyzerQueryScope::new(&scratch);
             with_usage_read_frame(&scratch, || {
                 let walks = RustUsageWalks::new(&scratch, scratch_scope.token()).unwrap();
@@ -1162,6 +1242,7 @@ mod tests {
         }
         let project = project.build();
         let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
         let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),
         )

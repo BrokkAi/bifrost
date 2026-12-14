@@ -298,6 +298,8 @@ pub enum EnvironmentIncompleteReason {
     ImportTargetUnstructured,
     /// Import facts could not be witnessed for this file.
     ImportsUnavailable,
+    /// The Rust declaration placement provider has not published this file.
+    PlacementUnpublished(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,7 +351,8 @@ impl EnvironmentCompleteness {
                         EnvironmentIncompleteReason::ImportTargetUnstructured => {
                             axis == EnvironmentAxis::ImportBinders
                         }
-                        EnvironmentIncompleteReason::NoStructuralAdapter
+                        EnvironmentIncompleteReason::PlacementUnpublished(_)
+                        | EnvironmentIncompleteReason::NoStructuralAdapter
                         | EnvironmentIncompleteReason::FactsUnavailable
                         | EnvironmentIncompleteReason::SyntaxUnavailable => true,
                     })
@@ -539,7 +542,7 @@ pub enum BindingOfOutcome {
 /// One file's lexical environment, derived from its structural facts plus the
 /// adapter's binding-activation hook.
 pub fn environment_for_file(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> EnvironmentFileResult {
-    let scope = AnalyzerQueryScope::new(analyzer);
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
     let token = scope.token();
     let language = language_for_file(file);
     let Some(spec) = structural_spec_for(language) else {
@@ -610,6 +613,9 @@ pub fn environment_for_file(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> Env
     assign_source_order(&mut bindings);
 
     let package = package_clause(analyzer, file, language);
+    if let Some(stop) = scope.captured_rust_placement_stop() {
+        reasons.push(EnvironmentIncompleteReason::PlacementUnpublished(stop));
+    }
     let completeness = completeness(support, reasons);
     let mut environment = EnvironmentFileResult::new(scopes, bindings, package, completeness);
     environment.type_parameter_barriers = type_parameter_barriers;
@@ -1482,7 +1488,8 @@ fn assign_source_order(bindings: &mut [BindingRow]) {
 ///
 /// Exposed on its own because the file row carries the package as fields
 /// (#1474) and a file row must not pay for a whole environment derivation --
-/// this reads indexed declarations and never re-parses.
+/// this reads indexed declarations and never re-parses. Like other bare
+/// declaration reads, callers must prepare Rust or use a consuming scope.
 pub fn package_clause_for_file(analyzer: &dyn IAnalyzer, file: &ProjectFile) -> PackageClauseRow {
     package_clause(analyzer, file, language_for_file(file))
 }
@@ -1964,6 +1971,18 @@ mod tests {
                     content_identity: binding.content_identity,
                     node: binding.node.unwrap(),
                     range: binding.range,
+                    start_column: brokk_bifrost_core::text_utils::line_column_for_offset(
+                        &source,
+                        &brokk_bifrost_core::text_utils::compute_line_starts(&source),
+                        binding.range.start_byte,
+                    )
+                    .1,
+                    end_column: brokk_bifrost_core::text_utils::line_column_for_offset(
+                        &source,
+                        &brokk_bifrost_core::text_utils::compute_line_starts(&source),
+                        binding.range.end_byte,
+                    )
+                    .1,
                     role: OccurrenceRole::Binder,
                     class: OccurrenceClass::Binding,
                     namespace: Namespace::Value,

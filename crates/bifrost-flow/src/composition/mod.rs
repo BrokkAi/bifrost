@@ -63,6 +63,7 @@ impl CallModelSource for TypestateCallModels {
         &self,
         _call: &CallSiteHandle,
         _answer: &SemanticOutcome<DispatchResult>,
+        _absent_variants: &[PartialFlowPort],
     ) -> Result<CallModelDecision<Self::Function>, Self::Error> {
         Ok(CallModelDecision {
             model: None,
@@ -1153,8 +1154,9 @@ impl CallModelSource for TypestateCompositionProvider<'_> {
         &self,
         call: &CallSiteHandle,
         answer: &SemanticOutcome<DispatchResult>,
+        _absent_variants: &[PartialFlowPort],
     ) -> Result<CallModelDecision<Self::Function>, Self::Error> {
-        TypestateCallModels.dispatch_model(call, answer)
+        TypestateCallModels.dispatch_model(call, answer, _absent_variants)
     }
 
     fn covers_caller_candidate(
@@ -2367,9 +2369,11 @@ mod activation_tests {
                 &self,
                 _call: &CallSiteHandle,
                 _answer: &SemanticOutcome<DispatchResult>,
+                _absent_variants: &[PartialFlowPort],
             ) -> Result<CallModelDecision<()>, Self::Error> {
                 Ok(CallModelDecision {
                     model: Some(CallModel {
+                        absent_returned_variants: Box::default(),
                         endpoint_projections: false,
                         summary: None,
                         summary_target: None,

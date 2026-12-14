@@ -9,6 +9,27 @@ use brokk_bifrost_analysis::analyzer::SubsetCoverage;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+// Keep query/column labels aligned with the serialized enum values.
+macro_rules! labeled_enum {
+    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub const LABELS: &'static [&'static str] = &[$($label),+];
+
+            pub const fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label),+
+                }
+            }
+        }
+    };
+}
+
 mod call_path;
 mod configuration;
 mod contract_cases;
@@ -28,6 +49,7 @@ mod selector;
 mod semantic;
 mod sites;
 mod topology;
+mod value_transfers;
 
 pub use call_path::*;
 pub use configuration::*;
@@ -47,6 +69,7 @@ pub use selector::*;
 pub use semantic::*;
 pub use sites::*;
 pub use topology::*;
+pub use value_transfers::*;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -525,6 +548,7 @@ query_result_value! {
     CrossDomain: Box<CodeQueryCrossDomain>,
     GuardedPath: Box<CodeQueryGuardedPath>,
     ContractCase: Box<CodeQueryContractCase>,
+    ValueTransfer: Box<CodeQueryValueTransfer>,
     Pair: Box<CodeQueryPair>,
     Directive: Box<CodeQueryDirective>,
 }

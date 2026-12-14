@@ -20,6 +20,7 @@ use brokk_bifrost_analysis::analyzer::native_points::NativeExpressionValueTypeLo
 
 use brokk_bifrost_analysis::analyzer::native_points::NativePointContext;
 
+#[cfg(test)]
 use brokk_bifrost_analysis::analyzer::native_points::resolve_native_definition_answer_bounded_in_batch;
 #[cfg(test)]
 use brokk_bifrost_analysis::analyzer::native_points::resolve_native_definition_bounded;
@@ -109,6 +110,31 @@ pub(crate) struct JavaNativeDefinitionResolution {
     // Only call-local scope/applicability obligations escape to a proved
     // receiver consumer. Result-only generic gaps remain on that result (#7667).
     pub(crate) call_binding_reason_digests: Vec<[u8; 32]>,
+}
+
+impl crate::analyzer::jvm::native_points::ProviderStopValue for JavaNativeDefinitionResolution {
+    fn stopped(self, work: ReceiverAnalysisWork) -> BoundedResolution<Self> {
+        match (self.outcome, self.evidence).stopped(work) {
+            BoundedResolution::Complete {
+                value: (outcome, evidence),
+                work,
+            } => BoundedResolution::Complete {
+                value: Self {
+                    outcome,
+                    evidence,
+                    call_binding_reason_digests: Vec::new(),
+                },
+                work,
+            },
+            BoundedResolution::Exceeded { limit, work } => {
+                BoundedResolution::Exceeded { limit, work }
+            }
+            BoundedResolution::Unavailable { reason, work } => {
+                BoundedResolution::Unavailable { reason, work }
+            }
+            BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -277,6 +303,31 @@ pub(crate) fn resolve_java_definition_with_evidence_in_batch(
     batch: Option<&NativePointBatch>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<JavaNativeDefinitionResolution> {
+    let (value, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            query.analyzer,
+            || resolve_java_definition_with_evidence_in_batch_inner(query, batch, after_open),
+        );
+    preserve_work_on_provider_stop(value, stopped, query.cancellation)
+}
+
+fn preserve_work_on_provider_stop<T: crate::analyzer::jvm::native_points::ProviderStopValue>(
+    value: BoundedResolution<T>,
+    stopped: bool,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> BoundedResolution<T> {
+    crate::analyzer::jvm::native_points::apply_provider_stop_with_cancellation(
+        value,
+        stopped,
+        cancellation,
+    )
+}
+
+fn resolve_java_definition_with_evidence_in_batch_inner(
+    query: BoundedReceiverQuery<'_>,
+    batch: Option<&NativePointBatch>,
+    after_open: impl FnOnce(),
+) -> BoundedResolution<JavaNativeDefinitionResolution> {
     let Ok(_model_scope) =
         brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
             query.analyzer,
@@ -324,9 +375,47 @@ pub(crate) fn resolve_java_definition_with_evidence_in_batch(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn resolve_java_convention_close(
+    query: BoundedReceiverQuery<'_>,
+) -> BoundedResolution<JavaNativeDefinitionResolution> {
+    let Ok(_model_scope) =
+        brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(
+            query.analyzer,
+        )
+    else {
+        return BoundedResolution::Unavailable {
+            reason: "selected model authority changed",
+            work: ReceiverAnalysisWork::default(),
+        };
+    };
+    let (value, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            query.analyzer,
+            || {
+                resolve_java_definition_with_evidence_uncached_with_convention(
+                    query,
+                    None,
+                    true,
+                    || {},
+                )
+            },
+        );
+    preserve_work_on_provider_stop(value, stopped, query.cancellation)
+}
+
 fn resolve_java_definition_with_evidence_uncached(
     query: BoundedReceiverQuery<'_>,
     batch: Option<&NativePointBatch>,
+    after_open: impl FnOnce(),
+) -> BoundedResolution<JavaNativeDefinitionResolution> {
+    resolve_java_definition_with_evidence_uncached_with_convention(query, batch, false, after_open)
+}
+
+fn resolve_java_definition_with_evidence_uncached_with_convention(
+    query: BoundedReceiverQuery<'_>,
+    batch: Option<&NativePointBatch>,
+    convention: bool,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<JavaNativeDefinitionResolution> {
     brokk_bifrost_analysis::analyzer::usages::get_definition::trace::begin_native_trace();
@@ -356,11 +445,12 @@ fn resolve_java_definition_with_evidence_uncached(
     let mut external_static_imports = Vec::new();
     let mut open_jvm_alias_imports = Vec::new();
 
-    let resolution = resolve_native_definition_answer_bounded_in_batch(
+    let resolution = brokk_bifrost_analysis::analyzer::native_points::resolve_native_convention_answer_bounded_in_batch(
         &java.inner,
         query,
         reference_namespace,
         batch,
+        convention,
         |operation, path, cancellation| {
             Ok(
                 match java_import_context(java, query.analyzer, operation, path, cancellation)? {
@@ -469,7 +559,11 @@ fn resolve_java_definition_with_evidence_uncached(
 
     let resolution =
         crate::analyzer::jvm::native_points::project_jvm_declaration_site(query, resolution);
-    let resolution = apply_static_import_boundary(&site_text, &external_static_imports, resolution);
+    let resolution = if convention {
+        resolution
+    } else {
+        apply_static_import_boundary(&site_text, &external_static_imports, resolution)
+    };
     let resolution = apply_explicit_type_import_boundary(
         java,
         query,
@@ -483,17 +577,22 @@ fn resolve_java_definition_with_evidence_uncached(
             mut work,
         } => {
             let mut call_binding_reason_digests = Vec::new();
-            let mut evidence = match java_native_call_evidence(
+            let mut evidence = match java_native_call_evidence_with_convention(
                 java,
                 query,
                 &mut value,
-                &external_static_imports,
+                if convention {
+                    &[]
+                } else {
+                    &external_static_imports
+                },
                 argument_binding.as_ref(),
                 &mut call_binding_reason_digests,
                 &mut work,
                 batch,
                 trace_start,
                 qualified_super_proven,
+                convention,
             ) {
                 Ok(evidence) => evidence,
                 Err(JavaNativePointStop::Exceeded(limit, nested_work)) => {
@@ -641,11 +740,18 @@ fn apply_explicit_type_import_boundary(
             query.file,
             &owner,
         ) {
-            Some(JavaTypeResolution::Source(_)) => {
+            Err(_) => {
+                return crate::analyzer::jvm::native_points::apply_provider_stop_with_cancellation(
+                    BoundedResolution::Complete { value, work },
+                    true,
+                    query.cancellation,
+                );
+            }
+            Ok(Some(JavaTypeResolution::Source(_))) => {
                 return BoundedResolution::Complete { value, work };
             }
-            Some(JavaTypeResolution::External(external)) => Some(external.fqn().to_owned()),
-            None => None,
+            Ok(Some(JavaTypeResolution::External(external))) => Some(external.fqn().to_owned()),
+            Ok(None) => None,
         };
         crate::analyzer::jvm::native_points::project_jvm_external_boundary(
             &mut value,
@@ -714,7 +820,10 @@ fn java_scoped_external_type_route(
     }
 
     let overlay = crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer);
-    match java.resolve_type_name_with_external(token, overlay.clone(), query.file, raw_type) {
+    match java
+        .resolve_type_name_with_external(token, overlay.clone(), query.file, raw_type)
+        .ok()?
+    {
         Some(JavaTypeResolution::Source(_)) => return None,
         Some(JavaTypeResolution::External(external)) => {
             return Some((raw_type.to_owned(), Some(external.fqn().to_owned())));
@@ -723,6 +832,7 @@ fn java_scoped_external_type_route(
     }
     if java
         .resolve_type_name_with_external(token, overlay, query.file, qualifier_text)
+        .ok()?
         .is_some()
     {
         return None;
@@ -1311,6 +1421,7 @@ fn java_native_external_method_call_evidence(
     ControlFlow::Continue(Box::new(evidence))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn java_native_call_evidence(
     java: &JavaAnalyzer,
@@ -1323,6 +1434,35 @@ fn java_native_call_evidence(
     batch: Option<&NativePointBatch>,
     trace_start: usize,
     qualified_super_proven: bool,
+) -> Result<CallEvidence, JavaNativePointStop> {
+    java_native_call_evidence_with_convention(
+        java,
+        query,
+        outcome,
+        external_static_imports,
+        argument_binding,
+        call_binding_reason_digests,
+        work,
+        batch,
+        trace_start,
+        qualified_super_proven,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn java_native_call_evidence_with_convention(
+    java: &JavaAnalyzer,
+    query: BoundedReceiverQuery<'_>,
+    outcome: &mut DefinitionLookupOutcome,
+    external_static_imports: &[JavaExternalStaticImportBoundary],
+    argument_binding: Option<&NativeExternalArgumentBinding>,
+    call_binding_reason_digests: &mut Vec<[u8; 32]>,
+    work: &mut ReceiverAnalysisWork,
+    batch: Option<&NativePointBatch>,
+    trace_start: usize,
+    qualified_super_proven: bool,
+    convention: bool,
 ) -> Result<CallEvidence, JavaNativePointStop> {
     if outcome.status == DefinitionLookupStatus::Unavailable {
         return Ok(CallEvidence::default());
@@ -1337,7 +1477,34 @@ fn java_native_call_evidence(
         java_native_anonymous_supertype_evidence(java, query, outcome, type_node, work)?;
         return Ok(evidence);
     }
-    let Some(call_site) = java_native_call_site(query) else {
+    let Some(call_site) = (if convention {
+        query
+            .tree
+            .and_then(|tree| {
+                brokk_bifrost_core::analyzer::usages::reference_site::smallest_named_node_covering(
+                    tree.root_node(),
+                    query.site.focus_start_byte,
+                    query.site.focus_end_byte,
+                )
+            })
+            .map(|node| JavaNativeCallSite::Method {
+                invocation: node,
+                receiver: Some(if node.kind() == "resource" {
+                    match node.child_by_field_name("name") {
+                        Some(name) if name.kind() == "underscore_pattern" => {
+                            node.child_by_field_name("type").unwrap_or(name)
+                        }
+                        Some(name) => name,
+                        None => node,
+                    }
+                } else {
+                    node
+                }),
+                member: node,
+            })
+    } else {
+        java_native_call_site(query)
+    }) else {
         return Ok(evidence);
     };
     if let JavaNativeCallSite::Method {
@@ -1435,33 +1602,73 @@ fn java_native_call_evidence(
             receiver,
             member,
         } => {
-            let Some(member_name) = node_text_for_query(member, query.source) else {
-                return Ok(evidence);
+            let member_name = if convention {
+                "close"
+            } else {
+                let Some(name) = node_text_for_query(member, query.source) else {
+                    return Ok(evidence);
+                };
+                name
             };
-            let Some(actual_types) =
-                java_native_call_argument_types(java, query, token, invocation, work, batch)?
-            else {
-                return Ok(evidence);
+            let actual_types = if convention {
+                Vec::new()
+            } else {
+                let Some(types) =
+                    java_native_call_argument_types(java, query, token, invocation, work, batch)?
+                else {
+                    return Ok(evidence);
+                };
+                types
             };
 
             let mut receiver_call_reasons = Vec::new();
             let mut receiver_discharges = Vec::new();
-            let receiver_type = receiver
+            let mut receiver_type = receiver
                 .filter(|_| !qualified_super_proven)
                 .map(|receiver| {
-                    java_native_external_receiver(
-                        java,
-                        query,
-                        token,
-                        receiver,
-                        invocation,
-                        &mut receiver_call_reasons,
-                        &mut receiver_discharges,
-                        work,
-                        batch,
-                    )
+                    if convention && invocation.kind() == "resource" {
+                        // A declaration-name point selects the declared value
+                        // slot; lexical lookup at this position could bind an
+                        // outer variable before this resource activates.
+                        java_native_external_receiver_from_site_type(
+                            java,
+                            query,
+                            token,
+                            receiver,
+                            invocation,
+                            &mut receiver_call_reasons,
+                            &mut receiver_discharges,
+                            work,
+                            batch,
+                        )
+                    } else {
+                        java_native_external_receiver(
+                            java,
+                            query,
+                            token,
+                            receiver,
+                            invocation,
+                            &mut receiver_call_reasons,
+                            &mut receiver_discharges,
+                            work,
+                            batch,
+                        )
+                    }
                 })
                 .transpose()?;
+
+            // The type syntax of an unnamed resource denotes the type of a
+            // value, not a static qualifier for the implicit invocation.
+            if convention
+                && invocation.kind() == "resource"
+                && invocation
+                    .child_by_field_name("name")
+                    .is_some_and(|name| name.kind() == "underscore_pattern")
+                && let Some(JavaNativeReceiverResolution::External { form, .. }) =
+                    &mut receiver_type
+            {
+                *form = JavaNativeReceiverForm::BoundValue;
+            }
 
             match java_native_external_method_call_evidence(
                 java,
@@ -1483,7 +1690,7 @@ fn java_native_call_evidence(
                 ControlFlow::Break(evidence) => return Ok(*evidence),
                 ControlFlow::Continue(next) => evidence = *next,
             }
-            if let Some(receiver) = receiver {
+            if !convention && let Some(receiver) = receiver {
                 publish_java_imported_bound_boundary(
                     java, query, token, receiver, outcome, work, batch,
                 )?;
@@ -2263,7 +2470,7 @@ fn java_native_external_type(
         java.selected_jdk_identity_for_file(query.analyzer, query.file)
             .as_ref(),
     );
-    match resolved? {
+    match resolved.ok()?? {
         JavaTypeResolution::External(external) => Some(external.into_type()),
         JavaTypeResolution::Source(_) => None,
     }
@@ -2289,6 +2496,7 @@ fn java_native_static_external_type(
             crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         ),
     };
+    let surface = surface.ok()?;
     let recorder = QueryGapRecorder::new(java);
     surface.or_record_miss(&recorder, surface.get(&recorder, fqn))
 }
@@ -2326,14 +2534,16 @@ fn java_native_external_method_resolution(
     let query_owner = owner;
     let canonical = format!("{owner}.{member}");
     let selected = java.selected_jdk_artifact_for_file(query.analyzer, query.file);
-    let resolved: JvmExternalMember = java.resolve_member_name_with_selected_jdk(
-        token,
-        crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
-        query.file,
-        &canonical,
-        java.selected_jdk_identity_for_file(query.analyzer, query.file)
-            .as_ref(),
-    )?;
+    let resolved: JvmExternalMember = java
+        .resolve_member_name_with_selected_jdk(
+            token,
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+            query.file,
+            &canonical,
+            java.selected_jdk_identity_for_file(query.analyzer, query.file)
+                .as_ref(),
+        )
+        .ok()??;
     // The written receiver can inherit this member from another declaring owner.
     // Canonical declaration identity and bound-receiver dispatch are independent.
     let (owner, declared_member) = resolved.fqn().rsplit_once('.')?;
@@ -2355,6 +2565,7 @@ fn java_native_external_method_resolution(
             crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         ),
     }
+    .ok()?
     .with_active_models(
         query
             .analyzer
@@ -3007,6 +3218,7 @@ fn java_native_external_constructor_proof(
             crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         ),
     }
+    .ok()?
     .with_active_models(
         query
             .analyzer
@@ -3257,6 +3469,18 @@ fn java_constructor_type_terminal(mut node: Node<'_>) -> Option<Node<'_>> {
 }
 
 pub(crate) fn resolve_java_type_bounded(
+    query: BoundedReceiverQuery<'_>,
+    after_open: impl FnOnce(),
+) -> BoundedResolution<TypeLookupOutcome> {
+    let (value, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            query.analyzer,
+            || resolve_java_type_bounded_inner(query, after_open),
+        );
+    preserve_work_on_provider_stop(value, stopped, query.cancellation)
+}
+
+fn resolve_java_type_bounded_inner(
     query: BoundedReceiverQuery<'_>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<TypeLookupOutcome> {

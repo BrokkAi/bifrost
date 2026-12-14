@@ -280,6 +280,32 @@ pub(super) struct DemandImplicitReceiverFrame {
 }
 
 impl DemandImplicitReceiverFrame {
+    #[cfg(test)]
+    pub(super) fn empty_levels_for_test(seed: ReferenceSeed, raw: SharedAnswer) -> Self {
+        let mut lexical = ReceiverLexicalFrame::new(&seed);
+        lexical.requests.clear();
+        Self {
+            seed,
+            call: None,
+            raw,
+            rule: ImplicitReceiverLookup::FirstMemberName,
+            chain: Vec::new(),
+            lexical: Some(lexical),
+            selected: None,
+            bridge_requests: Vec::new(),
+            shapes: Vec::new(),
+            levels: Vec::new(),
+            level: 0,
+            shape: 0,
+            group: None,
+            overlay: None,
+            active: None,
+            allowed: None,
+            lexical_removals: Vec::new(),
+            completion: ResolutionCompletion::Complete,
+        }
+    }
+
     pub(super) fn outer_owner(&self) -> SemanticId {
         self.seed.reference()
     }
@@ -542,7 +568,8 @@ impl DemandImplicitReceiverFrame {
                 return Ok(Ready(None));
             }
             if self.levels.is_empty() {
-                return Ok(Ready(Some((*self.raw).clone())));
+                // No lookup ran: keep the caller's original paired entry.
+                return Ok(Ready(None));
             }
             return Ok(Continue);
         }
@@ -1269,11 +1296,11 @@ impl DemandImplicitReceiverFrame {
             }
             let mut projected = std::iter::once((
                 reference,
-                Arc::new(ResolutionAnswer::new(
+                AnswerEntry::no_member_lookup(Arc::new(ResolutionAnswer::new(
                     vec![target],
                     Vec::new(),
                     ResolutionCompletion::Complete,
-                )),
+                ))),
             ))
             .collect::<AnswerMap>();
             if evaluation
@@ -1286,7 +1313,10 @@ impl DemandImplicitReceiverFrame {
             {
                 return Ok(None);
             }
-            let expanded = projected.remove(&reference).expect("one projected call");
+            let expanded = projected
+                .remove(&reference)
+                .expect("one projected call")
+                .answer;
             let read = evaluation
                 .session
                 .signatures_for_definitions(expanded.targets())?;
@@ -1488,7 +1518,10 @@ impl DemandReferenceEvaluationFrame {
             ),
             DemandQualifiedPoll::Ready(answer) => {
                 if let Some(answer) = answer {
-                    self.answers.insert(reference, Arc::new(answer));
+                    self.answers.insert(
+                        reference,
+                        AnswerEntry::pending_member_evidence(Arc::new(answer)),
+                    );
                 }
                 self.implicit = None;
                 self.implicit_answer = None;

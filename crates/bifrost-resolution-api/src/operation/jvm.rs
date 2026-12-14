@@ -103,10 +103,52 @@ impl JvmHierarchyReadReceipts for () {
     fn replay(&mut self, _receipt: &()) {}
 }
 
+/// Whether an answer's cone carries the competing-route obligation: an
+/// unacquired package provider could still supply this spelling, so no
+/// consumer may treat the answer as definite (#20530). Default-import
+/// obligations ride on legitimately resolved answers whose winning route
+/// outranks the default imports, so they do not count.
+fn competing_obligations_outstanding(answer: &crate::resolution::FactResolutionAnswer) -> bool {
+    answer.query_obligations.iter().any(|obligation| {
+        obligation.kind
+            == brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderUnacquired
+                .label()
+    })
+}
+
+/// The snapshot-classified reason for one competing-route obligation: the
+/// same frozen provider label the producer registers, minted as
+/// request-pinned over the selected package/provider inventory so the
+/// ancestor memo can classify an open parent as content-only (#20530).
+fn competing_obligation_reason(
+    identities: &crate::resolution::SelectedContextIdentities,
+    obligation: &crate::resolution::QueryObligation,
+) -> SemanticId {
+    use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+    let mut hash = CanonicalHasher::new(b"bifrost-jvm-package-provider-unacquired:v1");
+    hash.field("subject", obligation.subject.as_bytes());
+    identities.named_semantic(
+        hash.finish(),
+        brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderUnacquired.label(),
+        crate::resolution::selected_context::ReasonDeterminism::RequestPinned {
+            inputs: "selected JVM package/provider inventory rows",
+        },
+        &format!("Unacquired package provider for {}", obligation.subject),
+    )
+}
+
 #[derive(Clone)]
 struct ReferenceAnswer {
     targets: Vec<SemanticId>,
     completion: ResolutionCompletion,
+    // An unacquired package provider could still supply a competing
+    // candidate for this spelling (#20530). Default-import-package
+    // obligations ride on legitimately resolved answers whose winning
+    // route outranks the default imports, so they do not count here.
+    obligations_outstanding: bool,
+    // Memo-classified reasons for the outstanding obligations, folded
+    // into parent completeness by the forward consumer.
+    obligation_reasons: Vec<SemanticId>,
 }
 
 #[derive(Clone)]
@@ -441,6 +483,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
 
     fn expand_alias_parents(&mut self, binding: ReferenceAnswer) -> Result<ReferenceAnswer> {
         let mut completion = binding.completion;
+        let mut obligations_outstanding = binding.obligations_outstanding;
+        let mut obligation_reasons = binding.obligation_reasons.clone();
         let mut targets = Vec::new();
         if !self.session.scope_steps(binding.targets.len()) {
             return Ok(ReferenceAnswer {
@@ -450,6 +494,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                     self.cancellation,
                     binding.targets[0],
                 )),
+                obligations_outstanding,
+                obligation_reasons,
             });
         }
         // Exit events keep the current DFS ancestors separate from finished
@@ -499,6 +545,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                             break 'walk;
                         }
                         let rhs = self.resolve_reference(reference, None, None)?;
+                        obligations_outstanding |= rhs.obligations_outstanding;
+                        obligation_reasons.extend(rhs.obligation_reasons.iter().copied());
                         completion = completion.combine(&rhs.completion);
                         for next in rhs.targets {
                             if !self.session.scope_step() {
@@ -524,6 +572,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
         Ok(ReferenceAnswer {
             targets,
             completion,
+            obligations_outstanding,
+            obligation_reasons,
         })
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -551,6 +601,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
             return Ok(ReferenceAnswer {
                 targets: Vec::new(),
                 completion: stopped_read_completion(self.session, self.cancellation, reference),
+                obligations_outstanding: false,
+                obligation_reasons: Vec::new(),
             });
         }
         // Kind and slot are selected parent metadata, not a caller mode.
@@ -580,6 +632,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                     return Ok(ReferenceAnswer {
                         targets: vec![*target],
                         completion: ResolutionCompletion::Complete,
+                        obligations_outstanding: false,
+                        obligation_reasons: Vec::new(),
                     });
                 }
                 #[cfg(any(test, feature = "test-support"))]
@@ -622,6 +676,21 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                 // binding without that marker was not interrupted and stays
                 // as it is.
                 let mut completion = answer.binding().completion().clone();
+                // Carry only the competing-route obligation: an unacquired
+                // package provider could still supply this spelling, so the
+                // edge must stay open (#20530). Consumers fold the flag into
+                // parent completeness after kind classification.
+                let obligations_outstanding = competing_obligations_outstanding(&answer);
+                let obligation_reasons = answer
+                    .query_obligations
+                    .iter()
+                    .filter(|obligation| {
+                        obligation.kind
+                            == brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderUnacquired
+                                .label()
+                    })
+                    .map(|obligation| competing_obligation_reason(identities, obligation))
+                    .collect::<Vec<_>>();
                 if completion.contains_reason(ResolutionIncompleteReason::Cancelled)
                     && let Some(reason) = recorded_stop_reason(session, reference)
                     && reason != ResolutionIncompleteReason::Cancelled
@@ -637,6 +706,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                 Ok(ReferenceAnswer {
                     targets,
                     completion,
+                    obligations_outstanding,
+                    obligation_reasons,
                 })
             });
             self.references.insert(reference, (answer, receipt));
@@ -647,6 +718,8 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
             return Ok(ReferenceAnswer {
                 targets: Vec::new(),
                 completion: stopped_read_completion(self.session, self.cancellation, reference),
+                obligations_outstanding: false,
+                obligation_reasons: Vec::new(),
             });
         }
         self.references[&reference].0.clone()
@@ -700,13 +773,16 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                 )?;
                 if binding.targets.is_empty()
                     || binding.completion != ResolutionCompletion::Complete
+                    || binding.obligations_outstanding
                 {
                     open.push(candidate.reference());
                 }
                 if binding.targets.contains(&target) {
                     if binding.targets.len() > 1 {
                         ambiguous.push(candidate.definition());
-                    } else if binding.completion == ResolutionCompletion::Complete {
+                    } else if binding.completion == ResolutionCompletion::Complete
+                        && !binding.obligations_outstanding
+                    {
                         edges.push(candidate.definition());
                     }
                 }
@@ -796,7 +872,11 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
         };
         Ok(
             match (answer.binding().targets(), answer.binding().completion()) {
-                ([target], ResolutionCompletion::Complete) => Some(*target),
+                ([target], ResolutionCompletion::Complete)
+                    if !competing_obligations_outstanding(&answer) =>
+                {
+                    Some(*target)
+                }
                 _ => None,
             },
         )
@@ -905,13 +985,29 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                     None
                 }
             };
+            // Fold the competing-route obligation into parent completeness
+            // only now: kind classification above reads the binding's own
+            // completion, and an open parent keeps its targets as evidence.
+            let completion = if binding.obligations_outstanding {
+                binding
+                    .completion
+                    .combine(&ResolutionCompletion::incomplete(
+                        binding
+                            .obligation_reasons
+                            .iter()
+                            .map(|reason| ResolutionIncompleteReason::UnsupportedSemantic(*reason))
+                            .collect::<Vec<_>>(),
+                    ))
+            } else {
+                binding.completion
+            };
             parents.push(DirectSupertype {
                 kind,
                 parent_ordinal,
                 reference,
                 applied_arguments,
                 targets: binding.targets,
-                completion: binding.completion,
+                completion,
             });
         }
         if requires_kind {
@@ -1202,7 +1298,9 @@ pub trait JvmSelectedOperation<'input>: GraphStageOperation<'input> {
         &self,
         source_language: Language,
         caller_path: &str,
-    ) -> Result<JvmImportContextSnapshotKey>;
+    ) -> Result<
+        std::result::Result<JvmImportContextSnapshotKey, super::services::ExternalInventoryStop>,
+    >;
 
     /// Build a file's base import context cold. When this operation started
     /// fresh and the build is Ready, also capture it for later operations.
@@ -1568,6 +1666,7 @@ pub trait JvmSelectedOperationExt<'input>: JvmSelectedOperation<'input> {
                     let binding = query.resolve_reference(reference, None, None)?;
                     if binding.targets.is_empty()
                         || binding.completion != ResolutionCompletion::Complete
+                        || binding.obligations_outstanding
                     {
                         answer.open.push(reference);
                     }
@@ -1578,6 +1677,7 @@ pub trait JvmSelectedOperationExt<'input>: JvmSelectedOperation<'input> {
                     {
                         let definite = binding.targets.len() == 1
                             && binding.completion == ResolutionCompletion::Complete
+                            && !binding.obligations_outstanding
                             && equivalents.get(&binding.targets[0]) == Some(&true);
                         equivalents.insert(alias, definite);
                         visited_aliases.insert(alias);
@@ -1653,4 +1753,32 @@ pub trait JvmForwardReadApi {
         reference: SemanticId,
         metrics: &mut ResolutionBatchMetrics,
     ) -> Result<crate::resolution::answer_dto::FactResolutionAnswer>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competing_obligation_reason_is_request_pinned() {
+        let identities = crate::resolution::SelectedContextIdentities::new();
+        let obligation = crate::resolution::QueryObligation::new(
+            brokk_bifrost_store_api::resolution::FrozenLabel::JvmPackageProviderUnacquired.label(),
+            "a.x.Base",
+            "unacquired",
+        );
+        let reason = competing_obligation_reason(&identities, &obligation);
+        assert_eq!(
+            identities.named_reason_determinism(reason),
+            Some(
+                crate::resolution::selected_context::ReasonDeterminism::RequestPinned {
+                    inputs: "selected JVM package/provider inventory rows",
+                }
+            )
+        );
+        assert_eq!(
+            identities.named_reason(reason).map(|(name, _)| name),
+            Some("jvm-package-provider-unacquired")
+        );
+    }
 }

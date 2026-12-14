@@ -853,6 +853,7 @@ relations! {
         "surface_go_admitted",
         "unit_schedule_components",
         "unit_schedule_edges",
+        "unit_schedule_keys",
         "unit_schedule_units",
         "unit_schedule_waves",
         "unit_summary_edges",

@@ -9,6 +9,7 @@ use brokk_bifrost_analysis::analyzer::usages::call_relations::{
 
 use crate::analyzer::go::GoAnalyzer;
 use brokk_bifrost_analysis::analyzer::store_bridge::go_graph::GoGraphStageExt;
+use brokk_bifrost_analysis::analyzer::store_bridge::{SelectedStop, open_selected};
 use brokk_bifrost_analysis::analyzer::usages::call_relations::{
     CallRelationDiagnosticPayload, CallRelationFailure, LocatedCallRelationDiagnostic,
 };
@@ -29,13 +30,7 @@ use brokk_bifrost_analysis::analyzer::store::Result;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionContextMetrics;
 
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperationOpenOutcome;
-
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
-
-use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
 
@@ -65,7 +60,7 @@ use brokk_bifrost_analysis::analyzer::usages::call_relations::is_call_relation_b
 
 use brokk_bifrost_analysis::analyzer::usages::call_relations::is_call_relation_unit;
 
-use brokk_bifrost_analysis::analyzer::usages::call_shape::call_shape_for_call;
+use brokk_bifrost_analysis::analyzer::usages::call_shape::{CallShapeReport, call_shape_for_call};
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::CallSyntaxKind;
 
@@ -81,12 +76,9 @@ use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
 use brokk_bifrost_core::analyzer::model::Language;
 
-use brokk_bifrost_core::analyzer::model::Range;
-
 use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::analyzer::resolution_facts::{ResolutionNamespace, ResolutionSiteKind};
-use brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
 use brokk_bifrost_core::analyzer::usages::resolution_session::{
     BoundedResolution, ResolutionSession,
@@ -178,12 +170,12 @@ fn failed(
     }
 }
 
+/// One collected Go call shape. The full report is retained so
+/// `call_wide_positions()` is computed lazily in the emission path only:
+/// shapes that resolution never emits a site for pay nothing for it, and
+/// no second per-shape vector is stored.
 struct GoCallShape {
-    range: Range,
-    callee_range: Option<Range>,
-    receiver: Option<Range>,
-    arguments: Vec<brokk_bifrost_analysis::analyzer::usages::call_shape::ArgumentRow>,
-    coverage: CallShapeCoverage,
+    report: CallShapeReport,
 }
 
 /// Resolve source-backed Go call shapes through one selected Go operation.
@@ -383,49 +375,24 @@ fn resolve_outgoing(
                 },
             ));
         };
-        let (masks, content_mounts) = match go
-            .inner
-            .selected_resolution_overlay_inputs(snapshots.as_ref(), cancellation)?
-        {
-            SelectedResolutionOverlayInputsOutcome::Ready {
-                masks,
-                content_mounts,
-            } => (masks, content_mounts),
-            SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-                return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
-            }
-            SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-                return Ok(SelectedResolutionOperationOutcome::Stale(reason));
-            }
-            SelectedResolutionOverlayInputsOutcome::Cancelled => {
-                return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                    ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
-                ));
-            }
-        };
         let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
-        let input = SelectedResolutionOperationInput::new(
-            go.inner.project(),
-            go.inner.workspace_id(),
+        let mut operation = match open_selected(
+            &go.inner,
             snapshots.as_ref(),
             &languages,
-            &masks,
-        )
-        .with_content_mounts(content_mounts)
-        .with_model_authority(super::selected_go_model_overlay(analyzer).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>));
-        let mut operation = match go
-            .inner
-            .analyzer_store()
-            .open_selected_operation(input, cancellation)?
-        {
-            SelectedOperationOpenOutcome::Ready(operation) => operation,
-            SelectedOperationOpenOutcome::Unavailable(reason) => {
+            cancellation,
+            |input| {
+                input.with_model_authority(super::selected_go_model_overlay(analyzer).map(|overlay| overlay as std::sync::Arc<dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedModelAuthority + Send + Sync>))
+            },
+        )? {
+            Ok(operation) => operation,
+            Err(SelectedStop::Unavailable(reason)) => {
                 return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
             }
-            SelectedOperationOpenOutcome::Stale(reason) => {
+            Err(SelectedStop::Stale(reason)) => {
                 return Ok(SelectedResolutionOperationOutcome::Stale(reason));
             }
-            SelectedOperationOpenOutcome::Cancelled => {
+            Err(SelectedStop::Cancelled) => {
                 return Ok(SelectedResolutionOperationOutcome::Cancelled(
                     ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
                 ));
@@ -519,34 +486,33 @@ fn resolve_outgoing(
             {
                 continue;
             }
-            shapes.push(GoCallShape {
-                range: shape.outcome.range,
-                callee_range: shape.outcome.callee_range,
-                receiver: shape.outcome.receiver_range,
-                arguments: shape.arguments,
-                coverage: shape.outcome.coverage,
-            });
+            shapes.push(GoCallShape { report: shape });
         }
-        shapes.sort_by_key(|shape| (shape.range.start_byte, shape.range.end_byte));
+        shapes.sort_by_key(|shape| {
+            (
+                shape.report.outcome.range.start_byte,
+                shape.report.outcome.range.end_byte,
+            )
+        });
         let mut calls_by_callee = HashMap::<(usize, usize), Vec<usize>>::default();
         let mut result = CallRelationResult::default();
         for (index, shape) in shapes.iter().enumerate() {
-            if !shape.coverage.is_exact() {
+            if !shape.report.outcome.coverage.is_exact() {
                 result.diagnostics.push(diagnostic(
                     "native_call_shape_incomplete",
                     CallRelationDiagnosticPayload::GoShape {
-                        coverage: shape.coverage,
+                        coverage: shape.report.outcome.coverage,
                     }
-                    .at(caller.source(), Some(shape.range)),
+                    .at(caller.source(), Some(shape.report.outcome.range)),
                     caller,
                 ));
                 continue;
             }
-            let Some(callee_range) = shape.callee_range else {
+            let Some(callee_range) = shape.report.outcome.callee_range else {
                 result.diagnostics.push(diagnostic(
                     "native_call_reference_unavailable",
                     CallRelationDiagnosticPayload::GoStructuredReferenceUnavailable
-                        .at(caller.source(), Some(shape.range)),
+                        .at(caller.source(), Some(shape.report.outcome.range)),
                     caller,
                 ));
                 continue;
@@ -594,7 +560,7 @@ fn resolve_outgoing(
                         else {
                             result.diagnostics.push(diagnostic(
                                 "native_call_owner_unavailable",
-                                CallRelationDiagnosticPayload::GoCanonicalOwnerUnavailable.at(caller.source(), Some(shapes[call_index].range)),
+                                CallRelationDiagnosticPayload::GoCanonicalOwnerUnavailable.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
                                 caller,
                             ));
                             continue;
@@ -678,13 +644,13 @@ fn resolve_outgoing(
                                 if completion != ResolutionCompletion::Complete {
                                     result.diagnostics.push(diagnostic(
                                         "native_call_resolution_incomplete",
-                                        CallRelationDiagnosticPayload::GoIncomplete { completion: CallRelationCompletion::from_resolution(&completion, project), receivers: CallRelationReceiverDisposition::from_resolution(answer.callable_receiver_dispositions(), project) }.at(caller.source(), Some(shapes[call_index].range)),
+                                        CallRelationDiagnosticPayload::GoIncomplete { completion: CallRelationCompletion::from_resolution(&completion, project), receivers: CallRelationReceiverDisposition::from_resolution(answer.callable_receiver_dispositions(), project) }.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
                                         caller,
                                     ));
                                 }
                                 receiver_candidate_calls.push((call_index, model_selection.is_none() && binding.targets().is_empty(), diagnostic(
                                     "native_call_target_unavailable",
-                                    CallRelationDiagnosticPayload::GoNoWorkspaceTarget { site_kind: metadata.site_kind(), namespace: metadata.namespace(), targets: { let mut targets = binding.targets().iter().copied().map(project).collect::<Vec<_>>(); targets.sort(); targets }, completion: CallRelationCompletion::from_resolution(binding.completion(), project) }.at(caller.source(), Some(shapes[call_index].range)),
+                                    CallRelationDiagnosticPayload::GoNoWorkspaceTarget { site_kind: metadata.site_kind(), namespace: metadata.namespace(), targets: { let mut targets = binding.targets().iter().copied().map(project).collect::<Vec<_>>(); targets.sort(); targets }, completion: CallRelationCompletion::from_resolution(binding.completion(), project) }.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
                                     caller,
                                 )));
                             }
@@ -697,19 +663,19 @@ fn resolve_outgoing(
                         {
                             result.diagnostics.push(diagnostic(
                                 "native_call_target_unavailable",
-                                CallRelationDiagnosticPayload::GoTargetUnavailable.at(caller.source(), Some(shapes[call_index].range)),
+                                CallRelationDiagnosticPayload::GoTargetUnavailable.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
                                 caller,
                             ));
                         }
                         if completion != ResolutionCompletion::Complete {
                             result.diagnostics.push(diagnostic(
                                 "native_call_resolution_incomplete",
-                                CallRelationDiagnosticPayload::GoIncomplete { completion: CallRelationCompletion::from_resolution(&completion, project), receivers: CallRelationReceiverDisposition::from_resolution(answer.callable_receiver_dispositions(), project) }.at(caller.source(), Some(shapes[call_index].range)),
+                                CallRelationDiagnosticPayload::GoIncomplete { completion: CallRelationCompletion::from_resolution(&completion, project), receivers: CallRelationReceiverDisposition::from_resolution(answer.callable_receiver_dispositions(), project) }.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
                                 caller,
                             ));
                         }
                         if binding.targets().len() > 1 {
-                            result.diagnostics.push(CallRelationDiagnostic::new(CallRelationDiagnosticCode::TargetsAmbiguous, CallRelationDiagnosticPayload::GoAmbiguous { targets: { let mut targets = callees.iter().map(|(unit, _)| unit.into()).collect::<Vec<CallRelationCanonicalTarget>>(); targets.sort(); targets } }.at(caller.source(), Some(shapes[call_index].range)), caller.fq_name().to_string()).with_count(binding.targets().len()));
+                            result.diagnostics.push(CallRelationDiagnostic::new(CallRelationDiagnosticCode::TargetsAmbiguous, CallRelationDiagnosticPayload::GoAmbiguous { targets: { let mut targets = callees.iter().map(|(unit, _)| unit.into()).collect::<Vec<CallRelationCanonicalTarget>>(); targets.sort(); targets } }.at(caller.source(), Some(shapes[call_index].report.outcome.range)), caller.fq_name().to_string()).with_count(binding.targets().len()));
                         }
                         let proof = if binding.targets().len() == 1
                             && completion == ResolutionCompletion::Complete
@@ -723,33 +689,44 @@ fn resolve_outgoing(
                         };
                         if callees.len() > limits.max_candidates {
                             result.truncated = true;
-                            result.diagnostics.push(CallRelationDiagnostic::new(CallRelationDiagnosticCode::CandidateLimit, CallRelationDiagnosticPayload::GoCandidateBound { limit: limits.max_candidates }.at(caller.source(), Some(shapes[call_index].range)), caller.fq_name().to_string()).with_count(callees.len().saturating_sub(limits.max_candidates)).with_limit(limits.max_candidates));
+                            result.diagnostics.push(CallRelationDiagnostic::new(CallRelationDiagnosticCode::CandidateLimit, CallRelationDiagnosticPayload::GoCandidateBound { limit: limits.max_candidates }.at(caller.source(), Some(shapes[call_index].report.outcome.range)), caller.fq_name().to_string()).with_count(callees.len().saturating_sub(limits.max_candidates)).with_limit(limits.max_candidates));
                         }
                         let shape = &shapes[call_index];
-                        let callee_range = shape.callee_range.expect("call candidates have a callee range");
-                        let arguments = shape.arguments.iter().map(|argument| CallArgument {
-                            range: argument.range,
-                            name: argument.name.clone(),
-                            position: argument.name.is_none().then_some(argument.argument_index),
-                            written_position: argument.position,
-                            formal_index: None,
-                            formal_name: None,
-                            variadic: false,
-                            spread: argument.spread,
-                        }).collect::<Vec<_>>();
+                        let callee_range = shape
+                            .report
+                            .outcome
+                            .callee_range
+                            .expect("call candidates have a callee range");
+                        let call_wide_positions = shape.report.call_wide_positions();
+                        let arguments = shape
+                            .report
+                            .arguments
+                            .iter()
+                            .zip(&call_wide_positions)
+                            .map(|(argument, &(position, written_position))| CallArgument {
+                                range: argument.range,
+                                name: argument.name.clone(),
+                                position,
+                                written_position,
+                                formal_index: None,
+                                formal_name: None,
+                                variadic: false,
+                                spread: argument.spread,
+                            })
+                            .collect::<Vec<_>>();
                         let site_start = result.sites.len();
                         for (callee, _) in callees.into_iter().take(limits.max_candidates) {
                             if !session.scope_step() || cancellation.is_cancelled() {
                                 break;
                             }
                             let (kind, receiver) = if callee.declaration_segment_count() > 1 {
-                                (CallSyntaxKind::Method, shape.receiver)
+                                (CallSyntaxKind::Method, shape.report.outcome.receiver_range)
                             } else {
                                 (CallSyntaxKind::Function, None)
                             };
                             result.sites.push(CallSite {
                                 file: file.clone(),
-                                range: shape.range,
+                                range: shape.report.outcome.range,
                                 callee_range,
                                 caller: caller.clone(),
                                 callee,
@@ -796,6 +773,8 @@ fn resolve_outgoing(
             for (call_index, unmodeled, unavailable) in receiver_candidate_calls {
                 let shape = &shapes[call_index];
                 let range = shape
+                    .report
+                    .outcome
                     .callee_range
                     .expect("selected call has a callee range");
                 let site = ResolvedReferenceSite {
@@ -854,8 +833,8 @@ fn resolve_outgoing(
         let stopped = session.is_stopped() || result.cancelled;
         for (index, shape) in shapes.iter().enumerate() {
             if !stopped
-                && shape.coverage.is_exact()
-                && shape.callee_range.is_some()
+                && shape.report.outcome.coverage.is_exact()
+                && shape.report.outcome.callee_range.is_some()
                 && !selected_call_indices.contains(&index)
             {
                 if exact_external_call(
@@ -891,7 +870,7 @@ fn resolve_outgoing(
                 result.diagnostics.push(diagnostic(
                     "native_call_reference_unavailable",
                     CallRelationDiagnosticPayload::GoSelectedReferenceUnavailable
-                        .at(caller.source(), shape.callee_range),
+                        .at(caller.source(), shape.report.outcome.callee_range),
                     caller,
                 ));
             }
@@ -1001,7 +980,7 @@ fn exact_external_call(
     budget: ReceiverAnalysisBudget,
     cancellation: &CancellationToken,
 ) -> Option<ExactExternalCallProof> {
-    let range = shape.callee_range?;
+    let range = shape.report.outcome.callee_range?;
     if range.end_byte > source.len() || range.start_byte > range.end_byte {
         return None;
     }
@@ -1069,7 +1048,7 @@ fn workspace_unqualified_call_site(
     budget: ReceiverAnalysisBudget,
     cancellation: &CancellationToken,
 ) -> Option<CallSite> {
-    let callee_range = shape.callee_range?;
+    let callee_range = shape.report.outcome.callee_range?;
     let text = source.get(callee_range.start_byte..callee_range.end_byte)?;
     let site = ResolvedReferenceSite {
         path: brokk_bifrost_core::path_utils::rel_path_string(caller.source()),
@@ -1101,14 +1080,17 @@ fn workspace_unqualified_call_site(
         return None;
     }
     let callee = callee.clone();
+    let call_wide_positions = shape.report.call_wide_positions();
     let arguments = shape
+        .report
         .arguments
         .iter()
-        .map(|argument| CallArgument {
+        .zip(&call_wide_positions)
+        .map(|(argument, &(position, written_position))| CallArgument {
             range: argument.range,
             name: argument.name.clone(),
-            position: argument.name.is_none().then_some(argument.argument_index),
-            written_position: argument.position,
+            position,
+            written_position,
             formal_index: None,
             formal_name: None,
             variadic: false,
@@ -1117,7 +1099,7 @@ fn workspace_unqualified_call_site(
         .collect();
     Some(CallSite {
         file: caller.source().clone(),
-        range: shape.range,
+        range: shape.report.outcome.range,
         callee_range,
         caller: caller.clone(),
         callee,
@@ -1132,6 +1114,10 @@ fn workspace_unqualified_call_site(
 mod tests {
 
     use crate::analyzer::go::native_outgoing::*;
+
+    use brokk_bifrost_analysis::analyzer::usages::call_shape::CallShapeOutcome;
+    use brokk_bifrost_core::analyzer::model::Range;
+    use brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage;
 
     use crate::inline_project::InlineTestProject;
 
@@ -1463,28 +1449,42 @@ mod tests {
             &mut model_backed_imports,
         );
         let external_call = GoCallShape {
-            range: Range {
-                start_byte: 182,
-                end_byte: 191,
-                start_line: 3,
-                end_line: 3,
+            report: CallShapeReport {
+                outcome: CallShapeOutcome {
+                    id: String::new(),
+                    site_id: String::new(),
+                    site_ast_id: String::new(),
+                    file: caller.source().clone(),
+                    range: Range {
+                        start_byte: 182,
+                        end_byte: 191,
+                        start_line: 3,
+                        end_line: 3,
+                    },
+                    callee_range: Some(Range {
+                        start_byte: 184,
+                        end_byte: 189,
+                        start_line: 3,
+                        end_line: 3,
+                    }),
+                    callee_name: None,
+                    receiver_range: Some(Range {
+                        start_byte: 182,
+                        end_byte: 183,
+                        start_line: 3,
+                        end_line: 3,
+                    }),
+                    call_kind:
+                        brokk_bifrost_core::analyzer::structural::callable::CallKind::Function,
+                    coverage: CallShapeCoverage::Exact,
+                    callee_name_fixed_by_method_syntax: false,
+                    callee_provenance: None,
+                },
+                groups: Vec::new(),
+                arguments: Vec::new(),
             },
-            callee_range: Some(Range {
-                start_byte: 184,
-                end_byte: 189,
-                start_line: 3,
-                end_line: 3,
-            }),
-            receiver: Some(Range {
-                start_byte: 182,
-                end_byte: 183,
-                start_line: 3,
-                end_line: 3,
-            }),
-            arguments: Vec::new(),
-            coverage: CallShapeCoverage::Exact,
         };
-        let range = external_call.callee_range.unwrap();
+        let range = external_call.report.outcome.callee_range.unwrap();
         let site = ResolvedReferenceSite {
             path: brokk_bifrost_core::path_utils::rel_path_string(caller.source()),
             text: source[range.start_byte..range.end_byte].to_owned(),

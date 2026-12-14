@@ -770,6 +770,7 @@ macro_rules! query_step_ops {
                         | Self::Callees
                         | Self::GuardedPaths
                         | Self::ContractCases
+                        | Self::ValueTransfers
                         | Self::ImplementationOf
                         | Self::ImportsOf
                         | Self::EdgeTarget
@@ -851,6 +852,10 @@ macro_rules! query_step_ops {
 
             pub fn allows_contract_case_options(self) -> bool {
                 matches!(self, Self::ContractCases)
+            }
+
+            pub fn allows_value_transfer_options(self) -> bool {
+                matches!(self, Self::ValueTransfers)
             }
 
             pub fn allows_control_relation_options(self) -> bool {
@@ -990,7 +995,7 @@ query_step_ops! {
     CallResultUse { shape: RowLocal, label: "call_result_use", signature: "call_shape -> python_rule_fact", description: "Classify an exact Python call result as consumed, discarded, or open and include its resolved local callable return contract when proven. Module-level call use is structural and does not invent a module procedure.", semantic: [Procedures, Dispatch] }
     PythonAssertionContext { shape: RowLocal, label: "python_assertion_context", signature: "structural_match -> python_rule_fact", description: "Classify the enclosing Python assertion test scope and whether the assertion is a direct statement in the terminal else suite of an elif chain. Unresolved unittest inheritance remains unknown." }
     TupleReturnAssignment { shape: RowLocal, label: "tuple_return_assignment", signature: "structural_match -> python_rule_fact", description: "Resolve a direct Python tuple or list assignment from a local call and compare the exact return tuple arities with the direct assignment target count. Dynamic targets and incomplete return identities stay open.", semantic: [Procedures, Dispatch] }
-    PythonImplicitStringConcatenation { shape: RowLocal, label: "python_implicit_string_concatenation", signature: "structural_match -> python_rule_fact", description: "Emit one Python rule-fact row per implicit string literal part inside a list element that is concatenated with another string constant. Each row is anchored on the literal part.", source_only: true }
+    PythonImplicitStringConcatenation { shape: RowLocal, label: "python_implicit_string_concatenation", signature: "structural_match -> python_rule_fact", description: "Emit one Python rule-fact row per implicit string concatenation that is a direct (unparenthesized) list element alongside another string constant. The row is anchored on the whole concatenation. `proof` is `proven` when some adjacent parts share a line and `best_effort` (with `reason` `implicit_string_concatenation_wrapped_across_lines`) when every adjacent pair is separated by a line break, which cannot be told from a deliberately wrapped literal.", source_only: true }
     TupleReturnGroups { shape: RowLocal, label: "tuple_return_groups", signature: "procedure -> python_rule_fact", description: "Group exact Python tuple-return arities by callable, follow only supported local tuple identities, and preserve annotation exclusion and incomplete flow evidence.", semantic: [Procedures, ProgramPoints, ControlEdges] }
     LambdaForwarding { shape: RowLocal, label: "lambda_forwarding", signature: "structural_match -> python_rule_fact", description: "Prove whether an exact Python lambda forwards its positional parameters unchanged to one exact local callable; changed arguments and unsupported or ambiguous forms remain explicit.", semantic: [Procedures, Dispatch] }
     PythonFormatIssues { shape: RowLocal, label: "python_format_issues", signature: "structural_match -> python_rule_fact", description: "Project typed Python brace-format and percent-format issue rows from exact call and binary-expression nodes. Format values and single-initializer aliases are resolved structurally; unsupported argument or value shapes remain typed incomplete." }
@@ -1065,6 +1070,7 @@ query_step_ops! {
     CppUnsafeArrayForDaysOfTheYear { shape: RowLocal, label: "cpp_unsafe_array_for_days_of_the_year", signature: "structural_match -> structural_match", description: "Retain C/C++ numeric-literal matches where the structured literal 365 is a fixed array extent or vector-constructor extent. A literal with no such structured extent is not applicable." }
     CppProvenance { shape: RowLocal, label: "cpp_provenance", signature: "structural_match|call_binding -> structural_match", description: "Filter a C/C++ source-backed seed through one procedure-local typed provenance rule. The terminal row remains the original return, assignment, or call anchor; unsupported aliases and unresolved call identities remain incomplete.", semantic: [Procedures] }
     ContractCases { shape: DerivedValue, label: "contract_cases", signature: "procedure -> contract_case", description: "Return, error and panic exits of a Rust procedure, one row per exit path through an explicit return, a ?, a body end, an explicit std panic or assert macro site, or a call proven never to return: the outcome constructor and operands, guard conjunction, error origin, and typed opens for anything not proven. Other languages are reported as unsupported, not as empty. HiddenExitOpen means the exit set may be incomplete. For a path crossing a loop, payloads describe the final pass: the last visit of each path point in path order. LoopCrossIterationHistoryOpen reports missing cross-iteration history.", semantic: [Procedures, ProgramPoints, ControlEdges] }
+    ValueTransfers { shape: DerivedValue, label: "value_transfers", signature: "procedure -> value_transfer", description: "The ordered value transfers of a Rust procedure, one row per maximal origin of one operand of the selected port along each represented route: the source kind, the sink, the ordered bind, read and construct events between them, and the guards of the route. Both `upstream` and `downstream` are answered at every port (`return`, `argument`, `input`, `write`) at depth 0 to 8. Upstream `input` above depth 0 is replaced by what the proven callers pass, one row per exact caller site and traced actual, to the requested depth; a procedure with no caller and a complete discovery keeps its entry value, and a public item or trait implementation is never complete (`incomplete_callers`). Downstream traces enter proven callees from an argument and follow a returned value into proven callers at each exact call site, tracing the call result there again; composed rows carry `call_frames` (caller frames outermost first, then entered calls in crossing order), a closed `depth_boundary` where the requested depth runs out, and `recurrence` where a procedure repeats on the chain. A call, caller, or callee that is not proven (unresolved or partial dispatch, an unmappable result, a seed reachable from outside the workspace, or any budget stop) is a typed open, never an empty complete answer; a cancellation returns no rows under the query cancellation. A `proof` of `open_prefix` means the endpoint is not proven and the transfers are the proven prefix. Rust `?` payloads are never reported as exact projections. Other languages are reported as unsupported, not as empty.", semantic: [Procedures, ProgramPoints, ControlEdges] }
     GuardedPaths { shape: DerivedValue, label: "guarded_paths", signature: "procedure|call_site|structural_match -> guarded_path", description: "A row is a family of routes to one event: a skeleton route plus zero or more alternatives. Each member route takes exactly one arm of every alternatives entry, recursively; route_count says how many routes the row stands for (it saturates at 18446744073709551615, which then means at least that many), and alternatives_count how many decisions it folds (nested ones included), so collapsed_branch_count = 0 does not mean the row is unfolded. A budget-exceeded fallback anchor stands for no route: route_count is absent on such a row, composing it keeps it absent, and no numeric route_count predicate selects it. guards and prior hold on every member route; guards[..after_guard] precede the decision and each arm carries its own guards, nested alternatives and events. guard_count and prior_count are the fewest over member routes, guard_count_max and prior_count_max the most; a bound that guard_count satisfies holds for every member route, and a bound that needs more can still select a route through guard_count_max. held is the multiset of entries common to every member; add the selected arms' held entries recursively to reconstruct a member. Held list positions have no meaning. held_count_min and held_count_max are the fewest and most Proven held entries among members. The length of row.held can be less than held_count_min when different arms hold different guards. A conservative hazard rule for possibly held is held_count_max > 0 || !complete, and for never held is held_count_max == 0 && complete. open covers each member's open kind and detail; list-detail opens use the sorted union of member lists. Opens are ordered by kind and detail; for identical kind and detail the location is the least normalized workspace-relative file and range, with None before Some and forward slashes in file paths. When collapsed_branches is non-empty, the row also summarizes a path family over collapsed non-gating branches; absent guards are not absent decisions. Execution reaches the join of a collapsed branch unless an interior call does not return. Calls inside collapsed branches and events inside arms that ran on some, not necessarily all, member routes are listed in may_prior (sorted for determinism, not execution order) and never in prior. Enumerate guarded paths to events: complete holds only if every member route is complete; feasibility is constant_proven only if every member route is, otherwise represented_cfg_path (guard conjunctions are not SMT-solved). Outgoing traversal searches workspace bodies only: an external callee (std or a dependency) is reported as a call event, but its body is not searched, so complete covers the workspace scope and a raise or write inside an external callee produces no row; user code that standard-library code calls back (fmt, Clone, Ord, Hash, Eq, Drop impls) is not followed either.", semantic: [Procedures, ProgramPoints, ControlEdges] }
     LoopRelations { shape: RowLocal, label: "loop_relations", signature: "procedure -> loop_relation", description: "For an exact Java source loop, prove whether its reachable body can reach its own repeat edge before exiting. Rows preserve source and control gaps as open rather than claiming a nonrepeating body.", semantic: [Procedures, ProgramPoints, ControlEdges] }
     StatementReachability { shape: RowLocal, label: "statement_reachability", signature: "procedure -> statement_reachability", description: "Enumerate exact Java statement syntax and its producer-authored CFG entries. A statement is unreachable only when every entry is outside complete bounded entry reachability; source, control, and budget gaps remain open.", semantic: [Procedures, ProgramPoints, ControlEdges] }
@@ -1442,6 +1448,7 @@ macro_rules! rql_forms {
                     | Self::CppExpressions
                     | Self::GuardedPaths
                     | Self::ContractCases
+                    | Self::ValueTransfers
                     | Self::LoopRelations
                     | Self::StatementReachability
                     | Self::PendingCleanupFlows
@@ -3066,6 +3073,14 @@ rql_forms! {
         description: (QueryStepOp::ContractCases),
         step: ContractCases,
     }
+    ValueTransfers {
+        labels: ["value-transfers", "value_transfers"],
+        class: Wrapper,
+        shape: Query,
+        signature: "(value-transfers [:direction upstream|downstream] [:port return|argument|input|write] [:depth 0..8] query)",
+        description: (QueryStepOp::ValueTransfers),
+        step: ValueTransfers,
+    }
     GuardedPaths {
         labels: ["guarded-paths", "guarded_paths"],
         class: Wrapper,
@@ -3946,6 +3961,8 @@ json_fields! {
     StatementFactKind { label: "statement_fact_kind", shape: String, signature: "\"statement_fact_kind\": \"alloca-in-loop\" | \"complex-block\" | \"complex-condition\" | \"empty-block\" | \"long-switch\" | \"missing-case-in-switch\" | \"nested-if-statements\" | \"misleading-indentation\" | \"nested-loops-with-same-variable\" | \"use-of-goto\"", description: "Select one registered CodeQL statement fact. Shared shapes are supplied by C++ and Java; goto and alloca require C++. Nested-loop binding proofs are shared by C++, C# and Java. The RQL spelling remains :kind." }
     CppFactKind { label: "cpp_fact_kind", shape: String, signature: "\"kind\": \"assignment-does-not-return-this\" | \"catch-by-value\" | \"constructor-delegation\" | \"constructor-used-as-copy-constructor\" | \"rule-of-three\" | \"rule-of-two\" | \"throwing-pointer\" | \"undisciplined-multiple-inheritance\"", description: "Select the registered C++ CodeQL class-rule fact." }
     ContractCaseKind { label: "contract_case_kind", shape: String, signature: "\"kind\": \"return\" | \"error\" | \"panic\" | \"all\"", description: "Select a contract case kind (default all); return and error include undetermined cases." }
+    ValueTransferDirection { label: "value_transfer_direction", shape: String, signature: "\"direction\": \"upstream\" | \"downstream\"", description: "Follow a value back to its origins (upstream, default) or on to its consumers (downstream)." }
+    ValueTransferPort { label: "port", shape: String, signature: "\"port\": \"return\" | \"argument\" | \"input\" | \"write\"", description: "Select the procedure port whose value is followed (default return)." }
     GuardedPathDirection { label: "direction", shape: String, signature: "\"direction\": \"outgoing\" | \"incoming\"", description: "Walk outgoing paths (default) or incoming paths." }
     GuardedPathEvent { label: "event", shape: String, signature: "\"event\": \"call\" | \"write\" | \"return\" | \"raise\" | \"all\"", description: "Select one event kind or all events (default)." }
     Depth { label: "depth", shape: PositiveInteger, signature: "\"depth\": positive integer", description: "Traverse all hierarchy edges from distance one through this depth." }
@@ -4039,6 +4056,7 @@ impl QueryStepField {
     pub fn json_label(self) -> &'static str {
         match self {
             Self::CppFactKind | Self::ContractCaseKind => "kind",
+            Self::ValueTransferDirection => "direction",
             _ => self.label(),
         }
     }
@@ -4423,6 +4441,12 @@ pub const CONTRACT_CASE_STEP_OPTIONS: &[QueryStepOption] = &[
     QueryStepOption::optional(QueryStepField::Depth, &[":depth"]),
 ];
 
+pub const VALUE_TRANSFER_STEP_OPTIONS: &[QueryStepOption] = &[
+    QueryStepOption::optional(QueryStepField::ValueTransferDirection, &[":direction"]),
+    QueryStepOption::optional(QueryStepField::ValueTransferPort, &[":port"]),
+    QueryStepOption::optional(QueryStepField::Depth, &[":depth"]),
+];
+
 pub const GUARDED_PATH_STEP_OPTIONS: &[QueryStepOption] = &[
     QueryStepOption::optional(QueryStepField::GuardedPathDirection, &[":direction"]),
     QueryStepOption::optional(QueryStepField::GuardedPathEvent, &[":event"]),
@@ -4774,6 +4798,7 @@ impl QueryStepOp {
             Self::ResultContractFailureUses => RESULT_CONTRACT_FAILURE_USE_STEP_OPTIONS,
             Self::GuardedPaths => GUARDED_PATH_STEP_OPTIONS,
             Self::ContractCases => CONTRACT_CASE_STEP_OPTIONS,
+            Self::ValueTransfers => VALUE_TRANSFER_STEP_OPTIONS,
             Self::ControlRelations => CONTROL_RELATION_STEP_OPTIONS,
             Self::AssignmentRelations => ASSIGNMENT_RELATION_STEP_OPTIONS,
             Self::BranchRelations => BRANCH_RELATION_STEP_OPTIONS,
@@ -4956,6 +4981,12 @@ pub fn flow_state_filter_labels(field: QueryStepField) -> Vec<&'static str> {
 pub fn constrained_step_option_labels(field: QueryStepField) -> Vec<&'static str> {
     if field == QueryStepField::ContractCaseKind {
         return crate::structural::ContractCaseKindFilter::LABELS.to_vec();
+    }
+    if field == QueryStepField::ValueTransferDirection {
+        return crate::structural::ValueTransferDirection::LABELS.to_vec();
+    }
+    if field == QueryStepField::ValueTransferPort {
+        return crate::structural::ValueTransferPort::LABELS.to_vec();
     }
     if field == QueryStepField::StatementFactKind {
         return StatementFactKind::ALL

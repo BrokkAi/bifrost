@@ -1103,7 +1103,11 @@ impl ImportAnalysisProvider for MembershipScopedSource<'_> {
         import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
         selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
         cancellation: Option<&CancellationToken>,
-        visit: &mut dyn FnMut(&ProjectFile, Vec<ImportedFileEdgeFacts>) -> bool,
+        visit: &mut dyn FnMut(
+            &ProjectFile,
+            Vec<ImportedFileEdgeFacts>,
+            brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness,
+        ) -> bool,
     ) -> ImportEdgeFactsVisit {
         self.inner.for_each_import_edge_facts_from_infos(
             files,

@@ -1167,6 +1167,33 @@ pub(crate) enum SelectableDefinitionGroups {
     NotFound(NotFoundInput),
 }
 
+/// Restrict an explicit file anchor to its owning language delegate.
+pub(crate) fn analyzer_for_anchor<'a>(
+    analyzer: &'a dyn IAnalyzer,
+    anchor: &str,
+) -> Option<&'a dyn IAnalyzer> {
+    let mut language = Language::from_path(std::path::Path::new(anchor));
+    if language == Language::None
+        && let Some(rel) = brokk_bifrost_core::path_utils::native_workspace_rel_path(anchor)
+        && let Some(file) = analyzer.project().file_by_rel_path(&rel)
+    {
+        language = analyzer.file_dispatch_language(&file);
+    }
+    if language == Language::None {
+        return Some(analyzer);
+    }
+    if let Some(multi) = (analyzer as &dyn std::any::Any)
+        .downcast_ref::<brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer>(
+    ) {
+        multi
+            .delegates()
+            .get(&language)
+            .map(|delegate| delegate.analyzer())
+    } else {
+        analyzer.languages().contains(&language).then_some(analyzer)
+    }
+}
+
 pub(crate) enum DefinitionSelector<'a> {
     Name(&'a str),
     FileAnchored { anchor: String, lookup: &'a str },
@@ -1199,6 +1226,136 @@ pub(crate) enum PathQualifiedSelector<'a> {
         input: String,
         kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
     },
+}
+
+pub(crate) fn has_non_rust_source_extension(symbol: &str) -> bool {
+    let normalized = symbol.trim().replace('\\', "/");
+    Path::new(&normalized)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| Language::is_source_extension(ext) && !ext.eq_ignore_ascii_case("rs"))
+}
+
+pub(crate) fn is_non_rust_source_path_name(symbol: &str) -> bool {
+    let normalized = symbol.trim().replace('\\', "/");
+    has_non_rust_source_extension(&normalized)
+        || matches!(Language::from_path(Path::new(&normalized)), language if language != Language::None && language != Language::Rust)
+}
+
+fn is_resolved_non_rust_workspace_file(analyzer: &dyn IAnalyzer, input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || looks_like_go_receiver_selector(trimmed)
+        || (!is_non_rust_source_path_name(trimmed)
+            && !trimmed.contains('/')
+            && !trimmed.contains('\\'))
+    {
+        return false;
+    }
+    match WorkspaceFileResolver::for_analyzer(analyzer).resolve_literal(trimmed) {
+        ResolvedFileInput::File(file) => is_non_rust_anchor(analyzer, &rel_path_string(&file)),
+        ResolvedFileInput::Ambiguous(item) => {
+            !item.matches.is_empty()
+                && item
+                    .matches
+                    .iter()
+                    .all(|anchor| is_non_rust_anchor(analyzer, anchor))
+        }
+        ResolvedFileInput::Blocked { input, .. } => is_non_rust_source_path_name(&input),
+        ResolvedFileInput::AnalyzerOwned(_) | ResolvedFileInput::NotFound(_) => false,
+    }
+}
+
+pub(crate) fn is_non_rust_source_file_target(symbol: &str) -> bool {
+    has_non_rust_source_extension(symbol)
+        && !looks_like_go_receiver_selector(symbol)
+        && (looks_like_explicit_source_file_target(symbol)
+            || selector_has_glob_syntax(symbol.trim()))
+}
+
+pub(crate) fn has_explicit_non_rust_anchor_prefix(input: &str) -> bool {
+    let trimmed = input.trim();
+    for separator in ["::", ":", "#"] {
+        for (index, _) in trimmed.match_indices(separator) {
+            let path = trimmed[..index].trim();
+            let name = trimmed[index + separator.len()..].trim();
+            if !path.is_empty() && !name.is_empty() && is_non_rust_source_path_name(path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_non_rust_selector_target(
+    analyzer: &dyn IAnalyzer,
+    input: &str,
+    path_selector: Option<&PathQualifiedSelector<'_>>,
+) -> bool {
+    is_non_rust_source_file_target(input)
+        || is_resolved_non_rust_workspace_file(analyzer, input)
+        || is_non_rust_path_qualified_selector(analyzer, input, path_selector)
+        || has_explicit_non_rust_anchor_prefix(input)
+}
+
+pub(crate) fn is_non_rust_anchor(analyzer: &dyn IAnalyzer, anchor: &str) -> bool {
+    has_non_rust_source_extension(anchor)
+        || analyzer_for_anchor(analyzer, anchor)
+            .is_some_and(|target| !target.languages().contains(&Language::Rust))
+}
+
+pub(crate) fn is_non_rust_path_qualified_selector(
+    analyzer: &dyn IAnalyzer,
+    input: &str,
+    selector: Option<&PathQualifiedSelector<'_>>,
+) -> bool {
+    match selector {
+        Some(PathQualifiedSelector::Resolved { anchor, .. }) => {
+            is_non_rust_anchor(analyzer, anchor)
+        }
+        Some(PathQualifiedSelector::DottedGuess { anchor, lookup }) => {
+            let prefix = input
+                .trim()
+                .strip_suffix(lookup)
+                .map(|s| s.trim_end_matches('.'))
+                .unwrap_or("");
+            (prefix.contains('/') || prefix.contains('\\')) && is_non_rust_anchor(analyzer, anchor)
+        }
+        Some(PathQualifiedSelector::AmbiguousPath(item)) => {
+            is_non_rust_source_path_name(&item.input)
+                || (!item.matches.is_empty()
+                    && item
+                        .matches
+                        .iter()
+                        .all(|anchor| is_non_rust_anchor(analyzer, anchor)))
+        }
+        Some(PathQualifiedSelector::Blocked { input, .. }) => is_non_rust_source_path_name(input),
+        None => false,
+    }
+}
+
+pub(crate) fn non_rust_exact_codeunit_resolution_bounded(
+    analyzer: &dyn IAnalyzer,
+    input: &str,
+    budget: FuzzyResolveBudget<'_>,
+) -> Result<CodeUnitResolution, FuzzyResolveStop> {
+    if !analyzer.languages().contains(&Language::Rust) {
+        return exact_codeunit_resolution_bounded(analyzer, input, budget);
+    }
+    let languages: Vec<_> = analyzer
+        .languages()
+        .into_iter()
+        .filter(|lang| *lang != Language::Rust)
+        .collect();
+    if languages.is_empty() {
+        return Ok(CodeUnitResolution::NotFound);
+    }
+    let units = analyzer.get_definitions_for_languages(&languages, input.trim());
+    Ok(if units.is_empty() {
+        CodeUnitResolution::NotFound
+    } else {
+        CodeUnitResolution::Resolved(units)
+    })
 }
 
 pub(crate) fn exact_codeunit_resolution(
@@ -1247,6 +1404,19 @@ pub(crate) fn exact_then_fuzzy_codeunit_resolution(
         resolve_codeunit_fuzzy(analyzer, input)
     } else {
         CodeUnitResolution::Resolved(exact)
+    }
+}
+
+pub(crate) fn exact_then_fuzzy_codeunit_resolution_bounded(
+    analyzer: &dyn IAnalyzer,
+    input: &str,
+    budget: FuzzyResolveBudget<'_>,
+) -> Result<CodeUnitResolution, FuzzyResolveStop> {
+    let exact = resolve_codeunit_exact(analyzer, input);
+    if exact.is_empty() {
+        resolve_codeunit_fuzzy_bounded(analyzer, input, budget)
+    } else {
+        Ok(CodeUnitResolution::Resolved(exact))
     }
 }
 
@@ -1311,6 +1481,9 @@ pub(crate) fn anchor_scoped_codeunit_resolution_bounded(
     lookup: &str,
     budget: FuzzyResolveBudget<'_>,
 ) -> Result<CodeUnitResolution, FuzzyResolveStop> {
+    let Some(analyzer) = analyzer_for_anchor(analyzer, anchor) else {
+        return Ok(CodeUnitResolution::NotFound);
+    };
     let (kind, lookup) = split_kind_qualified_lookup(lookup);
     let in_anchor = |unit: &CodeUnit| {
         rel_path_string(unit.source()) == anchor && kind.is_none_or(|kind| unit.kind() == kind)
@@ -1424,15 +1597,24 @@ fn resolve_selectable_definition_groups_bounded(
         DefinitionSelector::Name(name) => (None, name),
         DefinitionSelector::FileAnchored { anchor, lookup } => (Some(anchor), lookup),
     };
+    let path_selector = anchor
+        .is_none()
+        .then(|| split_path_qualified_definition_selector(analyzer, input))
+        .flatten();
+    let non_rust_only =
+        anchor.is_none() && (is_non_rust_selector_target(analyzer, input, path_selector.as_ref()));
     let mut resolution = match &anchor {
         Some(anchor) => {
             anchor_scoped_codeunit_resolution_bounded(analyzer, anchor, lookup, budget)?
+        }
+        None if non_rust_only => {
+            non_rust_exact_codeunit_resolution_bounded(analyzer, lookup, budget)?
         }
         None => resolve(analyzer, lookup)?,
     };
     if matches!(resolution, CodeUnitResolution::NotFound)
         && anchor.is_none()
-        && let Some(path_selector) = split_path_qualified_definition_selector(analyzer, input)
+        && let Some(path_selector) = path_selector
     {
         match path_selector {
             PathQualifiedSelector::Resolved {
@@ -1497,7 +1679,12 @@ fn resolve_selectable_definition_groups_bounded(
             // but not here (the anchor recovery note's case); nothing
             // anywhere is a genuine not-found.
             let (_, bare_lookup) = split_kind_qualified_lookup(lookup);
-            let global_candidates = match resolve(analyzer, bare_lookup)? {
+            let Some(diagnostic_analyzer) = analyzer_for_anchor(analyzer, anchor) else {
+                return Ok(SelectableDefinitionGroups::NotFound(
+                    symbol_not_found_input(input),
+                ));
+            };
+            let global_candidates = match resolve(diagnostic_analyzer, bare_lookup)? {
                 CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units,
                 CodeUnitResolution::NotFound => Vec::new(),
             };
@@ -1507,7 +1694,7 @@ fn resolve_selectable_definition_groups_bounded(
                 ));
             }
             let candidate_names = if looks_like_extensionless_path_anchor(anchor) {
-                code_unit_match_names(analyzer, token, &global_candidates)
+                code_unit_match_names(diagnostic_analyzer, token, &global_candidates)
             } else {
                 Vec::new()
             };
@@ -1689,14 +1876,10 @@ pub(crate) fn split_definition_selector_with_workspace_files<'a>(
 /// diagnostics (`anchor_not_found_input`,
 /// `unsupported_selector_shape_guidance`'s extensionless-path note) even when
 /// the named file does not exist, e.g. a typo'd `src/wrong.js#Widget` or a
-/// Java FQN-as-path missing its extension. A slash-free anchor's only
-/// "looks like a path" signal is a trailing dot-suffix
-/// (`looks_like_path_selector_anchor`'s extension check), which is far
-/// weaker and is exactly what a bare Rust raw identifier can trip by
-/// accident: `DbColumn.r#type`'s only `#` splits into `DbColumn.r` (which
-/// "looks like" a `.r` file) and `type` (#1128). So a slash-free anchor must
-/// additionally name a real file before this fallback treats it as one;
-/// otherwise it falls through to a plain name lookup.
+/// Java FQN-as-path missing its extension. A slash-free anchor, including an
+/// extensionless header, must name a real file before it is treated as one.
+/// This also keeps a bare Rust raw identifier such as `DbColumn.r#type` a name
+/// when `DbColumn.r` does not name a file (#1128).
 ///
 /// M2 note (fqname-interned-segments): the plan envisions this split as
 /// "optional Path-prefix + symbol segments", retiring the `.r`-lookalike
@@ -1718,11 +1901,7 @@ fn split_definition_selector_with_resolver<'a>(
         for (index, _) in input.match_indices('#').rev() {
             let (anchor, name) = input.split_at(index);
             let name = &name[1..];
-            if !anchor.is_empty()
-                && !name.is_empty()
-                && looks_like_path_selector_anchor(anchor)
-                && anchor_is_file(anchor)
-            {
+            if !anchor.is_empty() && !name.is_empty() && anchor_is_file(anchor) {
                 return DefinitionSelector::FileAnchored {
                     anchor: anchor.to_string(),
                     lookup: name,
@@ -1734,8 +1913,9 @@ fn split_definition_selector_with_resolver<'a>(
         Some((anchor, name))
             if !anchor.is_empty()
                 && !name.is_empty()
-                && looks_like_path_selector_anchor(anchor)
-                && (anchor.contains('/') || anchor.contains('\\') || anchor_is_file(anchor)) =>
+                && (anchor_is_file(anchor)
+                    || (looks_like_path_selector_anchor(anchor)
+                        && (anchor.contains('/') || anchor.contains('\\')))) =>
         {
             DefinitionSelector::FileAnchored {
                 anchor: anchor.to_string(),
@@ -2656,6 +2836,43 @@ mod tests {
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
     use std::sync::Arc;
 
+    #[test]
+    fn unresolved_extensionless_anchors_return_not_found_without_panicking() {
+        use crate::inline_project::InlineTestProject;
+        use crate::searchtools::{SymbolLookupParams, get_symbol_locations, get_symbol_sources};
+        let fixture = InlineTestProject::new()
+            .file("module.py", "class Existing:\n    pass\n")
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let outside = workspace
+            .analyzer()
+            .project()
+            .root()
+            .parent()
+            .unwrap()
+            .join("r17_missing_anchor");
+        for selector in [
+            format!("{}#Widget", outside.display()),
+            "../outside#Widget".to_owned(),
+        ] {
+            let params = SymbolLookupParams {
+                symbols: vec![selector.clone()],
+            };
+            let locations = get_symbol_locations(workspace.analyzer(), params.clone());
+            assert!(
+                locations.locations.is_empty() && locations.incomplete.is_empty(),
+                "{locations:?}"
+            );
+            assert_eq!(locations.not_found.len(), 1, "{locations:?}");
+            let sources = get_symbol_sources(workspace.analyzer(), params);
+            assert!(
+                sources.complete && sources.sources.is_empty(),
+                "{sources:?}"
+            );
+            assert_eq!(sources.not_found.len(), 1, "{sources:?}");
+        }
+    }
+
     /// Prove that persisted selector projections match fresh grouping without
     /// hydrating file states from the reopened workspace.
     fn assert_selector_parity_without_full_hydration(
@@ -2667,6 +2884,9 @@ mod tests {
     ) {
         let fixture = AnalyzerFixture::new_for_language(language, files);
         let fresh = fixture.analyzer.analyzer();
+        if language == Language::Rust {
+            crate::engine_tests::ensure_test_analyzer_resolution(fresh);
+        }
         let scope = AnalyzerQueryScope::new(fresh);
         let token = scope.token();
         let fresh_definitions: Vec<_> = fresh.definitions(lookup).collect();
@@ -2682,6 +2902,9 @@ mod tests {
         )
         .expect("ephemeral workspace should build");
         let analyzer = reopened.analyzer();
+        if language == Language::Rust {
+            crate::engine_tests::ensure_test_analyzer_resolution(analyzer);
+        }
         let definitions: Vec<_> = analyzer.definitions(lookup).collect();
         assert_eq!(
             expected.iter().map(|(_, units)| units.len()).sum::<usize>(),

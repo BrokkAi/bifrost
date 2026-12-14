@@ -1791,6 +1791,22 @@ pub(super) struct SourceDeclarationLinks<'a> {
     pub metadata_links: &'a [(SourceDeclarationId, i64, i64)],
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn prepare_source_admission<'conn>(
+    conn: &'conn rusqlite::Connection,
+    sql: &str,
+) -> rusqlite::Result<super::test_support::SourceAdmissionStatement<'conn>> {
+    super::test_support::prepare_source_admission_statement(conn, sql)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(super) fn prepare_source_admission<'conn>(
+    conn: &'conn rusqlite::Connection,
+    sql: &str,
+) -> rusqlite::Result<rusqlite::CachedStatement<'conn>> {
+    conn.prepare_cached(sql)
+}
+
 /// Insert and seal one complete canonical source-facts publication.
 pub(super) fn insert_source_facts_tx(
     writer: Option<SourceFactWriterKind>,
@@ -1831,8 +1847,6 @@ pub(super) fn insert_source_facts_with_storage_tx(
     // Every SourceFacts table, including those the language hooks write, is a
     // child of the manifest inserted below as `building` in this transaction.
     let _owner = super::sealed_families::Scope::new(tx, super::sealed_families::Owner::SourceFacts);
-    tx.prepare_cached("DELETE FROM surface_sets WHERE blob_id=?1")?
-        .execute([blob_id])?;
     // The seal no longer re-reads these rows (#3737). Every row count and id
     // below comes from the collection its insert loop iterates, and each
     // inline span comes from an arena lookup of the id written beside it, so
@@ -1842,7 +1856,7 @@ pub(super) fn insert_source_facts_with_storage_tx(
     let (logical_rows, payload_bytes) =
         source_fact_cost_with_storage(storage, facts, declaration_units, metadata_links);
     let imports = source_import_counts(facts);
-    tx.prepare_cached(
+    prepare_source_admission(tx,
         "INSERT INTO source_fact_manifests(
            blob_id, facts_version, structural_format_identity, source_bytes, occurrence_count,
            declaration_count, declaration_unit_count, node_count, role_count,

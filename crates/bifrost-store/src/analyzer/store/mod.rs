@@ -892,6 +892,7 @@ pub fn take_selected_rust_fills_for_test() -> usize {
 /// Rebuild selection-owned Rust rows for either reader pool after its input write.
 #[doc(hidden)]
 pub fn fill_selected_rust_units(conn: &Connection) -> Result<()> {
+    let _scope = crate::profiling::scope("rust_selection.fill_selected_rust_units");
     #[cfg(any(test, feature = "test-support"))]
     RUST_SELECTION_FILLS.with(|count| count.set(count.get() + 1));
     selected_summary_write(
@@ -1363,6 +1364,13 @@ pub fn set_keep_qualification_store_for_test(keep: bool) {
 pub type BatchSummaryListener =
     Arc<dyn for<'a> Fn(brokk_bifrost_core::cache_db::sql_profile::ListenerEvent<'a>) + Send + Sync>;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static RUST_READINESS_ROSTER_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_DATA_VERSION_WITNESS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RUST_WITNESS_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+}
+
 pub struct AnalyzerStore {
     selected_failure_counter: brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter,
     summary_pass_gate: Arc<unit_summaries::SummaryPassGate>,
@@ -1372,10 +1380,11 @@ pub struct AnalyzerStore {
     // directory and their sidecars (open handles block deletion on Windows).
     // The publication witness must also close before the writer's checkpoint.
     data_version_witness: Mutex<Option<Connection>>,
+    data_version_witness_incarnation: std::sync::atomic::AtomicU64,
     #[doc(hidden)]
     pub conn: StoreWriter,
     #[doc(hidden)]
-    pub readers: ReaderPool,
+    pub readers: Arc<ReaderPool>,
     #[doc(hidden)]
     pub active_readers: ReaderPool,
     streaming_readers: ReaderPool,
@@ -1421,15 +1430,16 @@ pub struct AnalyzerStore {
     toolchain_verifications:
         Arc<brokk_bifrost_core::analyzer::external_selection::ToolchainVerifications>,
     #[cfg(any(test, feature = "test-support"))]
-    workspace_selection_counters: WorkspaceSelectionCounters,
+    workspace_selection_counters: Arc<WorkspaceSelectionCounters>,
     #[doc(hidden)]
     pub db_path: Option<PathBuf>,
     /// Revisions this process holds against cache collection (#13570).
-    leases: Option<brokk_bifrost_core::cache_leases::LeaseRegistry>,
+    leases: Option<Arc<brokk_bifrost_core::cache_leases::LeaseRegistry>>,
     /// A read-only connection used only to read `workspace_revisions.retiring`
     /// after a lease is taken (#13570). Opened on first use; a pooled reader
-    /// could deadlock a caller that already holds one.
-    retiring_probe: Mutex<Option<Connection>>,
+    /// could deadlock a caller that already holds one. Shared with the Rust
+    /// connection factory so dedicated passes pin against the same probe.
+    retiring_probe: Arc<Mutex<Option<Connection>>>,
     last_background_gc: Mutex<Option<brokk_bifrost_core::cache_gc::GcOutcome>>,
     /// Why the last background stale-generation sweep yielded its claim.
     last_background_gc_decline: Mutex<Option<cache_gc::BackgroundGcYield>>,
@@ -1539,13 +1549,30 @@ pub struct ReaderPool {
     /// Signalled by every checkin, so a checkout blocked at `capacity` wakes as
     /// soon as a reader is back in `idle`.
     reader_returned: Condvar,
+    #[cfg(any(test, feature = "test-support"))]
+    readiness_pool_checkouts: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    readiness_dedicated_opens: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    readiness_trace: Mutex<Option<Arc<ReadinessTrace>>>,
 }
 
-pub(super) struct ReaderConcurrencyPermit<'a> {
-    pool: &'a ReaderPool,
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub type ReadinessProofHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-support"))]
+struct ReadinessTrace {
+    events: Mutex<Vec<String>>,
+    proof_hook: Option<ReadinessProofHook>,
 }
 
-impl Drop for ReaderConcurrencyPermit<'_> {
+pub(super) struct ReaderConcurrencyPermit {
+    pool: Arc<ReaderPool>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ReaderConcurrencyPermit {
     fn drop(&mut self) {
         self.pool.release_concurrency_permit();
     }
@@ -1704,6 +1731,9 @@ struct WorkspaceSelectionCounters {
     /// Rewrites of `temp.selected_workspace_revisions`, one per selection
     /// change on a connection.
     selection_writes: AtomicUsize,
+    rust_pinned_probes: AtomicUsize,
+    rust_pinned_fills: AtomicUsize,
+    rust_pinned_flushes: AtomicUsize,
 }
 
 thread_local! {
@@ -1776,6 +1806,12 @@ impl ReaderPool {
             capacity,
             state: Mutex::new(ReaderPoolState::default()),
             reader_returned: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            readiness_pool_checkouts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            readiness_dedicated_opens: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            readiness_trace: Mutex::new(None),
         }
     }
 
@@ -1790,7 +1826,15 @@ impl ReaderPool {
     /// may have loaded its statistics before the refresh committed, and
     /// discarding a reader that did not need it costs one reopen.
     fn acquire(&self) -> (u64, Option<SelectedReader>) {
-        self.acquire_with(None, |state| {
+        self.acquire_general(None)
+            .expect("uncancellable reader checkout")
+    }
+
+    fn acquire_general(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<(u64, Option<SelectedReader>)> {
+        self.acquire_with(cancellation, |state| {
             if let Some(index) = state
                 .idle
                 .iter()
@@ -1805,7 +1849,6 @@ impl ReaderPool {
             // schema and unowned-write stamp before reusing the selection.
             (!state.idle.is_empty()).then_some(0)
         })
-        .expect("uncancellable reader checkout")
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1915,13 +1958,32 @@ impl ReaderPool {
         Some(state)
     }
 
-    /// Acquire a build/reader concurrency slot without taking a pooled connection.
-    pub(super) fn acquire_concurrency_permit(&self) -> ReaderConcurrencyPermit<'_> {
+    fn charge_concurrency_slot(&self) {
         let mut state = self
             .wait_for_slot(None)
             .expect("an uncancellable reader slot wait always returns the pool state");
         state.holders.push(std::thread::current().id());
-        ReaderConcurrencyPermit { pool: self }
+    }
+
+    /// Acquire a build/reader concurrency slot without taking a pooled connection.
+    pub(super) fn acquire_concurrency_permit(self: &Arc<Self>) -> ReaderConcurrencyPermit {
+        self.charge_concurrency_slot();
+        ReaderConcurrencyPermit {
+            pool: Arc::clone(self),
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn acquire_concurrency_permit_cancellable(
+        self: &Arc<Self>,
+        cancellation: &CancellationToken,
+    ) -> Option<ReaderConcurrencyPermit> {
+        let mut state = self.wait_for_slot(Some(cancellation))?;
+        state.holders.push(std::thread::current().id());
+        Some(ReaderConcurrencyPermit {
+            pool: Arc::clone(self),
+            _not_send: std::marker::PhantomData,
+        })
     }
 
     fn acquire_with(
@@ -2147,6 +2209,80 @@ impl std::ops::Deref for CountedConnection<'_> {
     }
 }
 
+struct PoolCheckout<'a> {
+    pool: &'a ReaderPool,
+    reader: Option<SelectedReader>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for PoolCheckout<'_> {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            if std::thread::panicking() {
+                drop(reader);
+                self.pool.abandon_checkout();
+            } else {
+                self.pool.checkin(reader);
+            }
+        }
+    }
+}
+
+impl ReaderPool {
+    fn checkout_with(
+        &self,
+        open: fn(&Path) -> crate::cache_db::Result<Connection>,
+        acquire: impl FnOnce() -> (u64, Option<SelectedReader>),
+    ) -> Result<PoolCheckout<'_>> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.readiness_pool_checkouts
+            .fetch_add(1, Ordering::Relaxed);
+        let path = &self.source;
+        // The permit is held across the open, so a cold connection
+        // still counts against capacity while it is being built.
+        let (statistics_epoch, acquired) = acquire();
+        let reader = match acquired {
+            Some(reader) => reader,
+            None => match open(path).map_err(StoreError::new).and_then(|conn| {
+                // Replacing a SQLite function expires every prepared
+                // statement. Install once per newly opened connection,
+                // never on checkout of an already configured reader.
+                resolution_lexical::register_resolution_identity_functions(&conn)?;
+                rust_crates::register_point_export_functions(&conn)?;
+                rust_unit_summaries::register_digest_functions(&conn)?;
+                Ok(conn)
+            }) {
+                Ok(conn) => SelectedReader {
+                    conn,
+                    serial: NEXT_POOLED_READER_SERIAL
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    pooled_after_clear: false,
+                    macro_frontier: None,
+                    selection: None,
+                    resolution_selection: None,
+                    statistics_epoch,
+                    query_planner_stability_before_resolution: None,
+                },
+                Err(error) => {
+                    self.abandon_checkout();
+                    return Err(error);
+                }
+            },
+        };
+        Ok(PoolCheckout {
+            pool: self,
+            reader: Some(reader),
+            _not_send: std::marker::PhantomData,
+        })
+    }
+
+    fn checkout(&self) -> Result<PoolCheckout<'_>> {
+        self.checkout_with(crate::cache_db::open_readonly_temp_connection, || {
+            self.acquire()
+        })
+    }
+}
+
 /// RAII handle to a checked-out pooled reader.
 /// Derefs to `Connection` so existing read methods and helper calls work unchanged.
 #[doc(hidden)]
@@ -2279,7 +2415,16 @@ impl<'a> ReaderGuard<'a> {
     /// selection while the rows say otherwise (#13857). The next
     /// `select_workspace_snapshots` then takes the full clear-and-fill path.
     pub(in crate::analyzer::store) fn forget_applied_workspace_selection(&mut self) {
+        let serial = crate::profiling::enabled().then(|| self.pooled_reader_serial());
         let (_, selection) = self.connection_and_selection();
+        if let Some(serial) = serial {
+            crate::profiling::note_with(|| {
+                format!(
+                    "rust_selection.forget reader={serial} retained={}",
+                    selection.is_some()
+                )
+            });
+        }
         *selection = None;
     }
 
@@ -3144,6 +3289,13 @@ fn current_public_workspace_heads(
     };
     Ok(snapshots)
 }
+
+pub(super) const REGISTER_BLOBS_INSERT_SQL: &str = "INSERT INTO blobs(blob_oid, lang, generation, parse_variant, id)
+                     SELECT ?1, ?2, ?3, ?4, ?5
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?4
+                     )
+                       AND (?5 IS NULL OR NOT EXISTS (SELECT 1 FROM blobs WHERE id = ?5))";
 
 /// The blob deletes that `withdraw_definition_inventory_for_deleted_blob_tx`
 /// follows in the same transaction. RETURNING names the generation each removed row
@@ -4057,6 +4209,8 @@ impl AnalyzerStore {
         inventories: &[WorkspaceFileDefinitionInventory],
         rust_listing: Option<RustListingInput>,
     ) -> Result<WorkspaceSnapshotId> {
+        let _rust_write =
+            (lang == "rust").then(|| self.enter_rust_resolution_write_for_workspace(workspace_id));
         assert!(rust_listing.is_none() || lang == "rust");
         assert!(
             lang == "csharp" || files.iter().all(|file| file.decision.is_none()),
@@ -4087,6 +4241,7 @@ impl AnalyzerStore {
             let package_files = package_files.as_slice();
             let package_edges = package_edges.as_slice();
             let anchors = anchors.as_slice();
+            let _retained_rust_write;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let projections = workspace_file_projections(
                 files,
@@ -4119,7 +4274,7 @@ impl AnalyzerStore {
                 .iter()
                 .position(|input| foreign_configuration_paths.contains(input.relative_path()));
             let retained = &configuration[..foreign_index.unwrap_or(configuration.len())];
-            workspace_inputs::retain_configuration_inputs(
+            _retained_rust_write = workspace_inputs::retain_configuration_inputs(
                 &tx,
                 &retained.iter().collect::<Vec<_>>(),
             )?;
@@ -5050,6 +5205,10 @@ impl AnalyzerStore {
         refusal: Option<(&str, &WorkspaceSourceRefusalRow)>,
         rust_listing: Option<&RustListingInput>,
     ) -> Result<WorkspaceSnapshots> {
+        let _rust_write = storage_langs
+            .iter()
+            .any(|lang| lang == "rust")
+            .then(|| self.enter_rust_resolution_write_for_workspace(workspace_id));
         assert!(
             rust_listing.is_none() || storage_langs == ["rust"],
             "only a Rust analyzer publishes a listing certificate: {storage_langs:?}"
@@ -5312,6 +5471,10 @@ impl AnalyzerStore {
         WorkspaceSnapshots,
         crate::analyzer::semantic::ids::StableDigest,
     )> {
+        let _rust_write = storage_langs
+            .iter()
+            .any(|lang| lang == "rust")
+            .then(|| self.enter_rust_resolution_write_for_workspace(workspace_id));
         assert!(
             rust_listing.is_none() || storage_langs == ["rust"],
             "only a Rust analyzer publishes a listing certificate: {storage_langs:?}"
@@ -5331,8 +5494,9 @@ impl AnalyzerStore {
         let generations = generations.clone();
         let csharp_rule_budget = self.retention_budget().clone();
         self.conn.execute(move |conn| {
+            let _retained_rust_write;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            input.retain(&tx)?;
+            _retained_rust_write = input.retain(&tx)?;
             let mut snapshots = HashMap::default();
             let mut digest = None;
             for lang in &storage_langs {
@@ -5507,8 +5671,9 @@ impl AnalyzerStore {
             summary_pass_gate: Default::default(),
             selected_failure_counter: Default::default(),
             data_version_witness: Mutex::new(None),
+            data_version_witness_incarnation: std::sync::atomic::AtomicU64::new(0),
             conn: StoreWriter::local(conn),
-            readers: ReaderPool::new(reader_source.clone()),
+            readers: Arc::new(ReaderPool::new(reader_source.clone())),
             active_readers: ReaderPool::new(reader_source.clone()),
             streaming_readers: ReaderPool::new(reader_source),
             planner_statistics_epoch: Mutex::new(0),
@@ -5537,11 +5702,11 @@ impl AnalyzerStore {
             content_digests: brokk_bifrost_core::content_digest::ContentDigestCache::new(budget),
             toolchain_verifications: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
-            workspace_selection_counters: WorkspaceSelectionCounters::default(),
+            workspace_selection_counters: Arc::new(WorkspaceSelectionCounters::default()),
             leases: db_path
                 .as_deref()
-                .map(brokk_bifrost_core::cache_leases::LeaseRegistry::new),
-            retiring_probe: Mutex::new(None),
+                .map(|path| Arc::new(brokk_bifrost_core::cache_leases::LeaseRegistry::new(path))),
+            retiring_probe: Arc::new(Mutex::new(None)),
             db_path,
             last_background_gc: Mutex::new(None),
             last_background_gc_decline: Mutex::new(None),
@@ -5636,8 +5801,9 @@ impl AnalyzerStore {
             summary_pass_gate: conn.summary_pass_gate(),
             selected_failure_counter: Default::default(),
             data_version_witness: Mutex::new(None),
+            data_version_witness_incarnation: std::sync::atomic::AtomicU64::new(0),
             conn,
-            readers: ReaderPool::new(reader_source.clone()),
+            readers: Arc::new(ReaderPool::new(reader_source.clone())),
             active_readers: ReaderPool::new(reader_source.clone()),
             streaming_readers: ReaderPool::new(reader_source),
             planner_statistics_epoch,
@@ -5666,11 +5832,11 @@ impl AnalyzerStore {
             content_digests: brokk_bifrost_core::content_digest::ContentDigestCache::new(budget),
             toolchain_verifications: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
-            workspace_selection_counters: WorkspaceSelectionCounters::default(),
-            leases: Some(brokk_bifrost_core::cache_leases::LeaseRegistry::new(
-                db_path,
+            workspace_selection_counters: Arc::new(WorkspaceSelectionCounters::default()),
+            leases: Some(Arc::new(
+                brokk_bifrost_core::cache_leases::LeaseRegistry::new(db_path),
             )),
-            retiring_probe: Mutex::new(None),
+            retiring_probe: Arc::new(Mutex::new(None)),
             db_path: Some(db_path.to_path_buf()),
             last_background_gc: Mutex::new(None),
             last_background_gc_decline: Mutex::new(None),
@@ -6142,6 +6308,102 @@ impl AnalyzerStore {
         Ok(conn)
     }
 
+    fn advance_data_version_witness_incarnation(&self) {
+        self.data_version_witness_incarnation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .expect("data-version witness incarnation exhausted");
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_rust_readiness_roster_fills_for_test() -> usize {
+        RUST_READINESS_ROSTER_FILLS.with(|count| count.replace(0))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_failing_data_version_witness_open_for_test<T>(action: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_DATA_VERSION_WITNESS_OPEN.with(|flag| flag.set(false));
+            }
+        }
+        FAIL_DATA_VERSION_WITNESS_OPEN.with(|flag| assert!(!flag.replace(true)));
+        let _reset = Reset;
+        action()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_rust_witness_read_hook_for_test<T>(
+        hook: impl FnMut() + 'static,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RUST_WITNESS_READ_HOOK.with(|hook| *hook.borrow_mut() = None);
+            }
+        }
+        RUST_WITNESS_READ_HOOK
+            .with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
+        let _reset = Reset;
+        action()
+    }
+
+    /// A connection-specific SQLite data version and its incarnation.
+    #[doc(hidden)]
+    pub fn witness_data_version(&self) -> Option<(u64, i64)> {
+        // Both persistent and ephemeral stores have file-backed reader pools.
+        // Keep one dedicated connection: data_version is connection-local.
+        let path = self.db_path.as_deref().unwrap_or(&self.readers.source);
+        let mut witness = self.data_version_witness.lock().ok()?;
+        if witness.is_none() {
+            self.advance_data_version_witness_incarnation();
+            #[cfg(any(test, feature = "test-support"))]
+            if FAIL_DATA_VERSION_WITNESS_OPEN.with(std::cell::Cell::get) {
+                return None;
+            }
+            let conn = crate::cache_db::open_data_version_witness_connection(path).ok()?;
+            assert!(
+                conn.is_readonly(rusqlite::MAIN_DB)
+                    .expect("witness read-only state")
+            );
+            *witness = Some(conn);
+        }
+        assert!(
+            witness.as_ref()?.is_autocommit(),
+            "Rust data-version witness must not retain a read transaction"
+        );
+        let result = crate::cache_db::main_data_version(witness.as_ref()?);
+        #[cfg(any(test, feature = "test-support"))]
+        RUST_WITNESS_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        let result = if test_support::data_version_witness_failure_enabled() {
+            Err("injected data-version witness failure".to_owned())
+        } else {
+            result
+        };
+        let Ok(version) = result else {
+            self.conn.retire_write_epoch();
+            self.advance_data_version_witness_incarnation();
+            *witness = None;
+            return None;
+        };
+        Some((
+            self.data_version_witness_incarnation
+                .load(Ordering::Acquire),
+            version,
+        ))
+    }
+
     /// Stable publication stamp `(local_write_epoch, main_data_version)` for
     /// request-local Drop proof memo keys. Ephemeral stores stay in memory
     /// (`data_version = 0`). Persistent stores observe cross-process commits
@@ -6162,12 +6424,26 @@ impl AnalyzerStore {
         };
         let mut witness = self.data_version_witness.lock().ok()?;
         if witness.is_none() {
-            *witness = Some(crate::cache_db::open_data_version_witness_connection(path).ok()?);
+            self.advance_data_version_witness_incarnation();
+            let conn = crate::cache_db::open_data_version_witness_connection(path).ok()?;
+            assert!(
+                conn.is_readonly(rusqlite::MAIN_DB)
+                    .expect("witness read-only state")
+            );
+            *witness = Some(conn);
         }
-        let Ok(data_version) = crate::cache_db::main_data_version(witness.as_ref()?) else {
+        let result = crate::cache_db::main_data_version(witness.as_ref()?);
+        #[cfg(any(test, feature = "test-support"))]
+        let result = if test_support::data_version_witness_failure_enabled() {
+            Err("injected data-version witness failure".to_owned())
+        } else {
+            result
+        };
+        let Ok(data_version) = result else {
             // SQLite data_version values are connection-local. A replacement
             // witness must never match a memo key from the failed connection.
             self.conn.retire_write_epoch();
+            self.advance_data_version_witness_incarnation();
             *witness = None;
             return None;
         };
@@ -6181,6 +6457,162 @@ impl AnalyzerStore {
         self.rust_drop_proof_publication_stamp()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    fn readiness_connection_counts(&self) -> (usize, usize, usize) {
+        let pools = [
+            self.readers.as_ref(),
+            &self.active_readers,
+            &self.streaming_readers,
+        ];
+        let checkouts = pools
+            .iter()
+            .map(|pool| pool.readiness_pool_checkouts.load(Ordering::Relaxed))
+            .sum();
+        let dedicated = pools
+            .iter()
+            .map(|pool| pool.readiness_dedicated_opens.load(Ordering::Relaxed))
+            .sum();
+        (
+            checkouts,
+            self.conn.readiness_writer_entries_for_test(),
+            dedicated,
+        )
+    }
+
+    /// Hold every reader permit on one other thread until the test releases it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn saturate_readers_for_test(
+        &self,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let pool = Arc::clone(&self.readers);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let permits: Vec<_> = (0..pool.capacity)
+                .map(|_| pool.acquire_concurrency_permit())
+                .collect();
+            held_tx.send(()).expect("test observes saturated readers");
+            release_rx.recv().expect("test releases saturated readers");
+            drop(permits);
+        });
+        held_rx.recv().expect("reader saturation started");
+        (release_tx, holder)
+    }
+
+    /// Observe this store's readiness entry without sharing state with other stores.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn readiness_connection_counts_for_test<T>(
+        &self,
+        action: impl FnOnce() -> T,
+        proof_hook: Option<ReadinessProofHook>,
+    ) -> (T, (usize, usize, usize), Vec<String>) {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        self.witness_data_version().expect("readiness witness");
+        let events = Arc::new(ReadinessTrace {
+            events: Mutex::new(Vec::new()),
+            proof_hook,
+        });
+        let observed = Arc::clone(&events);
+        let listener = attach_listener(
+            self.data_version_witness.lock().unwrap().as_ref().unwrap(),
+            Arc::new(move |event| {
+                if let ListenerEvent::Statement { sql, .. } = event {
+                    observed
+                        .events
+                        .lock()
+                        .unwrap()
+                        .push(format!("witness:{}", sql.unwrap_or("<unknown>")));
+                }
+            }),
+        );
+        assert!(
+            self.readers
+                .readiness_trace
+                .lock()
+                .unwrap()
+                .replace(Arc::clone(&events))
+                .is_none()
+        );
+        struct Reset<'a>(&'a ReaderPool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                drop(self.0.readiness_trace.lock().unwrap().take());
+            }
+        }
+        let reset = Reset(&self.readers);
+        let before = self.readiness_connection_counts();
+        let result = action();
+        let after = self.readiness_connection_counts();
+        drop(reset);
+        drop(listener);
+        let trace = events.events.lock().unwrap().clone();
+        (
+            result,
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+            trace,
+        )
+    }
+
+    /// Read only the in-process writer epoch, without touching SQLite.
+    pub fn local_write_epoch(&self) -> u64 {
+        self.conn.write_epoch()
+    }
+
+    pub fn wait_for_idle_writer(
+        &self,
+        workspace: &WorkspaceId,
+        expected: u64,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> bool {
+        self.conn
+            .wait_for_idle_writer(workspace, expected, cancellation)
+    }
+
+    /// Non-blocking Rust placement write witness, shared by writer handles.
+    pub fn rust_resolution_write_epoch(&self) -> Option<u64> {
+        self.conn.rust_resolution_write_epoch()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn advance_rust_resolution_write_epoch_for_test(&self) {
+        drop(self.enter_rust_resolution_write());
+    }
+
+    fn enter_rust_resolution_write(&self) -> writer::RustResolutionWriteGuard {
+        self.conn.enter_rust_resolution_write()
+    }
+
+    fn enter_rust_resolution_write_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> writer::RustResolutionWriteGuard {
+        self.conn
+            .rust_resolution_epoch()
+            .enter_workspace(workspace_id)
+    }
+
+    pub fn rust_resolution_write_epoch_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<u64> {
+        self.conn
+            .rust_resolution_epoch()
+            .current_for_workspace(workspace_id)
+    }
+
+    pub fn try_rust_resolution_write_epoch_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<u64> {
+        self.conn
+            .rust_resolution_epoch()
+            .try_current_for_workspace(workspace_id)
+    }
+
     #[doc(hidden)]
     pub fn publication_commit_witness(
         &self,
@@ -6189,10 +6621,17 @@ impl AnalyzerStore {
         let path = self.db_path.as_deref().unwrap_or(&self.readers.source);
         let mut witness = self.data_version_witness.lock().ok()?;
         if witness.is_none() {
-            *witness = Some(crate::cache_db::open_data_version_witness_connection(path).ok()?);
+            self.advance_data_version_witness_incarnation();
+            let conn = crate::cache_db::open_data_version_witness_connection(path).ok()?;
+            assert!(
+                conn.is_readonly(rusqlite::MAIN_DB)
+                    .expect("witness read-only state")
+            );
+            *witness = Some(conn);
         }
         let Ok(data_version) = crate::cache_db::main_data_version(witness.as_ref()?) else {
             self.conn.retire_write_epoch();
+            self.advance_data_version_witness_incarnation();
             *witness = None;
             return None;
         };
@@ -6261,6 +6700,8 @@ impl AnalyzerStore {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> T + Send + 'static,
     {
+        #[cfg(any(test, feature = "test-support"))]
+        rust_crates::assert_not_inside_native_derive();
         self.conn.execute(job)
     }
 
@@ -6292,6 +6733,14 @@ impl AnalyzerStore {
         snapshots: &WorkspaceSnapshots,
     ) -> Result<()> {
         guard.pin = Some(self.pin_revisions(snapshots)?);
+        if crate::profiling::enabled() {
+            crate::profiling::note_with(|| {
+                format!(
+                    "rust_selection.reader serial={}",
+                    guard.pooled_reader_serial()
+                )
+            });
+        }
         let (conn, selection) = guard.connection_and_selection();
         self.apply_workspace_selection(conn, selection, snapshots)
     }
@@ -6324,6 +6773,38 @@ impl AnalyzerStore {
         {
             return Ok(());
         }
+        if crate::profiling::enabled() {
+            crate::profiling::note_with(|| {
+                let reason = match selection.as_ref() {
+                    None => "absent",
+                    Some(previous) if previous.snapshots != *snapshots => "snapshot_mismatch",
+                    Some(_) => "stamp_mismatch",
+                };
+                let mut components = Vec::new();
+                if let Some(previous) = selection.as_ref()
+                    && previous.stamp.0.is_some() != stamp.0.is_some()
+                {
+                    components.push("stamp_presence");
+                }
+                if let Some(previous) = selection.as_ref()
+                    && let (Some(old), Some(new)) = (previous.stamp.0, stamp.0)
+                {
+                    if old.rust_selection_epoch != new.rust_selection_epoch {
+                        components.push("epoch");
+                    }
+                    if old.main_schema_version != new.main_schema_version {
+                        components.push("main_schema");
+                    }
+                    if old.temp_schema_version != new.temp_schema_version {
+                        components.push("temp_schema");
+                    }
+                }
+                format!(
+                    "rust_selection.applied_miss reason={reason} changed={}",
+                    components.join(",")
+                )
+            });
+        }
         if selection.is_none() {
             #[cfg(any(test, feature = "test-support"))]
             self.workspace_selection_counters
@@ -6336,7 +6817,7 @@ impl AnalyzerStore {
             .selection_writes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tx = conn.unchecked_transaction()?;
-        let stamp = self.apply_workspace_selection_in_tx(&tx, selection.as_ref(), snapshots)?;
+        let stamp = Self::apply_workspace_selection_in_tx(&tx, selection.as_ref(), snapshots)?;
         tx.commit()?;
         *selection = Some(AppliedWorkspaceSelection {
             snapshots: snapshots.clone(),
@@ -6346,25 +6827,22 @@ impl AnalyzerStore {
     }
 
     pub(super) fn apply_workspace_selection_in_tx(
-        &self,
         tx: &Connection,
         previous: Option<&AppliedWorkspaceSelection>,
         snapshots: &WorkspaceSnapshots,
     ) -> Result<WorkspaceSelectionStamp> {
-        // The Rust rows are empty when the connection's previous selection had
-        // no Rust snapshot and this one has none (#13857). An unknown previous
-        // state (no memo) clears them.
-        let rust_rows_empty =
-            !snapshots.contains_key("rust") && previous.is_some_and(|p| p.stamp.0.is_none());
-        if !rust_rows_empty {
-            tx.execute_batch("DELETE FROM temp.selected_rust_unit_closure;")?;
-            selected_summary_write(
-                SelectedSummaryWriteTarget::Now(tx),
-                SelectedSummaryWrite::ClearRows,
-                None,
-                false,
-            )?;
-        }
+        Self::apply_workspace_revisions_in_tx(tx, snapshots)?;
+        Self::apply_rust_unit_selection_in_tx(tx, previous, snapshots)?;
+        // Read while this transaction still pins the publication used by the
+        // fill. A later external mutation of these selection inputs changes the
+        // scoped epoch; unrelated commits leave this connection reusable.
+        workspace_selection_stamp(tx, snapshots)
+    }
+
+    pub(super) fn apply_workspace_revisions_in_tx(
+        tx: &Connection,
+        snapshots: &WorkspaceSnapshots,
+    ) -> Result<()> {
         tx.prepare_cached("DELETE FROM temp.selected_workspace_revisions")?
             .execute([])?;
         {
@@ -6382,16 +6860,35 @@ impl AnalyzerStore {
                 ])?;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn apply_rust_unit_selection_in_tx(
+        tx: &Connection,
+        previous: Option<&AppliedWorkspaceSelection>,
+        snapshots: &WorkspaceSnapshots,
+    ) -> Result<()> {
+        // The Rust rows are empty when the connection's previous selection had
+        // no Rust snapshot and this one has none (#13857). An unknown previous
+        // state (no memo) clears them.
+        let rust_rows_empty =
+            !snapshots.contains_key("rust") && previous.is_some_and(|p| p.stamp.0.is_none());
+        if !rust_rows_empty {
+            tx.execute_batch("DELETE FROM temp.selected_rust_unit_closure;")?;
+            selected_summary_write(
+                SelectedSummaryWriteTarget::Now(tx),
+                SelectedSummaryWrite::ClearRows,
+                None,
+                false,
+            )?;
+        }
         // An unknown previous selection must be cleared, but no Rust rows can
         // be selected when the new workspace has no Rust snapshot. Avoid even
         // preparing the Rust summary query for source-only language readers.
         if snapshots.contains_key("rust") {
             fill_selected_rust_units(tx)?;
         }
-        // Read while this transaction still pins the publication used by the
-        // fill. A later external mutation of these selection inputs changes the
-        // scoped epoch; unrelated commits leave this connection reusable.
-        workspace_selection_stamp(tx, snapshots)
+        Ok(())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -6399,7 +6896,7 @@ impl AnalyzerStore {
     pub fn idle_reader_temp_summary_for_test(&self) -> Vec<(&'static str, Vec<String>, i64, i64)> {
         let mut out = Vec::new();
         for (kind, pool) in [
-            ("ordinary", &self.readers),
+            ("ordinary", &*self.readers),
             ("active", &self.active_readers),
         ] {
             let state = pool.state.lock().expect("reader pool poisoned");
@@ -6441,6 +6938,27 @@ impl AnalyzerStore {
             .iter()
             .map(|reader| reader.serial)
             .collect()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rust_pinned_selection_counts_for_test(&self) -> (usize, usize) {
+        (
+            self.workspace_selection_counters
+                .rust_pinned_probes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.workspace_selection_counters
+                .rust_pinned_fills
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rust_pinned_selection_flushes_for_test(&self) -> usize {
+        self.workspace_selection_counters
+            .rust_pinned_flushes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runs of the revisioned view script, and rewrites of the selection rows.
@@ -6492,6 +7010,27 @@ impl AnalyzerStore {
         Ok(reader)
     }
 
+    fn cancellable_general_read_conn(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ReaderGuard<'_>>> {
+        let Some(acquired) = self.readers.acquire_general(Some(cancellation)) else {
+            return Ok(None);
+        };
+        let mut reader = self.read_conn_with_acquisition(
+            &self.readers,
+            crate::cache_db::open_readonly_temp_connection,
+            || acquired,
+        )?;
+        reader.restore_general_query_plans()?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            reader.trace_listener =
+                resolution_operation::selected_sql_trace::attach_general_armed_trace(self, &reader);
+        }
+        Ok(Some(reader))
+    }
+
     /// The selected reader checkout observes `cancellation` while waiting for
     /// the pool. `None` means it stopped the wait.
     fn cancellable_read_conn_for_resolution(
@@ -6527,38 +7066,8 @@ impl AnalyzerStore {
         open: fn(&Path) -> crate::cache_db::Result<Connection>,
         acquire: impl FnOnce() -> (u64, Option<SelectedReader>),
     ) -> Result<ReaderGuard<'a>> {
-        let path = &pool.source;
-        // The permit is held across the open, so a cold connection
-        // still counts against capacity while it is being built.
-        let (statistics_epoch, acquired) = acquire();
-        let reader = match acquired {
-            Some(reader) => reader,
-            None => match open(path).map_err(StoreError::new).and_then(|conn| {
-                // Replacing a SQLite function expires every prepared
-                // statement. Install once per newly opened connection,
-                // never on checkout of an already configured reader.
-                resolution_lexical::register_resolution_identity_functions(&conn)?;
-                rust_crates::register_point_export_functions(&conn)?;
-                rust_unit_summaries::register_digest_functions(&conn)?;
-                Ok(conn)
-            }) {
-                Ok(conn) => SelectedReader {
-                    conn,
-                    serial: NEXT_POOLED_READER_SERIAL
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    pooled_after_clear: false,
-                    macro_frontier: None,
-                    selection: None,
-                    resolution_selection: None,
-                    statistics_epoch,
-                    query_planner_stability_before_resolution: None,
-                },
-                Err(error) => {
-                    pool.abandon_checkout();
-                    return Err(error);
-                }
-            },
-        };
+        let mut checkout = pool.checkout_with(open, acquire)?;
+        let reader = checkout.reader.take().expect("checkout has a reader");
         #[cfg(any(test, feature = "test-support"))]
         let auditing = {
             let audit = self
@@ -6648,9 +7157,7 @@ impl AnalyzerStore {
             {
                 let _cascade = sealed_families::CascadeDelete::new(&tx);
                 let mut remove_stale = tx.prepare(STALE_BLOB_DELETE_SQL)?;
-                let mut insert = tx.prepare(
-                    "INSERT OR IGNORE INTO blobs(blob_oid, lang, generation, parse_variant, id) VALUES(?1, ?2, ?3, ?4, ?5)",
-                )?;
+                let mut insert = tx.prepare(REGISTER_BLOBS_INSERT_SQL)?;
                 let mut seen = HashSet::default();
                 let mut checked_languages = HashSet::default();
                 for key in &keys {
@@ -6713,6 +7220,10 @@ impl AnalyzerStore {
             return Ok(generations);
         }
         drop(conn);
+        let _rust_write = entries
+            .iter()
+            .any(|(lang, _)| lang == "rust")
+            .then(|| self.enter_rust_resolution_write());
         let entries = entries.to_vec();
         self.execute_selection_publication(move |conn| ensure_language_epochs_tx(conn, &entries))
     }
@@ -10344,6 +10855,36 @@ impl AnalyzerStore {
         Ok(snapshots)
     }
 
+    /// Prove that a Rust snapshot is not the current head without seeding it.
+    /// An unseeded current head cannot be used as evidence.
+    #[doc(hidden)]
+    pub fn rust_snapshot_is_non_head(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Option<bool>> {
+        assert_eq!(snapshot.lang, "rust");
+        let mut conn = self.checkout_read_conn()?;
+        assert!(
+            conn.is_autocommit(),
+            "Rust head proof requires an unpinned connection"
+        );
+        let tx = conn.transaction()?;
+        let langs = ["rust".to_owned()];
+        let generations = langs
+            .iter()
+            .map(|lang| Ok((lang.clone(), current_generation_conn(&tx, lang)?)))
+            .collect::<Result<HashMap<_, _>>>()?;
+        let heads =
+            workspace_snapshots_conn(&tx, &snapshot.workspace_id, &langs, &generations, None)?;
+        let result = match heads.get("rust") {
+            Some(head) if Self::rust_head_manifest_set_needs_seed(&tx, head)? => None,
+            Some(head) => Some(head != snapshot),
+            None => None,
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn workspace_snapshots_for_current_languages(
@@ -11081,6 +11622,7 @@ impl AnalyzerStore {
 
     #[doc(hidden)]
     pub fn reclaim_stale_generations(&self, max_logical_rows: usize) -> Result<usize> {
+        let _rust_write = self.enter_rust_resolution_write();
         self.execute_selection_publication(move |conn| {
             let reclaimed = if max_logical_rows == 0 {
                 0
@@ -11111,6 +11653,7 @@ impl AnalyzerStore {
     /// through `ON DELETE CASCADE`.
     #[doc(hidden)]
     pub fn clear_workspace_heads(&self, workspace_id: &WorkspaceId) -> Result<usize> {
+        let _rust_write = self.enter_rust_resolution_write_for_workspace(workspace_id);
         let workspace_id = workspace_id.as_str().to_owned();
         self.execute_selection_publication(move |conn| {
             Ok(conn.execute(
@@ -11121,6 +11664,7 @@ impl AnalyzerStore {
     }
 
     pub fn delete_workspace_projection(&self, workspace_id: &WorkspaceId) -> Result<usize> {
+        let _rust_write = self.enter_rust_resolution_write_for_workspace(workspace_id);
         let workspace_id = workspace_id.as_str().to_string();
         self.execute_selection_publication(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -11455,6 +11999,11 @@ impl AnalyzerStore {
     /// resolving every impl header in the impl files. A NULL impl declaration
     /// or an unbridged subject is returned as `None`; the reader resolves that
     /// impl's header as it would without the row.
+    ///
+    /// This is a navigation read: it states what the source declares, with no
+    /// statement about whether the selected build compiles the impl. The
+    /// selected-live inventory read of the same question is `BOUND` in
+    /// `rust_inventory.rs`, which the proof read wraps.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn rust_trait_impl_rows(
@@ -11515,6 +12064,10 @@ impl AnalyzerStore {
 
     /// The traits one placed impl item states, as placed declarations. Seeked
     /// on the Rust summary endpoint impl index.
+    ///
+    /// This is the statement behind the proof read of the same question: what
+    /// one impl states the selected build proves, with the completeness of
+    /// that proof carried by the caller.
     #[doc(hidden)]
     pub fn rust_traits_of_impl(
         &self,
@@ -15016,45 +15569,49 @@ fn decode_rust_publication_admission(
         let version: Option<i64> = row.get(2)?;
         let witness: Option<Vec<u8>> = row.get(3)?;
         let retired: bool = row.get(4)?;
-        if retired && let Some(version) = version {
-            // A sealed publication of a retired generation remains until it
-            // is republished or collected. It is unavailable, not damaged,
-            // unless its own format tuple is malformed.
-            match source_facts::require_expected_source_format(
-                version,
-                witness.as_deref(),
-                identity,
-            ) {
-                Err(error) if error.is_corrupt() => return Err(error),
-                _ => {}
-            }
-            foreign = Some(StoreError::missing_required_source_facts(format!(
-                "Rust source publication for {oid:?} belongs to a retired generation"
-            )));
-            continue;
-        }
-        if complete && let Some(version) = version {
-            match source_facts::require_expected_source_format(
-                version,
-                witness.as_deref(),
-                identity,
-            ) {
-                Ok(()) => {}
-                Err(error) if error.is_missing_required_source_facts() => {
-                    foreign = Some(error);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        return Err(StoreError::corrupt(format!(
-            "canonical Rust module publication is unavailable for {oid:?}"
-        )));
+        foreign = Some(validate_rust_publication_admission_row(
+            &oid,
+            complete,
+            version,
+            witness.as_deref(),
+            retired,
+            identity,
+        )?);
     }
     if let Some(error) = foreign {
         return Err(error);
     }
     Ok(())
+}
+
+// Classify a row already excluded by the current-publication admission predicate.
+fn validate_rust_publication_admission_row(
+    oid: &str,
+    complete: bool,
+    version: Option<i64>,
+    witness: Option<&[u8]>,
+    retired: bool,
+    identity: brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity,
+) -> Result<StoreError> {
+    if retired && let Some(version) = version {
+        match source_facts::require_expected_source_format(version, witness, identity) {
+            Err(error) if error.is_corrupt() => return Err(error),
+            _ => {}
+        }
+        return Ok(StoreError::missing_required_source_facts(format!(
+            "Rust source publication for {oid:?} belongs to a retired generation"
+        )));
+    }
+    if complete && let Some(version) = version {
+        match source_facts::require_expected_source_format(version, witness, identity) {
+            Ok(()) => {}
+            Err(error) if error.is_missing_required_source_facts() => return Ok(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(StoreError::corrupt(format!(
+        "canonical Rust module publication is unavailable for {oid:?}"
+    )))
 }
 
 fn read_rust_module_walk_chunk(
@@ -16314,6 +16871,7 @@ fn try_persist_prepared_chunk_tx<P: PreparedPersistenceEnvelope>(
     let _ = counters;
     #[cfg(any(test, feature = "test-support"))]
     counters.transaction_starts.fetch_add(1, Ordering::SeqCst);
+    let _rust_write;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // One typed preflight per actual batch, under the same writer transaction
     // and before any persisted fragment or producer mutation.
@@ -16339,6 +16897,7 @@ fn try_persist_prepared_chunk_tx<P: PreparedPersistenceEnvelope>(
         }
     }
     let plans = source_publication::prepare_publication_plans(&tx, &unique_fragments, counters)?;
+    let rust_epochs = writer::rust_resolution_epoch_for_connection(&tx);
     let known_damaged = plans
         .iter()
         .any(source_publication::PublicationPlan::known_damaged);
@@ -16371,6 +16930,12 @@ fn try_persist_prepared_chunk_tx<P: PreparedPersistenceEnvelope>(
             cost.payload_bytes
         )));
     }
+    _rust_write = source_publication::guard_rust_publication_plans(
+        &tx,
+        &plans,
+        rust_epochs.as_deref(),
+        None,
+    )?;
     source_publication::invalidate_rust_head_attempts(&tx, &rust_oids)?;
     let mut surfaces = surface_relations::SurfaceBatch::default();
     let mut interner = resolution::IdentityInterner::default();
@@ -22308,8 +22873,16 @@ fn ensure_language_epochs_tx(
             generations.insert(lang.clone(), generation);
             continue;
         }
+        let has_prior_rows = stored_epoch.is_some()
+            || tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_revisions WHERE lang = ?1)
+                         OR EXISTS(SELECT 1 FROM blobs WHERE lang = ?1)
+                         OR EXISTS(SELECT 1 FROM workspace_heads WHERE lang = ?1)",
+                )?
+                .query_row([lang], |row| row.get::<_, bool>(0))?;
         let _cascade = sealed_families::CascadeDelete::new(&tx);
-        if lang == "rust" {
+        if has_prior_rows && lang == "rust" {
             tx.execute("DELETE FROM rust_workspace_claimed_paths", [])?;
             tx.execute("DELETE FROM rust_unit_manifest_binding_receipts", [])?;
             tx.execute("DELETE FROM rust_unit_manifest_bindings", [])?;
@@ -22336,15 +22909,23 @@ fn ensure_language_epochs_tx(
         }
         // Withdraw old selections. The bounded collector owns the payload
         // of any summary or topology this rotation leaves unbound.
-        tx.execute(unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL, [lang])?;
+        if has_prior_rows {
+            tx.execute(unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL, [lang])?;
+        }
         let generation = allocate_analysis_generation(&tx)?;
-        tx.execute(
-            "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES(?1, ?2, ?3)
-         ON CONFLICT(lang) DO UPDATE SET
-           epoch = excluded.epoch,
-           generation = excluded.generation",
-            params![lang, analysis_epoch, generation],
-        )?;
+        let publish_epoch = || {
+            tx.execute(
+                "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES(?1, ?2, ?3)
+             ON CONFLICT(lang) DO UPDATE SET
+               epoch = excluded.epoch,
+               generation = excluded.generation",
+                params![lang, analysis_epoch, generation],
+            )
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::with_source_admission_prepare_audit_scope(publish_epoch)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        publish_epoch()?;
         generations.insert(lang.clone(), GenerationId(generation));
     }
     tx.commit()?;
@@ -22719,23 +23300,23 @@ fn stored_blob_cascade_costs_conn(
     const KEYS_PER_QUERY: usize = PersistBatchTargets::PRODUCTION.max_blobs;
     let mut costs = Vec::with_capacity(prepared.len());
     for chunk in prepared.chunks(KEYS_PER_QUERY) {
-        // Pad the `VALUES (ordinal, ?, ?, ?)` list to a fixed arity so this query
-        // collapses to two cached SQL shapes instead of one per chunk length.
-        // The padded rows carry NULL blob_oid/lang, so their LEFT JOINs miss and
-        // they report `Missing`; we size `chunk_costs` to the padded arity, fill
-        // every ordinal, then truncate the padding away — semantics-preserving.
+        let missing = StoredBlobReplacementCost {
+            cascade: StoredCascadeCost::Missing,
+            restored_roots: PersistedMutationCost::default(),
+            generation: None,
+        };
+        let mut chunk_costs = vec![missing; chunk.len()];
         let padded = padded_arity(chunk.len(), &CASCADE_ARITY_LADDER);
-        let mut chunk_costs = vec![
-            StoredBlobReplacementCost {
-                cascade: StoredCascadeCost::Missing,
-                restored_roots: PersistedMutationCost::default(),
-                generation: None,
-            };
-            padded
-        ];
-        let sql = stored_blob_cascade_costs_sql(padded);
-        on_query();
-        let mut statement = conn.prepare_cached(&sql)?;
+        let requested = (0..padded)
+            .map(|ordinal| format!("({ordinal}, ?, ?, ?)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "WITH requested(ordinal, blob_oid, lang, parse_variant) AS (VALUES {requested})
+            SELECT requested.ordinal FROM requested JOIN blobs blob
+              ON blob.blob_oid=requested.blob_oid AND blob.lang=requested.lang
+             AND blob.parse_variant=requested.parse_variant"
+        );
         let mut parameters: Vec<rusqlite::types::Value> = Vec::with_capacity(padded * 3);
         for blob in chunk {
             parameters.push(blob.key.oid.to_string().into());
@@ -22743,56 +23324,75 @@ fn stored_blob_cascade_costs_conn(
             parameters.push(blob.key.variant.as_bytes().to_vec().into());
         }
         parameters.resize(padded * 3, rusqlite::types::Value::Null);
-        let rows = statement.query_map(params_from_iter(parameters.iter()), |row| {
-            Ok((
-                row.get::<_, usize>(0)?,
-                row.get::<_, bool>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, usize>(3)?,
-                row.get::<_, Option<usize>>(4)?,
-                row.get::<_, usize>(5)?,
-                row.get::<_, usize>(6)?,
-                row.get::<_, Option<i64>>(7)?.map(GenerationId),
-            ))
-        })?;
-        for row in rows {
-            let (
-                ordinal,
-                blob_present,
-                meta_present,
-                logical_rows,
-                payload_bytes,
-                restored_rows,
-                restored_bytes,
-                generation,
-            ) = row?;
-            let cascade = match (blob_present, meta_present, payload_bytes) {
-                (false, _, _) => StoredCascadeCost::Missing,
-                (true, false, Some(payload_bytes)) => {
-                    StoredCascadeCost::Known(PersistedMutationCost {
-                        logical_rows,
-                        payload_bytes,
-                    })
+        on_query();
+        let present = conn
+            .prepare_cached(&sql)?
+            .query_map(params_from_iter(parameters.iter()), |row| {
+                row.get::<_, usize>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !present.is_empty() {
+            let padded_present = padded_arity(present.len(), &CASCADE_ARITY_LADDER);
+            let mut parameters: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(padded_present * 3);
+            for &index in &present {
+                let blob = chunk[index];
+                parameters.push(blob.key.oid.to_string().into());
+                parameters.push(blob.key.lang.clone().into());
+                parameters.push(blob.key.variant.as_bytes().to_vec().into());
+            }
+            parameters.resize(padded_present * 3, rusqlite::types::Value::Null);
+            on_query();
+            let sql = stored_blob_cascade_costs_sql(padded_present);
+            #[cfg(any(test, feature = "test-support"))]
+            let _audit = test_support::enter_existing_blob_cost_audit_scope();
+            let mut statement = conn.prepare_cached(&sql)?;
+            let rows = statement.query_map(params_from_iter(parameters.iter()), |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, usize>(3)?,
+                    row.get::<_, Option<usize>>(4)?,
+                    row.get::<_, usize>(5)?,
+                    row.get::<_, usize>(6)?,
+                    row.get::<_, Option<i64>>(7)?.map(GenerationId),
+                ))
+            })?;
+            for row in rows {
+                let (
+                    ordinal,
+                    blob_present,
+                    meta_present,
+                    logical_rows,
+                    payload_bytes,
+                    restored_rows,
+                    restored_bytes,
+                    generation,
+                ) = row?;
+                if ordinal >= present.len() {
+                    continue;
                 }
-                (true, false, None) => StoredCascadeCost::Legacy,
-                (true, true, Some(payload_bytes)) => {
-                    StoredCascadeCost::Known(PersistedMutationCost {
-                        logical_rows,
-                        payload_bytes,
-                    })
-                }
-                (true, true, None) => StoredCascadeCost::Legacy,
-            };
-            chunk_costs[ordinal] = StoredBlobReplacementCost {
-                cascade,
-                restored_roots: PersistedMutationCost {
-                    logical_rows: restored_rows,
-                    payload_bytes: restored_bytes,
-                },
-                generation,
-            };
+                let cascade = match (blob_present, meta_present, payload_bytes) {
+                    (false, _, _) => StoredCascadeCost::Missing,
+                    (true, _, Some(payload_bytes)) => {
+                        StoredCascadeCost::Known(PersistedMutationCost {
+                            logical_rows,
+                            payload_bytes,
+                        })
+                    }
+                    (true, _, None) => StoredCascadeCost::Legacy,
+                };
+                chunk_costs[present[ordinal]] = StoredBlobReplacementCost {
+                    cascade,
+                    restored_roots: PersistedMutationCost {
+                        logical_rows: restored_rows,
+                        payload_bytes: restored_bytes,
+                    },
+                    generation,
+                };
+            }
         }
-        chunk_costs.truncate(chunk.len());
         costs.extend(chunk_costs);
     }
     Ok(costs)
@@ -28181,7 +28781,9 @@ pub mod tests {
     fn reader_pool_gates_a_wide_burst_at_capacity_and_reuses_its_readers() {
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap();
-        store.readers.capacity = 48;
+        Arc::get_mut(&mut store.readers)
+            .expect("test store reader pool is unshared before setup")
+            .capacity = 48;
         let store = Arc::new(store);
         let capacity = store.readers.capacity;
         let burst = capacity * 4;
@@ -28449,7 +29051,9 @@ pub mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = AnalyzerStore::open_persistent(&temp.path().join("cache.db")).unwrap();
         // Fixed so the test does not depend on the host's parallelism.
-        store.readers.capacity = 16;
+        Arc::get_mut(&mut store.readers)
+            .expect("test store reader pool is unshared before setup")
+            .capacity = 16;
         let store = Arc::new(store);
         let capacity = store.readers.capacity;
         let burst = capacity * 4;

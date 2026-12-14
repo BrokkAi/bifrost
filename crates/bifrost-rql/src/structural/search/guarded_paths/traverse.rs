@@ -99,6 +99,23 @@ thread_local! {
     pub(super) static FOLD_BLOCKER_TARGETS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A witness target at an ordered IR effect, independent of classified events.
+pub(super) struct PointTarget {
+    pub(super) point: ProgramPointId,
+    pub(super) effect_index: usize,
+    pub(super) source: crate::analyzer::semantic::SourceMappingId,
+    pub(super) operands: Vec<crate::analyzer::semantic::ValueId>,
+    /// False when the target can read additional values not represented here.
+    pub(super) operands_complete: bool,
+    pub(super) call_site: Option<crate::analyzer::semantic::CallSiteId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WitnessTarget<'a> {
+    Event(usize),
+    Point(&'a PointTarget),
+}
+
 /// One simple path from the entry to an event point.
 #[derive(Clone)]
 pub(super) struct LocalPath<'a> {
@@ -113,6 +130,16 @@ pub(super) struct LocalPath<'a> {
     /// the skeleton's choice edges, then every fold with its env group and arms.
     pub(super) identity: &'a [u32],
 }
+
+/// Observes a family's ordered skeleton while the analysis window is open.
+/// A callback retains only its bounded projection and charges it separately.
+pub(super) type SkeletonObserver<'a> = dyn FnMut(
+        &LocalPath<'_>,
+        &PathParts,
+        &mut SemanticQueryContext<'_>,
+        &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
+    ) -> Result<(), Truncation>
+    + 'a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Truncation {
@@ -136,6 +163,9 @@ pub(super) struct RowDraft {
 /// events: an interprocedural row concatenates one of these per call frame.
 pub(super) struct PathParts {
     pub(super) payload: Option<super::payload::ExitPayload>,
+    /// The receiver and formal state the route reads and writes; present
+    /// whenever `payload` is.
+    pub(super) effects: Option<super::state_effects::RouteEffects>,
     /// Raw family retained only by the exhaustive test oracle.
     #[cfg(test)]
     pub(super) oracle_segment: Option<families::Segment>,
@@ -195,10 +225,14 @@ pub(super) fn push_open(
     range: Option<CodeQueryRange>,
 ) {
     let file = file.map(|path| path.replace('\\', "/"));
-    if let Some(existing) = open
-        .iter_mut()
-        .find(|existing| existing.kind == kind && existing.detail == detail)
-    {
+    // Two gaps are two frontiers wherever they are; any other open keeps its
+    // least location.
+    let by_location = kind == GuardedPathOpenKind::SemanticGap && range.is_some();
+    if let Some(existing) = open.iter_mut().find(|existing| {
+        existing.kind == kind
+            && existing.detail == detail
+            && (!by_location || (existing.file == file && existing.range == range))
+    }) {
         if (&file, range) < (&existing.file, existing.range) {
             existing.file = file;
             existing.range = range;
@@ -210,7 +244,14 @@ pub(super) fn push_open(
             range,
             detail,
         });
-        open.sort_by(|a, b| (a.kind as u8, &a.detail).cmp(&(b.kind as u8, &b.detail)));
+        open.sort_by(|a, b| {
+            (a.kind as u8, &a.detail, &a.file, a.range).cmp(&(
+                b.kind as u8,
+                &b.detail,
+                &b.file,
+                b.range,
+            ))
+        });
     }
 }
 
@@ -237,6 +278,9 @@ pub(super) struct RowBuilder<'a, 'p> {
     /// Points that no fold region or pure collapse may contain, so that a
     /// consumer's own tracer sees them on the skeleton.
     fold_blockers: HashSet<ProgramPointId>,
+    pub(super) walk_state_limit: Option<usize>,
+    pub(super) walk_limit_reached: bool,
+    waypoint: Option<ProgramPointId>,
     forward: HashMap<ProgramPointId, Reachability<ProgramPointId>>,
     region_dominators: HashMap<usize, Option<RegionDominance>>,
     hammocks: HashMap<ProgramPointId, Option<Hammock>>,
@@ -281,6 +325,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             cancellation,
             selected,
             HeldContext::build(analysis, cancellation),
+            None,
         )
     }
 
@@ -289,6 +334,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         cancellation: &'a CancellationToken,
         selected: Vec<bool>,
         held: HeldContext,
+        waypoint: Option<ProgramPointId>,
     ) -> Self {
         assert_eq!(selected.len(), analysis.events.len());
         Self {
@@ -305,7 +351,10 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             guard_cache_charged: std::cell::Cell::new(0),
             regions: HashMap::default(),
             entries: HashMap::default(),
-            fold_blockers: HashSet::default(),
+            fold_blockers: waypoint.into_iter().collect(),
+            walk_state_limit: None,
+            walk_limit_reached: false,
+            waypoint,
             forward: HashMap::default(),
             region_dominators: HashMap::default(),
             hammocks: HashMap::default(),
@@ -743,6 +792,22 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         }
     }
 
+    /// A site at `span`, which is not a recorded source mapping.
+    pub(super) fn site_at(&self, span: &ByteRange<usize>) -> GuardedPathSiteRef {
+        GuardedPathSiteRef {
+            file: self.path_string(),
+            range: Some(self.range_of(span)),
+            call_site_id: None,
+            ast_id: None,
+            snippet: self
+                .analysis
+                .procedure
+                .source_text()
+                .get(span.clone())
+                .map(clip),
+        }
+    }
+
     pub(super) fn procedure_ref(&self) -> GuardedPathProcedureRef {
         let analysis = self.analysis;
         let public = analysis.procedure.public();
@@ -795,6 +860,10 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             }
         }
         PathParts {
+            effects: self
+                .payload
+                .as_ref()
+                .map(|_| super::state_effects::RouteEffects::unknown()),
             payload: self.payload.as_ref().map(|context| {
                 super::payload::trace(
                     self,
@@ -868,6 +937,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
 
     /// Everything the path to one event contributes to a row except the
     /// event itself and its continuation.
+    #[cfg(test)]
     pub(super) fn path_parts(
         &mut self,
         event_index: usize,
@@ -878,8 +948,19 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         self.path_parts_with_held(event_index, path, reaches, held)
     }
 
+    pub(super) fn path_parts_target(
+        &mut self,
+        target: WitnessTarget<'_>,
+        path: &LocalPath<'_>,
+        reaches: &Reachability<ProgramPointId>,
+    ) -> Result<PathParts, Truncation> {
+        let held = self.held_values_for_target(path, target, &mut |_, _, _, _| Ok(()))?;
+        self.path_parts_for_target(target, path, reaches, held)
+    }
+
     /// Render one family with the held contributions already evaluated for
     /// its member routes. The ordinary path uses the same renderer.
+    #[cfg(test)]
     pub(super) fn path_parts_with_held(
         &mut self,
         event_index: usize,
@@ -887,10 +968,32 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         reaches: &Reachability<ProgramPointId>,
         (held, held_opens): super::held::HeldOutput,
     ) -> Result<PathParts, Truncation> {
+        self.path_parts_for_target(
+            WitnessTarget::Event(event_index),
+            path,
+            reaches,
+            (held, held_opens),
+        )
+    }
+
+    /// Render a family against either a classified event or an explicit point.
+    pub(super) fn path_parts_for_target(
+        &mut self,
+        target: WitnessTarget<'_>,
+        path: &LocalPath<'_>,
+        reaches: &Reachability<ProgramPointId>,
+        (held, held_opens): super::held::HeldOutput,
+    ) -> Result<PathParts, Truncation> {
         let analysis = self.analysis;
         let sem = analysis.sem;
-        let event = &analysis.events[event_index];
-        debug_assert!(analysis.control.live(event.point));
+        let (target_point, target_index, target_source, event) = match target {
+            WitnessTarget::Event(index) => {
+                let event = &analysis.events[index];
+                (event.point, event.index, event.source, Some(event))
+            }
+            WitnessTarget::Point(point) => (point.point, point.effect_index, point.source, None),
+        };
+        debug_assert!(analysis.control.live(target_point));
         debug_assert!(
             path.points
                 .iter()
@@ -902,8 +1005,8 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                 .all(|edge| analysis.control.control_edge(*edge).is_some())
         );
         let mut open: Vec<GuardedPathOpenFrontier> = Vec::new();
-        let location = analysis.procedure.mapping_source(event.source);
-        let located = !mapping_is_synthetic(sem, event.source);
+        let location = analysis.procedure.mapping_source(target_source);
+        let located = !mapping_is_synthetic(sem, target_source);
         let event_file = located.then(|| self.path_string());
         if !located {
             push_open(
@@ -914,7 +1017,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                 None,
             );
         }
-        for (kind, detail) in &event.opens {
+        for (kind, detail) in event.into_iter().flat_map(|event| &event.opens) {
             push_open(
                 &mut open,
                 *kind,
@@ -957,13 +1060,13 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         // Prior events on the path, in execution order.
         let mut prior = Vec::new();
         let mut omitted: Vec<LocatedOmitted> = Vec::new();
-        let prior_events = self.prior_event_indexes(path, event_index);
+        let prior_events = self.prior_event_indexes(path, target_point, target_index);
         for prior_index in &prior_events {
             let prior_index = *prior_index;
             let prior_event = &analysis.events[prior_index];
             let prior_span = analysis.span_of(prior_event.source);
             let prior_located = !mapping_is_synthetic(sem, prior_event.source);
-            let (ordering, scc_id) = self.ordering(prior_event, event);
+            let (ordering, scc_id) = self.ordering(prior_event, target_point, target_index);
             prior.push(GuardedPathPriorEvent {
                 kind: prior_event.kind,
                 file: prior_located.then(|| self.path_string()),
@@ -1035,7 +1138,17 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         // Held values are computed before the loop proof so the proof can
         // consult the same lifecycle facts; their opens are appended after the
         // loop opens so the reported order is unchanged.
-        let (event_reads, event_reads_unknown) = self.event_read_values(event_index);
+        let (event_reads, event_reads_unknown) = match target {
+            WitnessTarget::Event(index) => self.event_read_values(index),
+            WitnessTarget::Point(point) => (
+                point
+                    .operands
+                    .iter()
+                    .map(|value| (point.point, *value))
+                    .collect(),
+                !point.operands_complete,
+            ),
+        };
 
         // Loops that can reach the event keep cross-iteration state open
         // unless the proof shows the reported facts cannot depend on how many
@@ -1068,11 +1181,11 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                 region.entries.to_vec()
             };
             let multiple = region.entry_structure == LoopEntryStructure::Multiple;
-            let contains_event = region.members.contains(&event.point);
+            let contains_event = region.members.contains(&target_point);
             let proven = !contains_event
                 && self.loop_history_irrelevant(
                     index,
-                    event_index,
+                    target_point,
                     path,
                     &guard_reads,
                     &event_reads,
@@ -1161,11 +1274,18 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         }
         guarded_match.sort_unstable();
         guarded_match.dedup();
+        let effects = self
+            .payload
+            .as_ref()
+            .map(|context| self.route_effects(context, path, &prior_events, &every_may_prior));
         Ok(PathParts {
-            payload: self
-                .payload
-                .as_ref()
-                .map(|context| super::payload::trace(self, context, event_index, path)),
+            payload: self.payload.as_ref().and_then(|context| match target {
+                WitnessTarget::Event(index) => {
+                    Some(super::payload::trace(self, context, index, path))
+                }
+                WitnessTarget::Point(_) => None,
+            }),
+            effects,
             #[cfg(test)]
             oracle_segment: None,
             collapsed_branches: path
@@ -1217,15 +1337,19 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             .map(|(_, other)| self.site_ref(other.source, Some(other.id)))
     }
 
-    /// Events strictly before `event_index` on `path`, in execution order.
-    fn prior_event_indexes(&self, path: &LocalPath<'_>, event_index: usize) -> Vec<usize> {
+    /// Events strictly before the ordered target on `path`, in execution order.
+    fn prior_event_indexes(
+        &self,
+        path: &LocalPath<'_>,
+        target_point: ProgramPointId,
+        target_index: usize,
+    ) -> Vec<usize> {
         let analysis = self.analysis;
-        let event = &analysis.events[event_index];
         let mut prior = Vec::new();
         for point in path.points {
             for index in &analysis.point_events[point.index()] {
-                if *point == event.point {
-                    if analysis.events[*index].index < event.index {
+                if *point == target_point {
+                    if analysis.events[*index].index < target_index {
                         prior.push(*index);
                     }
                 } else {
@@ -1241,22 +1365,25 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn ordering(
         &mut self,
         prior: &Event,
-        event: &Event,
+        target_point: ProgramPointId,
+        target_index: usize,
     ) -> (GuardedPathPriorOrdering, Option<u32>) {
         let analysis = self.analysis;
         let prior_region = analysis.region_of[prior.point.index()];
-        let event_region = analysis.region_of[event.point.index()];
+        let event_region = analysis.region_of[target_point.index()];
         let scc_id = prior_region.map(|region| region as u32);
         let dominates = analysis
             .doms
-            .dominates(&analysis.control, prior.point, event.point)
-            && (prior.point != event.point || prior.index < event.index);
+            .dominates(&analysis.control, prior.point, target_point)
+            && (prior.point != target_point || prior.index < target_index);
         let ordering = match (prior_region, event_region) {
             (Some(region), Some(other)) if region == other => {
                 let proven = dominates
                     && self.region_dominance(region).is_some_and(|dominance| {
-                        let (prior_local, event_local) =
-                            (dominance.local[&prior.point], dominance.local[&event.point]);
+                        let (prior_local, event_local) = (
+                            dominance.local[&prior.point],
+                            dominance.local[&target_point],
+                        );
                         dominance
                             .doms
                             .dominates(&dominance.graph, prior_local, event_local)
@@ -2521,6 +2648,12 @@ mod ordered_tests {
         let file = project.file("lib.rs");
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         let cancellation = CancellationToken::default();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
         let mut budget = SemanticBudget::default();
         let outcome = workspace
             .materialize_program_semantics(
@@ -2566,12 +2699,15 @@ mod ordered_tests {
         let reaches = builder.reverse_reach(analysis.events[event].point).unwrap();
         let mut parts = Vec::new();
         let truncated = builder.visit_local_paths(
-            event,
+            WitnessTarget::Event(event),
             &reaches,
             &mut 0,
             &mut account.semantic.borrow_mut(),
             &account,
-            |part, _| parts.push(part),
+            |_, part, _, _, _| {
+                parts.push(part);
+                Ok(())
+            },
         );
         assert_eq!(truncated, Truncation::None);
         // The two routes may fold into one family: read the guards of every arm too.

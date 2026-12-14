@@ -403,6 +403,29 @@ impl<'a> HierarchyProvenanceView<'a> {
             .evidence
             .partition_member_presence_completion(completion, lookup, cancelled)
     }
+    pub fn context_access_denials(
+        &self,
+        completion: &ResolutionCompletion,
+        lookup: SemanticId,
+    ) -> Vec<ResolutionIncompleteReason> {
+        if self.hierarchy.context_access_denials.is_empty() {
+            return Vec::new();
+        }
+        let ResolutionCompletion::Incomplete(reasons) = completion else {
+            return Vec::new();
+        };
+        reasons
+            .iter()
+            .copied()
+            .filter(|reason| {
+                matches!(reason,
+                    ResolutionIncompleteReason::UnsupportedSemantic(id)
+                        if self.hierarchy.context_access_denials.get(id).is_some_and(|lookups| lookups.contains(&lookup))
+                )
+            })
+            .collect()
+    }
+
     /// The kind and operand identities of a service reason this operation minted.
     pub fn service_reason(&self, reason: SemanticId) -> Option<(String, Vec<SemanticId>)> {
         self.hierarchy

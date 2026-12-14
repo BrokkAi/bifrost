@@ -5420,6 +5420,7 @@ impl<'facts> TypedFactIndex<'facts> {
                     ResolutionSiteKind::CallableReference
                         | ResolutionSiteKind::ConstructorReference
                         | ResolutionSiteKind::MemberReference
+                        | ResolutionSiteKind::ConventionReference
                         | ResolutionSiteKind::UnsupportedExpression
                 ),
                 "invalid call callee site: {call:?}, {callee:?}"
@@ -6750,10 +6751,13 @@ fn gaps_by_site(facts: &FileResolutionFacts) -> HashMap<ResolutionSiteId, Vec<Re
     let mut seen = HashSet::default();
     for gap in &facts.gaps {
         assert!(seen.insert(gap), "duplicate resolution gap: {gap:?}");
+        // Alias uncertainty and name-keyed convention boundaries are reverse
+        // coverage only: they say nothing about the typed answer at their site.
         if gap.kind != ResolutionGapKind::FileProgramEvidence && !matches!(
             gap.route(),
             Some(
                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionRouteGap::UnknownAlias { .. }
+                    | brokk_bifrost_core::analyzer::resolution_facts::ResolutionRouteGap::ConventionCall { .. }
             )
         ) {
             gaps.entry(gap.site).or_default().push(gap.kind);
@@ -7487,6 +7491,7 @@ const fn gap_kind_rank(kind: ResolutionGapKind) -> u8 {
         ResolutionGapKind::UnknownMacroMeaning => 25,
         ResolutionGapKind::UnsuffixedIntegerLiteral => 26,
         ResolutionGapKind::UnsuffixedFloatLiteral => 27,
+        ResolutionGapKind::ConventionBoundary => 28,
     }
 }
 
@@ -7721,5 +7726,118 @@ pub mod typed_fixture_assertions {
                 "invalid hydrated initialization transfer must be rejected"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod convention_reference_call_tests {
+    use super::*;
+    use crate::resolution::test_support::{identifier, name, scope, site, slot};
+
+    fn convention_call_facts(with_projection: bool) -> FileResolutionFacts {
+        let mut facts = FileResolutionFacts {
+            scopes: vec![scope(
+                0,
+                None,
+                None,
+                ResolutionScopeKind::CompilationUnit,
+                0,
+                100,
+            )],
+            sites: vec![
+                site(0, 0, ResolutionSiteKind::Call, 10),
+                site(1, 0, ResolutionSiteKind::ConventionReference, 10),
+            ],
+            names: vec![name(0, "plus")],
+            identifiers: vec![identifier(
+                1,
+                0,
+                ResolutionIdentifierRole::Reference,
+                ResolutionNamespace::Callable,
+                None,
+            )],
+            type_slots: vec![slot(0, 0, ResolutionTypeSlotRole::CallResult)],
+            calls: vec![ResolutionCallFact {
+                call: ResolutionSiteId::new(0),
+                callee: ResolutionSiteId::new(1),
+                receiver: None,
+                result: ResolutionTypeSlotId::new(0),
+                extra_result_slots: Vec::new(),
+                explicit_type_argument_count: 0,
+            }],
+            ..FileResolutionFacts::default()
+        };
+        if with_projection {
+            facts.binding_projections.push(BindingProjectionFact {
+                reference: ResolutionSiteId::new(1),
+                output: ResolutionTypeSlotId::new(0),
+                kind: BindingProjectionKind::TargetCallableResultType,
+            });
+        }
+        facts
+    }
+
+    #[test]
+    fn convention_reference_callee_is_admitted_with_result_projection() {
+        let facts = convention_call_facts(true);
+        let index = TypedFactIndex::new(&facts);
+        index.validate_remaining_typed_relations(&facts);
+        // The projection contract also admits the callable-namespace
+        // convention callee (namespace matches the callable-result row).
+        validate_projection(
+            facts.binding_projections[0],
+            &index,
+            &facts,
+            Language::Scala,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "supported call lacks its result producer")]
+    fn convention_reference_callee_requires_result_producer() {
+        let facts = convention_call_facts(false);
+        let index = TypedFactIndex::new(&facts);
+        index.validate_remaining_typed_relations(&facts);
+    }
+
+    #[test]
+    #[should_panic]
+    fn convention_reference_binding_only_projection_is_rejected() {
+        let facts = FileResolutionFacts {
+            scopes: vec![scope(
+                0,
+                None,
+                None,
+                ResolutionScopeKind::CompilationUnit,
+                0,
+                100,
+            )],
+            sites: vec![
+                site(0, 0, ResolutionSiteKind::Call, 5),
+                site(1, 0, ResolutionSiteKind::ConventionReference, 10),
+            ],
+            names: vec![name(0, "apply")],
+            identifiers: vec![identifier(
+                1,
+                0,
+                ResolutionIdentifierRole::Reference,
+                ResolutionNamespace::Callable,
+                None,
+            )],
+            type_slots: vec![slot(0, 1, ResolutionTypeSlotRole::ExpressionValue)],
+            binding_projections: vec![BindingProjectionFact {
+                reference: ResolutionSiteId::new(1),
+                output: ResolutionTypeSlotId::new(0),
+                kind: BindingProjectionKind::BindingOnlyMemberReference,
+            }],
+            ..FileResolutionFacts::default()
+        };
+        let index = TypedFactIndex::new(&facts);
+        validate_projection(
+            facts.binding_projections[0],
+            &index,
+            &facts,
+            Language::Scala,
+        );
     }
 }

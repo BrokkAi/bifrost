@@ -15740,41 +15740,24 @@ pub struct OrphanedNamespaceScopeIndex {
 impl OrphanedNamespaceScopeIndex {
     pub fn allocated_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
-        let mut bytes = allocation_size(
-            self.brace_closes
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(usize, Range)>() + 1),
-        )
-        .saturating_add(allocation_size(
-            self.regions
-                .capacity()
-                .saturating_mul(std::mem::size_of::<RecoveredNamespaceRegion>()),
-        ));
+        let mut bytes =
+            crate::allocated_cpp_table_bytes::<(usize, Range)>(self.brace_closes.capacity())
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &self.regions,
+                ));
         for region in &self.regions {
             bytes = bytes
-                .saturating_add(allocation_size(
-                    region
-                        .components
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<String>()),
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &region.components,
                 ))
-                .saturating_add(allocation_size(
-                    region
-                        .component_ranges
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Range>()),
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &region.component_ranges,
                 ))
-                .saturating_add(allocation_size(
-                    region
-                        .component_name_ranges
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Range>()),
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &region.component_name_ranges,
                 ))
-                .saturating_add(allocation_size(
-                    region
-                        .component_closes
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Option<Range>>()),
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &region.component_closes,
                 ));
             for name in &region.components {
                 bytes = bytes.saturating_add(allocation_size(name.capacity()));

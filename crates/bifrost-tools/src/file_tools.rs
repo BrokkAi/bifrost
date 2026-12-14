@@ -633,7 +633,12 @@ fn historical_coordinate(path: &str, root: &Path) -> Result<std::path::PathBuf, 
     for component in rel.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::Normal(name) => normalized.push(name),
+            std::path::Component::Normal(name) => {
+                brokk_bifrost_core::path_normalization::push_literal_component(
+                    &mut normalized,
+                    name,
+                );
+            }
             _ => return Err(format!("invalid workspace path: {trimmed}")),
         }
     }

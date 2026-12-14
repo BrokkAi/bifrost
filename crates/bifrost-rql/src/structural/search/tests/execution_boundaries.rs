@@ -809,6 +809,7 @@ fn direct_exact_receiver_rejection_has_exhaustive_terminal_certificate() {
         .file("src/lib.rs", source)
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    crate::structural::search::tests::prepare_rust_resolution_for_test(&workspace);
     let file = project.file("src/lib.rs");
     let declarations = workspace.analyzer().get_declarations(&file);
     let identity = |name: &str| {

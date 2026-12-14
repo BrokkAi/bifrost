@@ -1368,16 +1368,78 @@ pub mod pinned_plans {
     }
 
     pub fn pinned_queries() -> Vec<PinnedQuery> {
-        let mut queries = vec![pin(
-            "jvm_native_source_membership",
-            super::super::jvm_package_context::JVM_NATIVE_SOURCE_MEMBERSHIP_SQL,
-            vec![
-                integer(1),
-                integer(1),
-                text("module3/src/main/"),
-                text("module3/src/main0"),
-            ],
-        )];
+        let mut queries = vec![
+            pin(
+                "resolution_reference_range",
+                super::super::resolution_prepare::authority_rows::SEMANTIC_SITES_2_SQL,
+                vec![integer(1), integer(1), integer(2), integer(0), integer(31)],
+            ),
+            pin(
+                "resolution_convention_reference_range",
+                super::super::resolution_prepare::authority_rows::CONVENTION_SITES_SQL,
+                vec![integer(1), integer(1), integer(2), integer(0), integer(31)],
+            ),
+            pin(
+                "point_expression_value_slot",
+                super::super::resolution_operation::go_receiver_anchor::POINT_EXPRESSION_VALUE_SLOT_AT,
+                vec![integer(1), integer(1), integer(2), text("java"), integer(31)],
+            ),
+            pin(
+                "point_call_argument_slot",
+                super::super::resolution_operation::go_receiver_anchor::POINT_CALL_ARGUMENT_SLOT_AT,
+                vec![integer(1), integer(1), integer(2), text("java"), integer(0), integer(31)],
+            ),
+            pin(
+                "jvm_native_source_membership",
+                super::super::jvm_package_context::JVM_NATIVE_SOURCE_MEMBERSHIP_SQL,
+                vec![
+                    integer(1),
+                    integer(1),
+                    text("module3/src/main/"),
+                    text("module3/src/main0"),
+                ],
+            ),
+        ];
+        queries.push(pin(
+            "rust_surface_blob_oid",
+            super::super::surface_relations::RUST_SURFACE_BLOB_OID_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "rust_blob_exists",
+            super::super::writer::RUST_BLOB_EXISTS_SQL,
+            vec![text(OID)],
+        ));
+        queries.push(pin(
+            "rust_blob_carried_consumers",
+            super::super::writer::RUST_BLOB_HAS_CARRIED_CONSUMERS_SQL,
+            vec![text(OID)],
+        ));
+        queries.push(pin(
+            "rust_blob_mounted_workspaces",
+            super::super::writer::RUST_BLOB_WORKSPACES_SQL,
+            vec![text(OID)],
+        ));
+        queries.push(pin(
+            "jvm_name_keyed_gaps",
+            super::super::selected_read::queries::jvm::JVM_NAME_KEYED_GAP_SQL,
+            vec![text("[[\"java\",7,[34]]]"), text("[0,1,34]")],
+        ));
+        queries.push(pin(
+            "jvm_source_set",
+            super::super::selected_read::queries::jvm::JVM_SOURCE_SET_SQL,
+            vec![integer(1), integer(1), text("src/main/java/Probe.java")],
+        ));
+        queries.push(pin(
+            "rust_closure_binder_contexts",
+            super::super::resolution_operation::rust_closure_literals::BINDER_CONTEXTS_SQL,
+            vec![text("[[0,1,1],[0,2,1]]"), integer(0)],
+        ));
+        queries.push(pin(
+            "rust_active_placed_modules",
+            super::super::resolution_operation::rust_crate_context::ACTIVE_PLACED_MODULES,
+            vec![integer(13), text("[[1,null]]")],
+        ));
         queries.push(pin(
             "native_demanded_site_identities",
             super::super::rust_inmem_solver::digest_and_spool::NATIVE_DEMANDED_SITE_IDENTITIES_SQL,
@@ -2128,6 +2190,11 @@ pub mod pinned_plans {
             ],
         ));
         queries.push(pin(
+            "rust_implicit_prelude_inputs",
+            super::super::selected_read::queries::rust::RUST_IMPLICIT_PRELUDE_INPUTS_SQL,
+            vec![integer(1), text("crate::inner"), text("src/lib.rs")],
+        ));
+        queries.push(pin(
             "rust_reference_import_root",
             super::super::selected_read::queries::rust::RUST_REFERENCE_IMPORT_ROOT_SQL,
             vec![integer(0), integer(1), text("cipher"), integer(1)],
@@ -2209,7 +2276,7 @@ pub mod pinned_plans {
             pin(
                 "rust_unit_summary_glob_inputs",
                 super::super::rust_unit_summaries::staged_glob_inputs_sql(),
-                vec![integer(1), digest(0), digest(0)],
+                vec![integer(1), digest(0), digest(0), integer(1), digest(0)],
             ),
             pin(
                 "rust_placement_root_placements_by_path",
@@ -3634,6 +3701,11 @@ pub mod pinned_plans {
             }
         }
         queries.push(pin(
+            "stage_path_identity_by_runtime",
+            super::super::resolution_lexical::STAGED_PATH_IDENTITY_SQL,
+            vec![integer(1), integer((1_i64 << 32) + (1 << 31))],
+        ));
+        queries.push(pin(
             "rust_impl_children",
             super::super::rust_impl_children::sql(),
             vec![Value::Null; 13],
@@ -4597,8 +4669,9 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_method_lookup_count",
-            crate::analyzer::store::resolution_operation::go_hierarchy::GO_METHOD_LOOKUP_COUNT_SQL,
-            vec![integer(1)],
+            crate::analyzer::store::resolution_operation::go_hierarchy::GO_METHOD_LOOKUP_COUNT_SQL
+                .as_str(),
+            vec![integer(1), integer(1)],
         ));
         queries.push(pin(
             "go_method_interface_owners",
@@ -4608,7 +4681,14 @@ pub mod pinned_plans {
         queries.push(pin(
             "go_unprojected_interface_method",
             crate::analyzer::store::resolution_operation::go_hierarchy::GO_UNPROJECTED_INTERFACE_METHOD_SQL.as_str(),
-            vec![integer(1), text("M")],
+            vec![integer(1), text("M"), integer(1)],
+        ));
+        // Inverse lookups and forward lookups in another mount bind no
+        // excluded subject.
+        queries.push(pin(
+            "go_unprojected_interface_method_unexcluded",
+            crate::analyzer::store::resolution_operation::go_hierarchy::GO_UNPROJECTED_INTERFACE_METHOD_SQL.as_str(),
+            vec![integer(1), text("M"), Value::Null],
         ));
         queries.push(pin(
             "go_interface_owner_for_method",
@@ -6488,9 +6568,7 @@ pub mod pinned_plans {
         queries.push(pin(
             "rust_native_reexport_seed",
             super::super::rust_crates::derivation::NATIVE_REEXPORT_SEED_SQL,
-            vec![text(
-                "[\"0101010101010101010101010101010101010101010101010101010101010101\"]",
-            )],
+            vec![integer(1)],
         ));
         queries.push(pin(
             "rust_unit_summary_gaps",
@@ -6727,6 +6805,165 @@ pub mod pinned_plans {
                     vec![integer(1), text("crate"), surface, text("dep")],
                 ),
             ]);
+        }
+        // Pin every epoch trigger's actual body with the bound values SQLite
+        // sees for real writes. Scan whole OLD/NEW identifiers so similarly
+        // prefixed column names cannot be substituted partially.
+        fn epoch_trigger_pin(name: &str, body: &str, shape: &str) -> PinnedQuery {
+            let update = name.ends_with("_update");
+            let mut sql = String::new();
+            let mut params = Vec::new();
+            let mut tokens = std::collections::BTreeMap::<String, usize>::new();
+            let mut offset = 0;
+            while offset < body.len() {
+                let rest = &body[offset..];
+                if rest.starts_with("OLD.") || rest.starts_with("NEW.") {
+                    let end = rest[4..]
+                        .bytes()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                        .count()
+                        + 4;
+                    let token = &rest[..end];
+                    let index = if let Some(index) = tokens.get(token) {
+                        *index
+                    } else {
+                        let interval = name.ends_with("_interval_update");
+                        let is_new = token.starts_with("NEW.");
+                        let new = update && is_new && !interval;
+                        let col = &token[4..];
+                        let value = match col {
+                            "workspace_id" => text(&"0".repeat(64)),
+                            "lang" => text("rust"),
+                            "generation" => integer(if new { 2 } else { 1 }),
+                            "valid_from" => {
+                                integer(if interval && is_new && shape == "start_move" {
+                                    2
+                                } else {
+                                    1
+                                })
+                            }
+                            "valid_until" => {
+                                if shape == "closed"
+                                    || (shape == "transition" && new)
+                                    || (interval
+                                        && ((matches!(shape, "close" | "configuration_close")
+                                            && is_new)
+                                            || (shape == "reopen" && !is_new)))
+                                {
+                                    integer(5)
+                                } else {
+                                    Value::Null
+                                }
+                            }
+                            "input_kind" => text(
+                                if matches!(shape, "configuration" | "configuration_close") {
+                                    "configuration"
+                                } else {
+                                    "source"
+                                },
+                            ),
+                            "rel_path" => text(
+                                if matches!(shape, "configuration" | "configuration_close") {
+                                    "Cargo.toml"
+                                } else {
+                                    "src/lib.rs"
+                                },
+                            ),
+                            "blob_oid" => text(&if new { "b" } else { "a" }.repeat(40)),
+                            "parse_variant" => Value::Blob(Vec::new()),
+                            "id" | "blob_id" | "file_version_id" | "summary_id" | "set_id" => {
+                                integer(if new { 2 } else { 1 })
+                            }
+                            "family" => text("placement_impl"),
+                            "member_ordinal" => integer(0),
+                            "list_digest"
+                            | "summary_digest"
+                            | "fingerprint"
+                            | "decision_digest"
+                            | "derivation_identity"
+                            | "member_surface_fingerprint"
+                            | "format_tag" => digest(if new { 2 } else { 1 }),
+                            "projection_digest" => text(&"c".repeat(64)),
+                            "source_facts_version" | "admitted" | "file_present" => integer(1),
+                            "go_source_version" | "member_no_facts_oid" => Value::Null,
+                            "producer_epoch" => text("rust-resolution-epoch"),
+                            "unit_kind" => text("crate"),
+                            "unit_key" => text("crate::app"),
+                            "publication_state" => text("complete"),
+                            "source_role" => text("module"),
+                            _ => panic!("unknown epoch trigger input {token}"),
+                        };
+                        params.push(value);
+                        let index = params.len();
+                        tokens.insert(token.to_owned(), index);
+                        index
+                    };
+                    sql.push_str(&format!("?{index}"));
+                    offset += end;
+                } else {
+                    let ch = rest.chars().next().unwrap();
+                    sql.push(ch);
+                    offset += ch.len_utf8();
+                }
+            }
+            assert!(
+                !sql.contains("OLD.") && !sql.contains("NEW."),
+                "{name}: {sql}"
+            );
+            let pin_name = if shape.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}_{shape}")
+            };
+            pin(pin_name, sql, params)
+        }
+        let migration = include_str!(
+            "../../../../bifrost-core/migrations/cache/0601-rust-selection-epoch-triggers.sql"
+        );
+        let mut count = 0;
+        for part in migration.split("CREATE TRIGGER ").skip(1) {
+            let name = part.split_whitespace().next().unwrap();
+            let body = part
+                .split_once("BEGIN")
+                .unwrap()
+                .1
+                .split_once("\nEND;")
+                .unwrap()
+                .0;
+            count += 1;
+            if name.ends_with("workspace_file_versions_interval_update") {
+                for shape in ["close", "reopen", "start_move", "configuration_close"] {
+                    queries.push(epoch_trigger_pin(name, body, shape));
+                }
+            } else if name.starts_with("workspace_selection_epochs_workspace_file_versions_") {
+                queries.push(epoch_trigger_pin(name, body, "open"));
+                queries.push(epoch_trigger_pin(name, body, "closed"));
+                if name.ends_with("_insert") {
+                    queries.push(epoch_trigger_pin(name, body, "configuration"));
+                }
+                if name.ends_with("_update") {
+                    queries.push(epoch_trigger_pin(name, body, "transition"));
+                }
+            } else {
+                queries.push(epoch_trigger_pin(name, body, ""));
+            }
+        }
+        assert_eq!(count, 19);
+        for (name, id) in [
+            ("register_blobs_insert_fresh", Value::Null),
+            ("register_blobs_insert_replacement", integer(7)),
+        ] {
+            queries.push(pin(
+                name,
+                super::super::REGISTER_BLOBS_INSERT_SQL,
+                vec![
+                    text(&"a".repeat(40)),
+                    text("rust"),
+                    integer(1),
+                    Value::Blob(Vec::new()),
+                    id,
+                ],
+            ));
         }
         queries
     }
@@ -7075,14 +7312,13 @@ pub mod tests {
             );
         }
 
-        /// The statement's `WITH mount_ctx` prefix and its UNION ALL arms.
         fn split_arms() -> (&'static str, Vec<&'static str>) {
             let (body, _) = DERIVE_HELPER_CONDITIONS
                 .rsplit_once(" ORDER BY 1, 2, 3, 4, 5")
                 .unwrap();
-            let (with_mount_ctx, _) = body.split_once("\nSELECT ").unwrap();
-            let arms = &body[with_mount_ctx.len() + 1..];
-            (with_mount_ctx, arms.split("\n UNION ALL\n").collect())
+            let (with_ctes, _) = body.split_once("\nSELECT ").unwrap();
+            let arms = &body[with_ctes.len() + 1..];
+            (with_ctes, arms.split("\n UNION ALL\n").collect())
         }
 
         fn explain(conn: &Connection, sql: &str, bindings: &[Value]) -> Vec<String> {
@@ -7101,11 +7337,22 @@ pub mod tests {
         /// result, not from a stored table.
         const MOUNT_CTX_INDEX: &str = "SEARCH x USING AUTOMATIC COVERING INDEX (mount_ordinal=?)";
 
-        fn assert_bounded_plan(state: PlannerStatisticsState, plan: &[String], allow_order: bool) {
+        fn assert_bounded_plan(
+            state: PlannerStatisticsState,
+            plan: &[String],
+            allow_order: bool,
+            allow_cfg_ctes: bool,
+        ) {
             for detail in plan {
                 assert!(
                     (!detail.contains("AUTOMATIC") || detail == MOUNT_CTX_INDEX)
-                        && (!detail.contains("MATERIALIZE") || detail == "MATERIALIZE mount_ctx")
+                        && (!detail.contains("MATERIALIZE")
+                            || detail == "MATERIALIZE mount_ctx"
+                            || (allow_cfg_ctes
+                                && matches!(
+                                    detail.as_str(),
+                                    "MATERIALIZE cfg_candidates" | "MATERIALIZE cfg_mounts"
+                                )))
                         && (!detail.contains("USE TEMP B-TREE")
                             || (allow_order && detail == "USE TEMP B-TREE FOR ORDER BY")
                             || detail == "USE TEMP B-TREE FOR DISTINCT"),
@@ -7114,6 +7361,11 @@ pub mod tests {
                 if let Some(scan) = detail.strip_prefix("SCAN ") {
                     assert!(
                         scan.split_ascii_whitespace().next() == Some("selected")
+                            || (allow_cfg_ctes
+                                && matches!(
+                                    scan.split_ascii_whitespace().next(),
+                                    Some("candidate" | "cfg_candidates" | "cfg_mounts")
+                                ))
                             || scan.contains(" VIRTUAL TABLE INDEX "),
                         "{state}: unexpected scan {detail}: {plan:#?}"
                     );
@@ -7127,31 +7379,29 @@ pub mod tests {
             let store = AnalyzerStore::open_ephemeral().unwrap();
             let conn = store.conn.lock().unwrap();
             seed(&conn);
-
-            let (with_mount_ctx, arms) = split_arms();
+            let (with_ctes, arms) = split_arms();
             let exact_gap = "SEARCH gap USING PRIMARY KEY (blob_id=? AND reason=?)";
             let macro_frontier = "source_rust_macro_inputs_conditional_frontier";
-            let expected: [&[&str]; 8] = [
+            let expected: [&[&str]; 5] = [
                 &[exact_gap],
                 &["source_rust_declaration_properties_derive_helpers"],
                 &[
                     exact_gap,
                     macro_frontier,
                     "(blob_id=? AND native_gap_site=?)",
+                    "resolution_gap_reasons_site",
+                    "SEARCH gap USING PRIMARY KEY (blob_id=?)",
                 ],
-                &[macro_frontier, "resolution_gap_reasons_site"],
-                &[exact_gap],
-                &["SEARCH gap USING PRIMARY KEY (blob_id=?)"],
                 &[exact_gap],
                 &["source_rust_declaration_properties_builtin_derives"],
             ];
-            assert_eq!(arms.len(), expected.len());
+            assert_eq!(arms.len(), 5);
             for state in PlannerStatisticsState::BOTH {
                 state.install(&conn);
                 for payload in ["[[1,1]]", "[[1,null]]"] {
-                    let bindings = bindings(payload);
-                    let compound = explain(&conn, DERIVE_HELPER_CONDITIONS, &bindings);
-                    assert_bounded_plan(state, &compound, true);
+                    let args = bindings(payload);
+                    let compound = explain(&conn, DERIVE_HELPER_CONDITIONS, &args);
+                    assert_bounded_plan(state, &compound, true, true);
                     assert_eq!(
                         compound
                             .iter()
@@ -7161,24 +7411,39 @@ pub mod tests {
                         "{state}, {payload}: {compound:#?}"
                     );
                     for (index, (arm, seeks)) in arms.iter().zip(expected).enumerate() {
-                        // Arm 3 reads the statement's mount_ctx CTE.
-                        let arm = format!("{with_mount_ctx}\n{arm}");
-                        let plan = explain(&conn, &arm, &bindings);
-                        assert_bounded_plan(state, &plan, false);
+                        let plan = explain(&conn, &format!("{with_ctes}\n{arm}"), &args);
+                        assert_bounded_plan(state, &plan, false, true);
                         for seek in seeks {
                             assert!(
                                 plan.iter()
                                     .any(|row| row.starts_with("SEARCH ") && row.contains(seek)),
-                                "{state}, branch {index}, {payload}: missing {seek}: {plan:#?}"
+                                "{state}, arm {index}, {payload}: missing {seek}: {plan:#?}"
                             );
                         }
-                        if (2..=5).contains(&index) {
+                        if index == 2 {
+                            for (needle, expected_count) in [
+                                (exact_gap, 2),
+                                (
+                                    "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)",
+                                    1,
+                                ),
+                                ("SCAN selected", 1),
+                                ("MATERIALIZE cfg_candidates", 1),
+                                ("MATERIALIZE mount_ctx", 1),
+                            ] {
+                                assert_eq!(
+                                    plan.iter().filter(|row| row.contains(needle)).count(),
+                                    expected_count,
+                                    "{state}, {payload}, {needle}: {plan:#?}"
+                                );
+                            }
                             assert_eq!(
-                                plan.iter().filter(|row| row.contains(
-                                    "resolution_unit_summary_members_path (rel_path=? AND summary_id=?)"
-                                )).count(),
-                                if index == 3 { 1 } else { 2 },
-                                "{state}, branch {index}: {plan:#?}"
+                                plan.iter()
+                                    .filter(|row| row.starts_with("SEARCH input")
+                                        && row.contains(macro_frontier))
+                                    .count(),
+                                2,
+                                "{state}, {payload}: {plan:#?}"
                             );
                         }
                     }
@@ -7194,39 +7459,38 @@ pub mod tests {
             let store = AnalyzerStore::open_ephemeral().unwrap();
             let conn = store.conn.lock().unwrap();
             seed(&conn);
-
+            let (with_ctes, arms) = split_arms();
+            assert_eq!(arms.len(), 5);
             for state in PlannerStatisticsState::BOTH {
                 state.install(&conn);
                 for payload in [
+                    "[[1,1]]",
                     "[[1,null]]",
                     "[[1,null],[2,null],[3,null],[4,null],[5,null]]",
                 ] {
-                    let (with_mount_ctx, arms) = split_arms();
-                    let arm = format!("{with_mount_ctx}\n{}", arms[3]);
-                    let plan = explain(&conn, &arm, &bindings(payload));
-                    // The only scan of the selected summaries builds the
-                    // mount's memberships once (mount_ctx). The per-input
-                    // EXISTS probes read that small result.
-                    let scans = plan
-                        .iter()
-                        .filter(|row| row.starts_with("SCAN selected"))
-                        .count();
-                    assert_eq!(scans, 1, "{state}, {payload}: {plan:#?}");
-                    // The CTE builds memberships only for mounts that have a
-                    // qualifying input, so it seeks the frontier too.
+                    let plan = explain(
+                        &conn,
+                        &format!("{with_ctes}\n{}", arms[2]),
+                        &bindings(payload),
+                    );
+                    assert_bounded_plan(state, &plan, false, true);
+                    for needle in [
+                        "SCAN selected",
+                        "MATERIALIZE cfg_candidates",
+                        "MATERIALIZE mount_ctx",
+                    ] {
+                        assert_eq!(
+                            plan.iter().filter(|row| row.contains(needle)).count(),
+                            1,
+                            "{state}, {payload}, {needle}: {plan:#?}"
+                        );
+                    }
                     assert_eq!(
                         plan.iter()
                             .filter(|row| row.starts_with("SEARCH input")
                                 && row.contains("source_rust_macro_inputs_conditional_frontier"))
                             .count(),
                         2,
-                        "{state}, {payload}: {plan:#?}"
-                    );
-                    assert_eq!(
-                        plan.iter()
-                            .filter(|row| row.as_str() == "MATERIALIZE mount_ctx")
-                            .count(),
-                        1,
                         "{state}, {payload}: {plan:#?}"
                     );
                 }
@@ -7272,7 +7536,7 @@ pub mod tests {
                         "SELECT * FROM selected_rust_container_placements WHERE {predicate}"
                     );
                     let plan = explain(&conn, &sql, &args);
-                    assert_bounded_plan(state, &plan, false);
+                    assert_bounded_plan(state, &plan, false, false);
                     for (prefix, key) in keys {
                         assert!(
                             plan.iter()
@@ -7314,11 +7578,13 @@ pub mod tests {
                         context.database_name.map(str::to_owned),
                         table_name.to_owned(),
                         column_name.to_owned(),
-                        // The mount_ctx CTE reads the same columns the legacy
-                        // correlated subqueries read, under the CTE's name.
+                        // These CTEs read the same base columns as the legacy
+                        // correlated subqueries, under their CTE names.
                         context
                             .accessor
-                            .filter(|accessor| *accessor != "mount_ctx")
+                            .filter(|accessor| {
+                                !matches!(*accessor, "mount_ctx" | "cfg_candidates" | "cfg_mounts")
+                            })
                             .map(str::to_owned),
                     ));
                 }
@@ -7343,6 +7609,55 @@ pub mod tests {
             conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
                 .unwrap();
             (rows, Arc::into_inner(reads).unwrap().into_inner().unwrap())
+        }
+
+        #[test]
+        fn derive_helper_cfg_mixed_mount_excludes_non_module() {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            seed(&conn);
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&conn);
+                for payload in ["[[1,3],[1,4],[1,5]]", "[[1,null]]"] {
+                    let (actual, _) = observed_conditions(&conn, DERIVE_HELPER_CONDITIONS, payload);
+                    let (legacy, _) =
+                        observed_conditions(&conn, LEGACY_DERIVE_HELPER_CONDITIONS, payload);
+                    assert_eq!(actual, legacy, "{state}, {payload}");
+                    assert!(
+                        actual.iter().any(|row| row.1 == 3 && row.2.is_none()),
+                        "{state}, {payload}: {actual:?}"
+                    );
+                    assert!(
+                        actual.iter().any(|row| row.1 == 4 && row.2.is_none()),
+                        "{state}, {payload}: {actual:?}"
+                    );
+                    assert!(
+                        !actual.iter().any(|row| row.1 == 5),
+                        "{state}, {payload}: {actual:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn derive_helper_cfg_duplicate_concrete_reasons_preserve_multiplicity() {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            seed(&conn);
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&conn);
+                for (payload, count) in [
+                    ("[[1,3],[1,3]]", 2),
+                    ("[[1,4],[1,4]]", 2),
+                    ("[[1,3],[1,4],[1,3],[1,4]]", 4),
+                ] {
+                    let (actual, _) = observed_conditions(&conn, DERIVE_HELPER_CONDITIONS, payload);
+                    let (legacy, _) =
+                        observed_conditions(&conn, LEGACY_DERIVE_HELPER_CONDITIONS, payload);
+                    assert_eq!(actual.len(), count, "{state}, {payload}: {actual:?}");
+                    assert_eq!(actual, legacy, "{state}, {payload}");
+                }
+            }
         }
 
         #[test]
@@ -7607,11 +7922,6 @@ pub mod tests {
             prepare_pin_context(&conn);
             state.install(&conn);
             let plan = explain_pin(&conn, &pinned("rust_native_reexport_seed"));
-            assert!(
-                plan.iter()
-                    .any(|line| line.contains("SEARCH live USING PRIMARY KEY")),
-                "{state}: {plan:?}"
-            );
             assert!(
                 plan.iter().any(|line| line.contains(
                     "SEARCH export USING INDEX rust_resolution_unit_summary_exports_surface_point"
@@ -9305,7 +9615,7 @@ pub mod tests {
                 conn.execute_batch("DROP INDEX resolution_sites_reference_range")
                     .unwrap();
                 conn.execute_batch(if covering {
-                    "CREATE INDEX resolution_sites_reference_range ON resolution_sites(blob_id,start_byte,end_byte,role,site,namespace)"
+                    "CREATE INDEX resolution_sites_reference_range ON resolution_sites(blob_id,start_byte,end_byte,role,site,namespace,site_kind)"
                 } else {
                     "CREATE INDEX resolution_sites_reference_range ON resolution_sites(blob_id,start_byte,end_byte,role,site)"
                 }).unwrap();
@@ -9322,7 +9632,7 @@ pub mod tests {
                             authority_rows::SEMANTIC_SITES_2_SQL.to_owned()
                         };
                         for key in [size - 1, size + 1] {
-                            let parameters = [1, key, key + 1, 0];
+                            let parameters = [1, key, key + 1, 0, 31];
                             let plan = conn
                                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                                 .unwrap()
@@ -9384,6 +9694,67 @@ pub mod tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             assert_eq!(rows, vec![(0, 7), (2, 7)], "{state}");
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn semantic_reference_range_query_uses_covering_index_in_both_statistics_states() {
+        use super::pinned_plans::{pinned, plan_rows, prepare_pin_context};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+        for query in [
+            pinned("resolution_reference_range"),
+            pinned("resolution_convention_reference_range"),
+        ] {
+            for state in PlannerStatisticsState::BOTH {
+                let store = AnalyzerStore::open_ephemeral().expect("open planner store");
+                let conn = store.conn.lock().expect("store mutex");
+                prepare_pin_context(&conn);
+                state.install(&conn);
+                let plan = plan_rows(&conn, &query).expect("explain site kind query");
+                assert!(
+                plan.iter()
+                    .any(|detail| { detail.contains("SEARCH resolution_sites USING COVERING INDEX resolution_sites_reference_range") }),
+                "{state}: expected covering-index search: {plan:?}"
+            );
+                assert!(
+                    plan.iter().all(|detail| {
+                        !detail.contains("SCAN resolution_sites")
+                            && !detail.contains("TEMP B-TREE")
+                            && !detail.contains("AUTOMATIC")
+                    }),
+                    "{state}: unexpected scan or transient plan: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn point_slot_queries_seek_reference_range_in_both_statistics_states() {
+        use super::pinned_plans::{pinned, plan_rows, prepare_pin_context};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open planner store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for name in ["point_expression_value_slot", "point_call_argument_slot"] {
+                let plan = plan_rows(&conn, &pinned(name)).expect("explain point slot query");
+                assert!(
+                    plan.iter().any(|detail| detail.contains(
+                        "SEARCH site USING COVERING INDEX resolution_sites_reference_range"
+                    )),
+                    "{state} {name}: expected covering range index: {plan:?}"
+                );
+                assert!(
+                    plan.iter().all(
+                        |detail| !detail.contains("SCAN site") && !detail.contains("AUTOMATIC")
+                    ),
+                    "{state} {name}: unexpected site scan or automatic index: {plan:?}"
+                );
+            }
         }
     }
 
@@ -9455,7 +9826,9 @@ pub mod tests {
                     failures.push(format!("{state} {name}: {plan:?}"));
                 }
                 let required = match name.as_str() {
-                    "semantic_sites_2_sql" => Some("resolution_sites_reference_range"),
+                    "semantic_sites_2_sql" | "convention_sites_sql" => {
+                        Some("resolution_sites_reference_range")
+                    }
                     "semantic_sites_3_sql" => Some("source_declarations_name_range"),
                     "unsupported_gap_reasons_sql" => Some("resolution_gap_reasons_site"),
                     "qualified_route_reference_sites_sql" => {
@@ -13096,6 +13469,7 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
             state.install(&conn);
             for name in [
                 "go_unprojected_interface_method",
+                "go_unprojected_interface_method_unexcluded",
                 "go_method_interface_owners",
                 "go_interface_owner_for_method",
                 "go_hierarchy_method_identity",
@@ -13207,15 +13581,88 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
         }
     }
 
+    #[test]
+    #[hardwon("#20265: correlated placement proofs scanned walk rows for each summary")]
+    fn rust_active_placed_modules_seek_walk_rows_in_both_statistics_states() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            store
+                .select_writer_workspace_snapshots(&conn, &HashMap::default())
+                .expect("workspace selection views");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_active_placed_modules"));
+            for (alias, count) in [("parent_row", 2), ("child_row", 1)] {
+                let seek =
+                    format!("SEARCH {alias} USING PRIMARY KEY (summary_id=? AND walk_ordinal=?)");
+                assert_eq!(
+                    plan.iter().filter(|step| step.starts_with(&seek)).count(),
+                    count,
+                    "{state}: {plan:#?}"
+                );
+            }
+        }
+    }
+
     #[cfg(test)]
-    /// Every registered pinned query prepares and plans in both statistics
-    /// states.
-    ///
-    /// The pin tests each reach for one entry by name, so a registry entry
-    /// whose SQL stopped preparing -- a renamed column, a dropped view --
-    /// would only fail wherever it happened to be used. This runs all of them,
-    /// and it is also what proves the fixture install works against the store
-    /// schema rather than silently skipping every row.
+    #[test]
+    #[hardwon("#3737: Rust surface write guards seek the blob primary key")]
+    fn rust_surface_blob_guard_uses_primary_key() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("rust_surface_blob_oid"));
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("SEARCH blobs USING INTEGER PRIMARY KEY")),
+                "{state:?}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.contains("SCAN blobs")),
+                "{state:?}: {plan:?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#3737: Rust blob consumer checks must seek the member, seal and mount indexes")]
+    fn rust_blob_consumer_guards_use_indexes() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            state.install(&conn);
+            let exists = explain_pin(&conn, &pinned("rust_blob_exists"));
+            assert!(
+                exists
+                    .iter()
+                    .any(|line| line.contains("SEARCH blobs") && line.contains("blob_oid")),
+                "{state:?}: {exists:?}"
+            );
+            let carried = explain_pin(&conn, &pinned("rust_blob_carried_consumers"));
+            for index in [
+                "resolution_unit_summary_members_blob",
+                "rust_placement_root_route_seals_blob",
+            ] {
+                assert!(
+                    carried
+                        .iter()
+                        .any(|line| line.contains("SEARCH") && line.contains(index)),
+                    "{state:?}: {carried:?}"
+                );
+            }
+            let mounts = explain_pin(&conn, &pinned("rust_blob_mounted_workspaces"));
+            assert!(
+                mounts.iter().any(|line| line.contains("SEARCH")
+                    && line.contains("idx_workspace_file_versions_blob_root")),
+                "{state:?}: {mounts:?}"
+            );
+        }
+    }
+
     #[test]
     fn every_pinned_query_plans_in_both_statistics_states() {
         for state in PlannerStatisticsState::BOTH {
@@ -14833,6 +15280,107 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
                     query.name
                 );
             }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20350: closure binder reads must not scan blob transfers"
+    )]
+    fn rust_closure_binder_contexts_seek_each_relation() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        prepare_pin_context(&conn);
+        let query = pinned_queries()
+            .into_iter()
+            .find(|query| query.name == "rust_closure_binder_contexts")
+            .expect("closure binder query registered");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            for expected in [
+                "resolution_closure_members_slot (blob_id=? AND slot=?)",
+                "SEARCH literal USING PRIMARY KEY (blob_id=? AND value_slot=?)",
+                "SEARCH transfer USING PRIMARY KEY (blob_id=? AND source_slot=?)",
+                "resolution_call_arguments_value_semantic_key (blob_id=? AND value_semantic_key=?)",
+            ] {
+                assert!(
+                    plan.iter().any(|line| line.contains(expected)),
+                    "{state}: missing {expected}: {plan:?}"
+                );
+            }
+            assert!(
+                !plan.iter().any(|line| line.contains("SCAN transfer")
+                    || line.contains("AUTOMATIC")
+                    || line.contains("TEMP B-TREE")
+                    || line.contains("CO-ROUTINE")),
+                "{state}: unbounded closure binder plan: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jvm_name_keyed_gaps_seek_the_gap_primary_key_in_both_statistics_states() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        prepare_pin_context(&conn);
+        let query = pinned_queries()
+            .into_iter()
+            .find(|query| query.name == "jvm_name_keyed_gaps")
+            .expect("name-keyed gap query registered");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            eprintln!("{state} {}: {plan:#?}", query.name);
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with("SEARCH gap USING PRIMARY KEY")
+                        && line.contains("blob_id=?")
+                        && line.contains("covers=?")
+                        && line.contains("subject=?")
+                        && line.contains("lookup=?")),
+                "{state}: the gap table must be sought by its key prefix: {plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.starts_with("SCAN gap")
+                    || line.contains("AUTOMATIC")
+                    || line.contains("TEMP B-TREE")
+                    || line.contains("CO-ROUTINE")),
+                "{state}: unbounded name-keyed gap plan: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jvm_source_set_seeks_selected_membership_in_both_statistics_states() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        prepare_pin_context(&conn);
+        let query = pinned_queries()
+            .into_iter()
+            .find(|query| query.name == "jvm_source_set")
+            .expect("JVM source-set query registered");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            assert!(
+                plan.iter()
+                    .filter(|line| {
+                        line.contains(
+                    "idx_jvm_source_root_files_source (context_id=? AND source_file_version_id=?)"
+                )
+                    })
+                    .count()
+                    == 2,
+                "{state}: source membership must use its context/file index: {plan:?}"
+            );
+            assert!(plan.iter().any(|line| line.contains("idx_workspace_file_versions_snapshot_")
+                && line.contains("(workspace_id=? AND lang=? AND generation=? AND input_kind=? AND rel_path=?")),
+                "{state}: path fallback must seek the selected path: {plan:?}");
+            assert!(
+                !plan.iter().any(|line| line.contains("AUTOMATIC")),
+                "{state}: source-set query must not build an automatic index: {plan:?}"
+            );
         }
     }
 

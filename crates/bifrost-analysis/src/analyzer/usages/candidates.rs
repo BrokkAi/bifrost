@@ -963,11 +963,18 @@ pub fn find_java_field_candidates_in_language_within<'a>(
             analyzer.parent_of(field),
             is_private_member(field, analyzer),
         );
-        let graph = graphs.entry(owner).or_insert_with(|| {
-            find_import_graph_candidates_in_language(field, analyzer, Some(scope))
-        });
         candidates.extend(default_candidates_within(field, analyzer, scope, || {
-            graph.clone()
+            if let Some(graph) = graphs.get(&owner) {
+                return graph.clone();
+            }
+            let (graph, stopped) =
+                crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+                    find_import_graph_candidates_in_language(field, analyzer, Some(scope))
+                });
+            if !stopped {
+                graphs.insert(owner.clone(), graph.clone());
+            }
+            graph
         }));
     }
     candidates

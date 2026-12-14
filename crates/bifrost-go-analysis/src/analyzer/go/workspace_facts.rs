@@ -68,7 +68,8 @@ pub(super) fn stable_completion(
                         })
                     }
                     QueryReadIncomplete::GapOrigin(_) => None,
-                    QueryReadIncomplete::SemanticModelsPending
+                    QueryReadIncomplete::ProviderNotPrepared
+                    | QueryReadIncomplete::SemanticModelsPending
                     | QueryReadIncomplete::Cancelled
                     | QueryReadIncomplete::BudgetRefusal
                     | QueryReadIncomplete::SemanticEvidenceUnavailable(_)

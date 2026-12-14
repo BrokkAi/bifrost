@@ -147,6 +147,21 @@ fn rename_usage_hits(query: QueryResult) -> Result<Vec<UsageHit>, RenameFailure>
             message: format!("rename requires proven high-confidence references: {hits:?}"),
         });
     }
+    // An implied-by-syntax reference (convention site) has no editable
+    // occurrence of the target name in its range. Refuse here, before the
+    // edit loop's text search could edit an unrelated identifier inside
+    // the anchor range. The reason is not stale_location: the location is
+    // exactly right, it simply spells something else.
+    if let Some(hit) = hits.iter().find(|hit| hit.spelling.is_implied()) {
+        return Err(RenameFailure {
+            kind: "implied_reference",
+            message: format!(
+                "rename cannot edit a reference implied by source syntax at `{}:{}`: its range does not spell the target name",
+                hit.file.rel_path().display(),
+                hit.line
+            ),
+        });
+    }
     Ok(hits)
 }
 
@@ -1027,6 +1042,54 @@ mod tests {
 
         assert_eq!(failure.kind, "ambiguous");
         assert_ne!(failure.kind, "not_found");
+    }
+
+    /// JVM languages have no native rename provider, so production rename
+    /// of Kotlin/Scala targets runs this legacy inventory gate. An implied
+    /// hit (anchor spells some other token, e.g. the `b` in `a + b` or the
+    /// receiver in `xs(0)`) must refuse here, before the edit loop's text
+    /// search, and never as stale_location.
+    #[test]
+    fn rename_refuses_implied_hits_for_kotlin_and_scala_targets() {
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind;
+        use brokk_bifrost_core::analyzer::usages::model::ReferenceSpelling;
+        for (path, member, source, anchor) in [
+            (
+                "Main.kt",
+                "plus",
+                "val apply = new Foo; apply(0)",
+                "apply(0)",
+            ),
+            (
+                "Main.scala",
+                "apply",
+                "val apply = new Foo; apply(0)",
+                "apply(0)",
+            ),
+            ("Main.scala", "apply", "xs(apply)", "(apply)"),
+        ] {
+            let file = ProjectFile::new(std::env::temp_dir(), path);
+            let target = CodeUnit::new(file.clone(), CodeUnitType::Function, "p", member);
+            let start = source.rfind(anchor).unwrap();
+            let end = if anchor == "apply(0)" {
+                start + 5
+            } else {
+                start + anchor.len()
+            };
+            let mut implied = UsageHit::new(file, 1, start, end, target.clone(), 1.0, source);
+            implied.spelling =
+                ReferenceSpelling::from_site_kind(ResolutionSiteKind::ConventionReference);
+            let result = FuzzyResult::success(target, BTreeSet::from([implied]));
+            let failure = rename_usage_hits(usage_query(result, UsageQueryCompletion::Complete))
+                .expect_err("implied hit must refuse the rename");
+            assert_eq!(failure.kind, "implied_reference", "{path}");
+            assert_ne!(failure.kind, "stale_location", "{path}");
+            assert!(
+                failure.message.contains(path),
+                "{path}: {}",
+                failure.message
+            );
+        }
     }
 
     fn edit(start: u32, end: u32) -> EditCandidate {

@@ -55,6 +55,156 @@ mod python_extraction_tests {
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
 
     #[test]
+    fn python_unresolved_base_dispatch_stays_open() {
+        for (base_label, import, base) in [
+            ("bare", "", "Missing"),
+            ("imported", "from missing_package import View\n", "View"),
+            ("dotted", "import missing_package as pkg\n", "pkg.View"),
+        ] {
+            for position in ["direct", "behind", "missing"] {
+                for receiver in ["construction", "local", "parameter", "self"] {
+                    let own = if position == "direct" {
+                        "    def m(self): pass\n"
+                    } else {
+                        ""
+                    };
+                    let inherited = if position == "behind" {
+                        "    def m(self): pass\n"
+                    } else {
+                        "    pass\n"
+                    };
+                    let class_bases = if position == "behind" {
+                        format!("{base}, Known")
+                    } else {
+                        base.to_owned()
+                    };
+                    let (body, call) = match receiver {
+                        "construction" => ("def run():\n    A().m()\n", "A().m()"),
+                        "local" => ("def run():\n    value = A()\n    value.m()\n", "value.m()"),
+                        "parameter" => ("def run(value: A):\n    value.m()\n", "value.m()"),
+                        _ => ("", "self.m()"),
+                    };
+                    let self_method = if receiver == "self" {
+                        "    def run(self):\n        self.m()\n"
+                    } else {
+                        ""
+                    };
+                    let source = format!(
+                        "{import}class Known:\n{inherited}class A({class_bases}):\n{own}{self_method}    pass\n{body}"
+                    );
+                    let fixture =
+                        AnalyzerFixture::new_for_language(Language::Python, &[("app.py", &source)]);
+                    crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
+                    let analyzer = fixture.analyzer.analyzer();
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    let lookup = CallRelationService::dispatch_at_bounded(
+                        analyzer,
+                        scope.token(),
+                        &ExactCallLocation {
+                            file: ProjectFile::new(fixture.project_root(), "app.py"),
+                            call_span: call_span(&source, call),
+                        },
+                        Arc::from(source.as_str()),
+                        generous_limits(),
+                        None,
+                    );
+                    let label = format!("{base_label}/{position}/{receiver}");
+                    assert!(
+                        lookup.status.is_some(),
+                        "{label}: path did not run: {lookup:#?}"
+                    );
+                    assert_eq!(
+                        lookup.status,
+                        Some(DefinitionLookupStatus::Incomplete),
+                        "{label}: {lookup:#?}"
+                    );
+                    assert!(
+                        lookup
+                            .targets
+                            .iter()
+                            .all(|target| target.proof != UsageProof::Proven),
+                        "{label}: {lookup:#?}"
+                    );
+                    if position == "missing" {
+                        assert!(!lookup.adjudicated_no_target, "{label}: {lookup:#?}");
+                        assert!(
+                            lookup.native_resolution.as_ref().is_none_or(|native| !matches!(
+                                native.completion,
+                                brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete
+                            )),
+                            "{label}: complete native negative: {lookup:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#5658: legacy python_receiver_method_dispatch_may_be_bypassed_with missed click core.py Group(Command)'s same-file workspace base and downgraded self dispatch"
+    )]
+    fn python_same_file_base_self_dispatch_is_proven() {
+        let source = "class Command:\n    pass\nclass Group(Command):\n    def run(self): pass\n    def caller(self):\n        self.run()\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("app.py", source)]);
+        crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
+        let analyzer = fixture.analyzer.analyzer();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let lookup = CallRelationService::dispatch_at_bounded(
+            analyzer,
+            scope.token(),
+            &ExactCallLocation {
+                file: ProjectFile::new(fixture.project_root(), "app.py"),
+                call_span: call_span(source, "self.run()"),
+            },
+            Arc::from(source),
+            generous_limits(),
+            None,
+        );
+        assert_eq!(
+            lookup.status,
+            Some(DefinitionLookupStatus::Resolved),
+            "{lookup:#?}"
+        );
+        assert_eq!(lookup.targets.len(), 1, "{lookup:#?}");
+        assert_eq!(lookup.targets[0].proof, UsageProof::Proven, "{lookup:#?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#4271: Python callable return inference selected the last sibling definition"
+    )]
+    fn python_call_result_uses_the_selected_sibling_definition() {
+        let source = "class First:\n    def m(self): pass\nclass Second:\n    def m(self): pass\ndef make_first():\n    return First()\ndef make_second():\n    return Second()\ndef caller():\n    make_first().m()\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("app.py", source)]);
+        crate::engine_tests::prepare_python_resolution(&fixture.analyzer);
+        let analyzer = fixture.analyzer.analyzer();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let lookup = CallRelationService::dispatch_at_bounded(
+            analyzer,
+            scope.token(),
+            &ExactCallLocation {
+                file: ProjectFile::new(fixture.project_root(), "app.py"),
+                call_span: call_span(source, "make_first().m()"),
+            },
+            Arc::from(source),
+            generous_limits(),
+            None,
+        );
+        assert_eq!(
+            lookup.status,
+            Some(DefinitionLookupStatus::Resolved),
+            "{lookup:#?}"
+        );
+        assert_eq!(lookup.targets.len(), 1, "{lookup:#?}");
+        assert!(
+            lookup.targets[0].definition.fq_name().contains("First"),
+            "{lookup:#?}"
+        );
+        assert_eq!(lookup.targets[0].proof, UsageProof::Proven, "{lookup:#?}");
+    }
+
+    #[test]
     fn exact_dispatch_retains_python_imported_callable_proof() {
         let source = "import subprocess\ndef caller(command):\n    return subprocess.run(command, shell=True)\n";
         let mut fixture =

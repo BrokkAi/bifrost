@@ -42,7 +42,75 @@ pub(crate) fn project<R: AsRef<str>, C: AsRef<str>>(
 ) -> (tempfile::TempDir, RustAnalyzer) {
     let (temp, analyzer) = lazy_project(files);
     let _ = analyzer.get_analyzed_files();
+    prepare_rust_for_test(&analyzer);
     (temp, analyzer)
+}
+
+/// Attempt Rust resolution preparation for a fixture whose listing or inputs
+/// are deliberately incomplete, so the attempt may legitimately fail closed.
+#[track_caller]
+pub(crate) fn attempt_rust_for_test(
+    analyzer: &RustAnalyzer,
+) -> brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome {
+    use brokk_bifrost_analysis::analyzer::IAnalyzer;
+    let cancellation = CancellationToken::default();
+    analyzer
+        .ensure_resolution_for_tool(&cancellation, &cancellation)
+        .expect("attempt fixture Rust resolution")
+}
+
+#[track_caller]
+pub(crate) fn prepare_rust_for_test(analyzer: &RustAnalyzer) {
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    let outcome = attempt_rust_for_test(analyzer);
+    assert!(
+        matches!(outcome, ResolutionEnsureOutcome::Ready(_)),
+        "{outcome:?}"
+    );
+}
+
+/// Attempt Rust resolution preparation on a fixture workspace and return the
+/// outcome without requiring it to be ready.
+#[track_caller]
+pub(crate) fn attempt_rust_workspace_resolution_for_test(
+    workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+) -> Result<
+    brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+    brokk_bifrost_analysis::analyzer::store::StoreError,
+> {
+    let cancellation = CancellationToken::default();
+    workspace.ensure_resolution_for_languages(&[Language::Rust], &cancellation, &cancellation)
+}
+
+/// Prepare Rust resolution on a workspace built by a fixture, as the workspace
+/// owner would on the first Rust query.
+#[track_caller]
+pub(crate) fn prepare_rust_workspace_for_test(
+    workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+) {
+    let outcome = attempt_rust_workspace_resolution_for_test(workspace)
+        .expect("attempt workspace Rust resolution");
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
+}
+
+/// A language-agnostic analyzer fixture over Rust `files` whose Rust resolution
+/// is already prepared, as the eager analyzer build used to leave it.
+#[track_caller]
+pub(crate) fn ready_analyzer_fixture(
+    files: &[(&str, &str)],
+) -> brokk_bifrost_analysis::test_support::AnalyzerFixture {
+    let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+        Language::Rust,
+        files,
+    );
+    prepare_rust_workspace_for_test(&fixture.analyzer);
+    fixture
 }
 
 #[track_caller]
@@ -71,6 +139,7 @@ pub(crate) fn inline_source_project(
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    prepare_rust_for_test(&analyzer);
     (fixture, analyzer)
 }
 
@@ -90,6 +159,53 @@ pub(crate) fn certified_analyzer(
     )
 }
 
+fn build_certified_workspace(
+    root: &std::path::Path,
+    config: brokk_bifrost_core::analyzer::config::AnalyzerConfig,
+) -> brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer {
+    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+        config.retention_budget_bytes(),
+    );
+    brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+        crate::inline_project::certified_project_at(root),
+        config,
+        &budget,
+    )
+    .expect("certified fixture workspace builds")
+}
+
+/// [`certified_analyzer`] for a fixture whose input deliberately makes Rust
+/// resolution preparation fail closed (an unreadable or malformed configuration). The
+/// attempt is made and its outcome is the caller's to observe through the
+/// analyzer's incomplete reads, as the eager build left it.
+#[track_caller]
+pub(crate) fn certified_analyzer_attempting_resolution(
+    root: &std::path::Path,
+    expected_error: &str,
+) -> (
+    brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+    RustAnalyzer,
+) {
+    let workspace = build_certified_workspace(root, Default::default());
+    if let Err(error) = attempt_rust_workspace_resolution_for_test(&workspace) {
+        assert!(error.to_string().contains(expected_error), "{error}");
+    }
+    workspace
+        .ensure_semantic_ir_for_languages(
+            &[Language::Rust],
+            &CancellationToken::default(),
+            &CancellationToken::default(),
+        )
+        .expect("attempt fixture Rust semantic IR");
+    let analyzer =
+        brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
+            workspace.analyzer(),
+        )
+        .expect("workspace contains the Rust analyzer")
+        .clone();
+    (workspace, analyzer)
+}
+
 #[track_caller]
 pub(crate) fn certified_analyzer_with_config(
     root: &std::path::Path,
@@ -98,16 +214,8 @@ pub(crate) fn certified_analyzer_with_config(
     brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
     RustAnalyzer,
 ) {
-    let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
-        config.retention_budget_bytes(),
-    );
-    let workspace =
-        brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
-            crate::inline_project::certified_project_at(root),
-            config,
-            &budget,
-        )
-        .expect("certified fixture workspace builds");
+    let workspace = build_certified_workspace(root, config);
+    prepare_rust_workspace_for_test(&workspace);
     // The fixture materializes stored semantic IR directly. A cold parse
     // persists canonical source and resolution only, so ensure the Rust IR the
     // guarded readers expect, as the pre-deferral parse did implicitly.
@@ -125,6 +233,9 @@ pub(crate) fn certified_analyzer_with_config(
         ),
         "{outcome:?}"
     );
+    // Semantic IR publication advances the store write epoch. Refresh the
+    // placement witness before these direct, low-level fixture reads.
+    prepare_rust_workspace_for_test(&workspace);
     let analyzer =
         brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
             workspace.analyzer(),

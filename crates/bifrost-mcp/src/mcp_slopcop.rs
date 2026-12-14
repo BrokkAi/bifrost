@@ -19,42 +19,82 @@ pub(crate) fn slopcop_tool_descriptors() -> Vec<Value> {
     vec![
         tool_descriptor(
             "compute_cyclomatic_complexity",
-            "Compute heuristic cyclomatic complexity per function/method in the given files; flag those exceeding a threshold. Heuristic counts a base of 1 plus each `if/while/for/switch/case/catch` keyword and each `&&`/`||`/`?` operator in the source.",
+            "Compute heuristic cyclomatic complexity per function/method in the given files, directories or globs (default: the whole analyzed workspace); flag those exceeding a threshold. Returns structured per-function rows (`functions`: declaration_id joinable to usage_graph node ids, fqn, path, lines, score, is_test) with paging, plus a Markdown `report`. Tests are excluded unless `include_tests`. Heuristic counts a base of 1 plus each `if/while/for/switch/case/catch` keyword and each `&&`/`||`/`?` operator in the source.",
             json!({
                 "type": "object",
                 "properties": {
                     "file_paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Project-relative paths of files to analyze, or absolute paths inside the active workspace."
+                        "description": "Files, directories or globs to analyze, as in `usage_graph.paths` (project-relative, or absolute inside the active workspace). Omitted or empty analyzes every analyzed file in the workspace. An absolute path outside the active workspace is rejected as invalid parameters, as in `usage_graph.paths`. A selector that selects nothing (no matching file or directory, a blank or invalid glob, a relative path that resolves outside the workspace such as an escaping symlink, or a path in an analyzer-owned location) is reported in the matching `scope` list and marks the result `complete: false`."
                     },
                     "threshold": {
                         "type": "integer",
                         "default": 10,
                         "description": "Flag functions whose complexity exceeds this threshold. Values <= 0 fall back to 10."
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include functions classified as tests (test-like paths or test regions) in `functions` and `report`. Excluded functions are counted in `summary.test_functions_excluded`."
+                    },
+                    "include_all": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "List every analyzed function in `functions`, not only those above the threshold. `report` still lists only flagged functions."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum `functions` rows per call. Omitted returns every matching row; 0 is rejected. Rows are ordered by score (highest first), then path, line and declaration id."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Matching rows to skip before this page. Use `page.next_offset` from the previous call."
                     }
-                },
-                "required": ["file_paths"]
+                }
             }),
         ),
         tool_descriptor(
             "compute_cognitive_complexity",
-            "Compute heuristic cognitive complexity per function/method in Java, Python, Rust, Ruby, Go, C/C++, JavaScript/JSX, TypeScript/TSX, PHP, Scala, and C# files; Kotlin is tracked separately. Walks tree-sitter ASTs, scoring control-flow breaks by SonarSource rules (each `if`/loop/`catch`/case adds 1+nesting; logical-operator sequences count per distinct adjacent operator; language-specific jumps add 1 when applicable, including labeled `break`/`continue` and every C# `goto` form). Flags scores exceeding a threshold. Output format matches the brokk-core MCP byte-for-byte.",
+            "Compute heuristic cognitive complexity per function/method in Java, Kotlin, Python, Rust, Ruby, Go, C/C++, JavaScript/JSX, TypeScript/TSX, PHP, Scala, and C# files, in the given files, directories or globs (default: the whole analyzed workspace). Returns structured per-function rows (`functions`: declaration_id joinable to usage_graph node ids, fqn, path, lines, score, is_test) with paging, plus a Markdown `report`; tests are excluded unless `include_tests`. Walks tree-sitter ASTs, scoring control-flow breaks by SonarSource rules (each `if`/loop/`catch`/case adds 1+nesting; logical-operator sequences count per distinct adjacent operator; language-specific jumps add 1 when applicable, including labeled `break`/`continue` and every C# `goto` form). Flags scores exceeding a threshold. A function the scorer could not score is listed in `skipped_files` and makes the result incomplete.",
             json!({
                 "type": "object",
                 "properties": {
                     "file_paths": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Project-relative paths of files to analyze, or absolute paths inside the active workspace."
+                        "description": "Files, directories or globs to analyze, as in `usage_graph.paths` (project-relative, or absolute inside the active workspace). Omitted or empty analyzes every analyzed file in the workspace. An absolute path outside the active workspace is rejected as invalid parameters, as in `usage_graph.paths`. A selector that selects nothing (no matching file or directory, a blank or invalid glob, a relative path that resolves outside the workspace such as an escaping symlink, or a path in an analyzer-owned location) is reported in the matching `scope` list and marks the result `complete: false`."
                     },
                     "threshold": {
                         "type": "integer",
                         "default": 15,
                         "description": "Flag functions whose cognitive complexity exceeds this threshold. Values <= 0 fall back to 15."
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include functions classified as tests (test-like paths or test regions) in `functions` and `report`. Excluded functions are counted in `summary.test_functions_excluded`."
+                    },
+                    "include_all": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "List every analyzed function in `functions`, not only those above the threshold. `report` still lists only flagged functions."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum `functions` rows per call. Omitted returns every matching row; 0 is rejected. Rows are ordered by score (highest first), then path, line and declaration id."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Matching rows to skip before this page. Use `page.next_offset` from the previous call."
                     }
-                },
-                "required": ["file_paths"]
+                }
             }),
         ),
         tool_descriptor(
@@ -382,7 +422,7 @@ pub(crate) fn slopcop_tool_descriptors() -> Vec<Value> {
                 "required": ["file_paths"]
             }),
         ),
-        tool_descriptor(
+        crate::mcp_common::readiness_exempt(tool_descriptor(
             "report_secret_like_code",
             "Scans non-test text files for secret-looking strings, including current/default-branch files and git history. Findings are heuristic and redacted for downstream LLM triage. Use max_findings/max_commits to bound output and work.",
             json!({
@@ -410,6 +450,6 @@ pub(crate) fn slopcop_tool_descriptors() -> Vec<Value> {
                     }
                 }
             }),
-        ),
+        )),
     ]
 }

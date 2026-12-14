@@ -25,7 +25,22 @@ pub(in crate::analyzer::store) struct Declaration {
     pub placed: BTreeSet<(String, i64)>,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::analyzer::store) struct DeclarationRef<'a> {
+    pub state: WalkState,
+    pub probes: &'a Probes,
+    pub placed: &'a BTreeSet<(String, i64)>,
+}
+
 impl Declaration {
+    fn as_ref(&self) -> DeclarationRef<'_> {
+        DeclarationRef {
+            state: self.state,
+            probes: &self.probes,
+            placed: &self.placed,
+        }
+    }
+
     fn staged(conn: &Connection, key: &[u8; 32]) -> Result<Self> {
         let state = state(conn, key)?;
         let probes = conn.prepare_cached(
@@ -300,13 +315,13 @@ struct ProbeFile {
 fn collect_reads(
     conn: &Connection,
     key: &[u8; 32],
-    declaration: &Declaration,
+    declaration: DeclarationRef<'_>,
     inputs: &SnapshotInputs,
     host: [u8; 32],
     mut hits: impl FnMut(&str) -> Result<Vec<(String, String, Option<i64>)>>,
     mut publication_state: impl FnMut(i64) -> Result<Option<String>>,
 ) -> Result<(Vec<UnitRead>, Vec<ProbeFile>)> {
-    let Declaration {
+    let DeclarationRef {
         state,
         probes,
         placed,
@@ -319,7 +334,7 @@ fn collect_reads(
             digest,
         });
     };
-    for (name, digest) in walk_reads(*state) {
+    for (name, digest) in walk_reads(state) {
         record(name, digest);
     }
     let mut folds = ProbeFolds::new();
@@ -457,7 +472,7 @@ fn collect_staged_reads(
     collect_reads(
         conn,
         key,
-        &declaration,
+        declaration.as_ref(),
         &inputs,
         host,
         |probe| {
@@ -678,11 +693,73 @@ pub(in crate::analyzer::store) fn collect_selected_reads(
     files: &mut Vec<UnitInputFile>,
     batch: Option<&SelectedProbeInputs>,
 ) -> Result<Option<Vec<UnitRead>>> {
+    let (reads, probes) = collect_selected_probe_reads(
+        conn,
+        snapshot,
+        key,
+        declaration.as_ref(),
+        selection,
+        directory,
+        batch,
+    )?;
+    let complete = collect_probe_files(conn, probes, files, |conn, blob, oid| {
+        if let Some(input) = batch.and_then(|batch| batch.probes.get(oid))
+            && input.blob == Some(blob)
+        {
+            if let Some(fingerprint) = &input.fingerprint {
+                return Ok(Some(MemberInput::Surface(digest_from_row(
+                    fingerprint.clone(),
+                )?)));
+            }
+            return Ok((!input.admitted).then(|| MemberInput::NoFactsOid(oid.to_owned())));
+        }
+        super::super::unit_summaries::member_input_selected(conn, "rust", blob, oid)
+    })?;
+    Ok(complete.map(|()| reads))
+}
+
+/// Assemble the worker's declaration inputs using the writer's materialization
+/// contract, while reading only its frozen selection and pinned main snapshot.
+pub(in crate::analyzer::store) fn selected_derivation_reads(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    key: &[u8; 32],
+    declaration: DeclarationRef<'_>,
+    selection: &SelectedDeclarations<'_>,
+    directory: &str,
+    files: &mut Vec<UnitInputFile>,
+) -> Result<Vec<UnitRead>> {
+    let (reads, probes) =
+        collect_selected_probe_reads(conn, snapshot, key, declaration, selection, directory, None)?;
+    if collect_probe_files(conn, probes, files, |conn, blob, oid| {
+        super::super::unit_summaries::member_input_selected(conn, "rust", blob, oid)
+    })?
+    .is_none()
+    {
+        // Only the writer can publish a missing surface fingerprint. Retry the
+        // summary turn there without repeating native production.
+        return Err(StoreError::stale_resolution(
+            "Rust worker probe needs a writer-materialized surface fingerprint",
+        ));
+    }
+    Ok(reads)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_selected_probe_reads(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    key: &[u8; 32],
+    declaration: DeclarationRef<'_>,
+    selection: &SelectedDeclarations<'_>,
+    directory: &str,
+    batch: Option<&SelectedProbeInputs>,
+) -> Result<(Vec<UnitRead>, Vec<ProbeFile>)> {
     let host = selected_host_digest(conn, snapshot, directory)?;
     let mut selected_blob = conn.prepare_cached(
         "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust' AND generation=?2 AND parse_variant=x''",
     )?;
-    let (reads, probes) = collect_reads(
+    collect_reads(
         conn,
         key,
         declaration,
@@ -709,21 +786,7 @@ pub(in crate::analyzer::store) fn collect_selected_reads(
             Some(batch) => batch.publication(conn, blob),
             None => super::super::rust_crates::source_fact_publication(conn, blob),
         },
-    )?;
-    let complete = collect_probe_files(conn, probes, files, |conn, blob, oid| {
-        if let Some(input) = batch.and_then(|batch| batch.probes.get(oid))
-            && input.blob == Some(blob)
-        {
-            if let Some(fingerprint) = &input.fingerprint {
-                return Ok(Some(MemberInput::Surface(digest_from_row(
-                    fingerprint.clone(),
-                )?)));
-            }
-            return Ok((!input.admitted).then(|| MemberInput::NoFactsOid(oid.to_owned())));
-        }
-        super::super::unit_summaries::member_input_selected(conn, "rust", blob, oid)
-    })?;
-    Ok(complete.map(|()| reads))
+    )
 }
 
 pub(in crate::analyzer::store) struct SnapshotInputs {

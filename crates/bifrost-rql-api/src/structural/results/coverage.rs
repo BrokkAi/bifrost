@@ -290,6 +290,16 @@ impl CodeQueryResultValue {
                     ])
                 },
             }),
+            Self::ValueTransfer { value } => Some(CodeQueryRowCoverage {
+                partition: Box::from(value.transfer_id.as_str()),
+                extent: if value.complete {
+                    CodeQueryRowCoverageExtent::Exhaustive
+                } else {
+                    CodeQueryRowCoverageExtent::incomplete(vec![
+                        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                    ])
+                },
+            }),
             Self::GuardedPath { value } => Some(CodeQueryRowCoverage {
                 partition: Box::from(value.path_id.as_str()),
                 extent: if value.complete {

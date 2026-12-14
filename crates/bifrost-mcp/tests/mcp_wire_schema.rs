@@ -95,6 +95,219 @@ fn query_code_results_explain_and_profile_match_their_advertised_schema() {
 }
 
 #[test]
+fn complexity_results_complete_and_degraded_match_their_advertised_schema() {
+    let workspace = InlineTestProject::new()
+        .file(
+            "src/lib.rs",
+            "pub fn busy(a: bool, b: bool) -> i32 {\n    if a && b { 1 } else if a { 2 } else { 3 }\n}\n\npub fn flat() -> i32 {\n    1\n}\n",
+        )
+        .file("notes.txt", "not code\n")
+        .build();
+    let mut session = WireSession::rooted(LEGACY_REVISION, workspace.root());
+    session.initialize(1, json!({}));
+    let tools =
+        session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    let mut id = 3;
+    for name in [
+        "compute_cognitive_complexity",
+        "compute_cyclomatic_complexity",
+    ] {
+        let output = &tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"];
+        assert!(output.is_object(), "{name}");
+        for field in ["functions", "summary", "page", "scope", "complete"] {
+            assert!(
+                output["properties"].get(field).is_some(),
+                "{name} {field}: {output}"
+            );
+        }
+        assert!(
+            output["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "complete"),
+            "{name}: complete is always serialized: {output}"
+        );
+        let schema = jsonschema::draft202012::new(output).unwrap();
+        let mut call = |arguments: Value| {
+            id += 1;
+            let response = session.round_trip(json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name, "arguments":arguments}}));
+            assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+            let structured = response["result"]["structuredContent"].clone();
+            let violations: Vec<_> = schema
+                .iter_errors(&structured)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(
+                violations.is_empty(),
+                "{name}: {violations:?}; {structured}"
+            );
+            structured
+        };
+
+        // Complete, with rows, a summary and a further page.
+        let complete = call(json!({"include_all": true, "limit": 1}));
+        assert_eq!(complete["complete"], true, "{name}: {complete}");
+        assert_eq!(complete["functions"].as_array().unwrap().len(), 1);
+        assert_eq!(complete["summary"]["functions_analyzed"], 2, "{complete}");
+        assert_eq!(complete["page"]["next_offset"], 1, "{complete}");
+
+        // Degraded: a selector that names nothing, and a named file that is
+        // not code.
+        let degraded = call(json!({
+            "file_paths": ["src/lib.rs", "missing.rs", "notes.txt"],
+            "include_all": true
+        }));
+        assert_eq!(degraded["complete"], false, "{name}: {degraded}");
+        assert_eq!(
+            degraded["incomplete_reason"], "source_unavailable",
+            "{degraded}"
+        );
+        assert_eq!(
+            degraded["scope"]["unmatched_paths"],
+            json!(["missing.rs"]),
+            "{degraded}"
+        );
+        assert_eq!(
+            degraded["skipped_files"],
+            json!([{"path": "notes.txt", "reason": "unsupported_language"}]),
+            "{degraded}"
+        );
+        assert_eq!(degraded["functions"].as_array().unwrap().len(), 2);
+    }
+    session.finish();
+}
+
+#[test]
+fn query_code_contract_case_state_facts_match_their_schema_and_text() {
+    let source = "pub struct Report { pub done: bool, pub ok: bool }\n\
+        pub struct Tracker { pub uncertain: bool, pub note: &'static str }\n\
+        impl Tracker {\n\
+            pub fn check(&mut self, report: &Report) -> bool {\n\
+                if report.done { return report.ok; }\n\
+                self.uncertain = {\n\
+                    true\n\
+                };\n\
+                self.note = \"a\u{2028}b\";\n\
+                true\n\
+            }\n\
+        }\n\
+        pub struct Wide { pub f0: bool, pub f1: bool, pub f2: bool, pub f3: bool, pub f4: bool, pub f5: bool, pub f6: bool, pub f7: bool, pub f8: bool, pub f9: bool, pub f10: bool, pub f11: bool, pub f12: bool, pub f13: bool, pub f14: bool, pub f15: bool, pub f16: bool, pub f17: bool, pub f18: bool, pub f19: bool, pub f20: bool, pub f21: bool, pub f22: bool, pub f23: bool, pub f24: bool, pub f25: bool, pub f26: bool, pub f27: bool, pub f28: bool, pub f29: bool, pub f30: bool, pub f31: bool, pub f32: bool }\n\
+        impl Wide {\n\
+            pub fn write_wide(&mut self) -> bool { self.f0 = true; self.f1 = true; self.f2 = true; self.f3 = true; self.f4 = true; self.f5 = true; self.f6 = true; self.f7 = true; self.f8 = true; self.f9 = true; self.f10 = true; self.f11 = true; self.f12 = true; self.f13 = true; self.f14 = true; self.f15 = true; self.f16 = true; self.f17 = true; self.f18 = true; self.f19 = true; self.f20 = true; self.f21 = true; self.f22 = true; self.f23 = true; self.f24 = true; self.f25 = true; self.f26 = true; self.f27 = true; self.f28 = true; self.f29 = true; self.f30 = true; self.f31 = true; self.f32 = true; true }\n\
+        }\n";
+    let workspace = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"mcp_contract\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "core|extended");
+    session.initialize(1, json!({}));
+    let tools =
+        session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}));
+    let query = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "query_code")
+        .unwrap();
+    let schema = jsonschema::draft202012::new(&query["outputSchema"]).unwrap();
+    let response = session.round_trip(json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{"name":"query_code", "arguments":{
+        "match":{"kind":"method", "name":"check"},
+        "steps":[{"op":"procedure_of"}, {"op":"contract_cases", "kind":"all", "depth":0}]
+    }}}));
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let structured = &response["result"]["structuredContent"];
+    let violations: Vec<_> = schema
+        .iter_errors(structured)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(violations.is_empty(), "{violations:?}; response {response}");
+    let rows = structured["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{response}");
+    let case = |label: &str| {
+        rows.iter()
+            .find(|row| row["outcome"]["written"] == label)
+            .unwrap_or_else(|| panic!("{label}: {response}"))
+    };
+    // The outcome operand `report.ok` is a dependency; the branch condition is
+    // a guard, not a dependency.
+    let returned = case("report.ok");
+    assert_eq!(returned["writes"], json!([]), "{response}");
+    assert_eq!(
+        returned["dependencies"],
+        json!([{
+            "role": "outcome",
+            "place": {"port": {"kind": "formal", "index": 0}, "path": ["ok"]},
+            "site": returned["dependencies"][0]["site"],
+            "via": 0
+        }]),
+        "{response}"
+    );
+    let written = case("true");
+    assert_eq!(written["dependencies"], json!([]), "{response}");
+    assert_eq!(written["writes"][0]["occurrence"], "must", "{response}");
+    assert_eq!(written["writes"][0]["operator"], "=", "{response}");
+    assert_eq!(
+        written["writes"][0]["place"],
+        json!({"port": {"kind": "receiver"}, "path": ["uncertain"]}),
+        "{response}"
+    );
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("reads: param0.ok"), "{text}");
+    // The written value spans lines; the text keeps its line breaks escaped on
+    // one line, and the structured value keeps them.
+    assert!(text.contains("writes: self.uncertain = {\\n"), "{text}");
+    // The Unicode line separator is escaped too, so it cannot break the line.
+    assert!(!text.contains('\u{2028}'), "{text}");
+    assert!(text.contains("\\u{2028}"), "{text}");
+    assert!(
+        text.lines().all(|line| line.trim() != "true"),
+        "a written value leaked a raw line break: {text}"
+    );
+    assert!(
+        written["writes"][0]["value"]
+            .as_str()
+            .unwrap()
+            .contains('\n'),
+        "{response}"
+    );
+    // Neither list is cut, so no flag is on the wire.
+    assert!(
+        returned.get("dependencies_truncated").is_none(),
+        "{response}"
+    );
+    assert!(written.get("writes_truncated").is_none(), "{response}");
+    assert!(!text.contains("(+more)"), "{text}");
+    // A 33rd distinct write is flagged, validated against the schema, and shown.
+    let wide = session.round_trip(json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{"name":"query_code", "arguments":{
+        "match":{"kind":"method", "name":"write_wide"},
+        "steps":[{"op":"procedure_of"}, {"op":"contract_cases", "kind":"all", "depth":0}]
+    }}}));
+    let structured = &wide["result"]["structuredContent"];
+    let violations: Vec<_> = schema
+        .iter_errors(structured)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(violations.is_empty(), "{violations:?}; response {wide}");
+    let truncated = &structured["results"][0];
+    assert_eq!(truncated["writes_truncated"], true, "{wide}");
+    assert_eq!(truncated["writes"].as_array().unwrap().len(), 32, "{wide}");
+    assert!(
+        wide["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("(+more)"),
+        "{wide}"
+    );
+    session.finish();
+}
+
+#[test]
 fn query_code_compact_and_full_provenance_on_wire() {
     let workspace = InlineTestProject::new()
         .file("app.py", "def example():\n    return 1\n")
@@ -1379,4 +1592,134 @@ impl RevisionSchemas {
             })
             .collect()
     }
+}
+
+#[test]
+fn file_graph_is_advertised_in_extended_and_searchtools_but_not_slopcop() {
+    let workspace = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"file_graph_wire\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file("src/lib.rs", "pub mod child;\npub use child::value;\n")
+        .file("src/child.rs", "pub fn value() -> u32 { 1 }\n")
+        .file("src/isolate.rs", "pub fn alone() -> u32 { 2 }\n")
+        .build();
+
+    let listed_names = |toolset: &str| {
+        let mut session =
+            WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), toolset);
+        session.initialize(1, json!({}));
+        let listed = session
+            .round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}));
+        let tools = listed["result"]["tools"].clone();
+        session.finish();
+        tools
+    };
+
+    // Extended advertises `file_graph` with an output schema; a whole-workspace
+    // call validates against it and returns the canonical graph.
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "extended");
+    session.initialize(1, json!({}));
+    let listed =
+        session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let descriptor = tools
+        .iter()
+        .find(|tool| tool["name"] == "file_graph")
+        .expect("extended must advertise file_graph");
+    assert!(descriptor["outputSchema"].is_object(), "{descriptor}");
+    assert_eq!(
+        descriptor["inputSchema"]["additionalProperties"], false,
+        "{descriptor}"
+    );
+    assert_eq!(
+        descriptor["inputSchema"]["properties"],
+        json!({}),
+        "{descriptor}"
+    );
+    let schema = jsonschema::draft202012::new(&descriptor["outputSchema"]).unwrap();
+    let response = session.round_trip(json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{"name":"file_graph", "arguments":{}}}));
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let structured = &response["result"]["structuredContent"];
+    let violations: Vec<_> = schema
+        .iter_errors(structured)
+        .map(|error| error.to_string())
+        .collect();
+    assert!(violations.is_empty(), "{violations:?}; response {response}");
+    assert_eq!(
+        structured["files"],
+        json!(["src/child.rs", "src/isolate.rs", "src/lib.rs"]),
+        "{response}"
+    );
+    assert_eq!(
+        structured["edges"],
+        json!([{"from": "src/lib.rs", "to": "src/child.rs"}]),
+        "{response}"
+    );
+    assert_eq!(structured["complete"], true, "{response}");
+
+    // Paths are not part of the v1 contract; all supplied fields are rejected.
+    for (id, arguments) in [
+        json!({"paths": []}),
+        json!({"paths": null}),
+        json!({"paths": ["src/lib.rs"]}),
+        json!({"unknown": true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = session.round_trip(json!({"jsonrpc":"2.0", "id":id+4, "method":"tools/call", "params":{"name":"file_graph", "arguments":arguments}}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    session.finish();
+
+    let searchtools_tools = listed_names("searchtools");
+    assert!(
+        searchtools_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "file_graph"),
+        "searchtools must advertise file_graph"
+    );
+    let slopcop_tools = listed_names("slopcop");
+    assert!(
+        !slopcop_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "file_graph"),
+        "slopcop must not advertise file_graph"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_graph_unix_backslash_literal_in_whole_workspace_on_wire() {
+    let workspace = InlineTestProject::with_language(Language::Python)
+        .file("a\\b.py", "import left_target\n")
+        .file("left_target.py", "def left(): pass\n")
+        .build();
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "extended");
+    session.initialize(1, json!({}));
+    let response = session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"file_graph", "arguments":{}}}));
+    let result = &response["result"]["structuredContent"];
+    assert!(
+        result["files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("a\\b.py")),
+        "{response}"
+    );
+    assert!(
+        result["edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"from":"a\\b.py", "to":"left_target.py"})),
+        "{response}"
+    );
+    session.finish();
 }

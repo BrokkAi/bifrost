@@ -129,7 +129,9 @@ pub fn select_program_point(
                 .copied()
                 .ok_or(PointSelectionRefusal::NoNodeAtPosition)?;
             let line_end = starts.get(line).copied().unwrap_or(facts.source().len());
-            let text = &facts.source()[line_start..line_end];
+            // The terminator is not on the line: the column just past the last
+            // character may name it, no column beyond that exists.
+            let text = facts.source()[line_start..line_end].trim_end_matches(['\n', '\r']);
             let skipped = column
                 .checked_sub(1)
                 .ok_or(PointSelectionRefusal::NoNodeAtPosition)?;
@@ -217,10 +219,10 @@ pub fn select_program_point(
             return Err(PointSelectionRefusal::ProcedureUnavailable(cause));
         }
     }
-    let mut mapped: Vec<(u32, ProgramPointHandle)> = Vec::new();
-    for &node_id in &candidates {
+    let points_of = |node_id: u32| -> Result<Vec<ProgramPointHandle>, PointSelectionRefusal> {
         let identity = StructuralNodeIdentity::new(facts.source_identity(), node_id);
         let is_await = facts.node(node_id).kind == NormalizedKind::Await;
+        let mut points = Vec::new();
         for semantics in artifact.procedures().iter() {
             let ids = source_mapped_points(semantics, identity, is_await, &mut |_| {
                 !cancellation.is_cancelled()
@@ -232,13 +234,30 @@ pub fn select_program_point(
                 .procedure_handle(semantics.id())
                 .expect("an artifact owns its procedures");
             for id in ids {
-                mapped.push((
-                    node_id,
+                points.push(
                     procedure
                         .point_handle(id)
                         .expect("a procedure owns its points"),
-                ));
+                );
             }
+        }
+        Ok(points)
+    };
+    let mut mapped: Vec<(u32, ProgramPointHandle)> = Vec::new();
+    for &node_id in &candidates {
+        for point in points_of(node_id)? {
+            mapped.push((node_id, point));
+        }
+    }
+    // The `recv.name` of a method call is not evaluated as a value of its own
+    // when it maps to no point: the call is what the position names, if `role`
+    // admits the call.
+    if let ([], [only]) = (mapped.as_slice(), candidates.as_slice())
+        && let Some(call) = method_call_of_callee_expression(&facts, *only)
+        && role_admits(&role, &facts, call)
+    {
+        for point in points_of(call)? {
+            mapped.push((call, point));
         }
     }
 
@@ -420,4 +439,23 @@ fn role_admits(role: &SiteRole, facts: &FileFacts, id: u32) -> bool {
             })
         }
     }
+}
+
+/// The call `recv.name(..)` when `id` is its `recv.name` expression: the
+/// call's receiver and callee name are role edges, and the expression must
+/// contain the callee name. A node whose parent is not that call is not one.
+/// Syntax alone does not say the expression is never evaluated (a Go `s.F()`
+/// with a function-valued field loads `s.F`), so the selection reads it as the
+/// call only when it maps to no point of its own.
+fn method_call_of_callee_expression(facts: &FileFacts, id: u32) -> Option<u32> {
+    let node = facts.node(id);
+    let call = node
+        .parent
+        .filter(|&parent| facts.node(parent).kind == NormalizedKind::Call)?;
+    let span = node.span();
+    (facts.role_targets(call, Role::Receiver).next().is_some()
+        && facts.role_targets(call, Role::Callee).any(|callee| {
+            span.start_byte <= callee.span.start_byte && callee.span.end_byte <= span.end_byte
+        }))
+    .then_some(call)
 }

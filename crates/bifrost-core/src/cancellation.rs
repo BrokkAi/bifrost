@@ -1,3 +1,4 @@
+use smallvec::SmallVec;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +77,113 @@ pub struct CancellationToken {
     timeout_after_checks: Option<Arc<AtomicUsize>>,
     #[cfg(any(test, feature = "test-support"))]
     soft_deadline_after_checks: Option<Arc<AtomicUsize>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct NodeKey {
+    pointers: [usize; 8],
+    deadline: Option<Instant>,
+    soft_deadline: Option<Instant>,
+    soft_deadline_stops: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    counters: [usize; 4],
+}
+
+fn ptr<T: ?Sized>(value: &Arc<T>) -> usize {
+    Arc::as_ptr(value) as *const () as usize
+}
+
+impl CancellationToken {
+    fn node_key(&self) -> NodeKey {
+        NodeKey {
+            pointers: [
+                ptr(&self.cancelled),
+                ptr(&self.cancel_wakes),
+                ptr(&self.observed),
+                ptr(&self.timed_out),
+                ptr(&self.phase),
+                ptr(&self.timeout_phase),
+                self.parent.as_ref().map_or(0, ptr),
+                self.additional_parent.as_ref().map_or(0, ptr),
+            ],
+            deadline: self.deadline,
+            soft_deadline: self.soft_deadline,
+            soft_deadline_stops: self.soft_deadline_stops,
+            #[cfg(any(test, feature = "test-support"))]
+            counters: [
+                self.cancel_after_checks.as_ref().map_or(0, ptr),
+                self.timeout_after_checks.as_ref().map_or(0, ptr),
+                self.soft_deadline_after_checks.as_ref().map_or(0, ptr),
+                ptr(&self.cancel_after_checks_tripped),
+            ],
+        }
+    }
+
+    fn nodes(&self) -> impl Iterator<Item = &CancellationToken> {
+        let mut current = Some(self);
+        let mut pending: SmallVec<[&CancellationToken; 8]> = SmallVec::new();
+        // Small compositions stay inline; a large one moves to a hash set so
+        // one poll stays linear in the number of unique nodes.
+        let mut seen: SmallVec<[NodeKey; 8]> = SmallVec::new();
+        let mut seen_large: Option<std::collections::HashSet<NodeKey>> = None;
+        let mut first_visit = move |key: NodeKey| -> bool {
+            if let Some(large) = &mut seen_large {
+                return large.insert(key);
+            }
+            if seen.contains(&key) {
+                return false;
+            }
+            if seen.len() < seen.inline_size() {
+                seen.push(key);
+            } else {
+                let mut large: std::collections::HashSet<NodeKey> = seen.drain(..).collect();
+                large.insert(key);
+                seen_large = Some(large);
+            }
+            true
+        };
+        std::iter::from_fn(move || {
+            if let Some(token) = current.take() {
+                if token.additional_parent.is_none() {
+                    current = token.parent.as_deref();
+                    return Some(token);
+                }
+                pending.push(token);
+            }
+            while let Some(token) = pending.pop() {
+                if !first_visit(token.node_key()) {
+                    continue;
+                }
+                if let Some(other) = token.additional_parent.as_deref() {
+                    pending.push(other);
+                }
+                if let Some(parent) = token.parent.as_deref() {
+                    pending.push(parent);
+                }
+                return Some(token);
+            }
+            None
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Decrement a failpoint counter at most once per check call. Every token
+/// that shares the counter sees that one decrement's result, so a counter
+/// that trips during the call trips for each of its holders.
+fn decrement_once(counter: &Arc<AtomicUsize>, seen: &mut Vec<(usize, bool)>) -> bool {
+    let key = ptr(counter);
+    if let Some(&(_, tripped)) = seen.iter().find(|(seen_key, _)| *seen_key == key) {
+        return tripped;
+    }
+    let tripped = counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            value.checked_sub(1)
+        })
+        .unwrap_or(0)
+        <= 1;
+    seen.push((key, tripped));
+    tripped
 }
 
 struct CancellationWake(Arc<dyn Fn() + Send + Sync>);
@@ -221,8 +329,7 @@ impl CancellationToken {
     ) -> CancellationWakeRegistration {
         let wake = Arc::new(CancellationWake(Arc::new(wake)));
         let mut signals = Vec::<Arc<Mutex<Vec<Weak<CancellationWake>>>>>::new();
-        let mut pending = vec![self];
-        while let Some(token) = pending.pop() {
+        for token in self.nodes() {
             if !signals
                 .iter()
                 .any(|signal| Arc::ptr_eq(signal, &token.cancel_wakes))
@@ -233,12 +340,6 @@ impl CancellationToken {
                     .expect("cancellation wake mutex poisoned")
                     .push(Arc::downgrade(&wake));
                 signals.push(Arc::clone(&token.cancel_wakes));
-                if let Some(parent) = &token.parent {
-                    pending.push(parent);
-                }
-                if let Some(parent) = &token.additional_parent {
-                    pending.push(parent);
-                }
             }
         }
         CancellationWakeRegistration { wake, signals }
@@ -320,9 +421,11 @@ impl CancellationToken {
         let same_signal = Arc::ptr_eq(&self.cancelled, &other.cancelled)
             && self.deadline == other.deadline
             && self.soft_deadline == other.soft_deadline;
+        let parent = Arc::new(self.clone());
+        let additional_parent = (!same_signal).then(|| Arc::new(other.clone()));
         Self {
-            parent: Some(Arc::new(self.clone())),
-            additional_parent: (!same_signal).then(|| Arc::new(other.clone())),
+            parent: Some(parent),
+            additional_parent,
             ..Self::default()
         }
     }
@@ -450,24 +553,12 @@ impl CancellationToken {
     }
 
     fn recorded_timeout_phase(&self) -> Option<String> {
-        // Snapshot this token's record and drop its guard before walking the
-        // parents: `child()` shares both phase mutexes with its parent, so a
-        // recursion that held this lock would relock the same mutex on this
-        // thread and deadlock `deadline_phase()` (#16558).
-        let own = self
-            .timeout_phase
-            .lock()
-            .expect("cancellation timeout phase lock poisoned")
-            .clone();
-        own.or_else(|| {
-            self.parent
-                .as_ref()
-                .and_then(|parent| parent.recorded_timeout_phase())
-        })
-        .or_else(|| {
-            self.additional_parent
-                .as_ref()
-                .and_then(|parent| parent.recorded_timeout_phase())
+        self.nodes().find_map(|token| {
+            token
+                .timeout_phase
+                .lock()
+                .expect("cancellation timeout phase lock poisoned")
+                .clone()
         })
     }
 
@@ -506,16 +597,22 @@ impl CancellationToken {
     /// This observes the grant without polling cancellation or recording a read.
     pub fn remaining_time(&self) -> Option<Duration> {
         let now = Instant::now();
-        let mut deadline = None::<Instant>;
-        let mut pending = vec![self];
-        while let Some(token) = pending.pop() {
-            if let Some(value) = token.deadline {
-                deadline = Some(deadline.map_or(value, |current| current.min(value)));
+        self.nodes()
+            .filter_map(|token| token.deadline)
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    /// Time until this token can stop, including stopping soft deadlines.
+    pub fn remaining_stopping_time(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut earliest = self.nodes().filter_map(|token| token.deadline).min();
+        for token in self.nodes().filter(|token| token.soft_deadline_stops) {
+            for deadline in token.nodes().filter_map(|node| node.soft_deadline) {
+                earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
             }
-            pending.extend(token.parent.as_deref());
-            pending.extend(token.additional_parent.as_deref());
         }
-        deadline.map(|deadline| deadline.saturating_duration_since(now))
+        earliest.map(|deadline| deadline.saturating_duration_since(now))
     }
 
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
@@ -558,40 +655,38 @@ impl CancellationToken {
     #[doc(hidden)]
     pub fn soft_deadline_passed_unrecorded(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(remaining) = &self.soft_deadline_after_checks {
-            let previous = remaining
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                    value.checked_sub(1)
-                })
-                .unwrap_or(0);
-            if previous <= 1 {
+        let mut seen = Vec::new();
+        self.soft_deadline_passed_with_seen(
+            #[cfg(any(test, feature = "test-support"))]
+            &mut seen,
+        )
+    }
+
+    fn soft_deadline_passed_with_seen(
+        &self,
+        #[cfg(any(test, feature = "test-support"))] seen: &mut Vec<(usize, bool)>,
+    ) -> bool {
+        self.nodes().any(|token| {
+            #[cfg(any(test, feature = "test-support"))]
+            if token
+                .soft_deadline_after_checks
+                .as_ref()
+                .is_some_and(|counter| decrement_once(counter, seen))
+            {
                 return true;
             }
-        }
-        self.soft_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.soft_deadline_passed_unrecorded())
-            || self
-                .additional_parent
-                .as_ref()
-                .is_some_and(|parent| parent.soft_deadline_passed_unrecorded())
+            token
+                .soft_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        })
     }
 
     /// Whether cancellation was triggered by this token's wall-clock deadline.
     #[track_caller]
     pub fn is_timed_out(&self) -> bool {
-        let timed_out = self.timed_out.load(Ordering::Acquire)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_timed_out())
-            || self
-                .additional_parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_timed_out());
+        let timed_out = self
+            .nodes()
+            .any(|token| token.timed_out.load(Ordering::Acquire));
         if timed_out {
             crate::analyzer::execution_census::note_stop_observed();
             crate::analyzer::carried_context::mark_observed("token");
@@ -608,16 +703,10 @@ impl CancellationToken {
     }
 
     fn cancellation_observed_at(&self, now: Instant) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-            || self.deadline.is_some_and(|deadline| now >= deadline)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.cancellation_observed_at(now))
-            || self
-                .additional_parent
-                .as_ref()
-                .is_some_and(|parent| parent.cancellation_observed_at(now))
+        self.nodes().any(|token| {
+            token.cancelled.load(Ordering::Acquire)
+                || token.deadline.is_some_and(|deadline| now >= deadline)
+        })
     }
 
     #[track_caller]
@@ -641,44 +730,40 @@ impl CancellationToken {
     /// and the walk covers every chain, so a host whose flag is set when the
     /// check runs is marked even when a nearer token also fires (#16036).
     fn check_cancelled_marking_observed(&self) -> bool {
-        // Not short-circuited: every token in the chain is read exactly once.
-        let own = self.check_own_marking_observed();
-        let parent = self
-            .parent
-            .as_ref()
-            .is_some_and(|parent| parent.check_cancelled_marking_observed());
-        let additional = self
-            .additional_parent
-            .as_ref()
-            .is_some_and(|parent| parent.check_cancelled_marking_observed());
-        own | parent | additional
+        #[cfg(any(test, feature = "test-support"))]
+        let mut seen = Vec::new();
+        let mut result = false;
+        for token in self.nodes() {
+            result |= token.check_own_marking_observed(
+                #[cfg(any(test, feature = "test-support"))]
+                &mut seen,
+            );
+        }
+        result
     }
 
-    fn check_own_marking_observed(&self) -> bool {
+    fn check_own_marking_observed(
+        &self,
+        #[cfg(any(test, feature = "test-support"))] seen: &mut Vec<(usize, bool)>,
+    ) -> bool {
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(remaining) = &self.timeout_after_checks {
-            let previous = remaining
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                    value.checked_sub(1)
-                })
-                .unwrap_or(0);
-            if previous <= 1 {
-                self.record_timeout();
-                self.cancel();
-            }
+        if self
+            .timeout_after_checks
+            .as_ref()
+            .is_some_and(|counter| decrement_once(counter, seen))
+        {
+            self.record_timeout();
+            self.cancel();
         }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(remaining) = &self.cancel_after_checks {
-            let previous = remaining
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                    value.checked_sub(1)
-                })
-                .unwrap_or(0);
-            if previous <= 1 {
-                self.cancel_after_checks_tripped
-                    .store(true, Ordering::Release);
-                self.cancel();
-            }
+        if self
+            .cancel_after_checks
+            .as_ref()
+            .is_some_and(|counter| decrement_once(counter, seen))
+        {
+            self.cancel_after_checks_tripped
+                .store(true, Ordering::Release);
+            self.cancel();
         }
         // Check the deadline before the shared explicit-cancellation flag.
         // An MCP client can send `notifications/cancelled` at the same moment
@@ -694,7 +779,12 @@ impl CancellationToken {
             self.observed.store(true, Ordering::Release);
             return true;
         }
-        if self.soft_deadline_stops && self.soft_deadline_passed_unrecorded() {
+        if self.soft_deadline_stops
+            && self.soft_deadline_passed_with_seen(
+                #[cfg(any(test, feature = "test-support"))]
+                seen,
+            )
+        {
             self.cancel();
             self.observed.store(true, Ordering::Release);
             return true;
@@ -728,11 +818,35 @@ impl CancellationToken {
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
+    pub fn cancel_after_checks_remaining_for_test(&self) -> Option<usize> {
+        self.cancel_after_checks
+            .as_ref()
+            .map(|counter| counter.load(Ordering::Acquire))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_cancel_after_checks_for_test(&self, checks: usize) {
+        self.cancel_after_checks
+            .as_ref()
+            .expect("test cancellation counter must be configured")
+            .store(checks, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn timeout_after_checks_for_test(checks: usize) -> Self {
         Self {
             timeout_after_checks: Some(Arc::new(AtomicUsize::new(checks))),
             ..Self::default()
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn timeout_now_for_test(&self) {
+        self.record_timeout();
+        self.cancel();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -749,6 +863,172 @@ impl CancellationToken {
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#20426: shared soft counter must stop and acknowledge both children")]
+    fn dag_shared_soft_counter_stops_both_children() {
+        let root = CancellationToken::soft_deadline_after_checks_for_test(1);
+        let left = root.child_stopping_at_soft_deadline();
+        let right = root.child_stopping_at_soft_deadline();
+        let combined = left.combined_with(&right);
+        assert!(combined.is_cancelled());
+        assert!(left.cancellation_acknowledged());
+        assert!(right.cancellation_acknowledged());
+        assert!(!root.is_cancelled());
+        assert!(!root.is_timed_out());
+    }
+
+    #[test]
+    #[hardwon("#20426: successive compositions retained quadratic ancestor lists")]
+    fn dag_successive_compositions() {
+        let mut token = CancellationToken::new();
+        let mut middle = None;
+        for i in 0..1000 {
+            let fresh = CancellationToken::new();
+            if i == 500 {
+                middle = Some(fresh.clone());
+            }
+            token = token.combined_with(&fresh);
+        }
+        assert!(!token.is_cancelled());
+        assert_eq!(token.remaining_time(), None);
+        assert_eq!(token.deadline_phase(), None);
+        let _registration = token.register_cancel_wake(|| {});
+        middle.unwrap().cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    #[hardwon("#20426: shared counters were decremented twice through a diamond")]
+    fn dag_shared_counters_once() {
+        for kind in 0..3 {
+            let root = match kind {
+                0 => CancellationToken::cancel_after_checks_for_test(3),
+                1 => CancellationToken::timeout_after_checks_for_test(3),
+                _ => CancellationToken::soft_deadline_after_checks_for_test(3),
+            };
+            let diamond = root.child().combined_with(&root.child());
+            if kind == 2 {
+                assert!(!diamond.soft_deadline_passed_unrecorded());
+            } else {
+                assert!(!diamond.is_cancelled());
+            }
+            let counter = match kind {
+                0 => &root.cancel_after_checks,
+                1 => &root.timeout_after_checks,
+                _ => &root.soft_deadline_after_checks,
+            }
+            .as_ref()
+            .unwrap();
+            assert_eq!(counter.load(Ordering::Acquire), 2);
+        }
+    }
+
+    #[test]
+    #[hardwon("#20426: overlapping Fibonacci ancestry made every walker exponential")]
+    fn dag_fibonacci_walkers() {
+        let root = CancellationToken::new();
+        let mut a = root.clone();
+        let mut b = CancellationToken::new();
+        for _ in 2..=35 {
+            let next = b.combined_with(&a);
+            a = b;
+            b = next;
+        }
+        assert!(!b.is_cancelled());
+        assert!(!b.cancellation_observed());
+        assert!(!b.is_timed_out());
+        assert_eq!(b.remaining_time(), None);
+        assert_eq!(b.deadline_phase(), None);
+        assert_eq!(b.recorded_timeout_phase(), None);
+        assert!(!b.soft_deadline_passed_unrecorded());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&wakes);
+        let _registration = b.register_cancel_wake(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        root.cancel();
+        assert!(b.is_cancelled());
+        assert!(b.cancellation_observed());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[hardwon("#20426: shared counters on distinct deadline clones were advanced twice")]
+    fn dag_distinct_deadlines_and_shared_counters() {
+        for kind in 0..2 {
+            let root = if kind == 0 {
+                CancellationToken::cancel_after_checks_for_test(3)
+            } else {
+                CancellationToken::timeout_after_checks_for_test(3)
+            };
+            let later = root
+                .clone()
+                .with_deadline(Instant::now() + Duration::from_secs(60));
+            let earlier = root
+                .clone()
+                .with_deadline(Instant::now() + Duration::from_secs(30));
+            let combined = later.combined_with(&earlier);
+            assert!(combined.remaining_time().unwrap() <= Duration::from_secs(30));
+            assert!(!combined.is_cancelled());
+            let counter = if kind == 0 {
+                &root.cancel_after_checks
+            } else {
+                &root.timeout_after_checks
+            }
+            .as_ref()
+            .unwrap();
+            assert_eq!(counter.load(Ordering::Acquire), 2);
+        }
+    }
+
+    #[test]
+    #[hardwon("#20426: diamond traversal must acknowledge both fired branches (#16036)")]
+    fn dag_acknowledges_both_branches() {
+        let root = CancellationToken::new();
+        let left = root.child();
+        let right = root.child();
+        let combined = left.combined_with(&right);
+        left.cancel();
+        right.cancel();
+        assert!(combined.is_cancelled());
+        assert!(left.cancellation_acknowledged());
+        assert!(right.cancellation_acknowledged());
+    }
+
+    #[test]
+    #[hardwon("#20426: soft stops must remain local in overlapping ancestry")]
+    fn dag_soft_stop_stays_local() {
+        let root = CancellationToken::new().with_soft_deadline(Instant::now());
+        let child = root.child_stopping_at_soft_deadline();
+        let combined = child.combined_with(&root.child());
+        assert!(combined.is_cancelled());
+        assert!(child.cancellation_acknowledged());
+        assert!(!root.is_cancelled());
+        assert!(!root.is_timed_out());
+    }
+
+    #[test]
+    #[hardwon("#20426: combined observers must remain attached to the first token")]
+    fn dag_observers_preserved() {
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&phases);
+        let results = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&results);
+        let first = CancellationToken::new()
+            .with_phase_sink(move |p| out.lock().unwrap().push(p.to_owned()))
+            .with_result_sink(move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+        let combined = first.combined_with_observing_self(&CancellationToken::new());
+        let _guard = combined.enter_phase("work");
+        assert_eq!(first.phase().as_deref(), Some("work"));
+        combined.record_timeout();
+        assert_eq!(first.deadline_phase().as_deref(), Some("work"));
+        combined.publish_result("x", serde_json::Value::Null);
+        assert_eq!(*phases.lock().unwrap(), ["work"]);
+        assert_eq!(results.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     #[hardwon(

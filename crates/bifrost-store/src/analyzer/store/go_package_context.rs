@@ -323,6 +323,36 @@ pub(crate) fn go_context_status_on(
     })
 }
 
+fn omitted_go_context_input<'a>(
+    project: &dyn Project,
+    listing: &'a brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+    is_configuration: impl Fn(&Path) -> bool,
+) -> Option<&'a brokk_bifrost_core::analyzer::project::WorkspaceFileOmission> {
+    use brokk_bifrost_core::analyzer::project::{
+        ListingOmissionMatcher, WorkspaceFileOmissionReason,
+    };
+    let mut matcher = ListingOmissionMatcher::new(listing.omissions());
+    let mut rows: Vec<_> = listing.omissions().iter().collect();
+    rows.sort_unstable();
+    rows.into_iter().find(|row| {
+        if row.reason == WorkspaceFileOmissionReason::Symlink
+            && listing
+                .files()
+                .contains(&brokk_bifrost_core::analyzer::ProjectFile::new(
+                    project.root(),
+                    &row.path,
+                ))
+        {
+            return false;
+        }
+        matcher.omission_may_hide(
+            row,
+            |_| true,
+            |path| is_configuration(path) || Language::from_path(path) == Language::Go,
+        )
+    })
+}
+
 impl AnalyzerStore {
     /// Observe the disk input domain against the exact selected revision.
     /// Fresh inventory and content identities detect ordinary concurrent edits;
@@ -340,7 +370,18 @@ impl AnalyzerStore {
         }
         let incarnation = self.capture_workspace_projection_incarnation(snapshot)?;
         project.invalidate_cached_file_listing();
-        let files = project.all_files_shared()?;
+        let listing = project.all_files_with_omissions()?;
+        if let Some(omission) = omitted_go_context_input(project, &listing, |path| {
+            WorkspaceConfigurationInput::is_native_input(Language::Go, path)
+        }) {
+            return Ok(GoInputObservationOutcome::InputsChanged(
+                GoInputChange::Unlisted {
+                    kind: "omitted Go input".to_owned(),
+                    path: omission.path.to_string_lossy().into_owned(),
+                },
+            ));
+        }
+        let files = listing.files();
         let mut configuration = files
             .iter()
             .filter(|file| {
@@ -350,7 +391,7 @@ impl AnalyzerStore {
             .collect::<BTreeSet<_>>();
         WorkspaceConfigurationInput::include_native_metadata_paths(
             project,
-            &files,
+            files,
             Language::Go,
             &mut configuration,
         )?;
@@ -2678,6 +2719,64 @@ impl AnalyzerStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: Go context observation certified an omitted input inventory"
+    )]
+    fn go_context_listing_omissions_cover_links() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
+        };
+        use std::{path::PathBuf, sync::Arc};
+        let root = tempfile::tempdir().unwrap();
+        for (reason, path, entries, admitted, expected) in [
+            (
+                R::SymlinkToDirectory,
+                "link",
+                Some(vec!["go.mod"]),
+                false,
+                true,
+            ),
+            (
+                R::SymlinkToDirectory,
+                "link",
+                Some(vec!["README.md"]),
+                false,
+                false,
+            ),
+            (R::SymlinkToDirectory, "link", None, false, true),
+            (R::DanglingSymlink, "go.mod", None, false, true),
+            (R::DanglingSymlink, "missing-directory", None, false, false),
+            (R::DanglingSymlink, "notes.txt", None, false, false),
+            (R::DanglingSymlink, "foo.go", None, false, true),
+            (R::UnreadableSymlink, "unknown-link", None, false, true),
+            (R::Symlink, "go.mod", None, true, false),
+            (R::Symlink, "pkg.go", None, false, true),
+        ] {
+            let row = WorkspaceFileOmission {
+                path: path.into(),
+                reason,
+                link_target: (reason == R::SymlinkToDirectory && entries.is_some())
+                    .then(|| PathBuf::from("target")),
+                bounded: None,
+                directory_entries: entries.map(|items| {
+                    Arc::from(items.into_iter().map(PathBuf::from).collect::<Vec<_>>())
+                }),
+            };
+            let files = if admitted {
+                vec![PathBuf::from(path)]
+            } else {
+                vec![]
+            };
+            let project = FileSetProject::from_listing(root.path(), files, vec![row]);
+            let listing = project.all_files_with_omissions().unwrap();
+            // Standalone store tests do not link Go's language hook.
+            let omission = super::omitted_go_context_input(&project, &listing, |path| {
+                path.file_name().is_some_and(|name| name == "go.mod")
+            });
+            assert_eq!(omission.is_some(), expected, "{reason:?}: {path}");
+        }
+    }
 
     use super::*;
 

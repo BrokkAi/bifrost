@@ -23,6 +23,18 @@ fn epoch_for_policy(
 ) -> String {
     let base = brokk_bifrost_resolution_api::backend::store_backend()
         .base_epoch_for(language, ts_language);
+    admitted_epoch(base, policy)
+}
+
+/// Wraps a grammar/query base epoch the way [`epoch_for`] does, so upgrade
+/// tests can seed the production epoch that an older base produced.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn epoch_for_base(base: &str) -> String {
+    admitted_epoch(base, SourceAdmissionPolicy::current())
+}
+
+fn admitted_epoch(base: &str, policy: SourceAdmissionPolicy) -> String {
     // #5408 bound C++ generations to the admission policy; #4479 added
     // JavaScript and TypeScript, and #10694 every language.
     let mut hasher = CanonicalHasher::new(b"bifrost-admission-analysis-epoch:v1");

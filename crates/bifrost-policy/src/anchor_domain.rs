@@ -26,16 +26,13 @@ pub(crate) fn positive_anchor_languages(policy: &LoadedPolicy) -> Option<BTreeSe
 }
 
 /// Selection-local disjointness can additionally prove enclosing declarations
-/// stay in the seed file. Keep this separate from evaluation observers: those
-/// run for whole-workspace requests too.
+/// stay in the seed file and narrow intersections via declaration-output arms.
+/// Keep this separate from evaluation observers: those run for whole-workspace
+/// requests too.
 pub(crate) fn selected_disjoint_anchor_languages(
     policy: &LoadedPolicy,
 ) -> Option<BTreeSet<Language>> {
-    positive_anchor_languages_using(policy, |plan| {
-        query_anchor_languages_using(plan, |step| {
-            matches!(step, QueryStep::EnclosingDecl) || output_stays_at_seed(step)
-        })
-    })
+    positive_anchor_languages_using(policy, selected_disjoint_query_anchor_languages)
 }
 
 fn positive_anchor_languages_using(
@@ -107,29 +104,26 @@ pub(crate) fn primary_relational_binding(policy: &LoadedPolicy) -> Option<&RowBi
         .map(|binding| &binding.name)
 }
 
-fn query_anchor_languages(plan: &CodeQueryPlan) -> Option<BTreeSet<Language>> {
-    query_anchor_languages_using(plan, output_stays_at_seed)
+fn seed_anchor_languages(
+    seed: &brokk_bifrost_rql_api::query::CodeQuerySeed,
+) -> Option<BTreeSet<Language>> {
+    if seed.languages.is_empty()
+        || seed.languages.contains(&Language::None)
+        || (!seed.positive_capture_names().is_empty()
+            && !brokk_bifrost_rql_api::structural::search::seed_is_value_local(seed))
+    {
+        None
+    } else {
+        Some(seed.languages.iter().copied().collect())
+    }
 }
 
-fn query_anchor_languages_using(
-    plan: &CodeQueryPlan,
-    stays_at_seed: fn(&QueryStep) -> bool,
-) -> Option<BTreeSet<Language>> {
-    if !plan.steps.iter().all(stays_at_seed) {
+fn query_anchor_languages(plan: &CodeQueryPlan) -> Option<BTreeSet<Language>> {
+    if !plan.steps.iter().all(output_stays_at_seed) {
         return None;
     }
     match &plan.source {
-        CodeQueryPlanSource::Seed(seed) => {
-            if seed.languages.is_empty()
-                || seed.languages.contains(&Language::None)
-                || (!seed.positive_capture_names().is_empty()
-                    && !brokk_bifrost_rql_api::structural::search::seed_is_value_local(seed))
-            {
-                None
-            } else {
-                Some(seed.languages.iter().copied().collect())
-            }
-        }
+        CodeQueryPlanSource::Seed(seed) => seed_anchor_languages(seed),
         CodeQueryPlanSource::Set { op, branches } => match op {
             SetOperator::Union => {
                 if branches.is_empty() {
@@ -137,7 +131,7 @@ fn query_anchor_languages_using(
                 }
                 let mut languages = BTreeSet::new();
                 for branch in branches {
-                    languages.extend(query_anchor_languages_using(branch, stays_at_seed)?);
+                    languages.extend(query_anchor_languages(branch)?);
                 }
                 Some(languages)
             }
@@ -146,8 +140,101 @@ fn query_anchor_languages_using(
             // structural/call-shape/call-binding values this does not change
             // its file. The other branches decide membership, not placement.
             SetOperator::Intersect | SetOperator::Except => {
-                query_anchor_languages_using(branches.first()?, stays_at_seed)
+                query_anchor_languages(branches.first()?)
             }
+        },
+        CodeQueryPlanSource::Occurrences(_)
+        | CodeQueryPlanSource::Scopes(_)
+        | CodeQueryPlanSource::Bindings(_)
+        | CodeQueryPlanSource::Paths(_)
+        | CodeQueryPlanSource::GenerationSites(_)
+        | CodeQueryPlanSource::Exports(_)
+        | CodeQueryPlanSource::ConfigurationFacts(_)
+        | CodeQueryPlanSource::DependencyEvidence(_)
+        | CodeQueryPlanSource::CallReachability(_)
+        | CodeQueryPlanSource::Correlate(_)
+        | CodeQueryPlanSource::RequireBoth(_)
+        | CodeQueryPlanSource::Join(_) => None,
+    }
+}
+
+fn selected_disjoint_step_stays_at_seed(step: &QueryStep) -> bool {
+    matches!(step, QueryStep::EnclosingDecl) || output_stays_at_seed(step)
+}
+
+/// Whether every surviving row of `plan` is a `PipelineValue::Declaration`.
+/// This checks output shape only; callers must pair it with
+/// `selected_disjoint_query_anchor_languages`, which returns `None` after any
+/// step that can leave the seed file.
+fn plan_outputs_declaration(plan: &CodeQueryPlan) -> bool {
+    match plan
+        .steps
+        .iter()
+        .rev()
+        .find(|step| !matches!(step, QueryStep::Filter(..)))
+    {
+        Some(QueryStep::EnclosingDecl) => true,
+        Some(_) => false,
+        None => match &plan.source {
+            CodeQueryPlanSource::Set {
+                op: SetOperator::Union,
+                branches,
+            } => !branches.is_empty() && branches.iter().all(plan_outputs_declaration),
+            CodeQueryPlanSource::Set {
+                op: SetOperator::Except,
+                branches,
+            } => branches.first().is_some_and(plan_outputs_declaration),
+            CodeQueryPlanSource::Set {
+                op: SetOperator::Intersect,
+                branches,
+            } => !branches.is_empty() && branches.iter().any(plan_outputs_declaration),
+            _ => false,
+        },
+    }
+}
+
+fn selected_disjoint_query_anchor_languages(plan: &CodeQueryPlan) -> Option<BTreeSet<Language>> {
+    if !plan.steps.iter().all(selected_disjoint_step_stays_at_seed) {
+        return None;
+    }
+    match &plan.source {
+        CodeQueryPlanSource::Seed(seed) => seed_anchor_languages(seed),
+        CodeQueryPlanSource::Set { op, branches } => match op {
+            SetOperator::Union => {
+                if branches.is_empty() {
+                    return None;
+                }
+                let mut languages = BTreeSet::new();
+                for branch in branches {
+                    languages.extend(selected_disjoint_query_anchor_languages(branch)?);
+                }
+                Some(languages)
+            }
+            // Declaration intersection matches on `DeclarationValue` (`CodeUnit`,
+            // whose equality compares `source: ProjectFile`, plus exact range)
+            // and merges only `structural_kind`. Any declaration-output branch
+            // whose own bound stays in its seed file therefore upper-bounds
+            // every surviving row's file, even when an earlier branch can cross
+            // files or languages.
+            SetOperator::Intersect => {
+                let (first, rest) = branches.split_first()?;
+                let mut bound = selected_disjoint_query_anchor_languages(first);
+                for branch in rest {
+                    if plan_outputs_declaration(branch)
+                        && let Some(branch_languages) =
+                            selected_disjoint_query_anchor_languages(branch)
+                    {
+                        bound = Some(match bound {
+                            Some(existing) => {
+                                existing.intersection(&branch_languages).copied().collect()
+                            }
+                            None => branch_languages,
+                        });
+                    }
+                }
+                bound.filter(|languages| !languages.is_empty())
+            }
+            SetOperator::Except => selected_disjoint_query_anchor_languages(branches.first()?),
         },
         CodeQueryPlanSource::Occurrences(_)
         | CodeQueryPlanSource::Scopes(_)
@@ -184,6 +271,7 @@ fn output_stays_at_seed(step: &QueryStep) -> bool {
         | QueryStep::CppFacts(..)
         | QueryStep::EnclosingDecl
         | QueryStep::ContractCases { .. }
+        | QueryStep::ValueTransfers { .. }
         | QueryStep::GuardedPaths { .. }
         | QueryStep::ProcedureOf
         | QueryStep::ProgramPointOf
@@ -625,5 +713,93 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn selected_disjoint_intersect_uses_seed_local_declaration_later_branch() {
+        let parse = |selector: &str| {
+            let source = format!(
+                r#"(policy :schema-version 1 :id "test.anchor-intersect" :name "Intersect" :message "Match" :severity warning
+                  :analysis (analysis :type match :selector (rql :schema-version 1 {selector})))"#
+            );
+            let registry =
+                crate::test_support::registry_with_policy("intersect.rqlp", &source, "valid");
+            let policy = registry.policies().next().unwrap();
+            (
+                positive_anchor_languages(policy),
+                selected_disjoint_anchor_languages(policy),
+            )
+        };
+
+        let python_occ = r#"(occurrence-target
+            (occurrences-in :class reference :role member_position
+              (language python (call :callee (name "append")))))"#;
+        let bounded = format!(
+            "(except (intersect {python_occ} (enclosing-decl (language python (assignment)))) {python_occ})"
+        );
+        assert_eq!(
+            parse(&bounded),
+            (None, Some(BTreeSet::from([Language::Python])))
+        );
+
+        // Output shape alone is insufficient: a later EnclosingDecl wrapped
+        // around a step that can leave the seed file must not bound the intersect.
+        let nonlocal_occ = format!(
+            "(intersect {python_occ} (enclosing-decl (occurrences-of :class reference {python_occ})))"
+        );
+        assert_eq!(parse(&nonlocal_occ), (None, None));
+        let nonlocal_call_sites = format!(
+            "(intersect {python_occ} (enclosing-decl (call-sites-to (enclosing-decl (language python (function))))))"
+        );
+        assert_eq!(parse(&nonlocal_call_sites), (None, None));
+        // Also cover the direct plan shape `EnclosingDecl(OccurrenceTarget(...))`
+        // bypassing inline step-type validation.
+        let occ_plan = CodeQuery::from_sexp(python_occ).unwrap().plan;
+        let mut synthetic_later = occ_plan.clone();
+        synthetic_later.steps.push(QueryStep::EnclosingDecl);
+        assert!(plan_outputs_declaration(&synthetic_later));
+        assert_eq!(
+            selected_disjoint_query_anchor_languages(&synthetic_later),
+            None
+        );
+        let synthetic_intersect = CodeQueryPlan {
+            source: CodeQueryPlanSource::Set {
+                op: SetOperator::Intersect,
+                branches: vec![occ_plan, synthetic_later],
+            },
+            steps: Vec::new(),
+        };
+        assert_eq!(
+            selected_disjoint_query_anchor_languages(&synthetic_intersect),
+            None
+        );
+
+        // Disjoint declaration intersections fail closed to None even if a third
+        // branch repeats one of the languages.
+        let disjoint = "(intersect (enclosing-decl (language python (assignment))) (enclosing-decl (language rust (function))))";
+        assert_eq!(parse(disjoint), (None, None));
+        let three_way_disjoint = "(intersect (enclosing-decl (language java (class))) (enclosing-decl (language python (assignment))) (enclosing-decl (language python (assignment))))";
+        assert_eq!(parse(three_way_disjoint), (None, None));
+
+        // A later non-declaration arm cannot bound an unknown first arm (even on
+        // an unvalidated mixed-row-kind plan).
+        let structural_later = CodeQuery::from_sexp("(language python (assignment))")
+            .unwrap()
+            .plan;
+        assert!(!plan_outputs_declaration(&structural_later));
+        let non_decl_intersect = CodeQueryPlan {
+            source: CodeQueryPlanSource::Set {
+                op: SetOperator::Intersect,
+                branches: vec![
+                    CodeQuery::from_sexp(python_occ).unwrap().plan,
+                    structural_later,
+                ],
+            },
+            steps: Vec::new(),
+        };
+        assert_eq!(
+            selected_disjoint_query_anchor_languages(&non_decl_intersect),
+            None
+        );
     }
 }

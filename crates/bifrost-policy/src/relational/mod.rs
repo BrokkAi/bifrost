@@ -33,12 +33,12 @@ pub use coverage::{
     RelationalObligationKind,
 };
 pub(crate) use coverage::{FilePartitionedCoverage, FilePartitionedInput};
-pub(crate) use eval::evaluate_plan_ir_with_owner_inputs;
 pub use eval::{
     MAX_VIOLATION_REPRESENTATIVE_TUPLES, RelationalAssertionEvaluation,
     RelationalAssertionEvaluationError, RelationalAssertionViolation, RelationalEvaluationWork,
     RelationalViolationRow, VacuousAssertion, evaluate_plan_ir,
 };
+pub(crate) use eval::{MayEvidencePolicy, evaluate_plan_ir_with_owner_inputs};
 pub use introspect::{
     RELATION_SCHEMA_FORMAT, RelationDomainSchema, RelationExpansionSchema, RelationFieldSchema,
     RelationSchemaCatalog, admitted_expansions, relation_domain_schema, relation_schema_catalog,
@@ -61,7 +61,9 @@ pub use validate::{RelationalAssertionPlanError, validate_limits, validate_plan_
 #[cfg(test)]
 mod tests;
 
-pub(crate) use eval::{ReplayConstraints, ReplayInput, replay_candidate_ir};
+#[cfg(test)]
+pub(crate) use eval::replay_candidate_ir;
+pub(crate) use eval::{ReplayConstraints, ReplayInput, replay_candidate_ir_with_may_evidence};
 
 pub(crate) use eval::evaluate_plan_ir_with_budget;
 

@@ -6,16 +6,7 @@
 pub mod code_intelligence;
 pub mod extension;
 
-/// The stack size a Bifrost host gives the thread that runs the policy
-/// pipeline.
-///
-/// Policy lowering and evaluation walk a bounded but deep chain of large
-/// frames (#4573), so the CLI gives its whole command this stack instead of a
-/// platform main-thread default. Every host that runs the pipeline directly
-/// uses the same size. The MCP server sizes its tokio worker and blocking-pool
-/// threads to it because tokio's 2 MiB default overflowed on the Go
-/// cross-package `run_policy` fixture (#17725).
-pub const POLICY_HOST_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub use brokk_bifrost_store::POLICY_HOST_STACK_BYTES;
 
 #[cfg(test)]
 #[path = "../../../test-support/git.rs"]

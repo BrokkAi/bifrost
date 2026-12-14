@@ -544,10 +544,6 @@ impl GoPreparedImportContext {
         let mount = SelectedResolutionMountOrdinal::new(binder.ordinal()?);
         let source = self.demand.import_packages.get(&(mount, *binder));
         let modeled = self.demand.modeled_imports.get(&(mount, *binder));
-        let unindexed = self.context.identity_space().unindexed_go_import(*binder);
-        if source.is_none() && modeled.is_none() && unindexed.is_none() {
-            return None;
-        }
         // A selected source package or model/tool provider must have completed
         // its import resolution before it can name a projection. An import
         // spelling with no provider row is different: its unindexed frontier is
@@ -557,14 +553,30 @@ impl GoPreparedImportContext {
         if known_provider && answer.binding().completion() != &ResolutionCompletion::Complete {
             return None;
         }
-        let mut selected = None;
-        for descriptor in self.context.go_import_bindings_for_mount(mount) {
-            if !session.scope_step() {
-                return None;
+        let mut selected: Option<
+            &crate::resolution::selected_context::SelectedGoImportBindingDescriptor,
+        > = None;
+        // Charge for every descriptor of this binder before deciding, so the
+        // charged work depends only on how many descriptors the binder has,
+        // never on their publication order in the merged context slice.
+        let mut conflict = false;
+        if !session.scope_step() {
+            return None;
+        }
+        for descriptor in self.context.go_import_bindings_for_binder(mount, *binder) {
+            if let Some(previous) = selected {
+                if !session.scope_step() {
+                    return None;
+                }
+                conflict |= previous.import() != descriptor.import()
+                    || previous.completion() != descriptor.completion()
+                    || previous.unindexed_provider() != descriptor.unindexed_provider();
+            } else {
+                selected = Some(descriptor);
             }
-            if descriptor.import().definition == *binder && selected.replace(descriptor).is_some() {
-                return None;
-            }
+        }
+        if conflict {
+            return None;
         }
         let descriptor = selected?;
         if known_provider && descriptor.completion() != &ResolutionCompletion::Complete {
@@ -595,7 +607,7 @@ impl GoPreparedImportContext {
         let provider = if source_provider.is_some_and(|(_, indexed)| indexed) {
             GoSelectedImportNamespaceProvider::Source
         } else {
-            let unindexed = unindexed.filter(|frontier| frontier.member.is_none())?;
+            let unindexed = descriptor.unindexed_provider()?;
             if let Some(modeled) = modeled {
                 if !modeled.has_authoritative_provenance()
                     || modeled.source_spelling != unindexed.provider_path.as_ref()
@@ -648,7 +660,7 @@ impl GoPreparedImportContext {
         identities.assert_snapshot_fields(|field| {
             use PreparedContextIdentityField::*;
             match field {
-                UnindexedGoImports | Numbers | NamedReasons => PreparedContextIdentityPolicy::Allow,
+                Numbers | NamedReasons => PreparedContextIdentityPolicy::Allow,
                 RustPreludeReferences
                 | ExternalTypeImportPaths
                 | JavaImportRouteGapReasons
@@ -731,8 +743,7 @@ impl GoPreparedImportContext {
         }
     }
 
-    /// Allowed snapshot identities are bridges in unindexed_go_imports and
-    /// their canonical numbers/named reasons. GoPreparedContextCacheKey covers
+    /// Allowed snapshot identities are canonical numbers and named reasons. GoPreparedContextCacheKey covers
     /// their routing digest, publication identity, caller file/role, derivation
     /// version and active model-set hash. They travel through cache_snapshot,
     /// insert_go_prepared_context and restored_for_request under that key.
@@ -1203,7 +1214,7 @@ pub struct GoDirectSupertypeAnswer {
     pub forward_satisfaction_enumerated: bool,
 }
 
-/// One selected (context, role) empty-interface scan. The owning walk keeps
+/// One selected (context, role) forward interface-inventory scan. The owning walk keeps
 /// this alongside its captured read receipt; no store-global cache retains it.
 #[derive(Debug)]
 pub struct GoForwardEmptyInterfaceScan {
@@ -1211,8 +1222,6 @@ pub struct GoForwardEmptyInterfaceScan {
     pub context_id: i64,
     #[doc(hidden)]
     pub source_role: String,
-    #[doc(hidden)]
-    pub empty: Vec<SemanticId>,
     #[doc(hidden)]
     pub open_reasons: Vec<&'static str>,
     #[doc(hidden)]

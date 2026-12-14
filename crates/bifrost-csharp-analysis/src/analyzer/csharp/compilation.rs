@@ -6211,6 +6211,7 @@ mod tests {
 
     fn project_omission(path: &str, reason: WorkspaceFileOmissionReason) -> WorkspaceFileOmission {
         WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from(path),
             reason,
@@ -6271,6 +6272,7 @@ mod tests {
             );
             let shown = brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path);
             let omission = WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path,
                 reason: WorkspaceFileOmissionReason::NonUtf8Name,

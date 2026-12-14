@@ -190,3 +190,85 @@ impl StructuralNodeIndex {
         self.construction = None;
     }
 }
+
+/// Construct and charge a structural index, preserving budget and cancellation stops.
+#[doc(hidden)]
+pub fn index_for_lowering<T>(
+    spec: &dyn StructuralSpec,
+    prepared: &PreparedSyntaxTree,
+    max_work_items: usize,
+    budget: &SemanticBudget,
+    cancellation: &CancellationToken,
+    work: &mut crate::analyzer::semantic::SemanticWork,
+) -> Result<
+    Result<StructuralNodeIndex, crate::analyzer::semantic::SemanticOutcome<T>>,
+    SemanticProviderError,
+> {
+    use crate::analyzer::semantic::{SemanticOutcome, SemanticWork};
+    match StructuralNodeIndex::for_source(spec, prepared, max_work_items, budget, cancellation)? {
+        StructuralNodeIndexOutcome::Complete { index, work_items } => {
+            *work = work.conservative_add(SemanticWork {
+                nested_entries: work_items,
+                ..SemanticWork::default()
+            });
+            Ok(Ok(index))
+        }
+        StructuralNodeIndexOutcome::Exceeded { minimum_work_items } => {
+            let stopped = work.conservative_add(SemanticWork {
+                nested_entries: minimum_work_items,
+                ..SemanticWork::default()
+            });
+            let exceeded = budget
+                .check_admission(stopped)
+                .expect_err("structural index exceeds its semantic budget");
+            Ok(Err(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work: stopped,
+            }))
+        }
+        StructuralNodeIndexOutcome::Cancelled => Ok(Err(SemanticOutcome::Cancelled {
+            partial: None,
+            work: *work,
+        })),
+    }
+}
+
+/// Add the canonical execution point for an exact structural node.
+#[doc(hidden)]
+pub fn source_point(
+    session: &mut brokk_bifrost_semantic::analyzer::semantic::lowering::ProcedureLoweringSession<
+        '_,
+    >,
+    builder: &mut crate::analyzer::semantic::cfg::ProcedureCfgBuilder,
+    node: Node<'_>,
+    effects: Vec<crate::analyzer::semantic::SemanticEffect>,
+    index: Option<&StructuralNodeIndex>,
+) -> Result<
+    crate::analyzer::semantic::ProgramPointId,
+    brokk_bifrost_semantic::analyzer::semantic::lowering::ProcedureLoweringError,
+> {
+    session.add_node_point_with_ast_identity(
+        builder,
+        node,
+        effects,
+        index.and_then(|i| i.identity(node)),
+    )
+}
+
+/// Associate an existing execution point with an exact structural node.
+#[doc(hidden)]
+pub fn record_source_point(
+    session: &mut brokk_bifrost_semantic::analyzer::semantic::lowering::ProcedureLoweringSession<
+        '_,
+    >,
+    builder: &mut crate::analyzer::semantic::cfg::ProcedureCfgBuilder,
+    node: Node<'_>,
+    point: crate::analyzer::semantic::ProgramPointId,
+    index: Option<&StructuralNodeIndex>,
+) -> Result<(), brokk_bifrost_semantic::analyzer::semantic::lowering::ProcedureLoweringError> {
+    if let Some(identity) = index.and_then(|i| i.identity(node)) {
+        session.record_node_point_source(builder, node, point, identity)?;
+    }
+    Ok(())
+}

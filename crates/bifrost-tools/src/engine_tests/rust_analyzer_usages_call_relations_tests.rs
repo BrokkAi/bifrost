@@ -128,6 +128,7 @@ pub(crate) mod rust_departing_tests_tests {
                       TcpStream::connect(\"127.0.0.1:9\");\n}\n";
         let call = "TcpStream::connect(\"127.0.0.1:9\")";
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         activate_rust_connect_declaration_pack(fixture.analyzer.analyzer());
         let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
         let lookup = CallRelationService::dispatch_at_bounded(

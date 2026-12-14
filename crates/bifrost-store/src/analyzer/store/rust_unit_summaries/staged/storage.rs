@@ -42,7 +42,7 @@ impl Drop for CancellationScope {
         });
     }
 }
-fn cancellation() -> crate::CancellationToken {
+pub(super) fn cancellation() -> crate::CancellationToken {
     CANCELLATIONS.with(|stack| stack.borrow().last().cloned().unwrap_or_default())
 }
 
@@ -469,10 +469,29 @@ pub(super) fn reclaim_abandoned(directory: &Path) -> Result<()> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let base = ["-journal", "-wal", "-shm"]
-            .into_iter()
-            .find_map(|suffix| name.strip_suffix(suffix))
-            .unwrap_or(name);
+        let base = [
+            ".initial-build.holder.lock",
+            ".initial-build.holder",
+            ".initial-build.lock",
+            "-journal",
+            "-wal",
+            "-shm",
+        ]
+        .into_iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+        if base.starts_with("summary-stage-") && base.ends_with(".sqlite") {
+            let path = directory.join(base);
+            let guard =
+                AnalyzerCacheBuildLock::try_acquire(&path, "Rust summary snapshot reclamation")
+                    .map_err(StoreError::new)?;
+            if let Some(guard) = guard {
+                remove_files(&path)?;
+                drop(guard);
+                remove_snapshot_lock_files(&path)?;
+            }
+            continue;
+        }
         // Both pass files and worker spools retain a SQLite lock for their
         // whole life that excludes the reclamation probe's write transaction.
         if !(base.starts_with("pass-") || base.starts_with("unit-")) || !base.ends_with(".sqlite") {
@@ -635,6 +654,23 @@ pub(super) fn detach_and_remove(conn: &Connection) -> Result<Option<PathBuf>> {
     remove_files(&path)?;
     *state.file.lock().unwrap() = None;
     Ok(Some(path))
+}
+
+pub(super) fn remove_snapshot_lock_files(path: &Path) -> Result<()> {
+    for suffix in [
+        ".initial-build.holder",
+        ".initial-build.holder.lock",
+        ".initial-build.lock",
+    ] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        match std::fs::remove_file(PathBuf::from(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn remove_files(path: &Path) -> Result<()> {
@@ -1196,6 +1232,74 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("cancelled"));
         std::fs::write(root.path().join("finish"), b"finish").unwrap();
         assert!(wait_for_exit(&mut child).success());
+    }
+
+    #[test]
+    #[hardwon("#11173: unit snapshot ownership waits ignored request cancellation")]
+    fn cancelled_unit_snapshot_create_and_drop_ownership_waits() {
+        use super::super::{RustSummaryStagedProducts, UnitStageSnapshot, owned};
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        for dropping in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let database = root.path().join("store.sqlite");
+            let conn = Connection::open(&database).unwrap();
+            let owner = RetentionBudget::for_test_capacity(16 * 1024 * 1024);
+            let budget = crate::analyzer::store::cache_budget::StoreCacheBudget::new(&owner);
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            let token = crate::CancellationToken::default().with_phase_sink(move |phase| {
+                if !phase.is_empty() {
+                    let _ = waiting_tx.send(());
+                }
+            });
+            let spool = owned::OwnedRows::create(&conn, &budget, &token).unwrap();
+            spool.seal().unwrap();
+            let mut products = RustSummaryStagedProducts::with_spool(spool);
+            let selected = WorkspaceSnapshotId {
+                workspace_id: WorkspaceId("w".into()),
+                lang: "rust".into(),
+                generation: GenerationId::from_persisted(0),
+                revision: 1,
+            };
+            products.charge(&budget, &selected, [1; 32], [2; 32], [3; 32]);
+            let snapshot = if dropping {
+                Some(UnitStageSnapshot::from_owned_rows(&conn, &products, &budget, &token).unwrap())
+            } else {
+                None
+            };
+            let directory = directory(&conn).unwrap();
+            while waiting_rx.try_recv().is_ok() {}
+            let mut child = start_owner(&directory, "ownership");
+            let worker_token = token.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                if let Some(snapshot) = snapshot {
+                    drop(snapshot);
+                    done_tx.send(true).unwrap();
+                } else {
+                    let result = UnitStageSnapshot::from_owned_rows(
+                        &conn,
+                        &products,
+                        &budget,
+                        &worker_token,
+                    );
+                    done_tx
+                        .send(result.err().is_some_and(|error| error.is_cancelled()))
+                        .unwrap();
+                }
+            });
+            waiting_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("snapshot reached ownership wait");
+            token.cancel();
+            assert!(
+                done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("cancelled snapshot must return promptly")
+            );
+            worker.join().unwrap();
+            std::fs::write(root.path().join("finish"), b"finish").unwrap();
+            assert!(wait_for_exit(&mut child).success());
+        }
     }
 
     #[test]

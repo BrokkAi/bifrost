@@ -14,6 +14,7 @@ mod rust_departing_tests_tests {
     use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
     use std::sync::Arc;
 
+    use crate::engine_tests::StatisticsDisabled;
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     /// The original every-mount placement alignment: the fill's SELECT before #11618,
     /// plus the unplaced exclusion every reader applied. It is the oracle the
@@ -102,6 +103,7 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn rust_module_placement_readers_seek_materialized_selection_rows() {
+        let _statistics = StatisticsDisabled::new();
         use brokk_bifrost_analysis::CancellationToken;
         use brokk_bifrost_analysis::inline_project::InlineTestProject;
         use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
@@ -190,6 +192,7 @@ WHERE mount.storage_language='rust' AND placement.scope_surface_ordinal IS NOT N
                 0
             );
         }
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
         store.reconcile_rust_crates(&snapshots["rust"]).unwrap();
         assert_eq!(
             store
@@ -681,6 +684,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     fn selected_placement_unplacing_work_follows_the_changed_edges_not_the_workspace() {
+        let _statistics = StatisticsDisabled::new();
         use brokk_bifrost_analysis::CancellationToken;
         use brokk_bifrost_analysis::inline_project::InlineTestProject;
         use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
@@ -747,6 +751,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
             }
             let project = project.build();
             let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
             let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 analyzer.store().unwrap().as_ref(),
             );
@@ -876,6 +881,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
         "#11618: unchanged mounts lost the sibling scopes of cfg alternatives when the alignment moved off them"
     )]
     fn selected_placements_of_unchanged_and_changed_mounts_match_the_every_mount_alignment() {
+        let _statistics = StatisticsDisabled::new();
         // Members activate every declared feature (#12164), so x stays undeclared.
         use brokk_bifrost_analysis::inline_project::InlineTestProject;
         use brokk_bifrost_store::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL;
@@ -932,6 +938,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
             )
             .build();
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             analyzer.store().unwrap().as_ref(),
         );

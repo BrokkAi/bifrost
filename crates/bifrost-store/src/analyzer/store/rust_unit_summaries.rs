@@ -2,7 +2,7 @@
 //!
 //! Rust-specific contexts and source facts are attached to shared summary IDs.
 pub use brokk_bifrost_store_api::rust_unit_summaries::{
-    RustCargoFileOwnerRow, RustCargoFileOwners, RustSummaryBindingCompletenessRow,
+    RustBindingRead, RustCargoFileOwnerRow, RustCargoFileOwners, RustSummaryBindingCompletenessRow,
     RustSummaryBindingSurfaceRow, RustSummaryCargoRouteRow, RustSummaryModuleCandidateRow,
     RustSummaryPackageRow,
 };
@@ -2133,6 +2133,11 @@ pub(super) fn reuse_current_carried_batch(
             WHERE edges.dependency_unit_id IN (SELECT unit_id FROM temp.rust_unit_summary_proven_reuse);")?;
         state.report.unchanged += reused.len();
         for (_, key) in reused {
+            // Bulk settlement bypasses scheduler_updates, but the retained
+            // batch view must still observe these newly settled providers.
+            if state.rust_batch_view.is_some() {
+                state.rust_batch_dirty.push(key);
+            }
             state.topology_reads.remove(&key);
         }
     }
@@ -2346,6 +2351,27 @@ pub(super) struct AdmittedSummarySlot {
     pub(super) frontier_id: Option<i64>,
 }
 
+/// The id-only live selection of one unit, for readers that never hold the
+/// content witness. `Missing` has no live row (or is hidden from the frozen
+/// selection), `Unavailable` has a live row with no admitted summary, and
+/// `Admitted` carries the admitted summary id. Maps of this slot never store
+/// `Missing`; absence from the map means `Missing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiveSummarySlot {
+    Missing,
+    Unavailable,
+    Admitted(i64),
+}
+
+impl LiveSummarySlot {
+    pub(super) fn summary_id(self) -> Option<i64> {
+        match self {
+            LiveSummarySlot::Admitted(summary_id) => Some(summary_id),
+            LiveSummarySlot::Missing | LiveSummarySlot::Unavailable => None,
+        }
+    }
+}
+
 /// Current valid publication of the given units at their selected topology.
 /// Same invariant as the scheduler's live slot.
 pub(super) fn current_summaries_for(
@@ -2446,6 +2472,9 @@ pub(super) fn record_carried_delta(
 ) -> Result<()> {
     let updates = std::mem::take(&mut state.scheduler_updates);
     let keys = updates.keys().copied().collect::<Vec<_>>();
+    if state.rust_batch_view.is_some() {
+        state.rust_batch_dirty.extend(keys.iter().copied());
+    }
     let current = current_summaries_for(conn, snapshot, language, &keys)?;
     for (key, success) in updates {
         let mut slot = if success && !state.needs_topology.contains(&key) {
@@ -2625,7 +2654,7 @@ pub(super) fn publish_ready_carried(
                     state.topology_reads.remove(&key);
                 }
                 match publication {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(error) if error.is_cancelled() => state.report.cancelled = true,
                     Err(error) => return Err(error),
                 }
@@ -2651,6 +2680,326 @@ const MEMBERS_SQL: &str =
     "SELECT DISTINCT sources.blob_id,blobs.blob_oid,sources.rel_path,sources.source_kind
  FROM sources_selected sources JOIN main.blobs blobs ON blobs.id=sources.blob_id
  ORDER BY sources.rel_path,sources.source_kind,sources.blob_id";
+
+fn staged_members(conn: &Connection, unit_id: i64, unit_key: &[u8; 32]) -> Result<Vec<UnitMember>> {
+    let mut statement = conn.prepare_cached(&staged::with_sources(MEMBERS_SQL))?;
+    let mut rows = statement.query(params![unit_id, unit_key.as_slice()])?;
+    let mut members = Vec::new();
+    while let Some(row) = rows.next()? {
+        members.push(UnitMember {
+            blob_id: row.get(0)?,
+            blob_oid: row.get(1)?,
+            rel_path: row.get(2)?,
+            source_role: row.get(3)?,
+        });
+    }
+    Ok(members)
+}
+
+fn staged_input_files(conn: &Connection, unit_key: &[u8; 32]) -> Result<Vec<UnitInputFile>> {
+    Ok(conn.prepare_cached(&staged::sql("SELECT source_role,rel_path,input_value_kind,input_value FROM $stage.input_files WHERE unit_key=?1 ORDER BY source_role,rel_path"))?
+        .query_map([unit_key.as_slice()],|row| {
+            let role:String=row.get(0)?;
+            Ok(UnitInputFile {
+                role:match role.as_str(){"inactive_source"=>UnitSummaryInputRole::InactiveSource,"own_manifest"=>UnitSummaryInputRole::OwnManifest,"workspace_manifest"=>UnitSummaryInputRole::WorkspaceManifest,"cargo_config"=>UnitSummaryInputRole::CargoConfig,other=>panic!("unknown staged input role {other:?}")},
+                rel_path:row.get(1)?,value:InputFileValue::from_stored(row.get(2)?,row.get(3)?),
+            })
+        })?.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn staged_placements(
+    conn: &Connection,
+    unit_id: i64,
+    unit_key: &[u8; 32],
+    members: &[UnitMember],
+) -> Result<(
+    Vec<super::unit_summaries::UnitContainer>,
+    Vec<super::unit_summaries::UnitPlacement>,
+)> {
+    let member_ordinals = super::unit_summaries::member_ordinals(members);
+    let mut placements = Vec::new();
+    let mut containers = Vec::new();
+    let mut statement = conn.prepare_cached(&staged::with_sources("SELECT container_path,parent_container_path,rel_path,source_kind,scope_ordinal,blob_id FROM sources_selected ORDER BY container_path,rel_path,source_kind"))?;
+    let mut rows = statement.query(params![unit_id, unit_key.as_slice()])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let parent: Option<String> = row.get(1)?;
+        let rel_path: String = row.get(2)?;
+        let role: String = row.get(3)?;
+        let path = if path == "crate" { String::new() } else { path };
+        containers.push(super::unit_summaries::UnitContainer {
+            path: path.clone(),
+            parent_path: parent.map(|path| if path == "crate" { String::new() } else { path }),
+        });
+        placements.push(super::unit_summaries::UnitPlacement {
+            container_path: path,
+            member_ordinal: member_ordinals
+                [&(row.get::<_, i64>(5)?, rel_path.as_str(), role.as_str())],
+            scope_ordinal: row.get::<_, Option<i64>>(4)?.map(UnitCoordinate::Dense),
+        });
+    }
+    Ok((containers, placements))
+}
+
+/// Pass-local metadata captured before a native worker begins its snapshot.
+pub(super) struct RustFrozenUnit {
+    pub(super) unit_id: i64,
+    pub(super) label: String,
+    pub(super) feature_digest: Option<[u8; 32]>,
+    pub(super) topology: super::unit_summaries::FrozenRustTopologySelection,
+}
+
+const FROZEN_NATIVE_UNITS_SQL: &str =
+    "SELECT units.crate_key,units.unit_id,units.label,features.projection_digest,
+                units.pending,units.selected_unit_id,carried.summary_id
+         FROM temp.rust_unit_summary_units units
+         LEFT JOIN temp.rust_discovery_features features ON features.unit_key=units.crate_key
+         LEFT JOIN temp.rust_unit_summary_carried carried ON carried.unit_id=units.unit_id
+           AND carried.selected_unit_id=units.selected_unit_id";
+
+fn decode_native_unit(row: &rusqlite::Row<'_>) -> Result<([u8; 32], RustFrozenUnit)> {
+    let digest: Option<Vec<u8>> = row.get(3)?;
+    Ok((
+        row.get(0)?,
+        RustFrozenUnit {
+            unit_id: row.get(1)?,
+            label: row.get(2)?,
+            feature_digest: digest.map(digest_from_row).transpose()?,
+            topology: super::unit_summaries::FrozenRustTopologySelection {
+                pending: row.get(4)?,
+                selected_unit_id: row.get(5)?,
+                carried_summary_id: row.get(6)?,
+            },
+        },
+    ))
+}
+
+pub(super) fn freeze_native_units(
+    conn: &Connection,
+) -> Result<(HashMap<[u8; 32], RustFrozenUnit>, usize)> {
+    let mut statement = conn.prepare_cached(FROZEN_NATIVE_UNITS_SQL)?;
+    let mut rows = statement.query([])?;
+    let mut units = HashMap::new();
+    let mut label_bytes = 0usize;
+    while let Some(row) = rows.next()? {
+        let (key, unit) = decode_native_unit(row)?;
+        label_bytes = label_bytes.saturating_add(unit.label.capacity());
+        assert!(
+            units.insert(key, unit).is_none(),
+            "duplicate crate_key in temp.rust_unit_summary_units"
+        );
+    }
+    Ok((units, label_bytes))
+}
+
+pub(super) fn refresh_native_units(
+    conn: &Connection,
+    units: &mut HashMap<[u8; 32], RustFrozenUnit>,
+    label_bytes: &mut usize,
+    keys: &[[u8; 32]],
+) -> Result<()> {
+    let sql = format!("{FROZEN_NATIVE_UNITS_SQL} WHERE units.crate_key=?1");
+    let mut statement = conn.prepare_cached(&sql)?;
+    for key in keys {
+        let mut rows = statement.query([key.as_slice()])?;
+        if let Some(row) = rows.next()? {
+            let (key, unit) = decode_native_unit(row)?;
+            *label_bytes = label_bytes.saturating_add(unit.label.capacity());
+            if let Some(old) = units.insert(key, unit) {
+                *label_bytes = label_bytes
+                    .checked_sub(old.label.capacity())
+                    .expect("frozen unit label accounting");
+            }
+        } else {
+            if let Some(old) = units.remove(key) {
+                *label_bytes = label_bytes
+                    .checked_sub(old.label.capacity())
+                    .expect("frozen unit label accounting");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_native_units_tracks_insert_update_clear_and_delete() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TEMP TABLE rust_unit_summary_units(crate_key BLOB PRIMARY KEY,unit_id INTEGER,label TEXT,pending INTEGER,selected_unit_id INTEGER);
+        CREATE TEMP TABLE rust_discovery_features(unit_key BLOB PRIMARY KEY,projection_digest BLOB);
+        CREATE TEMP TABLE rust_unit_summary_carried(unit_id INTEGER PRIMARY KEY,selected_unit_id INTEGER,summary_id INTEGER);").unwrap();
+    let key = [3_u8; 32];
+    let (mut units, mut label_bytes) = freeze_native_units(&conn).unwrap();
+    assert_eq!(
+        label_bytes,
+        units.values().map(|u| u.label.capacity()).sum::<usize>()
+    );
+    conn.execute(
+        "INSERT INTO rust_unit_summary_units VALUES(?1,1,'first',1,9)",
+        [key.as_slice()],
+    )
+    .unwrap();
+    refresh_native_units(&conn, &mut units, &mut label_bytes, &[key]).unwrap();
+    assert_eq!(
+        label_bytes,
+        units.values().map(|u| u.label.capacity()).sum::<usize>()
+    );
+    assert_eq!(units[&key].label, "first");
+    assert!(units[&key].topology.pending);
+    conn.execute_batch("UPDATE rust_unit_summary_units SET label='second',pending=0; INSERT INTO rust_unit_summary_carried VALUES(1,9,17)").unwrap();
+    refresh_native_units(&conn, &mut units, &mut label_bytes, &[key]).unwrap();
+    assert_eq!(
+        label_bytes,
+        units.values().map(|u| u.label.capacity()).sum::<usize>()
+    );
+    assert_eq!(units[&key].label, "second");
+    assert_eq!(units[&key].topology.carried_summary_id, Some(17));
+    conn.execute_batch("DELETE FROM rust_unit_summary_carried")
+        .unwrap();
+    refresh_native_units(&conn, &mut units, &mut label_bytes, &[key]).unwrap();
+    assert_eq!(
+        label_bytes,
+        units.values().map(|u| u.label.capacity()).sum::<usize>()
+    );
+    assert_eq!(units[&key].topology.carried_summary_id, None);
+    conn.execute_batch("DELETE FROM rust_unit_summary_units")
+        .unwrap();
+    refresh_native_units(&conn, &mut units, &mut label_bytes, &[key]).unwrap();
+    assert_eq!(
+        label_bytes,
+        units.values().map(|u| u.label.capacity()).sum::<usize>()
+    );
+    assert!(units.is_empty());
+}
+
+pub(super) struct NativeSummaryInputs<'a> {
+    pub(super) key: [u8; 32],
+    pub(super) topology_digest: [u8; 32],
+    pub(super) producer_epoch: &'a str,
+    pub(super) directory: &'a str,
+    pub(super) declaration: declared_inputs::DeclarationRef<'a>,
+    pub(super) selected: &'a declared_inputs::SelectedDeclarations<'a>,
+    pub(super) units: &'a HashMap<[u8; 32], RustFrozenUnit>,
+}
+
+/// Assemble a produced unit from its private stage and frozen writer inputs.
+pub(super) fn native_summary_inputs(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    input: &NativeSummaryInputs<'_>,
+) -> Result<UnitInputs> {
+    let own = input
+        .units
+        .get(&input.key)
+        .ok_or_else(|| StoreError::corrupt("Rust worker has no frozen unit selection"))?;
+    let feature_digest = own
+        .feature_digest
+        .ok_or_else(|| StoreError::corrupt("Rust worker has no frozen feature projection"))?;
+    let members = staged_members(conn, own.unit_id, &input.key)?;
+    let mut input_files = staged_input_files(conn, &input.key)?;
+    let mut reads = read_rows(input.producer_epoch);
+    reads.push(UnitRead {
+        kind: "configuration",
+        key_digest: read_key(
+            "rust-feature-projection",
+            Some(&brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&input.key)),
+        ),
+        digest: feature_digest,
+    });
+    reads.extend(declared_inputs::selected_derivation_reads(
+        conn,
+        snapshot,
+        &input.key,
+        input.declaration,
+        input.selected,
+        input.directory,
+        &mut input_files,
+    )?);
+    input_files.sort_by(|left, right| {
+        (left.role.as_str(), &left.rel_path).cmp(&(right.role.as_str(), &right.rel_path))
+    });
+    reads.push(UnitRead {
+        kind: "context_publication",
+        key_digest: read_key("rust-crate-topology", None),
+        digest: input.topology_digest,
+    });
+    let mut dependencies = Vec::new();
+    let mut dependency_names = Vec::new();
+    let mut statement = conn.prepare_cached(&staged::sql(
+        "SELECT extern_name,dependency_crate_key,dependency_kind FROM $stage.dependencies WHERE unit_key=?1 ORDER BY extern_name",
+    ))?;
+    let mut rows = statement.query([input.key.as_slice()])?;
+    while let Some(row) = rows.next()? {
+        let extern_name: String = row.get(0)?;
+        let crate_key: Option<[u8; 32]> = row.get(1)?;
+        let dependency_kind: String = row.get(2)?;
+        let (key, unit_id, boundary, provenance, external_digest, label) = match crate_key {
+            Some(key) => {
+                let child = input.units.get(&key);
+                let label = match child.and_then(|child| child.topology.carried_summary_id) {
+                    Some(summary) => conn.prepare_cached(
+                        "SELECT crate_name FROM main.rust_resolution_unit_summary_contexts WHERE summary_id=?1",
+                    )?.query_row([summary], |row| row.get::<_, String>(0)).optional()?,
+                    None => None,
+                }.unwrap_or_else(|| extern_name.clone());
+                (
+                    key,
+                    child.map(|child| child.unit_id),
+                    "workspace",
+                    None,
+                    None,
+                    label,
+                )
+            }
+            None => {
+                let key = external_unit_key(&extern_name);
+                let provenance = format!("cargo-external:{extern_name}:{dependency_kind}");
+                let digest = external_dependency_digest(
+                    &extern_name,
+                    &dependency_kind,
+                    input.producer_epoch,
+                );
+                (
+                    key,
+                    None,
+                    "external",
+                    Some(provenance),
+                    Some(digest),
+                    extern_name.clone(),
+                )
+            }
+        };
+        dependency_names.push(super::unit_summaries::UnitDependencyName {
+            role: dependency_kind,
+            name: extern_name,
+            unit_key: Some(key),
+        });
+        dependencies.push(UnitDependency {
+            unit_key: key,
+            unit_id,
+            label: format!("Rust dependency {label}"),
+            boundary,
+            provenance,
+            external_digest,
+        });
+    }
+    let (containers, placements) = staged_placements(conn, own.unit_id, &input.key, &members)?;
+    let mut unit = UnitInputs {
+        unit_id: own.unit_id,
+        unit_key: input.key,
+        label: own.label.clone(),
+        members,
+        input_files,
+        reads,
+        dependencies,
+        dependency_names,
+        containers,
+        placements,
+    };
+    super::unit_summaries::normalize_unit_inputs(&mut unit);
+    Ok(unit)
+}
+
 const DEPENDENCIES_SQL: &str = "SELECT dependencies.extern_name,
  CASE WHEN dependencies.dependency_crate_key IS NULL THEN 'external' ELSE 'workspace' END,
  dependencies.dependency_crate_key,dependencies.dependency_kind,child.unit_id,
@@ -3377,6 +3726,35 @@ mod source_member_invariant_tests {
         let unknown_read = check(unknown);
         assert_eq!(unknown_read.selected, None);
         assert_eq!(unknown_read.availability, TopologyAvailability::Absent);
+
+        // The worker must retain the same nonlocal witness for a staged but
+        // unavailable unit and a unit that is absent from the topology.
+        {
+            use super::super::unit_summaries::{
+                FrozenRustTopologySelection, PreWaveKeyState, PreWaveView, SnapshotForeignReader,
+            };
+            let reads = vec![transitive_read.clone(), unknown_read.clone()];
+            let selections = vec![
+                Some(FrozenRustTopologySelection {
+                    pending: false,
+                    selected_unit_id: Some(2),
+                    carried_summary_id: None,
+                }),
+                None,
+            ];
+            let mut view = PreWaveView::default();
+            view.set(transitive, PreWaveKeyState::LiveUnsettled);
+            view.set(unknown, PreWaveKeyState::Absent);
+            let mut serial = ForeignReader::new(&conn, &snapshot, &language, "epoch-1", 3, &[]);
+            replay_topology_reads(&conn, &mut serial, &reads).unwrap();
+            let mut worker =
+                SnapshotForeignReader::new(&conn, &snapshot, &language, "epoch-1", &view, 3, &[])
+                    .with_topology_reads(reads)
+                    .with_topology_selections(selections);
+            replay_worker_topology_reads(&mut worker).unwrap();
+            assert_eq!(worker.recorded().consumed, serial.consumed());
+            assert_eq!(worker.recorded().scheduling.len(), 2);
+        }
 
         // Non-complete, mismatched carried summary, mismatched epoch, mismatched
         // derivation_identity, or a summary without its Rust context row (which
@@ -4430,378 +4808,126 @@ pub(super) const RUST_LIVE_SUMMARY_SQL: &str = concat!("SELECT versions.summary_
         "rv.summary_id", "selected.crate_key", "?1", "?2", "?4"), "
  ORDER BY versions.valid_from DESC LIMIT 1");
 
-impl UnitSummaryLanguage for RustUnitSummaries {
-    fn lang(&self) -> &'static str {
-        "rust"
-    }
+#[derive(Clone)]
+struct RustDeriveHeader {
+    pass_unit_id: i64,
+    inventory_complete: bool,
+    public_surface_digest: [u8; 32],
+    broad_complete: bool,
+    stage_witness: RustStageWitness,
+}
 
-    fn unit_kind(&self) -> &'static str {
-        "rust_crate"
-    }
+#[derive(Clone)]
+struct RustStageWitness {
+    selected_present: bool,
+    expected_content_witness: Option<Vec<u8>>,
+}
 
-    fn derivation_identity(&self) -> [u8; 32] {
-        rust_unit_summary_derivation_identity()
-    }
+pub(super) struct NativeSummaryHeader {
+    pub(super) pass_unit_id: i64,
+    pub(super) inventory_complete: bool,
+    pub(super) public_surface_digest: [u8; 32],
+    pub(super) broad_complete: bool,
+    pub(super) content_witness: [u8; 32],
+}
 
-    /// A Rust provider is available only through the exact summary carried by
-    /// this pass. A missing or NULL slot never falls back to an older version.
-    fn dependency_live_summary(
+pub(super) fn derive_native_worker_summary(
+    unit: &UnitInputs,
+    reader: &mut super::unit_summaries::SnapshotForeignReader<'_>,
+    header: NativeSummaryHeader,
+) -> Result<UnitOutputs> {
+    let header = RustDeriveHeader {
+        pass_unit_id: header.pass_unit_id,
+        inventory_complete: header.inventory_complete,
+        public_surface_digest: header.public_surface_digest,
+        broad_complete: header.broad_complete,
+        stage_witness: RustStageWitness {
+            selected_present: true,
+            expected_content_witness: Some(header.content_witness.to_vec()),
+        },
+    };
+    derive_worker_summary(unit, reader, header)
+}
+
+fn derive_worker_summary(
+    unit: &UnitInputs,
+    reader: &mut super::unit_summaries::SnapshotForeignReader<'_>,
+    header: RustDeriveHeader,
+) -> Result<UnitOutputs> {
+    replay_worker_topology_reads(reader)?;
+    let dependencies = reader.dependencies(unit);
+    RustUnitSummaries.derive_shared(reader.conn(), unit, &dependencies, reader, header)
+}
+
+fn rust_derive_header(conn: &Connection, unit_id: i64) -> Result<RustDeriveHeader> {
+    let (pass_unit_id, inventory_complete, digest, broad_complete, content_witness): (i64, bool, Vec<u8>, bool, Option<Vec<u8>>) = conn.prepare_cached(&staged::sql("SELECT units.selected_unit_id,context.inventory_complete,context.public_surface_digest,context.broad_complete,units.content_witness FROM temp.rust_unit_summary_units units JOIN $stage.context context ON context.unit_key=units.crate_key WHERE units.unit_id=?1"))?
+        .query_row([unit_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
+    Ok(RustDeriveHeader {
+        pass_unit_id,
+        inventory_complete,
+        public_surface_digest: digest_from_row(digest)?,
+        broad_complete,
+        stage_witness: RustStageWitness {
+            selected_present: true,
+            expected_content_witness: content_witness,
+        },
+    })
+}
+
+trait RustDeriveReader: export_walk::WalkUnits {
+    fn consume(&mut self, key: [u8; 32], kind: ReadKind) -> Result<Option<i64>>;
+    fn product_context(
+        &self,
+    ) -> Option<&(
+        super::cache_budget::StoreCacheBudget,
+        crate::CancellationToken,
+    )>;
+}
+
+impl RustDeriveReader for ForeignReader<'_> {
+    fn consume(&mut self, key: [u8; 32], kind: ReadKind) -> Result<Option<i64>> {
+        ForeignReader::consume(self, key, kind)
+    }
+    fn product_context(
+        &self,
+    ) -> Option<&(
+        super::cache_budget::StoreCacheBudget,
+        crate::CancellationToken,
+    )> {
+        ForeignReader::product_context(self)
+    }
+}
+
+impl RustDeriveReader for super::unit_summaries::SnapshotForeignReader<'_> {
+    fn consume(&mut self, key: [u8; 32], kind: ReadKind) -> Result<Option<i64>> {
+        super::unit_summaries::SnapshotForeignReader::consume(self, key, kind)
+    }
+    fn product_context(
+        &self,
+    ) -> Option<&(
+        super::cache_budget::StoreCacheBudget,
+        crate::CancellationToken,
+    )> {
+        super::unit_summaries::SnapshotForeignReader::product_context(self)
+    }
+}
+
+impl RustUnitSummaries {
+    fn derive_shared<R: RustDeriveReader>(
         &self,
         conn: &Connection,
-        snapshot: &WorkspaceSnapshotId,
-        producer_epoch: &str,
-        unit_key: &[u8; 32],
-    ) -> Result<Option<(i64, Vec<u8>)>> {
-        Ok(conn
-            .prepare_cached(RUST_LIVE_SUMMARY_SQL)?
-            .query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.get(),
-                    unit_key.as_slice(),
-                    snapshot.revision,
-                    producer_epoch,
-                    self.derivation_identity()
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
-    }
-
-    fn retire_unsettled_on_cancel(&self) -> bool {
-        false
-    }
-
-    fn uses_rust_feature_roster(&self) -> bool {
-        true
-    }
-
-    fn discovery_status(
-        &self,
-        conn: &Connection,
-        snapshot: &WorkspaceSnapshotId,
-    ) -> Result<UnitSummaryDiscovery> {
-        use super::rust_feature_projections::RustFeatureCertificate;
-        Ok(
-            match super::rust_feature_projections::certificate(conn, snapshot)? {
-                RustFeatureCertificate::Current(_) | RustFeatureCertificate::NoSelectedUnits => {
-                    UnitSummaryDiscovery::Ready
-                }
-                RustFeatureCertificate::NotCurrent | RustFeatureCertificate::Invalid => {
-                    UnitSummaryDiscovery::Required
-                }
-            },
-        )
-    }
-
-    fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
-        use super::rust_feature_projections::RustFeatureCertificate;
-        let feature_input_digest =
-            match super::rust_feature_projections::certificate(conn, snapshot)? {
-                RustFeatureCertificate::Current(d) => Some(d),
-                RustFeatureCertificate::NoSelectedUnits => None,
-                RustFeatureCertificate::NotCurrent | RustFeatureCertificate::Invalid => {
-                    return Err(StoreError::new(
-                        "Rust feature discovery is not current for the selected inputs",
-                    ));
-                }
-            };
-        prepare_feature_stage(conn, feature_input_digest.as_ref())?;
-        if let Some(feature_input_digest) = feature_input_digest {
-            conn.prepare_cached("INSERT INTO temp.rust_discovery_features SELECT unit_key,projection_digest,complete,reason,manifest_path,configuration_directory
-            FROM rust_feature_projections WHERE workspace_id=?1 AND generation=?2 AND input_digest=?3")?.execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),feature_input_digest.as_slice()])?;
-            conn.prepare_cached("INSERT INTO temp.rust_discovery_feature_packages SELECT unit_key,manifest_path,json(features),complete
-            FROM rust_feature_projection_packages WHERE workspace_id=?1 AND generation=?2 AND input_digest=?3")?.execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),feature_input_digest.as_slice()])?;
-        }
-        conn.prepare_cached(STAGE_UNITS_SQL)?.execute(params![
-            snapshot.workspace_id.as_str(),
-            snapshot.generation.get(),
-            snapshot.revision,
-            rust_unit_summary_derivation_identity().as_slice()
-        ])?;
-        conn.prepare_cached(
-            "INSERT INTO temp.unit_summary_work(unit_id)
-             SELECT unit_id FROM temp.rust_unit_summary_units",
-        )?
-        .execute([])?;
-        conn.prepare_cached(STAGE_DEPENDENCY_EDGES_SQL)?
-            .execute(params![
-                snapshot.workspace_id.as_str(),
-                snapshot.generation.get(),
-                snapshot.revision,
-                rust_unit_summary_derivation_identity().as_slice()
-            ])?;
-        conn.prepare_cached(
-            "INSERT OR IGNORE INTO temp.rust_unit_summary_inventory_edges(unit_key, dependency_key)
-             SELECT owner.crate_key, dependency.dependency_unit_key
-             FROM temp.rust_unit_summary_units owner
-             JOIN main.resolution_unit_summary_versions version ON version.workspace_id=?1 AND version.lang='rust'
-               AND version.generation=?2 AND version.unit_key=owner.crate_key AND version.valid_from<=?3
-               AND (version.valid_until IS NULL OR ?3<version.valid_until)
-             JOIN main.resolution_unit_summaries summary ON summary.summary_id=version.summary_id
-               AND summary.publication_state='complete' AND summary.derivation_identity=?4
-               AND summary.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
-             JOIN main.resolution_unit_summary_dependencies dependency ON dependency.summary_id=summary.summary_id
-               AND dependency.boundary='workspace'",
-        )?
-        .execute(params![
-            snapshot.workspace_id.as_str(),
-            snapshot.generation.get(),
-            snapshot.revision,
-            rust_unit_summary_derivation_identity().as_slice()
-        ])?;
-        for key in declared_inputs::hydrate(conn, snapshot)? {
-            conn.prepare_cached(
-                "UPDATE temp.rust_unit_summary_units SET pending=1 WHERE crate_key=?1",
-            )?
-            .execute([key.as_slice()])?;
-        }
-        Ok(())
-    }
-
-    fn stage_unchanged(
-        &self,
-        conn: &Connection,
-        snapshot: &WorkspaceSnapshotId,
-        _: &str,
-    ) -> Result<usize> {
-        stage_carried_candidates(conn, snapshot, self)?;
-        settle_carried_candidates(conn, snapshot, self)
-    }
-
-    fn clear_stage(&self, conn: &Connection) -> Result<()> {
-        let mut errors = Vec::new();
-        if let Err(error) = staged::clear(conn) {
-            errors.push(error);
-        }
-        if let Err(error) = declared_inputs::clear(conn) {
-            errors.push(error);
-        }
-        for table in [
-            "rust_unit_feature_selection",
-            "rust_discovery_feature_packages",
-            "rust_discovery_features",
-            "rust_unit_summary_units",
-            "rust_unit_summary_inventory_edges",
-            "rust_unit_summary_carried",
-            "rust_unit_summary_scheduler_slots",
-            "rust_unit_summary_dirty",
-            "rust_unit_summary_pass_reads",
-            "rust_unit_summary_proven_owners",
-            "rust_unit_summary_proof_owners",
-            "rust_unit_summary_family_certificates",
-            "rust_unit_summary_barrier_frontiers",
-            "rust_unit_summary_proven_reads",
-            "rust_unit_summary_proven_reuse",
-            "rust_unit_summary_reuse_blocked",
-            "rust_unit_summary_reuse_candidates",
-        ] {
-            if let Err(error) = conn.execute(&format!("DELETE FROM temp.{table}"), []) {
-                errors.push(StoreError::new(format!("clear temp.{table}: {error}")));
-            }
-        }
-        if !errors.is_empty() {
-            staged::cleanup_state(conn).set_retry(true);
-            return Err(StoreError::new(format!(
-                "Rust pass cleanup failed: {errors:?}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn inputs(
-        &self,
-        conn: &Connection,
-        snapshot: &WorkspaceSnapshotId,
-        unit_id: i64,
-    ) -> Result<UnitInputs> {
-        let (unit_key, label, topology_digest): (Vec<u8>, String, Vec<u8>) = conn
-            .prepare_cached(&staged::sql(UNIT_SQL))?
-            .query_row([unit_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        let unit_key = digest_from_row(unit_key)?;
-        #[cfg(any(test, feature = "test-support"))]
-        staged::note_input_assembly(&label);
-
-        let mut members = Vec::new();
-        {
-            let mut statement = conn.prepare_cached(&staged::with_sources(MEMBERS_SQL))?;
-            let mut rows = statement.query(params![unit_id, unit_key.as_slice()])?;
-            while let Some(row) = rows.next()? {
-                members.push(UnitMember {
-                    blob_id: row.get(0)?,
-                    blob_oid: row.get(1)?,
-                    rel_path: row.get(2)?,
-                    source_role: row.get(3)?,
-                });
-            }
-        }
-
-        let mut input_files = conn.prepare_cached(&staged::sql("SELECT source_role,rel_path,input_value_kind,input_value FROM $stage.input_files WHERE unit_key=?1 ORDER BY source_role,rel_path"))?
-            .query_map([unit_key.as_slice()],|row| {
-                let role:String=row.get(0)?;
-                Ok(UnitInputFile {
-                    role:match role.as_str(){"inactive_source"=>UnitSummaryInputRole::InactiveSource,"own_manifest"=>UnitSummaryInputRole::OwnManifest,"workspace_manifest"=>UnitSummaryInputRole::WorkspaceManifest,"cargo_config"=>UnitSummaryInputRole::CargoConfig,other=>panic!("unknown staged input role {other:?}")},
-                    rel_path:row.get(1)?,value:InputFileValue::from_stored(row.get(2)?,row.get(3)?),
-                })
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let producer_epoch: String = conn
-            .prepare_cached(
-                "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang = 'rust'",
-            )?
-            .query_row([], |row| row.get(0))?;
-        let mut reads = read_rows(&producer_epoch);
-        let (feature_digest, _manifest, _directory): (Vec<u8>, String, String) = conn
-            .prepare_cached(
-                "SELECT projection_digest,manifest_path,configuration_directory
-                FROM temp.rust_discovery_features WHERE unit_key=?1",
-            )?
-            .query_row([unit_key.as_slice()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-        reads.push(UnitRead {
-            kind: "configuration",
-            key_digest: read_key(
-                "rust-feature-projection",
-                Some(&brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&unit_key)),
-            ),
-            digest: digest_from_row(feature_digest)?,
-        });
-        reads.extend(declared_inputs::reads(
-            conn,
-            snapshot,
-            &unit_key,
-            &mut input_files,
-        )?);
-        input_files.sort_by(|left, right| {
-            (left.role.as_str(), &left.rel_path).cmp(&(right.role.as_str(), &right.rel_path))
-        });
-        // The summary consumes the crate topology, so its digest is a read.
-        // It covers the crate derivation version, which changes derived
-        // exports and gaps without changing any source or placement, and the
-        // implicit host target's cfg atoms, which have no configuration-file
-        // OID.
-        reads.push(UnitRead {
-            kind: "context_publication",
-            key_digest: read_key("rust-crate-topology", None),
-            digest: digest_from_row(topology_digest)?,
-        });
-
-        let mut dependencies = Vec::new();
-        let mut dependency_names = Vec::new();
-        {
-            let mut statement = conn.prepare_cached(&staged::sql(DEPENDENCIES_SQL))?;
-            let mut rows = statement.query([unit_key.as_slice()])?;
-            while let Some(row) = rows.next()? {
-                let extern_name: String = row.get(0)?;
-                let boundary: String = row.get(1)?;
-                let crate_key: Option<Vec<u8>> = row.get(2)?;
-                let dependency_kind: String = row.get(3)?;
-                let dependency_unit_id: Option<i64> = row.get(4)?;
-                let dependency_label: String = row.get(5)?;
-                let (key, unit_id, boundary, provenance, external_digest) = match (
-                    boundary.as_str(),
-                    crate_key,
-                ) {
-                    ("workspace", Some(key)) => (
-                        digest_from_row(key)?,
-                        dependency_unit_id,
-                        "workspace",
-                        None,
-                        None,
-                    ),
-                    ("external", None) => {
-                        let key = external_unit_key(&extern_name);
-                        let provenance = format!("cargo-external:{extern_name}:{dependency_kind}");
-                        let digest = external_dependency_digest(
-                            &extern_name,
-                            &dependency_kind,
-                            &producer_epoch,
-                        );
-                        (key, None, "external", Some(provenance), Some(digest))
-                    }
-                    ("std", None) => {
-                        let key = standard_unit_key(&extern_name);
-                        let provenance = format!("rust-standard:{extern_name}:{dependency_kind}");
-                        let digest = standard_dependency_digest(&extern_name, &producer_epoch);
-                        (key, None, "standard", Some(provenance), Some(digest))
-                    }
-                    other => {
-                        return Err(StoreError::corrupt(format!(
-                            "{label}: invalid Rust dependency row {other:?} for {extern_name:?}/{dependency_kind:?}"
-                        )));
-                    }
-                };
-                dependency_names.push(super::unit_summaries::UnitDependencyName {
-                    role: dependency_kind,
-                    name: extern_name,
-                    unit_key: Some(key),
-                });
-                dependencies.push(UnitDependency {
-                    unit_key: key,
-                    unit_id,
-                    label: format!("Rust dependency {dependency_label}"),
-                    boundary,
-                    provenance,
-                    external_digest,
-                });
-            }
-        }
-        let member_ordinals = super::unit_summaries::member_ordinals(&members);
-        let mut placements = Vec::new();
-        let mut containers = Vec::new();
-        let mut statement = conn.prepare_cached(&staged::with_sources("SELECT container_path,parent_container_path,rel_path,source_kind,scope_ordinal,blob_id FROM sources_selected ORDER BY container_path,rel_path,source_kind"))?;
-        let mut rows = statement.query(params![unit_id, unit_key.as_slice()])?;
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let parent: Option<String> = row.get(1)?;
-            let rel_path: String = row.get(2)?;
-            let role: String = row.get(3)?;
-            let path = if path == "crate" { String::new() } else { path };
-            containers.push(super::unit_summaries::UnitContainer {
-                path: path.clone(),
-                parent_path: parent.map(|path| if path == "crate" { String::new() } else { path }),
-            });
-            placements.push(super::unit_summaries::UnitPlacement {
-                container_path: path,
-                member_ordinal: member_ordinals
-                    [&(row.get::<_, i64>(5)?, rel_path.as_str(), role.as_str())],
-                scope_ordinal: row.get::<_, Option<i64>>(4)?.map(UnitCoordinate::Dense),
-            });
-        }
-        let inputs = UnitInputs {
-            unit_id,
-            unit_key,
-            label,
-            members,
-            input_files,
-            reads,
-            dependencies,
-            dependency_names,
-            containers,
-            placements,
-        };
-        Ok(inputs)
-    }
-
-    fn derive(
-        &self,
-        conn: &Connection,
-        _snapshot: &WorkspaceSnapshotId,
         unit: &UnitInputs,
         dependencies: &[ConsumedDependency],
-        _producer_epoch: &str,
-        reader: &mut ForeignReader<'_>,
+        reader: &mut R,
+        header: RustDeriveHeader,
     ) -> Result<UnitOutputs> {
-        let (pass_unit_id,inventory_complete,public_surface_digest,broad_complete):(i64,bool,Vec<u8>,bool)=conn
-            .prepare_cached(&staged::sql("SELECT units.selected_unit_id,context.inventory_complete,context.public_surface_digest,context.broad_complete FROM temp.rust_unit_summary_units units JOIN $stage.context context ON context.unit_key=units.crate_key WHERE units.unit_id=?1"))?
-            .query_row([unit.unit_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
-        let public_surface_digest = digest_from_row(public_surface_digest)?;
-        let topology_reads = reader.take_topology_reads().ok_or_else(|| StoreError::corrupt(format!(
-            "Rust topology {pass_unit_id} has no transient foreign-read witness; re-derive topology before publishing its summary"
-        )))?;
-        replay_topology_reads(conn, reader, &topology_reads)?;
-
+        let RustDeriveHeader {
+            pass_unit_id,
+            inventory_complete,
+            public_surface_digest,
+            broad_complete,
+            stage_witness,
+        } = header;
         let mut completeness = UnitCompleteness::default();
         if !inventory_complete {
             completeness
@@ -5059,7 +5185,7 @@ impl UnitSummaryLanguage for RustUnitSummaries {
             dependencies,
             reader,
             &closure_inputs.module_kinds,
-            &cancellation,
+            &stage_witness,
             &mut spool,
         )?;
         staged::walk::derive_gaps(conn, unit, &foreign_globs, &mut spool)?;
@@ -5083,6 +5209,791 @@ impl UnitSummaryLanguage for RustUnitSummaries {
             }),
         ));
         Ok(outputs)
+    }
+}
+
+#[doc(hidden)]
+pub struct RustWorkerInput {
+    stage: std::sync::Arc<staged::UnitStageSnapshot>,
+    header: RustDeriveHeader,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type RustWorkerConnectionHook =
+    std::sync::Arc<dyn Fn(&Connection, bool) -> Result<()> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn stage_reservations_for_test(path: &std::path::Path) -> usize {
+    staged::stage_reservations_for_test(path)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rust_worker_connection_hook() -> &'static std::sync::Mutex<Option<RustWorkerConnectionHook>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<RustWorkerConnectionHook>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(super) fn install_rust_worker_connection_hook(
+    conn: &Connection,
+    stage_attached: bool,
+) -> Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let hook = rust_worker_connection_hook().lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(conn, stage_attached)?;
+        }
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (conn, stage_attached);
+    Ok(())
+}
+
+pub(super) fn install_rust_summary_phase_guard(conn: &Connection) -> Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        super::connection_authorizer::compose_guard(conn, |ctx: AuthContext<'_>| {
+            match ctx.action {
+                AuthAction::Attach { .. }
+                | AuthAction::Detach { .. }
+                | AuthAction::Insert { .. }
+                | AuthAction::Update { .. }
+                | AuthAction::Delete { .. } => Authorization::Deny,
+                AuthAction::Read { .. } if ctx.database_name == Some("temp") => Authorization::Deny,
+                // SnapshotForeignReader::resolve legitimately queries
+                // rust_resolution_unit_summary_walk_state via LIVE_SUMMARY_SQL
+                // (live_summary_select!) for unstaged or LiveUnsettled peers,
+                // so that one read stays allowed; the other two stay denied.
+                AuthAction::Read {
+                    table_name:
+                        "rust_resolution_unit_summary_generated_names"
+                        | "resolution_unit_summary_imports",
+                    ..
+                } if ctx.database_name == Some("main") => Authorization::Deny,
+                _ => Authorization::Allow,
+            }
+        })?;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = conn;
+    Ok(())
+}
+
+/// Install a test-only worker authorizer after the staging database is attached.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_rust_worker_connection_hook_for_test(hook: Option<RustWorkerConnectionHook>) {
+    *rust_worker_connection_hook().lock().unwrap() = hook;
+}
+
+/// Install a worker guard that composes with native input recording.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn install_rust_worker_authorizer_for_test(
+    conn: &Connection,
+    guard: impl for<'a> Fn(rusqlite::hooks::AuthContext<'a>) -> rusqlite::hooks::Authorization
+    + Send
+    + Sync
+    + 'static,
+) -> Result<()> {
+    super::connection_authorizer::compose_guard(conn, guard)?;
+    Ok(())
+}
+
+pub(super) const WORKER_TOPOLOGY_PUBLICATION_SQL: &str = concat!(
+    "SELECT rust_versions.summary_id ",
+    super::rust_crates::derivation::selected_summary_publication_joins!(
+        prefix: "FROM", unit: "?1", summary: "?8",
+        workspace: "?2", generation: "?3", revision: "?4", derivation_identity: "?5",
+        profile_digest: "?6", producer_epoch: "?7"
+    )
+);
+
+fn replay_worker_topology_reads(
+    reader: &mut super::unit_summaries::SnapshotForeignReader<'_>,
+) -> Result<()> {
+    use super::rust_crates::derivation::TopologyAvailability;
+    let reads = reader
+        .take_topology_reads()
+        .ok_or_else(|| StoreError::corrupt("Rust worker has no topology reads"))?;
+    let selections = reader
+        .take_topology_selections()
+        .ok_or_else(|| StoreError::corrupt("Rust worker has no topology selections"))?;
+    if reads.len() != selections.len() {
+        return Err(StoreError::corrupt(
+            "Rust worker topology witness length mismatch",
+        ));
+    }
+    for (read, selection) in reads.iter().zip(selections) {
+        if reader
+            .product_context()
+            .is_some_and(|(_, cancellation)| cancellation.is_cancelled())
+        {
+            return Err(StoreError::cancelled(
+                "Rust worker topology replay cancelled",
+            ));
+        }
+        let (selected, summary, availability) = match selection {
+            None => (None, None, TopologyAvailability::Absent),
+            Some(selection) if selection.pending => (None, None, TopologyAvailability::Unavailable),
+            Some(selection) => {
+                let admitted: Option<i64> = reader
+                    .conn()
+                    .prepare_cached(WORKER_TOPOLOGY_PUBLICATION_SQL)?
+                    .query_row(
+                        params![
+                            read.unit_key.as_slice(),
+                            reader.snapshot().workspace_id.as_str(),
+                            reader.snapshot().generation.get(),
+                            reader.snapshot().revision,
+                            reader.language().derivation_identity().as_slice(),
+                            reader.language().profile_digest().as_slice(),
+                            reader.producer_epoch(),
+                            selection.carried_summary_id
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match (selection.selected_unit_id, admitted) {
+                    (Some(selected), Some(summary)) => {
+                        (Some(selected), Some(summary), TopologyAvailability::Present)
+                    }
+                    _ => (None, None, TopologyAvailability::Unavailable),
+                }
+            }
+        };
+        if selected != read.selected || summary != read.summary || availability != read.availability
+        {
+            return Err(StoreError::stale_resolution(format!(
+                "Rust worker topology changed: {read:?}, selected={selected:?}, summary={summary:?}, availability={availability:?}"
+            )));
+        }
+        if reader.fetch(read.unit_key)? != read.summary {
+            return Err(StoreError::stale_resolution(format!(
+                "Rust worker topology summary changed: {read:?}"
+            )));
+        }
+        reader.note(read.unit_key, read.kind);
+    }
+    Ok(())
+}
+
+fn extract_rust_worker_input(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    producer_epoch: &str,
+    view: &super::unit_summaries::PreWaveView,
+    allow_reuse: bool,
+    unit_id: i64,
+) -> Result<super::unit_summaries::PreparedWorkerInput<Option<RustWorkerInput>>> {
+    let mut unit = RustUnitSummaries.inputs(conn, snapshot, unit_id)?;
+    super::unit_summaries::normalize_unit_inputs(&mut unit);
+    let members = super::unit_summaries::member_inputs(
+        conn,
+        &RustUnitSummaries,
+        &unit,
+        &staged::cancellation(),
+    )?;
+    if allow_reuse
+        && let Some(lookup) = super::unit_summaries::batch_reusable_summary(
+            conn,
+            snapshot,
+            &RustUnitSummaries,
+            producer_epoch,
+            &unit,
+            &members,
+            view,
+        )?
+    {
+        return Ok(super::unit_summaries::PreparedWorkerInput {
+            unit,
+            member_inputs: members,
+            reusable: Some(lookup),
+            charge: None,
+            topology_reads: None,
+            topology_selections: None,
+            input: None,
+        });
+    }
+    let header = rust_derive_header(conn, unit_id)?;
+    let stage = std::sync::Arc::new(staged::UnitStageSnapshot::copy_unit_from_staging(
+        conn,
+        &unit.unit_key,
+    )?);
+    Ok(super::unit_summaries::PreparedWorkerInput {
+        unit,
+        member_inputs: members,
+        reusable: None,
+        charge: None,
+        topology_reads: None,
+        topology_selections: None,
+        input: Some(RustWorkerInput { stage, header }),
+    })
+}
+
+impl super::unit_summaries::BatchSummaryLanguage for RustUnitSummaries {
+    type WorkerInput = Option<RustWorkerInput>;
+    type WorkerEnv<'env> = ();
+    type PassContext = ();
+    type TurnPayload = ();
+    type CommitTail = ();
+    type AttestedToken = ();
+
+    fn extract_worker_input(
+        &self,
+        _context: &Self::PassContext,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        producer_epoch: &str,
+        view: &super::unit_summaries::PreWaveView,
+        allow_reuse: bool,
+        unit_id: i64,
+    ) -> Result<super::unit_summaries::PreparedWorkerInput<Self::WorkerInput>> {
+        extract_rust_worker_input(conn, snapshot, producer_epoch, view, allow_reuse, unit_id)
+    }
+
+    fn worker_input_bytes(
+        &self,
+        input: &super::unit_summaries::PreparedWorkerInput<Self::WorkerInput>,
+    ) -> usize {
+        super::unit_summaries::prepared_bytes(input).saturating_add(input.input.as_ref().map_or(
+            0,
+            |input| {
+                input.stage.unaccounted_bytes().saturating_add(
+                    input
+                        .header
+                        .stage_witness
+                        .expected_content_witness
+                        .as_ref()
+                        .map_or(0, Vec::capacity),
+                )
+            },
+        ))
+    }
+
+    fn prepare_worker_connection(
+        &self,
+        conn: &Connection,
+        input: &super::unit_summaries::PreparedWorkerInput<Self::WorkerInput>,
+    ) -> Result<()> {
+        super::resolution_lexical::register_resolution_identity_functions(conn)?;
+        super::rust_crates::register_point_export_functions(conn)?;
+        register_digest_functions(conn)?;
+        input
+            .input
+            .as_ref()
+            .ok_or_else(|| StoreError::corrupt("Rust worker missing stage snapshot"))?
+            .stage
+            .attach_readonly(conn)?;
+        install_rust_worker_connection_hook(conn, true)?;
+        install_rust_summary_phase_guard(conn)
+    }
+
+    fn cleanup_worker_connection(&self, conn: &Connection) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        super::connection_authorizer::clear_test_authorizer(conn)?;
+        let attached: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name=?1)")?
+            .query_row([staged::SCHEMA], |row| row.get(0))?;
+        if attached {
+            staged::detach_readonly_stage(conn)?;
+        }
+        Ok(())
+    }
+
+    fn derive_batch(
+        &self,
+        input: &super::unit_summaries::PreparedWorkerInput<Self::WorkerInput>,
+        reader: &mut super::unit_summaries::SnapshotForeignReader<'_>,
+    ) -> Result<(UnitOutputs, Self::TurnPayload)> {
+        let header = input
+            .input
+            .as_ref()
+            .ok_or_else(|| StoreError::corrupt("Rust worker missing input"))?
+            .header
+            .clone();
+        Ok((derive_worker_summary(&input.unit, reader, header)?, ()))
+    }
+}
+
+pub(super) struct RustBatchUnitSummaries;
+
+impl UnitSummaryLanguage for RustBatchUnitSummaries {
+    fn lang(&self) -> &'static str {
+        RustUnitSummaries.lang()
+    }
+    fn unit_kind(&self) -> &'static str {
+        RustUnitSummaries.unit_kind()
+    }
+    fn derivation_identity(&self) -> [u8; 32] {
+        RustUnitSummaries.derivation_identity()
+    }
+    fn rust_batch_worker(&self) -> Option<RustUnitSummaries> {
+        RustUnitSummaries.rust_batch_worker()
+    }
+    fn discovery_status(
+        &self,
+        _conn: &Connection,
+        _snapshot: &WorkspaceSnapshotId,
+    ) -> Result<UnitSummaryDiscovery> {
+        RustUnitSummaries.discovery_status(_conn, _snapshot)
+    }
+    fn uses_rust_feature_roster(&self) -> bool {
+        RustUnitSummaries.uses_rust_feature_roster()
+    }
+    fn profile_digest(&self) -> [u8; 32] {
+        RustUnitSummaries.profile_digest()
+    }
+    fn fixpoint_rounds(&self) -> i64 {
+        RustUnitSummaries.fixpoint_rounds()
+    }
+    fn retire_unsettled_on_cancel(&self) -> bool {
+        RustUnitSummaries.retire_unsettled_on_cancel()
+    }
+    fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
+        RustUnitSummaries.stage(conn, snapshot)
+    }
+    fn stage_schedule_keys(&self, _conn: &Connection) -> Result<()> {
+        RustUnitSummaries.stage_schedule_keys(_conn)
+    }
+    fn stage_unchanged(
+        &self,
+        _conn: &Connection,
+        _snapshot: &WorkspaceSnapshotId,
+        _producer_epoch: &str,
+    ) -> Result<usize> {
+        RustUnitSummaries.stage_unchanged(_conn, _snapshot, _producer_epoch)
+    }
+    fn clear_stage(&self, _conn: &Connection) -> Result<()> {
+        RustUnitSummaries.clear_stage(_conn)
+    }
+    fn inputs(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        unit_id: i64,
+    ) -> Result<UnitInputs> {
+        RustUnitSummaries.inputs(conn, snapshot, unit_id)
+    }
+    fn live_summary(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        producer_epoch: &str,
+        unit_key: &[u8; 32],
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        RustUnitSummaries.live_summary(conn, snapshot, producer_epoch, unit_key)
+    }
+    fn dependency_live_summary(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        producer_epoch: &str,
+        unit_key: &[u8; 32],
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        RustUnitSummaries.dependency_live_summary(conn, snapshot, producer_epoch, unit_key)
+    }
+    fn derive(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        unit: &UnitInputs,
+        dependencies: &[ConsumedDependency],
+        producer_epoch: &str,
+        reader: &mut ForeignReader<'_>,
+    ) -> Result<UnitOutputs> {
+        RustUnitSummaries.derive(conn, snapshot, unit, dependencies, producer_epoch, reader)
+    }
+    fn write_language_rows(
+        &self,
+        _conn: &Connection,
+        _snapshot: &WorkspaceSnapshotId,
+        _unit: &UnitInputs,
+        _dependencies: &[ConsumedDependency],
+        _summary_id: i64,
+        _outputs: &UnitOutputs,
+        _reader: &mut ForeignReader<'_>,
+    ) -> Result<usize> {
+        RustUnitSummaries.write_language_rows(
+            _conn,
+            _snapshot,
+            _unit,
+            _dependencies,
+            _summary_id,
+            _outputs,
+            _reader,
+        )
+    }
+    fn output_supplement(&self, _conn: &Connection, _summary_id: i64) -> Result<Option<[u8; 32]>> {
+        RustUnitSummaries.output_supplement(_conn, _summary_id)
+    }
+    fn publication_digests(
+        &self,
+        conn: &Connection,
+        summary_id: i64,
+        hash: CanonicalHasher,
+        _budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+    ) -> Result<super::unit_summaries::PublicationDigests> {
+        RustUnitSummaries.publication_digests(conn, summary_id, hash, _budget)
+    }
+    fn write_language_version(
+        &self,
+        _conn: &Connection,
+        _snapshot: &WorkspaceSnapshotId,
+        _unit: &UnitInputs,
+        _summary_id: i64,
+    ) -> Result<usize> {
+        RustUnitSummaries.write_language_version(_conn, _snapshot, _unit, _summary_id)
+    }
+}
+
+impl UnitSummaryLanguage for RustUnitSummaries {
+    fn rust_batch_worker(&self) -> Option<RustUnitSummaries> {
+        Some(RustUnitSummaries)
+    }
+
+    fn lang(&self) -> &'static str {
+        "rust"
+    }
+
+    fn unit_kind(&self) -> &'static str {
+        "rust_crate"
+    }
+
+    fn derivation_identity(&self) -> [u8; 32] {
+        rust_unit_summary_derivation_identity()
+    }
+
+    /// A Rust provider is available only through the exact summary carried by
+    /// this pass. A missing or NULL slot never falls back to an older version.
+    fn dependency_live_summary(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        producer_epoch: &str,
+        unit_key: &[u8; 32],
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        Ok(conn
+            .prepare_cached(RUST_LIVE_SUMMARY_SQL)?
+            .query_row(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    unit_key.as_slice(),
+                    snapshot.revision,
+                    producer_epoch,
+                    self.derivation_identity()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    fn retire_unsettled_on_cancel(&self) -> bool {
+        false
+    }
+
+    fn uses_rust_feature_roster(&self) -> bool {
+        true
+    }
+
+    fn discovery_status(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<UnitSummaryDiscovery> {
+        use super::rust_feature_projections::RustFeatureCertificate;
+        Ok(
+            match super::rust_feature_projections::certificate(conn, snapshot)? {
+                RustFeatureCertificate::Current(_) | RustFeatureCertificate::NoSelectedUnits => {
+                    UnitSummaryDiscovery::Ready
+                }
+                RustFeatureCertificate::NotCurrent | RustFeatureCertificate::Invalid => {
+                    UnitSummaryDiscovery::Required
+                }
+            },
+        )
+    }
+
+    fn stage_schedule_keys(&self, conn: &Connection) -> Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO temp.unit_schedule_keys(unit_id, unit_key)
+             SELECT units.unit_id, units.crate_key FROM temp.rust_unit_summary_units AS units
+             JOIN temp.unit_schedule_units AS scheduled ON scheduled.unit_id = units.unit_id",
+        )?
+        .execute([])?;
+        Ok(())
+    }
+
+    fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
+        use super::rust_feature_projections::RustFeatureCertificate;
+        let feature_input_digest =
+            match super::rust_feature_projections::certificate(conn, snapshot)? {
+                RustFeatureCertificate::Current(d) => Some(d),
+                RustFeatureCertificate::NoSelectedUnits => None,
+                RustFeatureCertificate::NotCurrent | RustFeatureCertificate::Invalid => {
+                    return Err(StoreError::new(
+                        "Rust feature discovery is not current for the selected inputs",
+                    ));
+                }
+            };
+        prepare_feature_stage(conn, feature_input_digest.as_ref())?;
+        if let Some(feature_input_digest) = feature_input_digest {
+            conn.prepare_cached("INSERT INTO temp.rust_discovery_features SELECT unit_key,projection_digest,complete,reason,manifest_path,configuration_directory
+            FROM rust_feature_projections WHERE workspace_id=?1 AND generation=?2 AND input_digest=?3")?.execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),feature_input_digest.as_slice()])?;
+            conn.prepare_cached("INSERT INTO temp.rust_discovery_feature_packages SELECT unit_key,manifest_path,json(features),complete
+            FROM rust_feature_projection_packages WHERE workspace_id=?1 AND generation=?2 AND input_digest=?3")?.execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),feature_input_digest.as_slice()])?;
+        }
+        conn.prepare_cached(STAGE_UNITS_SQL)?.execute(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+            rust_unit_summary_derivation_identity().as_slice()
+        ])?;
+        conn.prepare_cached(
+            "INSERT INTO temp.unit_summary_work(unit_id)
+             SELECT unit_id FROM temp.rust_unit_summary_units",
+        )?
+        .execute([])?;
+        conn.prepare_cached(STAGE_DEPENDENCY_EDGES_SQL)?
+            .execute(params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision,
+                rust_unit_summary_derivation_identity().as_slice()
+            ])?;
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO temp.rust_unit_summary_inventory_edges(unit_key, dependency_key)
+             SELECT owner.crate_key, dependency.dependency_unit_key
+             FROM temp.rust_unit_summary_units owner
+             JOIN main.resolution_unit_summary_versions version ON version.workspace_id=?1 AND version.lang='rust'
+               AND version.generation=?2 AND version.unit_key=owner.crate_key AND version.valid_from<=?3
+               AND (version.valid_until IS NULL OR ?3<version.valid_until)
+             JOIN main.resolution_unit_summaries summary ON summary.summary_id=version.summary_id
+               AND summary.publication_state='complete' AND summary.derivation_identity=?4
+               AND summary.producer_epoch=(SELECT producer_epoch FROM main.resolution_producer_epochs WHERE lang='rust')
+             JOIN main.resolution_unit_summary_dependencies dependency ON dependency.summary_id=summary.summary_id
+               AND dependency.boundary='workspace'",
+        )?
+        .execute(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+            rust_unit_summary_derivation_identity().as_slice()
+        ])?;
+        for key in declared_inputs::hydrate(conn, snapshot)? {
+            conn.prepare_cached(
+                "UPDATE temp.rust_unit_summary_units SET pending=1 WHERE crate_key=?1",
+            )?
+            .execute([key.as_slice()])?;
+        }
+        Ok(())
+    }
+
+    fn stage_unchanged(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        _: &str,
+    ) -> Result<usize> {
+        stage_carried_candidates(conn, snapshot, self)?;
+        settle_carried_candidates(conn, snapshot, self)
+    }
+
+    fn clear_stage(&self, conn: &Connection) -> Result<()> {
+        let mut errors = Vec::new();
+        if let Err(error) = staged::clear(conn) {
+            errors.push(error);
+        }
+        if let Err(error) = declared_inputs::clear(conn) {
+            errors.push(error);
+        }
+        for table in [
+            "rust_unit_feature_selection",
+            "rust_discovery_feature_packages",
+            "rust_discovery_features",
+            "rust_unit_summary_units",
+            "rust_unit_summary_inventory_edges",
+            "rust_unit_summary_carried",
+            "rust_unit_summary_scheduler_slots",
+            "rust_unit_summary_dirty",
+            "rust_unit_summary_pass_reads",
+            "rust_unit_summary_proven_owners",
+            "rust_unit_summary_proof_owners",
+            "rust_unit_summary_family_certificates",
+            "rust_unit_summary_barrier_frontiers",
+            "rust_unit_summary_proven_reads",
+            "rust_unit_summary_proven_reuse",
+            "rust_unit_summary_reuse_blocked",
+            "rust_unit_summary_reuse_candidates",
+        ] {
+            if let Err(error) = conn.execute(&format!("DELETE FROM temp.{table}"), []) {
+                errors.push(StoreError::new(format!("clear temp.{table}: {error}")));
+            }
+        }
+        if !errors.is_empty() {
+            staged::cleanup_state(conn).set_retry(true);
+            return Err(StoreError::new(format!(
+                "Rust pass cleanup failed: {errors:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn inputs(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        unit_id: i64,
+    ) -> Result<UnitInputs> {
+        let (unit_key, label, topology_digest): (Vec<u8>, String, Vec<u8>) = conn
+            .prepare_cached(&staged::sql(UNIT_SQL))?
+            .query_row([unit_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let unit_key = digest_from_row(unit_key)?;
+        #[cfg(any(test, feature = "test-support"))]
+        staged::note_input_assembly(&label);
+
+        let members = staged_members(conn, unit_id, &unit_key)?;
+        let mut input_files = staged_input_files(conn, &unit_key)?;
+
+        let producer_epoch: String = conn
+            .prepare_cached(
+                "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang = 'rust'",
+            )?
+            .query_row([], |row| row.get(0))?;
+        let mut reads = read_rows(&producer_epoch);
+        let (feature_digest, _manifest, _directory): (Vec<u8>, String, String) = conn
+            .prepare_cached(
+                "SELECT projection_digest,manifest_path,configuration_directory
+                FROM temp.rust_discovery_features WHERE unit_key=?1",
+            )?
+            .query_row([unit_key.as_slice()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        reads.push(UnitRead {
+            kind: "configuration",
+            key_digest: read_key(
+                "rust-feature-projection",
+                Some(&brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(&unit_key)),
+            ),
+            digest: digest_from_row(feature_digest)?,
+        });
+        reads.extend(declared_inputs::reads(
+            conn,
+            snapshot,
+            &unit_key,
+            &mut input_files,
+        )?);
+        input_files.sort_by(|left, right| {
+            (left.role.as_str(), &left.rel_path).cmp(&(right.role.as_str(), &right.rel_path))
+        });
+        // The summary consumes the crate topology, so its digest is a read.
+        // It covers the crate derivation version, which changes derived
+        // exports and gaps without changing any source or placement, and the
+        // implicit host target's cfg atoms, which have no configuration-file
+        // OID.
+        reads.push(UnitRead {
+            kind: "context_publication",
+            key_digest: read_key("rust-crate-topology", None),
+            digest: digest_from_row(topology_digest)?,
+        });
+
+        let mut dependencies = Vec::new();
+        let mut dependency_names = Vec::new();
+        {
+            let mut statement = conn.prepare_cached(&staged::sql(DEPENDENCIES_SQL))?;
+            let mut rows = statement.query([unit_key.as_slice()])?;
+            while let Some(row) = rows.next()? {
+                let extern_name: String = row.get(0)?;
+                let boundary: String = row.get(1)?;
+                let crate_key: Option<Vec<u8>> = row.get(2)?;
+                let dependency_kind: String = row.get(3)?;
+                let dependency_unit_id: Option<i64> = row.get(4)?;
+                let dependency_label: String = row.get(5)?;
+                let (key, unit_id, boundary, provenance, external_digest) = match (
+                    boundary.as_str(),
+                    crate_key,
+                ) {
+                    ("workspace", Some(key)) => (
+                        digest_from_row(key)?,
+                        dependency_unit_id,
+                        "workspace",
+                        None,
+                        None,
+                    ),
+                    ("external", None) => {
+                        let key = external_unit_key(&extern_name);
+                        let provenance = format!("cargo-external:{extern_name}:{dependency_kind}");
+                        let digest = external_dependency_digest(
+                            &extern_name,
+                            &dependency_kind,
+                            &producer_epoch,
+                        );
+                        (key, None, "external", Some(provenance), Some(digest))
+                    }
+                    ("std", None) => {
+                        let key = standard_unit_key(&extern_name);
+                        let provenance = format!("rust-standard:{extern_name}:{dependency_kind}");
+                        let digest = standard_dependency_digest(&extern_name, &producer_epoch);
+                        (key, None, "standard", Some(provenance), Some(digest))
+                    }
+                    other => {
+                        return Err(StoreError::corrupt(format!(
+                            "{label}: invalid Rust dependency row {other:?} for {extern_name:?}/{dependency_kind:?}"
+                        )));
+                    }
+                };
+                dependency_names.push(super::unit_summaries::UnitDependencyName {
+                    role: dependency_kind,
+                    name: extern_name,
+                    unit_key: Some(key),
+                });
+                dependencies.push(UnitDependency {
+                    unit_key: key,
+                    unit_id,
+                    label: format!("Rust dependency {dependency_label}"),
+                    boundary,
+                    provenance,
+                    external_digest,
+                });
+            }
+        }
+        let (containers, placements) = staged_placements(conn, unit_id, &unit_key, &members)?;
+        let inputs = UnitInputs {
+            unit_id,
+            unit_key,
+            label,
+            members,
+            input_files,
+            reads,
+            dependencies,
+            dependency_names,
+            containers,
+            placements,
+        };
+        Ok(inputs)
+    }
+
+    fn derive(
+        &self,
+        conn: &Connection,
+        _snapshot: &WorkspaceSnapshotId,
+        unit: &UnitInputs,
+        dependencies: &[ConsumedDependency],
+        _producer_epoch: &str,
+        reader: &mut ForeignReader<'_>,
+    ) -> Result<UnitOutputs> {
+        let header = rust_derive_header(conn, unit.unit_id)?;
+        let pass_unit_id = header.pass_unit_id;
+        let topology_reads = reader.take_topology_reads().ok_or_else(|| StoreError::corrupt(format!(
+            "Rust topology {pass_unit_id} has no transient foreign-read witness; re-derive topology before publishing its summary"
+        )))?;
+        replay_topology_reads(conn, reader, &topology_reads)?;
+
+        self.derive_shared(conn, unit, dependencies, reader, header)
     }
 
     fn write_language_rows(
@@ -5834,7 +6745,7 @@ fn rust_summary_writer_test_triggers(conn: &Connection) -> Result<Vec<String>> {
     let mut triggers = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut main = conn.prepare_cached("/* debug-only */ SELECT name FROM main.sqlite_schema WHERE type='trigger' AND name IN ('workspace_selection_epochs_rust_resolution_unit_summary_contexts_insert','workspace_selection_epochs_rust_resolution_unit_summary_contexts_update','workspace_selection_epochs_rust_resolution_unit_summary_contexts_delete','workspace_selection_epochs_rust_resolution_unit_summary_versions_insert','workspace_selection_epochs_rust_resolution_unit_summary_versions_update','workspace_selection_epochs_rust_resolution_unit_summary_versions_delete')")?;
+    let mut main = conn.prepare_cached("/* debug-only */ SELECT name FROM main.sqlite_schema WHERE type='trigger' AND name IN ('workspace_selection_epochs_rust_resolution_unit_summary_contexts_insert','workspace_selection_epochs_rust_resolution_unit_summary_contexts_update','workspace_selection_epochs_rust_resolution_unit_summary_contexts_delete','workspace_selection_epochs_rust_resolution_unit_summary_versions_insert','workspace_selection_epochs_rust_resolution_unit_summary_versions_update','workspace_selection_epochs_rust_resolution_unit_summary_versions_delete','workspace_selection_epochs_resolution_unit_summary_members_insert','workspace_selection_epochs_resolution_unit_summary_members_update','workspace_selection_epochs_resolution_unit_summary_members_delete','workspace_selection_epochs_rust_summary_coordinate_families_insert','workspace_selection_epochs_rust_summary_coordinate_families_update','workspace_selection_epochs_rust_summary_coordinate_families_delete')")?;
     triggers.extend(
         main.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -6873,9 +7784,7 @@ pub(crate) fn staged_glob_inputs_sql() -> String {
         ", source_blobs AS (SELECT DISTINCT blob_id FROM sources_selected)
          SELECT 0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
            EXISTS(SELECT 1 FROM $stage.attempts staged
-             JOIN temp.rust_unit_summary_units selected ON selected.crate_key=staged.unit_key
-             WHERE selected.selected_unit_id IS NOT NULL
-               AND selected.content_witness=staged.content_witness
+             WHERE ?4 AND staged.content_witness=?5
                AND staged.unit_key=?2 AND staged.producer=?3)
            FROM $stage.context WHERE unit_key=?2
          UNION ALL
@@ -6907,12 +7816,17 @@ fn derive_rust_globs(
     conn: &Connection,
     unit: &UnitInputs,
     dependencies: &[ConsumedDependency],
-    reader: &mut ForeignReader<'_>,
+    reader: &mut impl RustDeriveReader,
     module_kinds: &HashSet<String>,
-    cancellation: &crate::CancellationToken,
+    stage_witness: &RustStageWitness,
     spool: &mut staged::SummarySpool<'_>,
 ) -> Result<RustGlobDerivation> {
     use rusqlite::types::Value;
+    let cancellation = reader
+        .product_context()
+        .ok_or_else(|| StoreError::corrupt("Rust summary derivation has no product spool owner"))?
+        .1
+        .clone();
     let mut by_blob: HashMap<i64, Vec<usize>> = HashMap::new();
     for (ordinal, member) in unit.members.iter().enumerate() {
         by_blob.entry(member.blob_id).or_default().push(ordinal);
@@ -6934,7 +7848,9 @@ fn derive_rust_globs(
     let mut rows = statement.query(params![
         unit.unit_id,
         unit.unit_key.as_slice(),
-        rust_unit_summary_derivation_identity().as_slice()
+        rust_unit_summary_derivation_identity().as_slice(),
+        stage_witness.selected_present,
+        stage_witness.expected_content_witness.as_deref()
     ])?;
     let mut selected = None;
     let mut targets = Vec::new();
@@ -7801,7 +8717,7 @@ fn rust_closure_apply_import(
 fn derive_rust_effective_bindings(
     conn: &Connection,
     unit: &UnitInputs,
-    reader: &mut ForeignReader<'_>,
+    reader: &mut impl RustDeriveReader,
     inputs: RustClosureStagedInputs,
     unresolved_globs: HashSet<(i64, String, String)>,
     spool: &mut staged::SummarySpool<'_>,
@@ -9093,7 +10009,7 @@ fn derive_rust_trait_endpoints(
     conn: &Connection,
     unit: &UnitInputs,
     dependencies: &[ConsumedDependency],
-    reader: &mut ForeignReader<'_>,
+    reader: &mut impl RustDeriveReader,
     identities: &RustSummaryIdentities,
     spool: &mut staged::SummarySpool<'_>,
 ) -> Result<()> {
@@ -9937,14 +10853,45 @@ impl AnalyzerStore {
         &self,
         snapshots: &WorkspaceSnapshots,
         rel_paths: &[String],
-    ) -> Result<(usize, Vec<RustSummaryBindingSurfaceRow>)> {
+    ) -> Result<RustBindingRead<(usize, Vec<RustSummaryBindingSurfaceRow>)>> {
         if rel_paths.is_empty() {
-            return Ok((0, Vec::new()));
+            return Ok(RustBindingRead::Ready((0, Vec::new())));
         }
         self.with_rust_binding_selection(snapshots, |conn| {
-            let prefix = Self::binding_certified_prefix_on(conn, rel_paths)?;
+            let RustBindingRead::Ready(prefix) =
+                Self::binding_certified_prefix_on(conn, rel_paths)?
+            else {
+                return Ok(RustBindingRead::NotPrepared);
+            };
             let surfaces = Self::binding_prefix_surfaces_on(conn, &rel_paths[..prefix])?;
-            Ok((prefix, surfaces))
+            Ok(RustBindingRead::Ready((prefix, surfaces)))
+        })
+    }
+
+    /// Read the individually certified paths and their surfaces in one snapshot.
+    #[doc(hidden)]
+    pub fn rust_summary_certified_binding_surfaces(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        rel_paths: &[String],
+    ) -> Result<RustBindingRead<(Vec<String>, Vec<RustSummaryBindingSurfaceRow>)>> {
+        if rel_paths.is_empty() {
+            return Ok(RustBindingRead::Ready((Vec::new(), Vec::new())));
+        }
+        self.with_rust_binding_selection(snapshots, |conn| {
+            let RustBindingRead::Ready(certified) =
+                Self::binding_certified_paths_on(conn, rel_paths)?
+            else {
+                return Ok(RustBindingRead::NotPrepared);
+            };
+            let mut seen = HashSet::new();
+            let paths = rel_paths
+                .iter()
+                .filter(|path| certified.contains(*path) && seen.insert((*path).clone()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let surfaces = Self::binding_surface_rows_on(conn, &paths)?;
+            Ok(RustBindingRead::Ready((paths, surfaces)))
         })
     }
 
@@ -9954,16 +10901,21 @@ impl AnalyzerStore {
         &self,
         snapshots: &WorkspaceSnapshots,
         rel_paths: &[String],
-    ) -> Result<Option<Vec<RustSummaryBindingSurfaceRow>>> {
+    ) -> Result<RustBindingRead<Option<Vec<RustSummaryBindingSurfaceRow>>>> {
         if rel_paths.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(RustBindingRead::Ready(Some(Vec::new())));
         }
         self.with_rust_binding_selection(snapshots, |conn| {
-            let prefix = Self::binding_certified_prefix_on(conn, rel_paths)?;
+            let RustBindingRead::Ready(prefix) =
+                Self::binding_certified_prefix_on(conn, rel_paths)?
+            else {
+                return Ok(RustBindingRead::NotPrepared);
+            };
             if prefix != rel_paths.len() {
-                return Ok(None);
+                return Ok(RustBindingRead::Ready(None));
             }
-            Self::binding_prefix_surfaces_on(conn, rel_paths).map(Some)
+            Self::binding_prefix_surfaces_on(conn, rel_paths)
+                .map(|rows| RustBindingRead::Ready(Some(rows)))
         })
     }
 
@@ -9984,13 +10936,37 @@ impl AnalyzerStore {
         Ok(answer)
     }
 
-    fn binding_certified_prefix_on(conn: &Connection, rel_paths: &[String]) -> Result<usize> {
+    fn binding_certified_prefix_on(
+        conn: &Connection,
+        rel_paths: &[String],
+    ) -> Result<RustBindingRead<usize>> {
+        #[cfg(any(test, feature = "test-support"))]
+        BINDING_PREFIX_READS.with(|count| {
+            let (complete, surfaces) = count.get();
+            count.set((complete + 1, surfaces));
+        });
+        let RustBindingRead::Ready(certified) = Self::binding_certified_paths_on(conn, rel_paths)?
+        else {
+            return Ok(RustBindingRead::NotPrepared);
+        };
+        Ok(RustBindingRead::Ready(
+            rel_paths
+                .iter()
+                .take_while(|path| certified.contains(*path))
+                .count(),
+        ))
+    }
+
+    fn binding_certified_paths_on(
+        conn: &Connection,
+        rel_paths: &[String],
+    ) -> Result<RustBindingRead<HashSet<String>>> {
         let Some(snapshot) = super::selected_rust_snapshot(conn)? else {
-            return Ok(0);
+            return Ok(RustBindingRead::NotPrepared);
         };
         let roster = super::rust_roster_state(conn, &snapshot)?;
         if roster == super::RustRosterState::Unpublished {
-            return Ok(0);
+            return Ok(RustBindingRead::NotPrepared);
         }
         let requested = serde_json::to_string(rel_paths).map_err(|error| {
             StoreError::corrupt(format!(
@@ -9998,11 +10974,6 @@ impl AnalyzerStore {
             ))
         })?;
         let mut statement = conn.prepare_cached(RUST_SUMMARY_BINDING_COMPLETENESS_SQL)?;
-        #[cfg(any(test, feature = "test-support"))]
-        BINDING_PREFIX_READS.with(|count| {
-            let (complete, surfaces) = count.get();
-            count.set((complete + 1, surfaces));
-        });
         let rows = statement
             .query_map([requested], |row| {
                 Ok(RustSummaryBindingCompletenessRow {
@@ -10038,23 +11009,20 @@ impl AnalyzerStore {
         } else {
             None
         };
-        let mut prefix = 0;
-        for path in rel_paths {
-            if failure_scopes.as_ref().is_some_and(|scopes| {
-                super::rust_roster_failure_scopes_affect_path(scopes, Some(path))
-            }) {
-                break;
-            }
-            if !certificates
-                .get(path)
-                .and_then(Option::as_ref)
-                .is_some_and(|row| row.complete)
-            {
-                break;
-            }
-            prefix += 1;
-        }
-        Ok(prefix)
+        Ok(RustBindingRead::Ready(
+            rel_paths
+                .iter()
+                .filter(|path| {
+                    !failure_scopes.as_ref().is_some_and(|scopes| {
+                        super::rust_roster_failure_scopes_affect_path(scopes, Some(path))
+                    }) && certificates
+                        .get(*path)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|row| row.complete)
+                })
+                .cloned()
+                .collect(),
+        ))
     }
 
     fn binding_prefix_surfaces_on(
@@ -10294,24 +11262,6 @@ impl AnalyzerStore {
         paths.dedup();
         tx.commit()?;
         Ok(paths)
-    }
-
-    #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn rust_summary_package_rows(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-    ) -> Result<Vec<RustSummaryPackageRow>> {
-        let Some(snapshot) = snapshots.get("rust") else {
-            return Ok(Vec::new());
-        };
-        // The generation check and the rows must come from one snapshot, or a
-        // concurrent generation replacement could return a partial set.
-        let mut conn = self.read_conn_for_workspace(snapshots)?;
-        let tx = conn.transaction()?;
-        let rows = Self::rust_summary_package_rows_on_connection(&tx, snapshot, None)?;
-        tx.commit()?;
-        Ok(rows)
     }
 
     #[doc(hidden)]

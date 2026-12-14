@@ -2460,7 +2460,7 @@ impl MultiAnalyzer {
     ///
     /// CLAIMS SEAM: see [`crate::analyzer::languages::claim_inferring_languages`].
     /// With two inferring languages this must become a real lookup.
-    fn dispatch_language(&self, file: &ProjectFile) -> Language {
+    pub(crate) fn dispatch_language(&self, file: &ProjectFile) -> Language {
         let language = language_for_file(file);
         if language != Language::None {
             return language;
@@ -4710,6 +4710,23 @@ impl MultiAnalyzer {
 }
 
 impl IAnalyzer for MultiAnalyzer {
+    fn rust_declaration_placement_ready(&self) -> bool {
+        self.delegates
+            .get(&Language::Rust)
+            .is_none_or(|delegate| delegate.analyzer().rust_declaration_placement_ready())
+    }
+
+    fn rust_placement_retry_owner(&self) -> usize {
+        self.delegates
+            .get(&Language::Rust)
+            .map(|delegate| delegate.analyzer().rust_placement_retry_owner())
+            .unwrap_or_else(|| std::ptr::from_ref(self).cast::<()>() as usize)
+    }
+
+    fn file_dispatch_language(&self, file: &ProjectFile) -> Language {
+        self.dispatch_language(file)
+    }
+
     fn with_batched_route_reads(&self, f: &mut dyn FnMut()) {
         if let Some(delegate) = self.delegates.get(&Language::Rust) {
             delegate.analyzer().with_batched_route_reads(f);
@@ -4717,7 +4734,6 @@ impl IAnalyzer for MultiAnalyzer {
             f();
         }
     }
-
     fn supports_cross_file_children(&self, language: Language) -> bool {
         self.delegates
             .get(&language)
@@ -6415,6 +6431,35 @@ impl IAnalyzer for MultiAnalyzer {
         self.warm_each_delegate(|analyzer| analyzer.warm_query_indexes());
     }
 
+    fn allows_jvm_external_inventory_writes(&self) -> bool {
+        self.build_context.as_ref().map_or_else(
+            || !brokk_bifrost_core::hosted_resident::enabled(),
+            |context| {
+                !context.store_context.read_only_view
+                    && (context.store_context.allow_hosted_writes
+                        || !brokk_bifrost_core::hosted_resident::enabled())
+            },
+        )
+    }
+
+    fn warm_jvm_external_inventory(&self) {
+        if !self.allows_jvm_external_inventory_writes() {
+            return;
+        }
+        for language in [Language::Java, Language::Kotlin, Language::Scala] {
+            // Stop between delegates when the request is cancelled.
+            // Intra-fill cancellation is tracked separately by #21110.
+            if super::i_analyzer::current_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                break;
+            }
+            if let Some(delegate) = self.delegates.get(&language) {
+                delegate.analyzer().warm_jvm_external_inventory();
+            }
+        }
+    }
+
     fn warm_query_indexes_to_completion(&self) {
         self.warm_each_delegate(|analyzer| analyzer.warm_query_indexes_to_completion());
     }
@@ -6655,6 +6700,31 @@ impl IAnalyzer for MultiAnalyzer {
             .collect::<Vec<_>>()
             .into_par_iter()
             .map(|delegate| {
+                context.run(|| {
+                    delegate
+                        .analyzer()
+                        .search_symbol_candidates(patterns, cancellation)
+                })
+            })
+            .reduce(
+                || SearchSymbolCandidates::complete(Vec::new(), 0),
+                SearchSymbolCandidates::merge,
+            )
+    }
+
+    fn search_symbol_candidates_for_languages(
+        &self,
+        languages: &[Language],
+        patterns: &SearchSymbolPatternBatch,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> SearchSymbolCandidates {
+        let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+        self.delegates
+            .iter()
+            .filter(|(language, _)| languages.contains(language))
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(_, delegate)| {
                 context.run(|| {
                     delegate
                         .analyzer()
@@ -7291,6 +7361,18 @@ impl IAnalyzer for MultiAnalyzer {
                 if plan.current {
                     return Ok(true);
                 }
+                let required_paths = if plan.full_rebuild {
+                    &all_paths
+                } else {
+                    required_paths
+                };
+                if sources.iter().any(|source| {
+                    required_paths.contains(&source.source_path)
+                        && complete_dependency_paths.contains(&source.source_path)
+                        && source.binding_surface.is_none()
+                }) {
+                    return Ok(false);
+                }
                 let mut dirty_paths = plan
                     .dirty_importer_paths
                     .iter()
@@ -7364,6 +7446,7 @@ impl IAnalyzer for MultiAnalyzer {
                 if exhausted
                     || cancellation
                         .is_some_and(crate::cancellation::CancellationToken::is_cancelled)
+                    || graph.has_uncertified_files(&dirty_files)
                     || dirty_files
                         .iter()
                         .any(|file| !graph.has_cached_forward(file) || !graph.supports_source(file))
@@ -8730,6 +8813,22 @@ pub mod test_support;
 impl brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority
     for MultiAnalyzer
 {
+    fn jvm_dependency_artifacts_empty(
+        &self,
+        question: &brokk_bifrost_core::analyzer::external_selection::ExternalSelectionQuestion,
+        selection: &brokk_bifrost_core::analyzer::external_selection::VerifiedSelection,
+    ) -> Option<bool> {
+        IAnalyzer::external_selection_authorities(self)
+            .into_iter()
+            .find(|authority| {
+                authority
+                    .questions()
+                    .iter()
+                    .any(|candidate| candidate.digest == question.digest)
+            })?
+            .jvm_dependency_artifacts_empty(question, selection)
+    }
+
     fn basis(
         &self,
         question: &brokk_bifrost_core::analyzer::external_selection::ExternalSelectionQuestion,

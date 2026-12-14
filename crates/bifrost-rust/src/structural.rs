@@ -1,5 +1,7 @@
 //! Rust structural spec for `query_code`.
 
+use brokk_bifrost_core::analyzer::tree_walk::{has_ancestor_of_kinds, has_recovery_ancestor};
+
 #[cfg(test)]
 #[test]
 fn callee_provenance_admission_covers_aliases_and_nested_bounds() {
@@ -763,7 +765,7 @@ pub fn rust_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite {
         || has_recovery_ancestor(call)
     {
         CallResultUse::Open(CallResultUseOpenReason::RecoveredSyntax)
-    } else if has_deferred_ancestor(call) {
+    } else if has_ancestor_of_kinds(call, &["closure_expression", "async_block", "gen_block"]) {
         CallResultUse::Open(CallResultUseOpenReason::DeferredContext)
     } else {
         let mut expression = call;
@@ -832,29 +834,6 @@ pub fn rust_call_result_use(call: Node<'_>, source: &str) -> CallResultUseSite {
     CallResultUseSite::new(call.start_byte(), call.end_byte(), default)
 }
 
-fn has_recovery_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.is_error() || parent.is_missing() {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
-fn has_deferred_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if matches!(
-            parent.kind(),
-            "closure_expression" | "async_block" | "gen_block"
-        ) {
-            return true;
-        }
-        node = parent;
-    }
-    false
-}
-
 /// One source-snapshot index of exact Rust call spans.
 #[derive(Debug, Clone)]
 pub struct RustCallResultUseIndex {
@@ -863,18 +842,10 @@ pub struct RustCallResultUseIndex {
 
 impl RustCallResultUseIndex {
     pub fn new(root: Node<'_>, source: &str) -> Self {
-        let mut sites = Vec::new();
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "call_expression" {
-                sites.push(rust_call_result_use(node, source));
-            }
-            for index in (0..node.named_child_count()).rev() {
-                stack.push(node.named_child(index).expect("named child exists"));
-            }
-        }
         Self {
-            inner: CallResultUseIndex::new(sites),
+            inner: CallResultUseIndex::from_tree(root, |node| {
+                (node.kind() == "call_expression").then(|| rust_call_result_use(node, source))
+            }),
         }
     }
 
@@ -1317,11 +1288,10 @@ fn attach_use_module(sink: &mut RoleSink<'_>, node: Node<'_>) {
             }
             _ => {
                 // Reverse the push order to preserve the recursive walk's output.
-                for index in (0..node.named_child_count()).rev() {
-                    if let Some(child) = node.named_child(index) {
-                        pending.push(child);
-                    }
-                }
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
+                    node,
+                    &mut pending,
+                );
             }
         }
     }

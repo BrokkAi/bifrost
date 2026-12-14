@@ -27,6 +27,7 @@ WHERE selected.lang = 'rust'
   AND versions.valid_from <= selected.revision
   AND (versions.valid_until IS NULL OR selected.revision < versions.valid_until)
   AND :rust_selected_publication_integrity
+  -- The epoch triggers watch the placement_impl family read here.
   AND EXISTS(SELECT 1 FROM main.rust_summary_coordinate_families AS seal
              WHERE seal.summary_id=versions.summary_id AND seal.family='placement_impl'
                AND seal.list_digest=:rust_current_list_digest)
@@ -44,6 +45,8 @@ WITH selected AS (
   SELECT workspace_id, generation, revision
   FROM selected_workspace_revisions WHERE lang='rust'
 ), bindings AS (
+  -- The file-version epoch triggers watch configuration and source inputs;
+  -- selected source attachments are read through the selected workspace views.
   SELECT b.unit_key, b.eligible, b.manifest_file_version_id,
          selected.workspace_id, selected.generation, selected.revision
   FROM selected

@@ -6,7 +6,7 @@ pub use brokk_bifrost_store_api::rust_inventory::{
 };
 
 use super::resolution::with_resolution_read_progress_handler;
-use super::{AnalyzerStore, Result, WorkspaceSnapshots};
+use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshots};
 use crate::analyzer::Language;
 use crate::analyzer::canonical_hash::CanonicalHasher;
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -20,15 +20,58 @@ pub const OCCURRENCES: &str = "SELECT DISTINCT b.blob_oid, live.rel_path, o.cont
  CROSS JOIN blobs b ON b.id=o.blob_id
  CROSS JOIN live_workspace_files live ON live.blob_id=o.blob_id AND live.blob_oid=b.blob_oid
  WHERE o.lang='rust' AND o.identifier=?1 ORDER BY 1,2,3";
+// `self as Alias` binds the module itself: compare its final structured
+// segment, rather than treating an alias of a child import as a module alias.
+//
+// Candidate imports are found from live blobs that contain the spelling,
+// before the import view's per-import path aggregation runs; the final
+// predicate is the original one, so `ids` only has to be a superset. Its
+// branches cover the view's `imported_name` (source identifier, or synthesized
+// `self`) and both `module_path` forms on the stored column, keeping LIKE's
+// case and wildcard semantics. A target without a source import can only
+// match through `module_path`: the Rust adapter always writes source facts,
+// the store projection requires a source import ID whenever a source arena is
+// present, and primary and replayed imports both attach one, so a
+// source-free `imported_name` match does not arise from the current producer.
 #[doc(hidden)]
-pub const IMPORTS: &str = "SELECT DISTINCT b.blob_oid, live.rel_path, NULL
- FROM rust_identifier_occurrences o
- CROSS JOIN source_rust_import_targets i ON i.blob_id=o.blob_id
+pub const IMPORTS: &str = "WITH live_placements(blob_id,blob_oid,rel_path) AS MATERIALIZED (
+ SELECT o.blob_id,b.blob_oid,live.rel_path FROM rust_identifier_occurrences o
  CROSS JOIN blobs b ON b.id=o.blob_id
  CROSS JOIN live_workspace_files live ON live.blob_id=o.blob_id AND live.blob_oid=b.blob_oid
  WHERE o.lang='rust' AND o.identifier=?1
+), live_blobs(blob_id) AS MATERIALIZED (
+ SELECT DISTINCT blob_id FROM live_placements
+), ids(blob_id, ordinal) AS MATERIALIZED (
+ SELECT t.blob_id,t.ordinal FROM live_blobs l
+ CROSS JOIN source_imports s INDEXED BY idx_source_imports_identifier ON s.identifier=?1 AND s.blob_id=l.blob_id
+ CROSS JOIN rust_import_targets t INDEXED BY idx_rust_import_targets_source_import
+ ON t.blob_id=s.blob_id AND t.source_import_id=s.import_id
+
+ UNION
+ SELECT t.blob_id,t.ordinal FROM rust_import_targets t INDEXED BY idx_rust_import_targets_module
+ WHERE t.module_path=?1 AND t.blob_id IN (SELECT blob_id FROM live_blobs)
+ UNION
+ SELECT t.blob_id,t.ordinal FROM live_blobs l
+ CROSS JOIN rust_import_targets t ON t.blob_id=l.blob_id
+ WHERE t.module_path LIKE '%::' || ?1 OR (?1='self' AND t.source_import_id IS NOT NULL)
+), candidates AS MATERIALIZED (
+ SELECT DISTINCT b.id AS blob_id, b.blob_oid, live.rel_path,
+ CASE WHEN i.bound_name <> ?1 AND (i.imported_name=?1 OR (i.imported_name='self' AND (SELECT segment FROM source_rust_import_module_segments seg WHERE seg.blob_id=i.blob_id AND seg.import_ordinal=i.ordinal ORDER BY seg.ordinal DESC LIMIT 1)=?1)) THEN i.bound_name END AS alias
+ FROM ids
+ CROSS JOIN source_rust_import_targets i ON i.blob_id=ids.blob_id AND i.ordinal=ids.ordinal
+ CROSS JOIN rust_identifier_occurrences o ON o.blob_id=ids.blob_id
+ CROSS JOIN blobs b ON b.id=o.blob_id
+ CROSS JOIN live_placements live ON live.blob_id=o.blob_id AND live.blob_oid=b.blob_oid
+ WHERE o.lang='rust' AND o.identifier=?1
  AND (i.imported_name=?1 OR i.module_path=?1 OR i.module_path LIKE '%::' || ?1)
- ORDER BY 1,2,3";
+)
+ SELECT candidates.blob_oid, candidates.rel_path, NULL, candidates.alias,
+ EXISTS(SELECT 1 FROM rust_published_fact_blobs p WHERE p.blob_id=candidates.blob_id AND p.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=p.lang),0)),
+ manifest.facts_version, manifest.structural_format_identity,
+ EXISTS(SELECT 1 FROM rust_published_fact_blobs p WHERE p.blob_id=candidates.blob_id AND p.generation<>COALESCE((SELECT generation FROM analysis_epochs WHERE lang=p.lang),0)),
+ (SELECT module_name='' AND is_inline<>0 FROM rust_modules WHERE blob_id=candidates.blob_id ORDER BY ordinal LIMIT 1)
+ FROM candidates
+ LEFT JOIN source_fact_manifests manifest ON manifest.blob_id=candidates.blob_id ORDER BY 1,2,4";
 #[doc(hidden)]
 pub const UNRESOLVED: &str = "SELECT DISTINCT b.blob_oid, m.rel_path, (SELECT dense_id FROM temp.surface_dense WHERE blob_id=m.blob_id AND id_space=2 AND surface_ordinal=e.impl_declaration_surface_ordinal)
  FROM rust_resolution_unit_summary_trait_endpoints_surface e
@@ -66,6 +109,15 @@ SELECT DISTINCT b.blob_oid, files.rel_path, NULL
        AND verified.file_version_id=files.file_version_id AND verified.blob_id=b.id))
  ORDER BY 1,2,3";
 
+/// The impl rows of one placed trait declaration: every impl the crate rows
+/// state, with each impl's source declaration and its subject's placed
+/// declaration.
+///
+/// This is the navigation grain of the rows: it states what the source
+/// declares and says nothing about whether the selected build compiles the
+/// impl. The proof read of the same question wraps this statement rather than
+/// running a second one, so the rows are read once and both consumers see the
+/// same statement, the same bindings and the same recorded answer.
 #[doc(hidden)]
 pub const BOUND: &str = "SELECT DISTINCT ib.blob_oid, im.rel_path, (SELECT dense_id FROM temp.surface_dense WHERE blob_id=im.blob_id AND id_space=2 AND surface_ordinal=e.impl_declaration_surface_ordinal),
  sb.blob_oid, bridge.declaration_id, sm.rel_path
@@ -88,6 +140,12 @@ pub const BOUND: &str = "SELECT DISTINCT ib.blob_oid, im.rel_path, (SELECT dense
  WHERE asked.blob_oid=?1 AND asked.lang='rust' AND asked.parse_variant=x''
  ORDER BY 1,2,3,4,5,6";
 
+/// The traits one placed type declaration implements, as the placed
+/// declarations that declare them: the reverse question of [`BOUND`], over the
+/// same relation.
+///
+/// This read serves the proof counterpart of the ancestor direction, which
+/// asks what the selected build proves the type implements.
 #[doc(hidden)]
 pub const IMPLEMENTED: &str = "SELECT DISTINCT ib.blob_oid, im.rel_path, (SELECT dense_id FROM temp.surface_dense WHERE blob_id=im.blob_id AND id_space=2 AND surface_ordinal=e.impl_declaration_surface_ordinal),
  sb.blob_oid, bridge.declaration_id, sm.rel_path
@@ -531,10 +589,45 @@ pub(crate) fn rust_inventory_answer_on_connection(
         if rows.len() >= row_budget {
             return Ok(None);
         }
+        if kind == LookupKind::RustModuleImportCandidateInventory {
+            let oid: String = row.get(0)?;
+            let published: bool = row.get(4)?;
+            let version: Option<i64> = row.get(5)?;
+            let witness: Option<Vec<u8>> = row.get(6)?;
+            let retired: bool = row.get(7)?;
+            let root: Option<bool> = row.get(8)?;
+            let identity =
+                brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                    Language::Rust,
+                );
+            let admitted = published
+                && version == Some(identity.facts_version)
+                && witness.as_deref() == identity.witness.as_ref().map(|w| w.as_slice());
+            if !admitted {
+                return Err(super::validate_rust_publication_admission_row(
+                    &oid,
+                    published,
+                    version,
+                    witness.as_deref(),
+                    retired,
+                    identity,
+                )?);
+            }
+            if root != Some(true) {
+                return Err(StoreError::new(
+                    "canonical Rust usage publication has no root module",
+                ));
+            }
+        }
         rows.push((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<u32>>(2)?,
+            if kind == LookupKind::RustModuleImportCandidateInventory {
+                row.get::<_, Option<String>>(3)?
+            } else {
+                None
+            },
         ));
     }
     let mut hash = CanonicalHasher::new(domain);
@@ -542,13 +635,21 @@ pub(crate) fn rust_inventory_answer_on_connection(
     let mut unresolved = Vec::new();
     let mut imports = Vec::new();
     let mut occurrences = Vec::new();
-    for (oid, path, value) in rows {
+    let mut aliases = Vec::new();
+    for (oid, path, value, alias) in rows {
         let oid = Oid::from_str(&oid)?;
         hash.field("blob", oid.as_bytes());
         hash.field("path", path.as_bytes());
         hash.field("present", &[u8::from(value.is_some())]);
         if let Some(value) = value {
             hash.field("value", &value.to_be_bytes());
+        }
+        if kind == LookupKind::RustModuleImportCandidateInventory {
+            hash.field("alias-present", &[u8::from(alias.is_some())]);
+            if let Some(alias) = alias {
+                hash.field("alias", alias.as_bytes());
+                aliases.push(alias);
+            }
         }
         match kind {
             LookupKind::RustUnresolvedTraitImplInventory => unresolved.push((oid, path, value)),
@@ -563,7 +664,10 @@ pub(crate) fn rust_inventory_answer_on_connection(
     }
     // Rows carry each live placement for the digest; the answer keeps
     // one entry per blob, which consumers expand to its live paths.
+    imports.sort_unstable();
     imports.dedup();
+    aliases.sort_unstable();
+    aliases.dedup();
     occurrences.sort_unstable();
     occurrences.dedup();
     if cancellation.is_cancelled() {
@@ -571,9 +675,11 @@ pub(crate) fn rust_inventory_answer_on_connection(
     }
     let rows = match kind {
         LookupKind::RustUnresolvedTraitImplInventory => RustInventoryRows::Unresolved(unresolved),
-        LookupKind::RustModuleImportCandidateInventory | LookupKind::RustAliasBlobInventory => {
-            RustInventoryRows::Imports(imports)
-        }
+        LookupKind::RustModuleImportCandidateInventory => RustInventoryRows::ImportCandidates {
+            blobs: imports,
+            aliases,
+        },
+        LookupKind::RustAliasBlobInventory => RustInventoryRows::Imports(imports),
         LookupKind::RustIdentifierOccurrenceInventory => {
             RustInventoryRows::Occurrences(occurrences)
         }
@@ -585,6 +691,115 @@ pub(crate) fn rust_inventory_answer_on_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reference query for full-row differential coverage.
+    const OLD_IMPORTS: &str = "WITH candidates AS MATERIALIZED (
+ SELECT DISTINCT b.id AS blob_id, b.blob_oid, live.rel_path,
+ CASE WHEN i.bound_name <> ?1 AND (i.imported_name=?1 OR (i.imported_name='self' AND (SELECT segment FROM source_rust_import_module_segments seg WHERE seg.blob_id=i.blob_id AND seg.import_ordinal=i.ordinal ORDER BY seg.ordinal DESC LIMIT 1)=?1)) THEN i.bound_name END AS alias
+ FROM rust_identifier_occurrences o
+ CROSS JOIN source_rust_import_targets i ON i.blob_id=o.blob_id
+ CROSS JOIN blobs b ON b.id=o.blob_id
+ CROSS JOIN live_workspace_files live ON live.blob_id=o.blob_id AND live.blob_oid=b.blob_oid
+ WHERE o.lang='rust' AND o.identifier=?1
+ AND (i.imported_name=?1 OR i.module_path=?1 OR i.module_path LIKE '%::' || ?1)
+)
+ SELECT candidates.blob_oid, candidates.rel_path, NULL, candidates.alias,
+ EXISTS(SELECT 1 FROM rust_published_fact_blobs p WHERE p.blob_id=candidates.blob_id AND p.generation=COALESCE((SELECT generation FROM analysis_epochs WHERE lang=p.lang),0)),
+ manifest.facts_version, manifest.structural_format_identity,
+ EXISTS(SELECT 1 FROM rust_published_fact_blobs p WHERE p.blob_id=candidates.blob_id AND p.generation<>COALESCE((SELECT generation FROM analysis_epochs WHERE lang=p.lang),0)),
+ (SELECT module_name='' AND is_inline<>0 FROM rust_modules WHERE blob_id=candidates.blob_id ORDER BY ordinal LIMIT 1)
+ FROM candidates
+ LEFT JOIN source_fact_manifests manifest ON manifest.blob_id=candidates.blob_id ORDER BY 1,2,4";
+
+    #[test]
+    fn import_candidates_match_old_query_for_rust_producer() {
+        use super::super::source_facts::{SourceDeclarationLinks, insert_source_facts_tx};
+        use super::super::{RustFactRows, SourceFactWriterKind, insert_rust_fact_rows};
+        use brokk_bifrost_core::analyzer::ProjectFile;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sources = [
+            r#"
+            use crate::nest::{self as Here, Item as _, deep::{Thing as Alias, *}};
+            pub use crate::nest::Pub;
+            pub(crate) use self::nest::Crate;
+            pub(super) use super::nest::Super;
+            pub(in crate::nest) use crate::nest::Restricted;
+            use crate::r#type;
+            #[cfg(feature = "disabled")] use crate::nest::Cfg;
+            use crate::Enum::Variant;
+            use a::Foo::*;
+            use a::Clone::*;
+            fn f() { use super::nest::Local; let _ = (foo, Cl_ne, self, Thing); }
+        "#,
+            "fn unrelated() { let _ = Thing; }",
+        ];
+        let parsed = sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let mut parser = tree_sitter::Parser::new();
+                parser
+                    .set_language(&tree_sitter_rust::LANGUAGE.into())
+                    .unwrap();
+                let tree = parser.parse(source, None).unwrap();
+                let file = ProjectFile::new(root.clone(), format!("src/{i}.rs"));
+                brokk_bifrost_rust::declarations::parse_rust_file(&file, source, &tree)
+            })
+            .collect::<Vec<_>>();
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            let tx = conn.transaction().unwrap();
+            for (index, parsed) in parsed.iter().enumerate() {
+                let id = index as i64 + 1;
+                tx.execute("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(?1,printf('%040x',?1),'rust',0)", [id]).unwrap();
+                tx.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,publication_witness,declaration_visibility_version) VALUES(?1,'rust',0,'',0,0,0,0,0,0,0,0,1,?2,1,?3)", rusqlite::params![id, brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(Language::Rust).facts_version, brokk_bifrost_core::analyzer::source_facts::SOURCE_DECLARATION_VISIBILITY_VERSION]).unwrap();
+                let source = parsed.source_facts.as_ref().unwrap();
+                let rows = RustFactRows::from_facts(&parsed.rust_usage_facts, Some(source)).unwrap();
+                let cancel = CancellationToken::new();
+                insert_source_facts_tx(Some(SourceFactWriterKind::Rust), &tx, id, brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(Language::Rust), source, SourceDeclarationLinks::default(), &cancel).unwrap();
+                insert_rust_fact_rows(&tx, id, "rust", &rows, &cancel).unwrap();
+            }
+            tx.execute_batch("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(printf('%064d',0),'rust',0,1);
+                INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
+                VALUES(printf('%064d',0),'rust',0,'src/first.rs',printf('%040x',1),printf('%064d',0),1),
+                      (printf('%064d',0),'rust',0,'src/second.rs',printf('%040x',1),printf('%064d',0),1),
+                      (printf('%064d',0),'rust',0,'src/other.rs',printf('%040x',2),printf('%064d',0),1);").unwrap();
+            tx.commit().unwrap();
+            super::super::ensure_revisioned_workspace_views(conn).unwrap();
+            conn.execute("INSERT INTO selected_workspace_revisions VALUES(printf('%064d',0),'rust',0,1)", []).unwrap();
+            for name in ["Thing", "Item", "Alias", "self", "Here", "Pub", "Crate", "Super", "Restricted", "type", "r#type", "Cfg", "Variant", "Local", "Foo", "foo", "Cl_ne", "%", "a::Foo", ""] {
+                let read = |sql: &str| conn.prepare(sql).unwrap().query_map([name], |row| (0..9).map(|i| row.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                let old = read(OLD_IMPORTS);
+                assert_eq!(read(IMPORTS), old, "{name}");
+                if ["Thing", "foo", "Cl_ne"].contains(&name) { assert_eq!(old.len(), 2, "{name}"); }
+            }
+        });
+    }
+
+    #[test]
+    fn import_alias_publication_admission_classifies_unavailable_and_corrupt() {
+        use brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity;
+        let expected = StructuralFormatIdentity::new(60, None);
+        let validate = |published, version, retired| {
+            super::super::validate_rust_publication_admission_row(
+                "blob", published, version, None, retired, expected,
+            )
+        };
+        assert!(validate(false, None, false).unwrap_err().is_corrupt());
+        assert!(validate(true, Some(0), false).unwrap_err().is_corrupt());
+        assert!(
+            validate(true, Some(61), false)
+                .unwrap()
+                .is_missing_required_source_facts()
+        );
+        assert!(
+            validate(false, Some(60), true)
+                .unwrap()
+                .is_missing_required_source_facts()
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -641,6 +856,29 @@ mod tests {
                 VALUES(printf('%064d',1),'rust',0,'other.rs',printf('%040x',1),printf('%064d',0),1),
                       (printf('%064d',0),'rust',1,'old-generation.rs',printf('%040x',1),printf('%064d',0),1),
                       (printf('%064d',0),'python',0,'other.py',printf('%040x',1),printf('%064d',0),1);").unwrap();
+            // Source-free projections can carry empty or multisegment paths.
+            conn.execute_batch("INSERT INTO rust_identifier_occurrences(blob_id,lang,identifier,context_mask)
+                VALUES(63,'rust','a::Foo',1),(63,'rust','',1),(63,'rust','%',1);
+                INSERT INTO rust_import_targets(blob_id,lang,ordinal,module_path,imported_name,owner_module,owner_start,owner_end,visibility)
+                VALUES(63,'rust',1,'a::Foo','different','crate',0,0,'public'),
+                      (63,'rust',2,'','different','crate',0,0,'public');").unwrap();
+            // Blob 62 has the spelling and a matching import in old revisions,
+            // but its last live version was deleted above. It must never reach the view.
+            let ids_prefix = IMPORTS.split("), candidates AS MATERIALIZED (").next().unwrap();
+            let ids_sql = format!("{ids_prefix}) SELECT blob_id FROM ids ORDER BY blob_id");
+            let ids = conn.prepare(&ids_sql).unwrap().query_map(["Clone"], |row| row.get::<_, i64>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(ids, (1..=61).collect::<Vec<_>>());
+            // Compare every projected column, including publication and manifest fields.
+            for name in ["Clone", "Other", "Different", "clone", "Cl_ne", "%", "", "a::Clone", "self"] {
+                let read = |sql: &str| {
+                    conn.prepare(sql).unwrap().query_map([name], |row| {
+                        (0..9).map(|i| row.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()
+                    }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+                };
+                let old = read(OLD_IMPORTS);
+                if ["a::Foo", "", "%"].contains(&name) { assert!(!old.is_empty(), "{name}"); }
+                assert_eq!(read(IMPORTS), old, "{name}");
+            }
             for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
                 state.install(conn);
                 for name in ["rust_inventory_occurrences", "rust_inventory_imports", "rust_inventory_aliases"] {
@@ -705,6 +943,23 @@ mod tests {
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
                 eprintln!("state={state} query={sql} plan={plan:#?}");
+                if sql == imports.sql {
+                    assert!(
+                        plan.iter()
+                            .any(|line| line.contains("MATERIALIZE live_blobs")),
+                        "{state}: {plan:?}"
+                    );
+                    assert!(
+                        plan.iter().any(|line| line.contains("MATERIALIZE ids")),
+                        "{state}: {plan:?}"
+                    );
+                    assert!(
+                        plan.iter().any(|line| line
+                            .contains("SEARCH target USING PRIMARY KEY (blob_id=? AND ordinal=?)")),
+                        "{state}: {plan:?}"
+                    );
+                }
+
                 if sql == imports.sql || sql == occurrences.sql || sql == aliases.sql {
                     let expected = (1..=4096)
                         .map(|id| {

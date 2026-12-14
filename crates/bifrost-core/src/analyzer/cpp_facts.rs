@@ -468,40 +468,25 @@ impl CppSourceFacts {
 
     pub fn estimated_retained_bytes(&self) -> usize {
         use crate::allocation_size::allocation_size;
+        use crate::hash::allocated_vec_slot_bytes;
         let opt_str = |value: &Option<String>| {
             value
                 .as_ref()
                 .map_or(0, |text| allocation_size(text.capacity()))
         };
-        let str_vec = |values: &[String], cap: usize| {
-            allocation_size(cap.saturating_mul(std::mem::size_of::<String>())).saturating_add(
+        let str_vec = |values: &Vec<String>| {
+            allocated_vec_slot_bytes(values).saturating_add(
                 values
                     .iter()
                     .map(|text| allocation_size(text.capacity()))
                     .fold(0usize, usize::saturating_add),
             )
         };
-        let mut bytes = allocation_size(
-            self.includes
-                .capacity()
-                .saturating_mul(std::mem::size_of::<CppIncludeFact>()),
-        )
-        .saturating_add(allocation_size(
-            self.declarations
-                .capacity()
-                .saturating_mul(std::mem::size_of::<CppDeclarationSourceFact>()),
-        ))
-        .saturating_add(allocation_size(
-            self.using_namespaces
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(SourceOccurrenceId, String)>()),
-        ))
-        .saturating_add(allocation_size(
-            self.expressions
-                .capacity()
-                .saturating_mul(std::mem::size_of::<CppExpressionFact>()),
-        ))
-        .saturating_add(self.statement_facts.estimated_retained_bytes());
+        let mut bytes = allocated_vec_slot_bytes(&self.includes)
+            .saturating_add(allocated_vec_slot_bytes(&self.declarations))
+            .saturating_add(allocated_vec_slot_bytes(&self.using_namespaces))
+            .saturating_add(allocated_vec_slot_bytes(&self.expressions))
+            .saturating_add(self.statement_facts.estimated_retained_bytes());
         for fact in &self.expressions {
             bytes = bytes
                 .saturating_add(opt_str(&fact.name))
@@ -527,60 +512,36 @@ impl CppSourceFacts {
                 bytes = bytes.saturating_add(guards.retained_bytes());
             }
             bytes = bytes
-                .saturating_add(str_vec(&fact.written_owner, fact.written_owner.capacity()))
-                .saturating_add(str_vec(&fact.lexical_path, fact.lexical_path.capacity()))
-                .saturating_add(str_vec(
-                    &fact.dependency_type_names,
-                    fact.dependency_type_names.capacity(),
-                ))
-                .saturating_add(allocation_size(
-                    fact.member_usings
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CppMemberUsingFact>()),
-                ))
-                .saturating_add(allocation_size(
-                    fact.bases
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CppBaseSpecifierFact>()),
-                ));
+                .saturating_add(str_vec(&fact.written_owner))
+                .saturating_add(str_vec(&fact.lexical_path))
+                .saturating_add(str_vec(&fact.dependency_type_names))
+                .saturating_add(allocated_vec_slot_bytes(&fact.member_usings))
+                .saturating_add(allocated_vec_slot_bytes(&fact.bases));
             for using in &fact.member_usings {
                 bytes = bytes
-                    .saturating_add(str_vec(&using.scope, using.scope.capacity()))
+                    .saturating_add(str_vec(&using.scope))
                     .saturating_add(allocation_size(using.member.capacity()));
             }
             for base in &fact.bases {
-                bytes = bytes.saturating_add(str_vec(&base.components, base.components.capacity()));
+                bytes = bytes.saturating_add(str_vec(&base.components));
             }
             if let Some(components) = &fact.flattened_macro_namespace {
-                bytes = bytes.saturating_add(str_vec(components, components.capacity()));
+                bytes = bytes.saturating_add(str_vec(components));
             }
             if let Some(shapes) = &fact.callable_comparable_shapes {
-                bytes = bytes.saturating_add(allocation_size(
-                    shapes
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CppComparableSlot>()),
-                ));
+                bytes = bytes.saturating_add(allocated_vec_slot_bytes(shapes));
                 for shape in shapes {
                     let CppComparableSlot::Shape(parameter) = shape else {
                         continue;
                     };
-                    bytes = bytes.saturating_add(allocation_size(
-                        parameter
-                            .nodes
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<CppComparableNode>()),
-                    ));
+                    bytes = bytes.saturating_add(allocated_vec_slot_bytes(&parameter.nodes));
                     for node in &parameter.nodes {
                         match node {
                             CppComparableNode::Named { name, .. } => {
                                 bytes = bytes.saturating_add(name.estimated_retained_bytes());
                             }
                             CppComparableNode::Generic { arguments, .. } => {
-                                bytes = bytes.saturating_add(allocation_size(
-                                    arguments
-                                        .capacity()
-                                        .saturating_mul(std::mem::size_of::<usize>()),
-                                ));
+                                bytes = bytes.saturating_add(allocated_vec_slot_bytes(arguments));
                             }
                             _ => {}
                         }
@@ -590,11 +551,7 @@ impl CppSourceFacts {
             if let Some(field) = &fact.field_type {
                 bytes = bytes.saturating_add(allocation_size(field.type_text.capacity()));
                 if let Some(arguments) = &field.template_arguments {
-                    bytes = bytes.saturating_add(allocation_size(
-                        arguments
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<CppTemplateExpression>()),
-                    ));
+                    bytes = bytes.saturating_add(allocated_vec_slot_bytes(arguments));
                 }
             }
             if let Some(CppStructuredAliasTarget::Named {
@@ -603,13 +560,9 @@ impl CppSourceFacts {
                 ..
             }) = &fact.alias_target
             {
-                bytes = bytes.saturating_add(str_vec(components, components.capacity()));
+                bytes = bytes.saturating_add(str_vec(components));
                 if let Some(arguments) = arguments {
-                    bytes = bytes.saturating_add(allocation_size(
-                        arguments
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<CppTemplateExpression>()),
-                    ));
+                    bytes = bytes.saturating_add(allocated_vec_slot_bytes(arguments));
                 }
             }
             let field_arguments = fact
@@ -640,33 +593,19 @@ impl CppSourceFacts {
                         super::model::CppTemplateTerm::Node { kind, children } => {
                             bytes = bytes
                                 .saturating_add(allocation_size(kind.capacity()))
-                                .saturating_add(allocation_size(
-                                    children.capacity().saturating_mul(std::mem::size_of::<
-                                        super::model::CppTemplateTerm,
-                                    >(
-                                    )),
-                                ));
+                                .saturating_add(allocated_vec_slot_bytes(children));
                             stack.extend(children);
                         }
                     }
                 }
             }
         }
-        bytes = bytes.saturating_add(allocation_size(
-            self.namespace_aliases
-                .capacity()
-                .saturating_mul(std::mem::size_of::<CppNamespaceAliasFact>()),
-        ));
+        bytes = bytes.saturating_add(allocated_vec_slot_bytes(&self.namespace_aliases));
         for alias in &self.namespace_aliases {
             bytes = bytes
                 .saturating_add(allocation_size(alias.name.capacity()))
-                .saturating_add(
-                    alias
-                        .target
-                        .as_ref()
-                        .map_or(0, |target| str_vec(target, target.capacity())),
-                )
-                .saturating_add(str_vec(&alias.namespace, alias.namespace.capacity()))
+                .saturating_add(alias.target.as_ref().map_or(0, str_vec))
+                .saturating_add(str_vec(&alias.namespace))
                 .saturating_add(alias.guards.as_ref().map_or(0, CppGuardSet::retained_bytes));
         }
         bytes = bytes.saturating_add(

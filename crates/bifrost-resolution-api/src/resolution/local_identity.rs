@@ -147,6 +147,7 @@ pub struct SelectedSemanticLocator {
     fallback_reference_namespace: Option<ResolutionNamespace>,
     call_argument_ordinal: Option<u32>,
     call_result_query: bool,
+    convention_reference: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -183,6 +184,7 @@ impl SelectedSemanticLocator {
             fallback_reference_namespace: None,
             call_argument_ordinal: None,
             call_result_query: false,
+            convention_reference: false,
         }
     }
 
@@ -278,6 +280,17 @@ impl SelectedSemanticLocator {
         self.call_result_query
     }
 
+    #[doc(hidden)]
+    pub fn for_convention_reference(mut self) -> Self {
+        assert!(self.reference_range().is_some());
+        self.convention_reference = true;
+        self
+    }
+
+    pub const fn is_convention_reference(&self) -> bool {
+        self.convention_reference
+    }
+
     pub const fn reference_namespace(&self) -> Option<ResolutionNamespace> {
         self.reference_namespace
     }
@@ -325,6 +338,7 @@ impl SelectedSemanticLocator {
             fallback_reference_namespace: None,
             call_argument_ordinal: None,
             call_result_query: false,
+            convention_reference: false,
         }
     }
 

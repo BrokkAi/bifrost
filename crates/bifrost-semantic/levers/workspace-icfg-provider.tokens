@@ -799,4 +799,81 @@
 # #20160: Ruby closure proofs bind mixin targets lexically, so a same-named module in an unrelated namespace no longer certifies dispatch.
 20160-ruby-mixin-lexical-binding
 17811-rust-structural-auto-traits-primitives-ptrs-box
+# #9853: access-filtered members cannot certify absence; private Rust fields now report incomplete.
+9853-access-filtered-absence
+# #17240: Scala external calls from the selected native answer carry the selected member identity, so model consumers bind the exact overload record instead of the family layout (as Kotlin did in #17165).
+17240-scala-selected-external-identity
 8894-go-alloc-hook-stop
+10157-python-singleton-stub-function-identity
+20419-rust-impl-trait-native-headers
+5658-r3-type-flow-probes
+# #6291: native Java resolution selects different targets for unchanged source (field obscures type, non-inherited private member types, union catch gap type).
+6291-java-native-wrong-answers
+20357-kotlin-malformed-enumeration-gap
+20333-rust-family-alias-spellings
+20473-go-import-frontier-context
+9281-scala-receiver-prefix-absence
+20478-go-route-gaps
+5658-r2-delete-python-call-refinement
+
+# #20438: a malformed Cargo configuration no longer withdraws Rust roster
+# membership. Route, dispatch and class-set answers move from incomplete to
+# complete for unchanged source.
+20438-rust-roster-config-content
+20469-go-commented-type-params
+20314-impl-trait-gap-external
+3726-rust-log-dispatch-native
+5658-c-open-constructor-seeds
+16866-jsts-php-open-member-disposition
+# #20558: a malformed Java parameter list scopes its gap to the damaged callable, so intact sibling lookups resolve under the native Java trial while references inside the damaged callable stay incomplete; a recovered parameter list also marks the declaration's call applicability open.
+20558-java-param-error-gap-scope
+10004-model-generic-formal-no-coercion
+20327-future-import-not-reference-enumeration
+# #20530: JVM native hierarchy keeps a parent open while an unacquired package provider could still supply its spelling (Kotlin is native in production).
+20530-jvm-hierarchy-provider-obligation-open
+# #20569: a Java scope body whose own brace delimiter is MISSING (an anonymous
+# token the named walk never visits) scopes its MalformedSyntax gap to the
+# innermost enclosing intact scope, so lookups across the moved boundary stay
+# incomplete instead of confidently absent.
+20569-java-missing-scope-delimiter
+20451-kotlin-closed-world-producer
+# #18156: a directly awaited Rust async call delivers its result port at the await resume and binds the async body it activates.
+18156-direct-await-delivery
+20451-scala-closed-world-producer
+20451-s3b-kotlin-conventions
+20451-scala-conventions
+20451-s1a-java-closed-world
+20642-java-implicit-close-convention-reference
+20757-certified-dir-symlink-omissions
+20790-variant-ctor-absent-siblings
+5658-r4-type-fallback-removal
+# #18156: the ICFG enters a directly awaited Python coroutine body and delivers its return at the await resume.
+18156-python-direct-await
+20734-java-on-demand-default-import-tier
+
+20744-java-acquisition-rung
+13089-skip-worktree-absent-membership
+20928-request-local-fact-evidence
+20905-scala-path-lowering-panics
+20874-certified-dir-link-family-coverage
+20900-dir-link-config-input-coverage
+20665-preserve-open-constructor-reason
+20964-jvm-binary-authoritative-pairs
+20985-jvm-mr-jar-partial-selection
+
+7509-go-scoped-method-count
+21101-java-pair-verified-source-parameter-names
+# #20646: a Rust usage site bound to an accessible target ignores a refused same-FQN decoy, and a refused target stays a conclusive negative.
+20646-access-denial-survivor-discharge
+21150-reader-typed-hierarchy
+20613-java-record-header-member-inventory
+9654-model-owner-gap-attachments
+5658-r3b-type-checking-open
+20886-java-lang-default-import-self-competition
+# #20992: unrelated walk or owner declaration-list gaps no longer make
+# non-trait members incomplete; probe read gaps make them incomplete.
+20992-rust-non-trait-member-family-prewalk
+21121-rust-ancestors-generated-surface
+# #21283: Kotlin recovered constructor property gaps.
+21283-kotlin-header-recovery
+21006-open-hierarchy-assertion-uncertainty

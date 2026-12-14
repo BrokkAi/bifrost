@@ -63,6 +63,119 @@ use brokk_bifrost_jvm::java::graph::return_type::{
     FileReturnCache, MethodAnonymousReturnCache, MethodReturnCache,
 };
 
+pub(crate) fn record_stopped_graph_work(
+    analyzer: &dyn IAnalyzer,
+    target: &CodeUnit,
+    usages: &UsageAccumulator,
+    max_unproven: usize,
+    max_usages: usize,
+) {
+    use brokk_bifrost_core::analyzer::usages::model::UsageHitKind;
+    let references = usages
+        .hits()
+        .len()
+        .saturating_add(usages.unproven_hits().len());
+    let candidates = usages
+        .hits()
+        .iter()
+        .chain(usages.unproven_hits().iter().take(max_unproven))
+        .filter(|hit| {
+            matches!(
+                hit.kind,
+                UsageHitKind::Reference | UsageHitKind::SelfReceiver
+            )
+        })
+        .count()
+        .min(max_usages);
+    brokk_bifrost_analysis::analyzer::i_analyzer::record_provider_stop_usage_work(
+        analyzer, target, references, candidates,
+    );
+}
+
+/// A JVM graph may encounter a provider stop in any language's cross-scan.
+pub(crate) fn guard_jvm_graph(
+    analyzer: &dyn IAnalyzer,
+    overloads: &[CodeUnit],
+    scope: &UsageScanScope<'_>,
+    max_usages: usize,
+    strategy: &'static str,
+    run: impl FnOnce() -> GraphUsageOutcome,
+) -> GraphUsageOutcome {
+    use brokk_bifrost_core::analyzer::usages::model::{FuzzyResult, UsageHitKind};
+    use brokk_bifrost_core::analyzer::usages::outcome::GraphFailureReason;
+    let (answer, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(analyzer, run);
+    if !stopped {
+        return answer;
+    }
+    let Some(target) = overloads.first() else {
+        return answer;
+    };
+    let result = answer.into_fuzzy_result();
+    let (references, candidates) = match &result {
+        FuzzyResult::Success {
+            hits_by_overload,
+            unproven_by_overload,
+            unproven_total_by_overload,
+        }
+        | FuzzyResult::Incomplete {
+            hits_by_overload,
+            unproven_by_overload,
+            unproven_total_by_overload,
+            ..
+        } => {
+            let refs = hits_by_overload
+                .values()
+                .map(|v| v.len())
+                .sum::<usize>()
+                .saturating_add(unproven_total_by_overload.values().sum());
+            let candidates = hits_by_overload
+                .values()
+                .chain(unproven_by_overload.values())
+                .flat_map(|v| v.iter())
+                .filter(|hit| {
+                    matches!(
+                        hit.kind,
+                        UsageHitKind::Reference | UsageHitKind::SelfReceiver
+                    )
+                })
+                .count()
+                .min(max_usages);
+            (refs, candidates)
+        }
+        FuzzyResult::TooManyCallsites {
+            total_callsites,
+            sample_hits,
+            ..
+        } => (
+            *total_callsites,
+            sample_hits
+                .iter()
+                .filter(|hit| {
+                    matches!(
+                        hit.kind,
+                        UsageHitKind::Reference | UsageHitKind::SelfReceiver
+                    )
+                })
+                .count()
+                .min(max_usages),
+        ),
+        FuzzyResult::Failure { .. } => (0, 0),
+    };
+    brokk_bifrost_analysis::analyzer::i_analyzer::record_provider_stop_usage_work(
+        analyzer, target, references, candidates,
+    );
+    GraphUsageOutcome::fallback_safe(
+        target.fq_name(),
+        if scope.is_cancelled() {
+            GraphFailureReason::Cancelled("JVM graph scan cancelled")
+        } else {
+            GraphFailureReason::MissingAnalyzerCapability("JVM external provider is not prepared")
+        },
+        strategy,
+    )
+}
+
 /// Run `visit` with the [`JavaGraphSource`] built from the *dispatching*
 /// analyzer.
 ///
@@ -114,6 +227,14 @@ pub(crate) fn build_java_file_usage_evidence(
             cancellation,
         )
     });
+    #[cfg(any(test, feature = "test-support"))]
+    if matches!(&outcome, brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome::Complete(JavaFileEvidenceBuildOutcome::Complete(evidence)) if !evidence.hits.is_empty())
+        && brokk_bifrost_core::analyzer::carried_context::unprepared_after_usage_scan_for_test()
+    {
+        analyzer.record_query_incomplete(
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProviderNotPrepared,
+        );
+    }
     match outcome {
         brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome::Complete(
             evidence,
@@ -365,16 +486,30 @@ pub(crate) fn scan_java_files_for_foreign_type(
     java_files.sort();
     let return_caches = OwnedReturnTypeCaches::new(java.read_capability());
     for file in &java_files {
-        match build_java_file_usage_evidence(
-            &relational_session,
-            analyzer,
-            java,
-            token,
-            file,
-            &spec,
-            &return_caches,
-            cancellation,
-        ) {
+        let (evidence, stopped) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                analyzer,
+                || {
+                    build_java_file_usage_evidence(
+                        &relational_session,
+                        analyzer,
+                        java,
+                        token,
+                        file,
+                        &spec,
+                        &return_caches,
+                        cancellation,
+                    )
+                },
+            );
+        if stopped {
+            if let JavaFileEvidenceBuildOutcome::Complete(evidence) = evidence {
+                merge_java_file_evidence(evidence, usages);
+            }
+            record_stopped_graph_work(analyzer, target, usages, usize::MAX, usize::MAX);
+            return None;
+        }
+        match evidence {
             JavaFileEvidenceBuildOutcome::Complete(evidence) => {
                 if merge_java_file_evidence(evidence, usages) == UsageFlow::LimitReached {
                     return None;
@@ -452,18 +587,27 @@ impl GraphUsageAnalyzer for JavaUsageGraphStrategy {
         scan_scope: &UsageScanScope<'_>,
         max_usages: usize,
     ) -> GraphUsageOutcome {
-        brokk_bifrost_analysis::analyzer::usages::traits::dispatch_graph_usage_query::<
-            JavaQueryResolver<'_>,
-        >(
+        crate::analyzer::usages::java_graph::guard_jvm_graph(
             analyzer,
             overloads,
             scan_scope,
             max_usages,
-            GraphUsageDispatchSpec {
-                target_language: Language::Java,
-                unsupported_target: "target is not Java",
-                missing_analyzer: "analyzer does not expose JavaAnalyzer",
-                strategy: "JavaUsageGraphStrategy",
+            "JavaUsageGraphStrategy",
+            || {
+                brokk_bifrost_analysis::analyzer::usages::traits::dispatch_graph_usage_query::<
+                    JavaQueryResolver<'_>,
+                >(
+                    analyzer,
+                    overloads,
+                    scan_scope,
+                    max_usages,
+                    GraphUsageDispatchSpec {
+                        target_language: Language::Java,
+                        unsupported_target: "target is not Java",
+                        missing_analyzer: "analyzer does not expose JavaAnalyzer",
+                        strategy: "JavaUsageGraphStrategy",
+                    },
+                )
             },
         )
     }

@@ -229,6 +229,8 @@ shards:
             .file("src/harness/mod.rs", "pub fn f() {}\n")
             .build();
         let workspace = Arc::new(fixture.certified_workspace_analyzer(AnalyzerConfig::default()));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        assert!(!workspace.analyzer().get_all_declarations().is_empty());
         // The service's request-wide context (`WorkspaceQueryScope`), entered on
         // this thread, with a handler scope nested inside it.
         let root = Arc::new(AnalyzerQueryContext::root());
@@ -240,7 +242,7 @@ shards:
         assert!(root.read_completion().is_ok(), "no read has happened yet");
         let file = ProjectFile::new(fixture.root(), "src/harness.rs");
         {
-            let nested = AnalyzerQueryScope::new(workspace.analyzer());
+            let nested = AnalyzerQueryScope::capturing_proof_completion(workspace.analyzer());
             let units = workspace.analyzer().top_level_declarations(&file);
             assert!(units.is_empty(), "the refused placement answers empty");
             assert!(

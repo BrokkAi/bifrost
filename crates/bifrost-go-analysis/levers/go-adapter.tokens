@@ -33,3 +33,4 @@
 # #18327: Go append formal-port backing alternative validation
 18327-go-formal-port-backing-alternative-validation
 18955-go-undefined-temporaries
+20269-go-program-point-ast-identity

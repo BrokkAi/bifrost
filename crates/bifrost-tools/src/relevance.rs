@@ -2,6 +2,8 @@ use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::WorkspaceFileUsa
 
 use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::build_workspace_file_usage_graph_with_cancellation;
 
+use brokk_bifrost_core::analyzer::capabilities::WorkspaceImportGapCause;
+
 use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageReferenceCounts;
 
 use brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem;
@@ -992,6 +994,110 @@ pub(crate) fn acquire_file_usage_graph_with_cancellation(
         WorkspaceUsageGraphKind::File,
         cancellation,
     )
+}
+
+/// The outcome of [`acquire_file_usage_graph_with_cause_counts`]: like
+/// [`Cancellable`], but an incomplete build also carries the import-gap cause
+/// counts the builder aggregated, which the shared cache seam otherwise drops.
+pub(crate) enum AcquiredFileUsageGraph {
+    Complete(Arc<brokk_bifrost_core::retention_budget::Accounted<UsageRankingGraph>>),
+    Incomplete(
+        Arc<brokk_bifrost_core::retention_budget::Accounted<UsageRankingGraph>>,
+        HashMap<WorkspaceImportGapCause, usize>,
+    ),
+    Cancelled,
+}
+
+/// Acquire the coarse file-import graph like
+/// [`acquire_file_usage_graph_with_cancellation`], reusing the same
+/// `snapshot_caches().usage_graphs()` cache and cache key, but preserve the
+/// builder's `HashMap<WorkspaceImportGapCause, usize>` on the uncached
+/// `Incomplete` path so a caller can report why the graph is incomplete.
+/// The counts travel through a side channel captured by the build closure:
+/// the cache build outcome has no room for them, and a cache hit is complete
+/// by construction, so an incomplete acquisition always came from a closure
+/// build that recorded its counts here.
+pub(crate) fn build_file_usage_graph_uncached_with_cause_counts(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    selected_ecosystems: &BTreeSet<UsageEcosystem>,
+    cancellation: &CancellationToken,
+) -> AcquiredFileUsageGraph {
+    use brokk_bifrost_core::retention_budget::Accounted;
+    match build_workspace_file_usage_graph_with_cancellation(
+        analyzer,
+        token,
+        selected_ecosystems,
+        cancellation,
+    ) {
+        WorkspaceFileUsageGraphBuildOutcome::Complete(graph) => {
+            AcquiredFileUsageGraph::Complete(Arc::new(Accounted::uncharged(graph)))
+        }
+        WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, counts) => {
+            AcquiredFileUsageGraph::Incomplete(Arc::new(Accounted::uncharged(graph)), counts)
+        }
+        WorkspaceFileUsageGraphBuildOutcome::Cancelled => AcquiredFileUsageGraph::Cancelled,
+    }
+}
+
+pub(crate) fn acquire_file_usage_graph_with_cause_counts(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    selected_ecosystems: &BTreeSet<UsageEcosystem>,
+    cancellation: &CancellationToken,
+) -> AcquiredFileUsageGraph {
+    if cancellation.is_cancelled() {
+        return AcquiredFileUsageGraph::Cancelled;
+    }
+    let captured_counts: Arc<Mutex<HashMap<WorkspaceImportGapCause, usize>>> =
+        Arc::new(Mutex::new(HashMap::default()));
+    let acquisition = acquire_usage_ranking_graph_from_builder(
+        analyzer,
+        selected_ecosystems,
+        WorkspaceUsageGraphKind::File,
+        WorkspaceUsageGraphProducer::Production,
+        cancellation,
+        || {
+            let captured_counts = Arc::clone(&captured_counts);
+            Ok::<_, std::convert::Infallible>(
+                match build_workspace_file_usage_graph_with_cancellation(
+                    analyzer,
+                    token,
+                    selected_ecosystems,
+                    cancellation,
+                ) {
+                    WorkspaceFileUsageGraphBuildOutcome::Complete(graph) => {
+                        WorkspaceUsageGraphCacheBuildOutcome::Complete(graph)
+                    }
+                    WorkspaceFileUsageGraphBuildOutcome::Incomplete(graph, counts) => {
+                        *captured_counts
+                            .lock()
+                            .expect("file graph cause capture lock must not be poisoned") = counts;
+                        WorkspaceUsageGraphCacheBuildOutcome::Incomplete(graph)
+                    }
+                    WorkspaceFileUsageGraphBuildOutcome::Cancelled => {
+                        WorkspaceUsageGraphCacheBuildOutcome::Cancelled
+                    }
+                },
+            )
+        },
+    );
+    match acquisition {
+        Ok(UsageGraphAcquisition::Complete(graph, _lifecycle)) => {
+            AcquiredFileUsageGraph::Complete(graph)
+        }
+        Ok(UsageGraphAcquisition::Incomplete(graph)) => AcquiredFileUsageGraph::Incomplete(
+            graph,
+            captured_counts
+                .lock()
+                .expect("file graph cause capture lock must not be poisoned")
+                .clone(),
+        ),
+        Ok(UsageGraphAcquisition::Cancelled | UsageGraphAcquisition::Stale) => {
+            AcquiredFileUsageGraph::Cancelled
+        }
+        Err(unreachable) => match unreachable {},
+    }
 }
 
 fn acquire_usage_ranking_graph_with_cancellation(
@@ -2040,7 +2146,9 @@ fn build_import_graph_with_cancellation(
                 ));
             }
             let import_started = Instant::now();
-            let imported = imported_files_for(analyzer, &file, &mut import_cache, cancellation)?;
+            let (imported, forward_complete) =
+                imported_files_for(analyzer, &file, &mut import_cache, cancellation)?;
+            imports_complete &= forward_complete;
             let import_elapsed_ms = import_started.elapsed().as_secs_f64() * 1000.0;
             import_lookup_ms += import_elapsed_ms;
             if profiling::enabled() && (import_elapsed_ms >= 100.0 || imported.len() >= 100) {
@@ -2118,55 +2226,70 @@ fn imported_files_for(
     file: &ProjectFile,
     cache: &mut HashMap<ProjectFile, BTreeSet<ProjectFile>>,
     cancellation: &CancellationToken,
-) -> Option<BTreeSet<ProjectFile>> {
+) -> Option<(BTreeSet<ProjectFile>, bool)> {
     if cancellation.is_cancelled() {
         return None;
     }
     if let Some(cached) = cache.get(file) {
         let resolved = cached.clone();
-        return (!cancellation.is_cancelled()).then_some(resolved);
+        return (!cancellation.is_cancelled()).then_some((resolved, true));
     }
 
-    let mut resolved = BTreeSet::new();
-    if let Some(provider) = analyzer.import_analysis_provider() {
-        let imported_units = provider.imported_code_units_of(file);
-        if cancellation.is_cancelled() {
-            return None;
-        }
-        for unit in imported_units.iter() {
-            if cancellation.is_cancelled() {
-                return None;
-            }
-            resolved.insert(unit.source().clone());
-        }
-        let scope = AnalyzerQueryScope::new(analyzer);
-        resolved.extend(js_ts_binderless_import_files(provider, file, scope.token()));
-        if cancellation.is_cancelled() {
-            return None;
-        }
-    }
-
-    if resolved.is_empty() {
-        for import in analyzer.import_statements(file) {
-            if cancellation.is_cancelled() {
-                return None;
-            }
-            let before = resolved.len();
-            if !add_definitions_to_files(analyzer.definitions(&import), &mut resolved, cancellation)
-            {
-                return None;
-            }
-            if resolved.len() == before {
-                let matches = analyzer.search_definitions(&import, true);
-                if !add_definitions_to_files(matches, &mut resolved, cancellation) {
-                    return None;
+    let (resolved, stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            analyzer,
+            || {
+                let mut resolved = BTreeSet::new();
+                if let Some(provider) = analyzer.import_analysis_provider() {
+                    let imported_units = provider.imported_code_units_of(file);
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
+                    for unit in imported_units.iter() {
+                        if cancellation.is_cancelled() {
+                            return None;
+                        }
+                        resolved.insert(unit.source().clone());
+                    }
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    resolved.extend(js_ts_binderless_import_files(provider, file, scope.token()));
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
                 }
-            }
-        }
-    }
 
+                if resolved.is_empty() {
+                    for import in analyzer.import_statements(file) {
+                        if cancellation.is_cancelled() {
+                            return None;
+                        }
+                        let before = resolved.len();
+                        if !add_definitions_to_files(
+                            analyzer.definitions(&import),
+                            &mut resolved,
+                            cancellation,
+                        ) {
+                            return None;
+                        }
+                        if resolved.len() == before {
+                            let matches = analyzer.search_definitions(&import, true);
+                            if !add_definitions_to_files(matches, &mut resolved, cancellation) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+
+                Some(resolved)
+            },
+        );
+    if stopped {
+        // The best-effort set is not retained and the graph is incomplete.
+        return resolved.map(|resolved| (resolved, false));
+    }
+    let resolved = resolved?;
     cache.insert(file.clone(), resolved.clone());
-    (!cancellation.is_cancelled()).then_some(resolved)
+    (!cancellation.is_cancelled()).then_some((resolved, true))
 }
 
 fn add_definitions_to_files(
@@ -2201,14 +2324,20 @@ fn prefetch_referencing_files(
         return Some(true);
     }
     let probe = brokk_bifrost_analysis::analyzer::common::QueryCacheFill::new(analyzer);
-    let (mut answers, complete) = analyzer
-        .import_analysis_provider()
-        .map(|provider| provider.referencing_files_of_targets(&targets, cancellation))
-        .unwrap_or_else(|| (HashMap::default(), true));
+    let ((mut answers, complete), stopped) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+            analyzer,
+            || {
+                analyzer
+                    .import_analysis_provider()
+                    .map(|provider| provider.referencing_files_of_targets(&targets, cancellation))
+                    .unwrap_or_else(|| (HashMap::default(), true))
+            },
+        );
     if cancellation.is_cancelled() {
         return None;
     }
-    let reusable = complete && probe.is_read_complete();
+    let reusable = complete && !stopped && probe.is_read_complete();
     if !reusable {
         analyzer.record_unattributed_read();
     }
@@ -3859,13 +3988,14 @@ mod tests {
             );
             assert!(complete);
             assert!(neighbours.contains(&target));
-            let files = super::imported_files_for(
+            let (files, complete) = super::imported_files_for(
                 analyzer,
                 &source,
                 &mut HashMap::default(),
                 &cancellation,
             )
             .unwrap();
+            assert!(complete);
             assert!(files.contains(&target));
         }
     }
@@ -3949,6 +4079,41 @@ mod tests {
             _ => panic!("expected incomplete imports"),
         }
         assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn unprepared_forward_import_provider_marks_the_ranking_incomplete() {
+        use brokk_bifrost_jvm_analysis::analyzer::jvm::external::with_external_data_stop_for_test;
+        let temp = TempDir::new().unwrap();
+        let seed = write_file(
+            temp.path(),
+            "test/Seed.java",
+            "package test; import dep.Missing; class Seed { Missing value; }",
+        );
+        write_file(
+            temp.path(),
+            "test/Other.java",
+            "package test; class Other {}",
+        );
+        let analyzer = java_analyzer(temp.path());
+        let rank = || {
+            super::related_files_by_imports_with_cancellation(
+                &analyzer,
+                &HashMap::from_iter([(seed.clone(), 1.0)]),
+                10,
+                false,
+                &CancellationToken::new(),
+            )
+        };
+        let stopped = with_external_data_stop_for_test(rank);
+        assert!(
+            matches!(stopped, super::Cancellable::Incomplete(_)),
+            "a stopped forward import lookup must not publish a complete ranking"
+        );
+        assert!(
+            matches!(rank(), super::Cancellable::Complete(_)),
+            "an unstopped lookup is complete"
+        );
     }
 
     #[brokk_bifrost_test_macros::hardwon(
@@ -4657,6 +4822,7 @@ mod tests {
             )
             .unwrap();
         crate::engine_tests::prepare_python_resolution(&workspace);
+        crate::engine_tests::prepare_rust_resolution(&workspace);
         let analyzer = workspace.analyzer();
         let seed_weights = hash_map([(rust_seed.clone(), 1.0)]);
 

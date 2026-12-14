@@ -861,7 +861,9 @@ mod tests {
     fn seeded_tree_view_preserves_base_and_reports_placements() {
         let _rules = pinned_view_fixture::install();
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        // `canonicalize` keeps the verbatim `\\?\` spelling on Windows; the
+        // analyzer and libgit2 both use the normalized root spelling.
+        let root = temp.path().canonicalize().unwrap().normalize();
         let repo = git2::Repository::init(&root).unwrap();
         let first = stage_tree_and_get_oid(
             &repo,

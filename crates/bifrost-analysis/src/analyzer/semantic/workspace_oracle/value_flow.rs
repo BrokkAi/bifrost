@@ -1609,7 +1609,7 @@ impl ValueFlowOracle for WorkspaceSemanticOracle<'_> {
         call: &crate::analyzer::semantic::CallSiteHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<
-        SemanticOutcome<Option<crate::analyzer::semantic::ValueFlowEndpoint>>,
+        SemanticOutcome<Option<crate::analyzer::semantic::PayloadConstructorOutput>>,
         SemanticProviderError,
     > {
         Ok(self
@@ -1727,15 +1727,31 @@ impl WorkspaceSemanticOracle<'_> {
         );
         let unresolved_call_boundary =
             callee.semantics().properties().call_boundary == ProcedureCallBoundary::Unknown;
-        let deferred_body_construction = callee.semantics().properties().invocation
-            == crate::analyzer::semantic::ProcedureInvocationKind::DeferredBody;
+        // A direct await activates the body it constructs (#18156): its
+        // actuals and heap effects bind as a call's do. Its normal return
+        // arrives at the await's resume, not as the call's result.
+        let directly_awaited =
+            crate::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(
+                call.procedure(),
+                call.id(),
+            )
+            .is_some();
+        // A lazy async body (a Rust future, a Python coroutine) runs only when
+        // awaited; any other call merely constructs it.
+        let activated_by_await =
+            crate::analyzer::semantic::partial_flow::ports::activated_by_direct_await(callee);
+        let deferred_body = activated_by_await
+            || callee.semantics().properties().invocation
+                == crate::analyzer::semantic::ProcedureInvocationKind::DeferredBody;
+        let deferred_body_construction = deferred_body && !directly_awaited;
+        let await_resume_return = directly_awaited && activated_by_await;
         if (unresolved_call_boundary && !native_incomplete_source_candidate)
             || deferred_body_construction
         {
             // Candidate provenance remains attached to the result, while no
             // call-binding relation is minted for an authored boundary that
             // may not be the callable the caller observes. Likewise, constructing
-            // a Rust future does not execute its body's actual/formal, heap or
+            // a lazy async body does not execute its actual/formal, heap or
             // return transfers. Body-local analysis is independent of these
             // withheld caller-visible bindings.
             if request.cancellation.is_cancelled() {
@@ -1884,9 +1900,16 @@ impl WorkspaceSemanticOracle<'_> {
             });
             // Internal callee value-flow gaps belong to the callee snapshot,
             // not to the actual/formal binding partition. Only evaluation and
-            // return-transfer gaps can weaken the binding itself.
-            let relevant = (gap.impacts.contains(SemanticGapImpact::CallEvaluation)
-                || gap.impacts.contains(SemanticGapImpact::ReturnTransfer))
+            // return-transfer gaps can weaken the binding itself. A direct
+            // await is the activation a lazy body's construction and
+            // activation obligations wait for.
+            let relevant = !(directly_awaited
+                && crate::analyzer::semantic::workspace_oracle::deferred_body_gap_is_caller_only(
+                    callee.semantics(),
+                    gap,
+                ))
+                && (gap.impacts.contains(SemanticGapImpact::CallEvaluation)
+                    || gap.impacts.contains(SemanticGapImpact::ReturnTransfer))
                 && (!runtime_reads.is_some_and(|reads| reads.discharges(logical.key()))
                     && call_target_refinement_call(callee.semantics(), gap).is_none()
                     && !implicit_abort_gap_is_discharged(gap, callee_abort_user_code)
@@ -2911,6 +2934,16 @@ impl WorkspaceSemanticOracle<'_> {
                     interrupted = Some(Interruption::Cancelled);
                     break;
                 }
+                if !exceptional && directly_awaited && !await_resume_return {
+                    // Awaiting what an ordinary callee or constructor returns runs
+                    // a stored coroutine or an awaitable's own code, which no
+                    // binding here models, so the awaited result stays open.
+                    build.open_result = Some((
+                        result_id,
+                        crate::analyzer::semantic::CallBindingPortIncomplete::UnmodeledAwait,
+                    ));
+                    continue;
+                }
                 if !exceptional
                     && callee.semantics().properties().construction_return
                         == crate::analyzer::semantic::ConstructionReturn::PreservesAllocation
@@ -2921,6 +2954,16 @@ impl WorkspaceSemanticOracle<'_> {
                     // still cross the call, as do exceptional results. A direct
                     // initializer call has no allocation result and keeps its
                     // ordinary return binding.
+                    continue;
+                }
+                if !exceptional && await_resume_return {
+                    // The call's result is the constructed future or coroutine.
+                    // The body's return reaches the await's resume value, which
+                    // the caller's partial flow or the value-flow plan delivers.
+                    build.open_result = Some((
+                        result_id,
+                        crate::analyzer::semantic::CallBindingPortIncomplete::AwaitResumeDelivery,
+                    ));
                     continue;
                 }
                 if !exceptional && callee.semantics().has_indexed_normal_return() {

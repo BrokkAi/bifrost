@@ -45,6 +45,21 @@ use brokk_bifrost_jvm::java::graph_support::{
     java_type_name_candidate_fqns, resolve_java_lexical_type_name,
 };
 
+fn member_family_with_provider_stop(
+    mut answer: ExternalMemberFamilyAnswer,
+    stopped: bool,
+) -> ExternalMemberFamilyAnswer {
+    if stopped {
+        answer.candidates.clear();
+        if answer.status == ExternalMemberFamilyStatus::Complete {
+            answer.status = ExternalMemberFamilyStatus::Incomplete(
+                ExternalMemberFamilyIncompleteReason::HierarchyFactsUnavailable,
+            );
+        }
+    }
+    answer
+}
+
 impl JavaAnalyzer {
     pub(crate) fn legacy_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
         let scope = AnalyzerQueryScope::new(self);
@@ -427,6 +442,34 @@ impl JavaAnalyzer {
         max_visits: usize,
         cancellation: Option<&CancellationToken>,
     ) -> ExternalMemberFamilyAnswer {
+        let (answer, stopped) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                analyzer,
+                || {
+                    self.resolve_external_member_family_inner(
+                        analyzer,
+                        identity,
+                        max_visits,
+                        cancellation,
+                    )
+                },
+            );
+        if stopped && cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return ExternalMemberFamilyAnswer::stopped(
+                ExternalMemberFamilyStatus::Cancelled,
+                answer.visited,
+            );
+        }
+        member_family_with_provider_stop(answer, stopped)
+    }
+
+    fn resolve_external_member_family_inner(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        identity: &JvmExternalMemberIdentity,
+        max_visits: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> ExternalMemberFamilyAnswer {
         if identity.language() != Language::Java {
             return ExternalMemberFamilyAnswer::unsupported();
         }
@@ -448,9 +491,17 @@ impl JavaAnalyzer {
         // below follows artifact intermediates, but an unresolved workspace
         // supertype still records the independent semantic evidence gap as well
         // as the hierarchy's typed incomplete status.
-        let external = self.external_declarations(
+        let external = match self.external_declarations(
             crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
-        );
+        ) {
+            Ok(external) => external,
+            Err(_) => {
+                return ExternalMemberFamilyAnswer::stopped(
+                    crate::analyzer::jvm::hierarchy::provider_stop_family_status(cancellation),
+                    0,
+                );
+            }
+        };
         external.record_all_gaps(&crate::analyzer::jvm::external::QueryGapRecorder::new(self));
         let descendants = self.external_root_descendants(
             analyzer,
@@ -688,14 +739,17 @@ impl JavaAnalyzer {
                     .map(|unit| unit.fq_name())
                     .or_else(|| {
                         let name = JavaTypeName::from_normalized_spelling(raw)?;
-                        match self.resolve_type_name_outcome_at(
-                            token,
-                            packs.clone(),
-                            descendant.source(),
-                            &name,
-                            None,
-                            None,
-                        ) {
+                        match self
+                            .resolve_type_name_outcome_at(
+                                token,
+                                packs.clone(),
+                                descendant.source(),
+                                &name,
+                                None,
+                                None,
+                            )
+                            .ok()?
+                        {
                             TypeNameOutcome::Resolved(JavaTypeResolution::External(hit)) => {
                                 Some(hit.fqn().to_owned())
                             }
@@ -739,7 +793,26 @@ impl JavaAnalyzer {
             }
         };
         let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
-        let external = self.external_declarations(packs.clone());
+        let external = match self.external_declarations(packs.clone()) {
+            Ok(external) => external,
+            Err(_) => {
+                return JavaExternalRootHierarchyAnswer {
+                    status: match crate::analyzer::jvm::hierarchy::provider_stop_family_status(
+                        cancellation,
+                    ) {
+                        ExternalMemberFamilyStatus::Cancelled => {
+                            JavaExternalRootHierarchyStatus::Cancelled
+                        }
+                        _ => JavaExternalRootHierarchyStatus::Incomplete(
+                            JavaExternalRootHierarchyIncompleteReason::HierarchyFactsUnavailable,
+                        ),
+                    },
+                    descendants: Vec::new(),
+                    visited: 0,
+                    unmatched_supertypes: Vec::new(),
+                };
+            }
+        };
         let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(self);
         let scope = AnalyzerQueryScope::new(self);
         let mut closure = brokk_bifrost_jvm::ExternalSupertypeClosure::default();
@@ -1194,12 +1267,16 @@ impl JavaMemberFamilyTypeReader<'_, '_> {
                 {
                     return MemberFamilyParameterType::Nominal(imported);
                 }
-                if let Some(resolved) = java.resolve_type_name_with_external(
+                let resolved = match java.resolve_type_name_with_external(
                     token,
                     crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
                     file,
                     &name,
                 ) {
+                    Ok(value) => value,
+                    Err(_) => return MemberFamilyParameterType::Unresolved(Vec::new()),
+                };
+                if let Some(resolved) = resolved {
                     return MemberFamilyParameterType::Nominal(match resolved {
                         JavaTypeResolution::Source(unit) => unit.fq_name().to_string(),
                         JavaTypeResolution::External(ty) => ty.fqn().to_owned(),
@@ -1373,6 +1450,270 @@ mod tests {
     /// below the external root joins no family. Scala records `static` for
     /// `object` members, which do join (`app.Single$.close` in the Scala
     /// closure test), so the shared walk takes the exclusion from its caller.
+    #[test]
+    fn cancellation_during_provider_acquisition_wins_for_each_jvm_hierarchy() {
+        use crate::analyzer::jvm::external::{
+            with_acquisition_observer, with_external_data_stop_for_test,
+        };
+        for language in [Language::Java, Language::Kotlin, Language::Scala] {
+            let (path, source) = match language {
+                Language::Java => (
+                    "Child.java",
+                    "class Child extends dep.Base { void close() {} }",
+                ),
+                Language::Kotlin => ("Child.kt", "class Child : dep.Base() { fun close() {} }"),
+                Language::Scala => (
+                    "Child.scala",
+                    "class Child extends dep.Base { def close(): Unit = () }",
+                ),
+                _ => unreachable!(),
+            };
+            let project = InlineTestProject::with_language(language)
+                .file(path, source)
+                .build();
+            let identity = JvmExternalMemberIdentity::new(
+                language,
+                "dep.Base",
+                "close",
+                0,
+                JvmReceiverSemantics::Instance,
+            );
+            let cancellation = CancellationToken::new();
+            let cancel = cancellation.clone();
+            let answer = with_acquisition_observer(
+                move || cancel.cancel(),
+                || {
+                    with_external_data_stop_for_test(|| match language {
+                        Language::Java => {
+                            let a = JavaAnalyzer::new_with_config(
+                                project.project_dyn(),
+                                Default::default(),
+                            );
+                            a.resolve_external_member_family(
+                                &a,
+                                &identity,
+                                usize::MAX,
+                                Some(&cancellation),
+                            )
+                        }
+                        Language::Kotlin => {
+                            let a = crate::analyzer::KotlinAnalyzer::new_with_config(
+                                project.project_dyn(),
+                                Default::default(),
+                            );
+                            a.resolve_external_member_family(
+                                &a,
+                                &identity,
+                                usize::MAX,
+                                Some(&cancellation),
+                            )
+                        }
+                        Language::Scala => {
+                            let a = crate::analyzer::ScalaAnalyzer::new_with_config(
+                                project.project_dyn(),
+                                Default::default(),
+                            );
+                            a.resolve_external_member_family(
+                                &a,
+                                &identity,
+                                usize::MAX,
+                                Some(&cancellation),
+                            )
+                        }
+                        _ => unreachable!(),
+                    })
+                },
+            );
+            assert!(
+                cancellation.is_cancelled(),
+                "acquisition must run for {language:?}"
+            );
+            assert_eq!(
+                answer.status,
+                ExternalMemberFamilyStatus::Cancelled,
+                "{language:?}: {answer:?}"
+            );
+            assert!(answer.candidates.is_empty());
+            if language == Language::Scala {
+                assert!(answer.visited > 0, "{answer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unprepared_external_member_family_is_incomplete_and_recovers() {
+        use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "app/Types.java",
+                "package app; class Child extends dep.Base { public void close() {} }",
+            )
+            .build();
+        let java = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let identity = JvmExternalMemberIdentity::new(
+            Language::Java,
+            "dep.Base",
+            "close",
+            0,
+            JvmReceiverSemantics::Instance,
+        );
+        let stopped = with_external_data_stop_for_test(|| {
+            java.resolve_external_member_family(&java, &identity, usize::MAX, None)
+        });
+        assert!(
+            matches!(stopped.status, ExternalMemberFamilyStatus::Incomplete(_)),
+            "{stopped:?}"
+        );
+        assert!(
+            stopped.candidates.is_empty(),
+            "a stopped family cannot retain partial candidates"
+        );
+        let recovered = java.resolve_external_member_family(&java, &identity, usize::MAX, None);
+        let fresh = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let expected = fresh.resolve_external_member_family(&fresh, &identity, usize::MAX, None);
+        assert_eq!(format!("{recovered:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn late_supertype_provider_stop_discards_other_branch_candidates() {
+        use brokk_bifrost_core::analyzer::carried_context::with_nth_unprepared_provider_for_test;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("app/Types.java", "package app; class Good extends dep.Base { public void close() {} } class Other extends dep.Unknown { public void close() {} }")
+            .build();
+        let identity = JvmExternalMemberIdentity::new(
+            Language::Java,
+            "dep.Base",
+            "close",
+            0,
+            JvmReceiverSemantics::Instance,
+        );
+        let baseline_java =
+            JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let baseline = baseline_java.resolve_external_member_family(
+            &baseline_java,
+            &identity,
+            usize::MAX,
+            None,
+        );
+        assert!(
+            baseline
+                .candidates
+                .iter()
+                .any(|unit| unit.fq_name() == "app.Good.close"),
+            "the healthy branch must contribute a real candidate: {baseline:?}"
+        );
+        let mut reached = false;
+        for nth in 2..=24 {
+            let java = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&java);
+            let answer = with_nth_unprepared_provider_for_test(nth, || {
+                java.resolve_external_member_family(&java, &identity, usize::MAX, None)
+            });
+            let stopped = scope.captured_read_incompleteness().iter().any(|reason| {
+                matches!(
+                    reason.base_cause(),
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProviderNotPrepared
+                )
+            });
+            if stopped && answer.visited > 0 {
+                assert!(
+                    matches!(answer.status, ExternalMemberFamilyStatus::Incomplete(_)),
+                    "{answer:?}"
+                );
+                assert!(
+                    answer.candidates.is_empty(),
+                    "provider refusal cannot retain another branch's candidates: {answer:?}"
+                );
+                reached = true;
+                break;
+            }
+        }
+        assert!(
+            reached,
+            "a provider stop must occur after the hierarchy walk has begun"
+        );
+    }
+
+    #[test]
+    fn provider_stop_preserves_hierarchy_visit_refusal() {
+        let answer = member_family_with_provider_stop(
+            ExternalMemberFamilyAnswer::stopped(ExternalMemberFamilyStatus::BudgetExhausted, 7),
+            true,
+        );
+        assert_eq!(answer.status, ExternalMemberFamilyStatus::BudgetExhausted);
+        assert_eq!(answer.visited, 7);
+        assert!(answer.candidates.is_empty());
+    }
+
+    #[test]
+    fn native_source_hierarchy_ignores_unrelated_provider_stop() {
+        use crate::analyzer::jvm::external::with_external_data_stop_for_test;
+        use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "app/Types.java",
+                "package app; class Base {} class Child extends Base {}",
+            )
+            .build();
+        let java = JavaAnalyzer::new_with_config(project.project_dyn(), Default::default());
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let ensured = java
+            .ensure_resolution_for_tool(&cancellation, &cancellation)
+            .unwrap();
+        assert!(
+            matches!(
+                ensured,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{ensured:?}"
+        );
+        let child = java
+            .get_declarations(&project.file("app/Types.java"))
+            .into_iter()
+            .find(|unit| unit.fq_name() == "app.Child")
+            .unwrap();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&java);
+        let resolve = || {
+            let mut answer = None;
+            java.native_hierarchy_query(Some(&child), &mut |query| {
+                answer = Some(query.direct_ancestors(&child));
+            });
+            answer.expect("hierarchy query runs once")
+        };
+        let source_only = with_external_data_stop_for_test(resolve);
+        assert!(
+            source_only
+                .edges
+                .iter()
+                .any(|unit| unit.fq_name() == "app.Base"),
+            "{source_only:?}"
+        );
+        assert!(scope.store_error().is_none());
+        assert!(
+            !scope
+                .captured_read_incompleteness()
+                .iter()
+                .any(|reason| matches!(
+                    reason.base_cause(),
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProviderNotPrepared
+                ))
+        );
+        // An unrelated stop in the enclosing scope cannot poison this open.
+        java.record_query_incomplete(
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProviderNotPrepared,
+        );
+        let recovered = resolve();
+        assert!(scope.store_error().is_none());
+        assert!(
+            recovered
+                .edges
+                .iter()
+                .any(|unit| unit.fq_name() == "app.Base"),
+            "{recovered:?}"
+        );
+    }
+
     #[test]
     fn static_descendant_member_joins_no_java_external_family() {
         let project = InlineTestProject::with_language(Language::Java)

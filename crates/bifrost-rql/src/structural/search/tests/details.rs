@@ -2411,6 +2411,7 @@ fn split_call_binding_refusal_leaves_earlier_files_uncached() {
 )]
 fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are_pinned() {
     let mut actual_row_file_path_scoped = Vec::new();
+    let mut program_point_wire_ids = Vec::new();
     let mut actual_path_scoped = Vec::new();
     let mut actual_cross_file = Vec::new();
     let mut actual_non_stable_id_named = Vec::new();
@@ -2419,6 +2420,9 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
     for domain in ALL_DETAILED_CODE_QUERY_DOMAINS {
         for field in domain.row_fields() {
             let entry = (domain.label(), field.name);
+            if field.program_point_wire_id {
+                program_point_wire_ids.push(entry);
+            }
             match field.scalar_type {
                 CodeQueryRowScalarType::StableId => match field.identity_scope {
                     CodeQueryIdentityScope::RowFile => {
@@ -2488,6 +2492,16 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
     actual_cross_file.sort_unstable();
     actual_non_stable_id_named.sort_unstable();
 
+    program_point_wire_ids.sort_unstable();
+    assert_eq!(
+        program_point_wire_ids,
+        [
+            ("call_binding", "program_point_id"),
+            ("control_relation", "source_id"),
+            ("control_relation", "target_id"),
+        ]
+    );
+
     assert_eq!(
         actual_row_file_path_scoped.as_slice(),
         &[
@@ -2495,10 +2509,13 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
             ("assignment_relation", "id"),
             ("assignment_relation", "procedure_id"),
             ("branch_relation", "id"),
+            ("call_binding", "program_point_id"),
             ("call_result", "point_id"),
             ("call_result", "procedure_id"),
             ("control_edge", "procedure_id"),
             ("control_relation", "procedure_id"),
+            ("control_relation", "source_id"),
+            ("control_relation", "target_id"),
             ("detached_task_transfer", "call_point_id"),
             ("detached_task_transfer", "procedure_id"),
             ("failure_handler_state", "id"),
@@ -2508,11 +2525,13 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
             ("lock_held", "procedure_id"),
             ("loop_relation", "id"),
             ("loop_relation", "procedure_id"),
+            ("nilness_operation", "id"),
             ("nilness_operation", "operation_point_id"),
             ("nilness_operation", "procedure_id"),
             ("pending_cleanup_flow", "procedure_id"),
             ("program_point", "procedure_id"),
             ("python_rule_fact", "id"),
+            ("result_contract_failure_use", "id"),
             ("statement_reachability", "id"),
             ("statement_reachability", "procedure_id"),
             ("structural_match", "id"),
@@ -2531,7 +2550,6 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("binding_initializer_call", "id"),
         ("build_configuration", "id"),
         ("build_target", "id"),
-        ("call_binding", "program_point_id"),
         ("call_result", "call_id"),
         ("call_result", "id"),
         ("call_site", "program_point_id"),
@@ -2547,8 +2565,6 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("control_edge", "target_id"),
         ("control_relation", "controlling_edge_id"),
         ("control_relation", "id"),
-        ("control_relation", "source_id"),
-        ("control_relation", "target_id"),
         ("cpp_expression", "id"),
         ("cross_domain", "code_id"),
         ("cross_domain", "dependency_id"),
@@ -2585,7 +2601,6 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("keyed_read_value", "id"),
         ("lock_held", "id"),
         ("loop_relation", "repeat_edge_id"),
-        ("nilness_operation", "id"),
         ("pending_cleanup_flow", "cleanup_id"),
         ("pending_cleanup_flow", "id"),
         ("pending_cleanup_flow", "source_id"),
@@ -2602,7 +2617,6 @@ fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are
         ("result_contract_failure_use", "consumer_point_id"),
         ("result_contract_failure_use", "establishment_point_id"),
         ("result_contract_failure_use", "failure_edge_id"),
-        ("result_contract_failure_use", "id"),
         ("result_contract_failure_use", "procedure_id"),
         ("result_contract_use", "id"),
         ("result_contract_use", "operation_point_id"),

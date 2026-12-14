@@ -1512,7 +1512,7 @@ fn refresh_planner_statistics_sqlite(
     let started = std::time::Instant::now();
     let analyzed_tables = planner_statistics_tables(conn)?;
     conn.pragma_update(None, "analysis_limit", PLANNER_ANALYSIS_LIMIT)?;
-    conn.execute_batch("ANALYZE;")?;
+    conn.execute_batch("ANALYZE main;")?;
     // ANALYZE can change the chosen plan for every cached statement. Do not
     // let this connection reuse statements prepared against the old stats.
     conn.flush_prepared_statement_cache();
@@ -1678,7 +1678,7 @@ fn planner_statistics_work(conn: &Connection) -> rusqlite::Result<PlannerStatist
     }
     conn.pragma_update(None, "analysis_limit", PLANNER_ANALYSIS_LIMIT)?;
     let reported: Vec<String> = conn
-        .prepare("PRAGMA optimize(0x10013)")
+        .prepare("PRAGMA main.optimize(0x10013)")
         .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())?;
     let all_tables = planner_statistics_tables(conn)?;
     let mut tables = Vec::new();
@@ -4566,6 +4566,45 @@ mod tests {
     }
 
     #[test]
+    fn planner_statistics_ignore_attached_staging_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE blobs(blob_oid TEXT PRIMARY KEY);
+             INSERT INTO blobs VALUES ('one');
+             ATTACH DATABASE ':memory:' AS rust_summary_staging;
+             CREATE TABLE rust_summary_staging.stage(id INTEGER PRIMARY KEY, value TEXT);
+             CREATE INDEX rust_summary_staging.stage_value ON stage(value);
+             WITH RECURSIVE inputs(n) AS (
+               VALUES(1) UNION ALL SELECT n + 1 FROM inputs WHERE n < 100
+             ) INSERT INTO rust_summary_staging.stage SELECT n, printf('%d', n) FROM inputs;",
+        )
+        .unwrap();
+        refresh_planner_statistics(&conn).unwrap();
+        let reported: Vec<String> = conn
+            .prepare("PRAGMA optimize(0x10013)")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            reported
+                .iter()
+                .any(|sql| sql.contains("rust_summary_staging")),
+            "{reported:?}"
+        );
+        refresh_planner_statistics_if_stale(&conn).unwrap();
+        let staging_stats: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM rust_summary_staging.sqlite_schema WHERE name='sqlite_stat1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(staging_stats, 0, "main refresh must not analyze staging");
+    }
+
+    #[test]
     #[hardwon("fea49716e9a2: reopening a store re-analyzed unchanged WITHOUT ROWID tables")]
     fn planner_statistics_skip_repeated_analysis_and_keep_both_refresh_paths() {
         use crate::cache_db::sql_profile::{ListenerEvent, attach_listener};
@@ -4663,7 +4702,7 @@ mod tests {
                 .any(|analyzed| analyzed == table)),
             "{refresh:?}"
         );
-        assert_eq!(take_analyzes(), ["ANALYZE"]);
+        assert_eq!(take_analyzes(), ["ANALYZE main"]);
     }
 
     #[test]

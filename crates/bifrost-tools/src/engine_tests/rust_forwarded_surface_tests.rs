@@ -101,6 +101,7 @@ mod forwarded_surface_tests {
         ] {
             let fixture = forwarded_fixture(facade, consumer);
             let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let before = live_summaries(&workspace);
             let before_topology = summary_surface(&workspace, "vector_lib");
             let expected = BTreeSet::from([
@@ -130,6 +131,7 @@ mod forwarded_surface_tests {
                 ))
                 .unwrap();
             let updated = workspace.update(&BTreeSet::from([event]));
+            crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
             let after = live_summaries(&updated);
             assert_ne!(
                 before_topology,
@@ -162,6 +164,7 @@ mod forwarded_surface_tests {
                 ))
                 .unwrap();
             let private_updated = updated.update(&BTreeSet::from([core_event]));
+            crate::engine_tests::ensure_test_analyzer_resolution(private_updated.analyzer());
             let after_private_body = live_summaries(&private_updated);
             assert_eq!(
                 after["vector_lib"].1, after_private_body["vector_lib"].1,
@@ -184,6 +187,7 @@ mod forwarded_surface_tests {
                 .write(format!("{consumer}pub fn consumer_edit() {{}}\n"))
                 .unwrap();
             let consumer_updated = private_updated.update(&BTreeSet::from([consumer_file]));
+            crate::engine_tests::ensure_test_analyzer_resolution(consumer_updated.analyzer());
             let after_consumer_edit = live_summaries(&consumer_updated);
             eprintln!("forwarded route {route}: checking consumer rederivation");
             assert_vector_event_export(
@@ -215,6 +219,7 @@ mod forwarded_surface_tests {
             "pub use vector_lib::events::nested::{Event, Open, Closed};\n",
         );
         let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let mut previous = live_summaries(&workspace);
         let published_topology = summary_surface(&workspace, "vector_lib");
         let expected = consumer_names(&workspace);
@@ -241,6 +246,7 @@ mod forwarded_surface_tests {
             let file = fixture.file(path);
             file.write(source).unwrap();
             workspace = workspace.update(&BTreeSet::from([file]));
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
             let after = live_summaries(&workspace);
             assert_eq!(
                 published_topology,
@@ -277,6 +283,7 @@ mod forwarded_surface_tests {
         let event = fixture.file("lib/vector-core/src/event.rs");
         event.write(&cyclic).unwrap();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = live_summaries(&workspace);
         let before_topology = summary_surface(&workspace, "vector_lib");
         let expected = BTreeSet::from([
@@ -290,6 +297,7 @@ mod forwarded_surface_tests {
             .write(format!("{cyclic}pub struct Added(pub u8);\n"))
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([event]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let after = live_summaries(&updated);
         assert_ne!(before_topology, summary_surface(&updated, "vector_lib"));
         assert_ne!(before["vector_lib"].1, after["vector_lib"].1);
@@ -304,6 +312,7 @@ mod forwarded_surface_tests {
     fn simultaneous_core_and_consumer_edits_match_fresh_forwarded_surface() {
         let fixture = vector_reexport_fixture();
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let core = fixture.file("lib/vector-core/src/event.rs");
         let consumer = fixture.file("src/lib.rs");
         // This changes both seeds while the intermediate facade's source is
@@ -314,6 +323,7 @@ mod forwarded_surface_tests {
             .write("pub use vector_lib::event::Event;\npub fn consumer_edit() {}\n")
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([core, consumer]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         assert_vector_matches_fresh_store(&fixture, &updated);
         assert_eq!(
             consumer_names(&updated),

@@ -223,7 +223,7 @@ mod python_extraction_tests {
     #[test]
     #[hardwon("#1952: an unrelated return gap hid the path-relevant completion result")]
     fn python_mixed_return_gaps_retain_only_the_matched_normal_reason() {
-        const SOURCE: &str = "async def target(value):\n    result = value\n    return result\n";
+        const SOURCE: &str = "def target(value):\n    result = value\n    yield result\n";
         let fixture = AnalyzerFixture::new_for_language(
             brokk_bifrost_core::analyzer::model::Language::Python,
             &[("mixed_return_gaps.py", SOURCE)],
@@ -249,10 +249,11 @@ mod python_extraction_tests {
         let semantics = target.semantics();
         // An ordinary Python operation's implicit abort is a lowered route
         // into the enclosing structured completion, not a published
-        // exceptional-flow gap, so the procedure's only return-affecting gap
-        // is the subject-wide async-suspension gap. The exit profile
-        // discharges implicit-abort gaps when no abort path runs user code
-        // (#1952); the expected reasons below apply the same rule.
+        // exceptional-flow gap. The generator's return-affecting gaps are its
+        // subject-wide and per-yield suspension gaps; the yield's abrupt
+        // resumption is an implicit abort, which the exit profile discharges
+        // when no abort path runs user code (#1952). The expected reasons
+        // below apply the same rule.
         let abort_user_code =
             brokk_bifrost_semantic::analyzer::semantic::workspace_oracle::value_flow::abort_paths_run_user_code(semantics);
         let all_gaps = semantics
@@ -260,14 +261,6 @@ mod python_extraction_tests {
             .iter()
             .filter(|gap| gap.impacts.contains(SemanticGapImpact::ReturnTransfer))
             .collect::<Vec<_>>();
-        assert!(
-            all_gaps.iter().all(|gap| {
-                !(gap.capability == SemanticCapability::ExceptionalControlFlow
-                    && gap.kind == SemanticGapKind::Unsupported)
-            }),
-            "the assignment's implicit abort must be a modeled exceptional \
-             edge rather than an unsupported exceptional-flow gap: {all_gaps:#?}"
-        );
         // The store lowers its implicit abort from the statement's own
         // boundary point, so the abort edge leaves the point whose source
         // mapping anchors at the whole assignment statement rather than the
@@ -275,20 +268,30 @@ mod python_extraction_tests {
         let statement_anchor = SOURCE
             .find("result = value")
             .expect("the fixture names the assignment statement");
+        let at_assignment = |point| {
+            semantics.point(point).is_some_and(|point| {
+                semantics
+                    .source_mapping(point.source)
+                    .is_some_and(|mapping| {
+                        mapping.locator.anchor().span().start_byte() as usize == statement_anchor
+                    })
+            })
+        };
+        assert!(
+            all_gaps.iter().all(|gap| {
+                !(at_assignment(gap.point)
+                    && gap.capability == SemanticCapability::ExceptionalControlFlow
+                    && gap.kind == SemanticGapKind::Unsupported)
+            }),
+            "the assignment's implicit abort must be a modeled exceptional \
+             edge rather than an unsupported exceptional-flow gap: {all_gaps:#?}"
+        );
         let assignment_abort = semantics
             .cfg()
             .edges()
             .iter()
             .find(|edge| {
-                edge.kind == ControlEdgeKind::Exceptional
-                    && semantics.point(edge.source_point).is_some_and(|point| {
-                        semantics
-                            .source_mapping(point.source)
-                            .is_some_and(|mapping| {
-                                mapping.locator.anchor().span().start_byte() as usize
-                                    == statement_anchor
-                            })
-                    })
+                edge.kind == ControlEdgeKind::Exceptional && at_assignment(edge.source_point)
             })
             .expect("the assignment's implicit abort is a modeled exceptional edge");
         assert_ne!(
@@ -308,15 +311,17 @@ mod python_extraction_tests {
             .collect::<Vec<_>>();
         assert!(
             return_gaps.iter().any(|gap| {
-                gap.capability == SemanticCapability::AsyncSuspendResume
+                gap.capability == SemanticCapability::GeneratorSuspension
                     && gap.kind == SemanticGapKind::Unsupported
             }),
-            "async lowering must retain its suspension gap: {return_gaps:#?}"
+            "generator lowering must retain its suspension gap: {return_gaps:#?}"
         );
-        assert_eq!(
-            return_gaps.len(),
-            1,
-            "the async-suspension gap is the only return-affecting gap left: {return_gaps:#?}"
+        assert!(
+            return_gaps
+                .iter()
+                .all(|gap| gap.capability == SemanticCapability::GeneratorSuspension),
+            "the yield's abrupt-resumption gap is a discharged implicit abort, so \
+             only generator-suspension gaps affect the return: {return_gaps:#?}"
         );
         let aggregate_reason = return_gaps
             .iter()

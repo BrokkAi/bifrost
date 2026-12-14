@@ -1,15 +1,17 @@
 //! One selected Java/Kotlin/Scala source recipe for JVM consumers and replay.
 
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::FullSelectedOperation;
 #[cfg(any(test, feature = "test-support"))]
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
-    FullSelectedOperation, SelectedOperationOpenOutcome, SelectedResolutionOperationInput,
+    SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
 };
+#[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
     SelectedResolutionLanguage, SelectedResolutionStale, SelectedResolutionUnavailable,
 };
 use brokk_bifrost_analysis::analyzer::store::{Result, WorkspaceSnapshots};
+use brokk_bifrost_analysis::analyzer::store_bridge::{SelectedStop, open_selected};
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzerCore;
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -76,22 +78,6 @@ impl<'a> SelectedJvmRecipe<'a> {
     ) -> Result<SelectedJvmOperationOutcome<'a>> {
         let inner = self.inner;
         let snapshots = &self.snapshots;
-        let (masks, content_mounts) =
-            match inner.selected_resolution_overlay_inputs(snapshots, cancellation)? {
-                SelectedResolutionOverlayInputsOutcome::Ready {
-                    masks,
-                    content_mounts,
-                } => (masks, content_mounts),
-                SelectedResolutionOverlayInputsOutcome::Cancelled => {
-                    return Ok(SelectedJvmOperationOutcome::Cancelled);
-                }
-                SelectedResolutionOverlayInputsOutcome::Stale(reason) => {
-                    return Ok(SelectedJvmOperationOutcome::Stale(reason));
-                }
-                SelectedResolutionOverlayInputsOutcome::Unavailable(reason) => {
-                    return Ok(SelectedJvmOperationOutcome::Unavailable(reason));
-                }
-            };
         let languages = [
             ("java", Language::Java),
             ("kotlin", Language::Kotlin),
@@ -101,43 +87,30 @@ impl<'a> SelectedJvmRecipe<'a> {
         .filter(|(storage, _)| snapshots.contains_key(*storage))
         .map(|(storage, language)| SelectedResolutionLanguage::new(storage, language))
         .collect::<Vec<_>>();
-        let input =
-            brokk_bifrost_analysis::analyzer::native_points::with_request_hierarchy_crosswalks(
-                inner,
-                SelectedResolutionOperationInput::new(
-                    inner.project(),
-                    inner.workspace_id(),
-                    snapshots,
-                    &languages,
-                    &masks,
-                )
-                .with_content_mounts(content_mounts),
-            );
-        let input = brokk_bifrost_analysis::analyzer::native_points::with_selected_binary_operation_provider(input, &languages);
-        let input = match brokk_bifrost_analysis::analyzer::native_points::request_point_reads(
-            inner, inner,
-        ) {
-            Some(share) => input.with_point_reads(share),
-            None => input,
-        };
         Ok(
-            match inner
-                .analyzer_store()
-                .open_selected_operation(input, cancellation)?
-            {
-                SelectedOperationOpenOutcome::Ready(operation) => {
-                    SelectedJvmOperationOutcome::Ready(operation)
+            match open_selected(inner, snapshots, &languages, cancellation, |input| {
+                let input =
+                    brokk_bifrost_analysis::analyzer::native_points::with_request_hierarchy_crosswalks(
+                        inner, input,
+                    );
+                let input = brokk_bifrost_analysis::analyzer::native_points::with_selected_binary_operation_provider(input, &languages);
+                match brokk_bifrost_analysis::analyzer::native_points::request_point_reads(
+                    inner, inner,
+                ) {
+                    Some(share) => input.with_point_reads(share),
+                    None => input,
                 }
-                SelectedOperationOpenOutcome::Cancelled => SelectedJvmOperationOutcome::Cancelled,
-                SelectedOperationOpenOutcome::Stale(reason) => {
-                    SelectedJvmOperationOutcome::Stale(reason)
-                }
-                SelectedOperationOpenOutcome::Unavailable(reason) => {
+            })? {
+                Ok(operation) => SelectedJvmOperationOutcome::Ready(operation),
+                Err(SelectedStop::Cancelled) => SelectedJvmOperationOutcome::Cancelled,
+                Err(SelectedStop::Stale(reason)) => SelectedJvmOperationOutcome::Stale(reason),
+                Err(SelectedStop::Unavailable(reason)) => {
                     SelectedJvmOperationOutcome::Unavailable(reason)
                 }
             },
         )
     }
+
     #[cfg(any(test, feature = "test-support"))]
     #[allow(dead_code)]
     pub(crate) fn open_with_inherited_tier_knowledge_for_test(

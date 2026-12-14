@@ -646,6 +646,22 @@ pub trait CallArgumentConversionProver: Send + Sync {
         self.unknown_conversion_may_run_user_code(analyzer, sources, Some(actual), None, proof)
     }
 
+    /// Whether the formal at `formal_index` of the model signature that a
+    /// call's proven external target selects takes its type from `actual`
+    /// alone, so passing `actual` applies no coercion whatever its type. The
+    /// default proves nothing.
+    fn model_formal_is_inferred_from_actual(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _sources: &CallConversionCache,
+        _actual: ConversionSyntax<'_>,
+        _signature: &Signature,
+        _formal_index: usize,
+        _proof: Option<&dyn ConversionProofRequest>,
+    ) -> bool {
+        false
+    }
+
     /// Prove one actual against a structured model signature formal. The
     /// language adapter owns interpretation of the model's `TypeRef`; the
     /// shared relation never compares rendered type spellings.
@@ -2906,6 +2922,53 @@ impl CallConversionCache {
                     proof,
                 )
             })
+    }
+
+    /// Whether passing the actual at `range` to formal `formal_index` of the
+    /// model signature a call's proven external target selects may run user
+    /// code. A formal the language proves inferred from the actual applies no
+    /// coercion; any other formal keeps the actual-only answer under the
+    /// selected caller procedure.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn model_formal_actual_may_run_user_code_with_proof(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        range: &crate::analyzer::Range,
+        selected: &crate::analyzer::semantic::ProcedureHandle,
+        signature: &Signature,
+        formal_index: usize,
+        proof: Option<&dyn ConversionProofRequest>,
+    ) -> bool {
+        let inferred = self.source(analyzer, file).is_some_and(|source| {
+            source
+                .expression(range.start_byte, range.end_byte)
+                .is_ok_and(|node| {
+                    language_support_for_hook(
+                        language_for_file(file),
+                        "call_argument_conversion_prover",
+                    )
+                    .and_then(LanguageSupport::call_argument_conversion_prover)
+                    .is_some_and(|prover| {
+                        prover.model_formal_is_inferred_from_actual(
+                            analyzer,
+                            self,
+                            ConversionSyntax {
+                                file,
+                                node,
+                                source: &source.source,
+                            },
+                            signature,
+                            formal_index,
+                            proof,
+                        )
+                    })
+                })
+        });
+        !inferred
+            && self.selected_actual_may_run_user_code_with_proof(
+                analyzer, file, range, selected, proof,
+            )
     }
 
     fn actual_may_run_user_code_with_proof(

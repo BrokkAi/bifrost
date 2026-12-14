@@ -2347,6 +2347,17 @@ impl Project for ProjectReadFacade<'_> {
         self.delegate.revalidate_symlink_omissions(changed);
     }
 
+    fn unlisted_changed_path_requires_listing_refresh(
+        &self,
+        file: &ProjectFile,
+    ) -> std::io::Result<bool> {
+        if self.pinned.is_some() {
+            return Ok(true);
+        }
+        self.delegate
+            .unlisted_changed_path_requires_listing_refresh(file)
+    }
+
     fn has_exact_directory_entry(&self, file: &ProjectFile) -> std::io::Result<bool> {
         if let Some(pinned) = &self.pinned {
             if file.root() != pinned.root {
@@ -3287,6 +3298,7 @@ mod tests {
         let files = ["src/kept.rs", "src/sub/other.rs", "ok/visible.rs"]
             .map(|rel| ProjectFile::new(root.clone(), rel));
         let omission = |rel: &str| WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from(rel),
             reason: WorkspaceFileOmissionReason::WalkError,
@@ -3337,6 +3349,7 @@ mod tests {
         let listing = SharedWorkspaceFileListing::new(
             Arc::new(BTreeSet::from([ProjectFile::new(root.clone(), "pom.xml")])),
             Arc::new(vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::from("pom.xml"),
                 reason: WorkspaceFileOmissionReason::Symlink,
@@ -3350,6 +3363,41 @@ mod tests {
             &RetentionBudget::for_tests(),
         );
         assert!(view.entry_is_symlink(Path::new("pom.xml")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: pinned directory-link probes must refuse the alias path"
+    )]
+    fn certified_directory_link_pinned_probe_differs_from_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/helper.py"), "pass\n").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let listing = project.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("link"))
+            .unwrap();
+        assert!(row.directory_entries.is_some(), "{row:?}");
+        assert_eq!(
+            project.lookup_literal(Path::new("link/helper.py")).1,
+            WorkspacePathKind::File
+        );
+        let view = with_pinned_sources(
+            project,
+            Ok(listing),
+            Vec::new(),
+            &RetentionBudget::for_tests(),
+        );
+        assert_eq!(
+            view.lookup_literal(Path::new("link/helper.py")).1,
+            WorkspacePathKind::Refused
+        );
     }
 
     #[test]

@@ -1179,6 +1179,14 @@ impl Project for SelectedConfigurationProject {
         self.project.listing_ignore_inputs_verified(listing)
     }
 
+    fn unlisted_changed_path_requires_listing_refresh(
+        &self,
+        file: &ProjectFile,
+    ) -> std::io::Result<bool> {
+        self.project
+            .unlisted_changed_path_requires_listing_refresh(file)
+    }
+
     fn has_exact_directory_entry(&self, file: &ProjectFile) -> std::io::Result<bool> {
         self.project.has_exact_directory_entry(file)
     }
@@ -8510,25 +8518,6 @@ impl WorkspaceAnalyzer {
 
         store_context.workspace_snapshot = None;
 
-        if let Some(delegate) = delegates.get(&Language::Rust) {
-            let snapshots = delegate
-                .analyzer()
-                .selected_workspace_snapshots_for_reads()
-                .expect("a Rust delegate owns a relational workspace selection");
-            if let Some(snapshot) = snapshots.get("rust") {
-                let store = &store_context.store;
-                let incarnation = store.capture_workspace_projection_incarnation(snapshot)?;
-                let report = store.reconcile_rust_crates_unless_current_with_probe(
-                    snapshot,
-                    incarnation,
-                    Some(&|rel_path| project.probe_exact_path_absence(rel_path)),
-                )?;
-                if let Some(derivations) = delegate.analyzer().derivations() {
-                    derivations.forget_rust_units(&report);
-                }
-            }
-        }
-
         // Under the elected builder's lock, refresh all tables outside the
         // blob-count tolerance, otherwise only non-empty stale tables.
         // SQLite's dry-run optimize can take a write transaction even when
@@ -11551,7 +11540,7 @@ fn verify_dependency_discovery_project_reads(
     };
     use crate::analyzer::semantic::invalidation::DerivedArtifactId;
     use crate::analyzer::semantic::read_ledger::{
-        LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
+        FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
     };
 
     #[cfg(any(test, feature = "test-support"))]
@@ -11564,6 +11553,45 @@ fn verify_dependency_discovery_project_reads(
         // model set still refuses carry-over.
         if let ReadKey::Models(models) = key {
             return *models == head.analyzer().model_set_digest(None);
+        }
+        // Discovery reads omissions from the generation's immutable listing.
+        // A live cache refill after capture cannot certify a different listing.
+        if let ReadKey::Lookup {
+            kind: LookupKind::WorkspaceFact,
+            question: LookupQuestion::WorkspaceFact {
+                language,
+                family: family @ (WorkspaceFactFamily::WorkspaceConfigurationOmissions
+                    | WorkspaceFactFamily::WorkspaceOmissionCertification),
+                subject,
+            },
+            digest,
+        } = key
+        {
+            if *language != Language::None || !matches!(subject, FactSubject::Whole) {
+                return false;
+            }
+            let membership = head.analyzer().generation_membership();
+            let Ok(listing) = membership.listing() else {
+                return false;
+            };
+            let certified = membership.configuration_omissions_complete();
+            let computed = match family {
+                WorkspaceFactFamily::WorkspaceConfigurationOmissions => {
+                    brokk_bifrost_core::analyzer::project_reads::workspace_omission_digest(
+                        certified,
+                        listing.omissions(),
+                    )
+                }
+                WorkspaceFactFamily::WorkspaceOmissionCertification => {
+                    brokk_bifrost_core::analyzer::project_reads::workspace_omission_certification_digest(certified)
+                }
+                _ => unreachable!(),
+            };
+            if crate::analyzer::semantic::ids::StableDigest::from_array(computed) != *digest {
+                return false;
+            }
+            // A matching capture is necessary but not sufficient: staged
+            // discovery must also reject live changes after that capture.
         }
         if matches!(key, ReadKey::Policy { .. } | ReadKey::Epoch(_)) {
             return false;
@@ -13316,6 +13344,286 @@ verified_raw_artifacts: Vec::new(),
         // Required activation metadata belongs to the workspace; creating and
         // dropping an oracle must retain no additional cache allocation.
         assert_eq!(workspace.retention_budget().accounted_bytes(), owner_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21013: warm workspace updates lost omissions for new unlisted symlinks"
+    )]
+    fn workspace_update_refreshes_new_symlink_omissions() {
+        use std::os::unix::fs::symlink;
+
+        let _language =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Rust]);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
+        std::fs::write(root.join("kept.rs"), "fn kept() {}\n").unwrap();
+        let repo = init_repo(&root);
+        commit_all(&repo, "initial source");
+        let outside = temp.path().join("outside.rs");
+        std::fs::write(&outside, "fn outside() {}\n").unwrap();
+        // Let the freshly created Git index and ignore-input directory timestamps
+        // leave the receipt's two-second racy window before the first capture.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let cache = Arc::new(crate::analyzer::WorkspaceFileListingCache::new(
+            root.clone(),
+        ));
+        let project =
+            Arc::new(FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap());
+        let mut workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            project,
+            AnalyzerConfig::default(),
+            &BTreeSet::from([Language::Java]),
+        )
+        .unwrap();
+        assert_eq!(cache.walk_count(), 1);
+        assert!(
+            cache.cached_listing().is_some(),
+            "workspace build left cache cold"
+        );
+
+        std::fs::write(root.join("new.rs"), "fn new() {}\n").unwrap();
+        workspace = workspace.update(&BTreeSet::from([ProjectFile::new(&root, "new.rs")]));
+        assert!(!workspace.has_update_failure());
+        assert_eq!(
+            cache.walk_count(),
+            1,
+            "regular file should use the point update"
+        );
+
+        for (name, target) in [
+            ("dangling.rs", root.join("missing.rs")),
+            ("escaping.rs", outside),
+        ] {
+            let before_walks = cache.walk_count();
+            symlink(target, root.join(name)).unwrap();
+            workspace = workspace.update(&BTreeSet::from([ProjectFile::new(&root, name)]));
+            assert!(!workspace.has_update_failure());
+            assert!(cache.walk_count() > before_walks, "{name} must refresh");
+            let cold = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+                Arc::new(FilesystemProject::new(&root).unwrap()),
+                AnalyzerConfig::default(),
+                &BTreeSet::from([Language::Java]),
+            )
+            .unwrap();
+            let warm_listing = workspace
+                .analyzer()
+                .generation_membership()
+                .listing()
+                .unwrap();
+            let cold_listing = cold.analyzer().generation_membership().listing().unwrap();
+            assert_eq!(warm_listing.files(), cold_listing.files(), "{name}");
+            let mut warm_omissions = warm_listing.omissions().as_ref().clone();
+            let mut cold_omissions = cold_listing.omissions().as_ref().clone();
+            warm_omissions.sort();
+            cold_omissions.sort();
+            assert_eq!(warm_omissions, cold_omissions, "{name}");
+            assert!(
+                warm_omissions
+                    .iter()
+                    .any(|omission| omission.path == Path::new(name))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21066: a live listing refill certified discovery against a different captured omission set"
+    )]
+    fn discovery_carry_checks_captured_omissions_after_live_refill() {
+        use crate::analyzer::dependency_support::declare_external_discovery_reads_complete;
+        use crate::analyzer::read_verification::UpdateDecision;
+        use crate::analyzer::semantic::read_ledger::{
+            LookupQuestion, ReadKey, WorkspaceFactFamily,
+        };
+        use crate::analyzer::semantic_model::capture_dependency_discovery;
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+        use std::os::unix::fs::symlink;
+
+        let _language = crate::analyzer::test_support::pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::write(root.join("keep.rb"), "def keep\nend\n").unwrap();
+        std::fs::write(root.join("README.md"), "before\n").unwrap();
+        let repo = init_repo(&root);
+        commit_all(&repo, "initial workspace");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let cache = Arc::new(crate::analyzer::WorkspaceFileListingCache::new(
+            root.clone(),
+        ));
+        let project =
+            Arc::new(FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap());
+        let config = AnalyzerConfig::default();
+        let limits = DependencyPackLimits::default();
+        let build = || {
+            WorkspaceAnalyzer::build_ephemeral_footgun(
+                Arc::clone(&project) as Arc<dyn Project>,
+                config.clone(),
+            )
+            .unwrap()
+        };
+        let before = build();
+        let captured = capture_dependency_discovery(before.analyzer(), &config, limits, || {
+            let view = before.dependency_discovery_project().unwrap();
+            assert!(
+                view.all_files_with_omissions()
+                    .unwrap()
+                    .omissions()
+                    .is_empty()
+            );
+            assert!(view.configuration_listing_omissions_complete());
+            declare_external_discovery_reads_complete();
+            DependencyDiscoveryOutcome::complete(Vec::new())
+        });
+        assert!(captured.external_reads.complete);
+        assert!(
+            captured.project_read_keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Lookup {
+                    question: LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::WorkspaceConfigurationOmissions,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "capture must record omission evidence: {:?}",
+            captured.project_read_keys
+        );
+        let evidence = DependencyDiscoveryEvidence::from_outcome(&captured.outcome)
+            .with_project_reads(
+                Arc::clone(&captured.project_read_keys),
+                captured.project_read_identity,
+            )
+            .with_external_reads(
+                captured.external_reads.keys.clone(),
+                captured.external_reads.complete,
+            );
+        assert!(dependency_external_reads_unchanged(&evidence));
+        before
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .install_carried_dependency_evidence(
+                false,
+                vec![(Language::Ruby, Arc::new(evidence))],
+                vec![],
+                None,
+                Some(vec![DependencyPackEcosystem::Ruby]),
+                Default::default(),
+            );
+        assert!(
+            before
+                .analyzer()
+                .peek_dependency_discovery_evidence(Language::Ruby)
+                .is_some()
+        );
+
+        // This is a synthetic discovery receipt, not a full Ruby or npm resolver.
+        // An unrelated body edit keeps the observed file and omission sets intact.
+        std::fs::write(root.join("README.md"), "after\n").unwrap();
+        let clean = build();
+        assert!(clean.captured_dependency_discovery_is_current(&captured, &config, limits));
+        before.carry_verified_dependency_evidence(&clean, None, |_| {
+            UpdateDecision::AllMayHaveChanged("test")
+        });
+        assert!(
+            clean
+                .analyzer()
+                .peek_dependency_discovery_evidence(Language::Ruby)
+                .is_some(),
+            "unchanged omissions must carry"
+        );
+
+        // Reverse ordering: the generation captured no omission, then the
+        // live listing acquired one before the existing verifier replayed it.
+        let reverse = build();
+        assert!(reverse.captured_dependency_discovery_is_current(&captured, &config, limits));
+        symlink("missing-lock.json", root.join("package-lock.json")).unwrap();
+        project.invalidate_cached_file_listing();
+        assert!(
+            project
+                .all_files_with_omissions()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|omission| {
+                    omission.path == Path::new("package-lock.json")
+                        && omission.reason == WorkspaceFileOmissionReason::DanglingSymlink
+                })
+        );
+        assert!(
+            reverse
+                .analyzer()
+                .generation_membership()
+                .listing()
+                .unwrap()
+                .omissions()
+                .is_empty()
+        );
+        assert!(!reverse.captured_dependency_discovery_is_current(&captured, &config, limits));
+        before.carry_verified_dependency_evidence(&reverse, None, |_| {
+            UpdateDecision::AllMayHaveChanged("test")
+        });
+        assert!(
+            reverse
+                .analyzer()
+                .peek_dependency_discovery_evidence(Language::Ruby)
+                .is_none(),
+            "live omission must refuse stale evidence"
+        );
+        std::fs::remove_file(root.join("package-lock.json")).unwrap();
+        project.invalidate_cached_file_listing();
+
+        symlink("missing-lock.json", root.join("package-lock.json")).unwrap();
+        project.invalidate_cached_file_listing();
+        let next = build();
+        let captured_listing = next.analyzer().generation_membership().listing().unwrap();
+        assert!(captured_listing.omissions().iter().any(|omission| {
+            omission.path == Path::new("package-lock.json")
+                && omission.reason == WorkspaceFileOmissionReason::DanglingSymlink
+        }));
+        std::fs::remove_file(root.join("package-lock.json")).unwrap();
+        project.invalidate_cached_file_listing();
+        assert!(
+            project
+                .all_files_with_omissions()
+                .unwrap()
+                .omissions()
+                .is_empty()
+        );
+        assert!(
+            next.analyzer()
+                .project()
+                .all_files_with_omissions()
+                .unwrap()
+                .omissions()
+                .is_empty(),
+            "live cache was refilled before verification"
+        );
+        assert!(
+            next.analyzer()
+                .generation_membership()
+                .listing()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|omission| omission.path == Path::new("package-lock.json"))
+        );
+        assert!(!next.captured_dependency_discovery_is_current(&captured, &config, limits));
+        before.carry_verified_dependency_evidence(&next, None, |_| {
+            UpdateDecision::AllMayHaveChanged("test")
+        });
+        assert!(
+            next.analyzer()
+                .peek_dependency_discovery_evidence(Language::Ruby)
+                .is_none(),
+            "captured omission must refuse stale evidence"
+        );
     }
 
     #[test]

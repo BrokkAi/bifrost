@@ -74,11 +74,15 @@ pub trait KotlinSource: CodeUnitIndex + ImportAnalysisProvider {
     /// This and [`Self::external_qualified_name_exists`] are the *resolver's*
     /// questions: they build the index on demand to answer. Diagnostics must
     /// not, so they ask the two `retained_` members below instead.
-    fn external_index_is_empty(&self) -> bool;
+    fn external_index_is_empty(&self) -> Result<bool, crate::ExternalDataStop>;
 
     /// Whether the shared JVM dependency index resolves `fqn` as seen from a
     /// file declaring `access_package`. See [`Self::external_index_is_empty`].
-    fn external_qualified_name_exists(&self, fqn: &str, access_package: &str) -> bool;
+    fn external_qualified_name_exists(
+        &self,
+        fqn: &str,
+        access_package: &str,
+    ) -> Result<bool, crate::ExternalDataStop>;
 
     /// What the analyzer has retained of the JVM dependency surface, read
     /// without building it. See [`crate::proof`] on why a diagnostic peeks.

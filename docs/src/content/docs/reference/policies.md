@@ -115,7 +115,7 @@ apply to policy mode:
   to non-negative integer milliseconds. Parallel batches start unknown policies
   first, then hinted policies from longest to shortest; hints never change the report.
 - `--policy-deadlines-ms <path>` reads a JSON object mapping non-empty policy IDs
-  to integer milliseconds of at least 1, at most 256 entries. Each listed policy
+  to integer milliseconds of at least 1, at most 1,024 entries. Each listed policy
   stops when the run has spent that long on it, counting the time to prepare
   the policy and to evaluate it but not the time it waits for a worker: it ends
   `inconclusive` with reason `rule_deadline_exceeded`, the exit status is 2, and
@@ -276,7 +276,7 @@ Every row is category `effects`, severity `error`, analysis `assertion`, activat
 
 ## RQLP vocabulary
 
-RQLP supports document schema versions `1` through `5`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, and version `5` adds the `resolved-value` access option. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
+RQLP supports document schema versions `1` through `6`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, and version `5` adds the `resolved-value` access option, and version `6` adds code-row `path` fields. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
 
 A `.rqlp` file holds exactly one top-level document: `policy`, `endpoint`,
 `endpoint-set-document`, or `declaration-selection-document`. Only `policy` is
@@ -2115,7 +2115,7 @@ Used by `(on-unknown :verdict ...)`.
 | `abstain` | Keep the findings and publish the inconclusive completion; `--on-inconclusive` decides the exit status. The default. |
 | `warn-unreliable` | Keep the findings and the inconclusive completion, mark them unreliable, and exit on the findings alone. |
 | `fail-closed` | Treat the blocked verdict as a gate failure at the policy severity, and name the unknown that caused it. |
-| `treat-may-as-finding` | Publish explicit may evidence as possible findings with its reasons; unmet coverage obligations still make the run inconclusive. Flow and taint already retain possible findings under every verdict. |
+| `treat-may-as-finding` | Publish explicit assertion may evidence as possible findings with its reasons; unmet coverage obligations still make the run inconclusive. Under `abstain`, `warn-unreliable`, and `fail-closed`, relational assertion verdicts backed only by explicit may evidence are withheld as unmet obligations and make the run inconclusive with `capability_incomplete` (with the diagnostic noting withheld `may` evidence). Flow and taint already retain possible findings under every verdict. |
 
 #### Trust boundary
 

@@ -930,6 +930,7 @@ mod tests {
             )),
         )]
         .into_iter()
+        .map(|(reference, answer)| (reference, AnswerEntry::no_member_lookup(answer)))
         .collect::<AnswerMap>();
         assert!(
             evaluation

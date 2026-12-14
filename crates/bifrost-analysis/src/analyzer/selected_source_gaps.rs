@@ -2,12 +2,16 @@
 
 use super::ProjectFile;
 use super::i_analyzer::IAnalyzer;
-use super::languages::{omission_covers_workspace_language, omission_is_language_wide_input};
+use super::languages::{
+    DirectoryLinkConfigScanCancelled, DirectoryLinkConfigTargets, language_support,
+    omission_covers_workspace_language, omission_is_language_wide_for_hiding_source,
+};
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::project::{
     WorkspaceFileOmission, WorkspaceFileOmissionReason, omission_may_hide_source,
 };
 use brokk_bifrost_core::path_utils::rel_path_string;
+use std::borrow::Cow;
 
 /// `path` for a diagnostic message, keeping the message within the policy
 /// report's prose limit: a valid nested path can approach the filesystem's
@@ -19,7 +23,7 @@ use brokk_bifrost_core::path_utils::rel_path_string;
 pub fn bounded_path_text(path: &str) -> std::borrow::Cow<'_, str> {
     const MAX_PATH_TEXT_BYTES: usize = 1_024;
     const _: () = assert!(
-        MAX_PATH_TEXT_BYTES + 128
+        2 * (MAX_PATH_TEXT_BYTES + 64) + 128
             < brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES
     );
     if path.len() <= MAX_PATH_TEXT_BYTES {
@@ -62,12 +66,13 @@ pub struct RefusedSource {
     /// then have supplied rows keyed under the omission, so it is not confined
     /// to its own path.
     unattributable: bool,
-    /// Whether this known-path omission is a build or adopted input of a
-    /// covering language rather than one of its source files, so it can change
-    /// rows anywhere in that language: no `where` or admitted scope narrows it
-    /// and it is unattributable.
+    /// Whether this known-path omission can change rows anywhere in a covering
+    /// language: a build or adopted input, or a path beneath a directory link
+    /// whose scoped probe may be reported absent (#20757).
     language_wide: bool,
-    refusal: &'static str,
+    refusal: Cow<'static, str>,
+    via_symlink_dir: Option<std::path::PathBuf>,
+    extra_covered_languages: Vec<Language>,
 }
 
 /// The structured authority responsible for a source gap.
@@ -96,14 +101,18 @@ impl RefusedSourceClass {
 }
 
 impl RefusedSource {
+    pub fn via_symlink_dir(&self) -> Option<&std::path::Path> {
+        self.via_symlink_dir.as_deref()
+    }
+
     pub fn omission(&self) -> Option<&WorkspaceFileOmission> {
         self.omission.as_ref()
     }
     pub fn language_wide(&self) -> bool {
         self.language_wide
     }
-    pub fn refusal(&self) -> &'static str {
-        self.refusal
+    pub fn refusal(&self) -> &str {
+        &self.refusal
     }
 
     /// Whether this omission covers every seed language and is not narrowed by
@@ -185,6 +194,24 @@ pub enum RefusalCoverage {
 
 /// The workspace's refused source files, read once per plan.
 pub fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
+    refused_sources_with_cancellation(analyzer, analyzer.active_query_cancellation().as_ref())
+        .unwrap_or_else(|_| {
+            refused_sources_inner(analyzer, None, true).expect("fallback cannot cancel")
+        })
+}
+
+pub fn refused_sources_with_cancellation(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<Vec<RefusedSource>, DirectoryLinkConfigScanCancelled> {
+    refused_sources_inner(analyzer, cancellation, false)
+}
+
+fn refused_sources_inner(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    force_all: bool,
+) -> Result<Vec<RefusedSource>, DirectoryLinkConfigScanCancelled> {
     use brokk_bifrost_core::analyzer::query_batch::{
         KnownNonIndexedReason, SourceAdmissionRefusalCode,
     };
@@ -214,7 +241,9 @@ pub fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
                 omission: None,
                 unattributable: false,
                 language_wide: false,
-                refusal,
+                refusal: Cow::Borrowed(refusal),
+                via_symlink_dir: None,
+                extra_covered_languages: Vec::new(),
             })
         })
         .collect::<Vec<_>>();
@@ -231,7 +260,9 @@ pub fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
                 omission: None,
                 unattributable: false,
                 language_wide: false,
-                refusal: "unavailable working-tree authority",
+                refusal: Cow::Borrowed("unavailable working-tree authority"),
+                via_symlink_dir: None,
+                extra_covered_languages: Vec::new(),
             }),
     );
     // A listing omission of a known path names the language that path
@@ -239,6 +270,38 @@ pub fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
     // no owner and covers every seed language.
     let present_languages = analyzer.languages();
     let listing_omissions = analyzer.workspace_listing_omissions();
+    let mut extra_targets = std::collections::BTreeMap::new();
+    if listing_omissions.hiding_source().any(|entry| {
+        entry.omission.reason != WorkspaceFileOmissionReason::NotSelected
+            && !omission_may_hide_source(entry.omission.reason)
+            && entry.via_symlink_dir.is_some()
+    }) {
+        let mut js_ts_targets: Option<std::sync::Arc<DirectoryLinkConfigTargets>> = None;
+        for language in present_languages.iter().copied() {
+            if !force_all
+                && (cancellation.is_some_and(|c| c.is_cancelled())
+                    || analyzer
+                        .active_query_cancellation()
+                        .is_some_and(|c| c.is_cancelled()))
+            {
+                return Err(DirectoryLinkConfigScanCancelled);
+            }
+            let shared = matches!(language, Language::JavaScript | Language::TypeScript);
+            let targets = if force_all {
+                std::sync::Arc::new(DirectoryLinkConfigTargets::All)
+            } else if shared && js_ts_targets.is_some() {
+                std::sync::Arc::clone(js_ts_targets.as_ref().expect("checked"))
+            } else if let Some(support) = language_support(language) {
+                support.directory_link_config_targets(analyzer, cancellation)?
+            } else {
+                std::sync::Arc::new(DirectoryLinkConfigTargets::All)
+            };
+            if shared {
+                js_ts_targets = Some(std::sync::Arc::clone(&targets));
+            }
+            extra_targets.insert(language, targets);
+        }
+    }
     sources.extend(
         listing_omissions
             .hiding_source()
@@ -247,21 +310,61 @@ pub fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
             // describes files outside the workspace this run asked to build,
             // not sources it should have searched. Every real omission inside
             // the selection still fails closed (D1 ruling, #17169).
-            .filter(|omission| omission.reason != WorkspaceFileOmissionReason::NotSelected)
-            .filter_map(|omission| {
+            .filter(|entry| entry.omission.reason != WorkspaceFileOmissionReason::NotSelected)
+            .filter_map(|entry| {
+                let omission = entry.omission.as_ref();
                 let global = omission_may_hide_source(omission.reason);
-                let language_wide =
-                    !global && omission_is_language_wide_input(omission, &present_languages);
+                let language_wide = !global
+                    && omission_is_language_wide_for_hiding_source(
+                        omission,
+                        entry.via_symlink_dir,
+                        &present_languages,
+                    );
                 let unattributable = language_wide
                     || global
                         && (omission.path.as_os_str().is_empty()
                             || listing_omissions.supplies_descendant(&omission.path));
+                let file = ProjectFile::new(root, &omission.path);
+                let extra_covered_languages: Vec<_> = if !global && entry.via_symlink_dir.is_some()
+                {
+                    let path = brokk_bifrost_core::analyzer_owned_paths::normalize_relative(
+                        &omission.path,
+                    )
+                    .map(|path| {
+                        brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)
+                    });
+                    extra_targets
+                        .iter()
+                        .filter_map(|(language, targets)| {
+                            let covered = match (targets.as_ref(), &path) {
+                                (_, None) | (DirectoryLinkConfigTargets::All, _) => true,
+                                (DirectoryLinkConfigTargets::Paths(paths), Some(path)) => {
+                                    paths.contains(path)
+                                }
+                            };
+                            covered.then_some(*language)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let owner = if global {
                     None
                 } else {
-                    Some(first_covering_language(omission, &present_languages)?)
+                    let covered = source_omission_covered_languages(
+                        &file,
+                        omission,
+                        entry.via_symlink_dir,
+                        &present_languages,
+                        &extra_covered_languages,
+                    );
+                    if covered.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        first_covering_language(omission, &present_languages).unwrap_or(covered[0]),
+                    )
                 };
-                let file = ProjectFile::new(root, &omission.path);
                 Some(RefusedSource {
                     path: rel_path_string(&file),
                     file,
@@ -271,10 +374,18 @@ pub fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
                     omission: Some(omission.clone()),
                     unattributable,
                     language_wide,
-                    refusal: if global {
-                        "a listing omission that may hide source"
+                    via_symlink_dir: entry.via_symlink_dir.map(std::path::Path::to_path_buf),
+                    extra_covered_languages,
+                    refusal: if let Some(link) = entry.via_symlink_dir {
+                        let link = rel_path_string(&ProjectFile::new(root, link));
+                        Cow::Owned(format!(
+                            "an unsupplied path behind symlink directory `{}`",
+                            bounded_path_text(&link)
+                        ))
+                    } else if global {
+                        Cow::Borrowed("a listing omission that may hide source")
                     } else {
-                        "an unsupplied listing path"
+                        Cow::Borrowed("an unsupplied listing path")
                     },
                 })
             }),
@@ -298,7 +409,57 @@ pub fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
     sources.dedup_by(|a, b| {
         a.covers_any_language() == b.covers_any_language() && a.owner == b.owner && a.file == b.file
     });
-    sources
+    let mut seen_links = std::collections::BTreeSet::new();
+    sources.retain(|source| {
+        if !source.language_wide {
+            return true;
+        }
+        let (Some(link), Some(omission)) = (&source.via_symlink_dir, &source.omission) else {
+            return true;
+        };
+        let covered = source_omission_covered_languages(
+            &source.file,
+            omission,
+            source.via_symlink_dir.as_deref(),
+            &present_languages,
+            &source.extra_covered_languages,
+        );
+        seen_links.insert((link.clone(), covered))
+    });
+    Ok(sources)
+}
+
+fn source_omission_covered_languages(
+    file: &ProjectFile,
+    omission: &WorkspaceFileOmission,
+    via_symlink_dir: Option<&std::path::Path>,
+    present_languages: &std::collections::BTreeSet<Language>,
+    extra_covered_languages: &[Language],
+) -> Vec<Language> {
+    let direct: Vec<_> = Language::ANALYZABLE
+        .iter()
+        .copied()
+        .filter(|language| {
+            omission_covers_workspace_language(*language, omission, present_languages)
+                || (via_symlink_dir.is_some()
+                    && present_languages.contains(language)
+                    && (extra_covered_languages.contains(language)
+                        || language_support(*language).is_none_or(|support| {
+                            support.directory_link_entry_requires_coverage(file)
+                        })))
+        })
+        .collect();
+    Language::ANALYZABLE
+        .iter()
+        .copied()
+        .filter(|language| {
+            direct.contains(language)
+                || direct.iter().any(|direct| {
+                    super::language_family::DiagnosticLanguageFamily::of_language(*direct)
+                        .is_some_and(|family| family.languages().contains(language))
+                })
+        })
+        .collect()
 }
 
 /// The language that gives a known-path omission its label: the extension's
@@ -336,15 +497,13 @@ pub fn refused_source_coverage(
     if source.covers_any_language() {
         return RefusalCoverage::AnyLanguage;
     }
-    RefusalCoverage::Languages(
-        Language::ANALYZABLE
-            .iter()
-            .copied()
-            .filter(|language| {
-                omission_covers_workspace_language(*language, omission, present_languages)
-            })
-            .collect(),
-    )
+    RefusalCoverage::Languages(source_omission_covered_languages(
+        &source.file,
+        omission,
+        source.via_symlink_dir.as_deref(),
+        present_languages,
+        &source.extra_covered_languages,
+    ))
 }
 
 /// Whether a gap can hide a reverse edge to the target language.
@@ -373,7 +532,28 @@ pub fn covers_reverse_domain(
 /// Inventory for reverse queries. This is the single read site for future
 /// family-level fact receipts, including the empty set.
 pub fn reverse_source_inventory(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
-    let mut sources = refused_sources(analyzer);
+    reverse_source_inventory_with_cancellation(
+        analyzer,
+        analyzer.active_query_cancellation().as_ref(),
+    )
+    .unwrap_or_else(|_| {
+        reverse_source_inventory_inner(analyzer, None, true).expect("fallback cannot cancel")
+    })
+}
+
+pub fn reverse_source_inventory_with_cancellation(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<Vec<RefusedSource>, DirectoryLinkConfigScanCancelled> {
+    reverse_source_inventory_inner(analyzer, cancellation, false)
+}
+
+fn reverse_source_inventory_inner(
+    analyzer: &dyn IAnalyzer,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    force_all: bool,
+) -> Result<Vec<RefusedSource>, DirectoryLinkConfigScanCancelled> {
+    let mut sources = refused_sources_inner(analyzer, cancellation, force_all)?;
     sources.extend(
         analyzer
             .source_publication_incomplete_languages()
@@ -387,10 +567,12 @@ pub fn reverse_source_inventory(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> 
                 omission: None,
                 unattributable: true,
                 language_wide: true,
-                refusal: "incomplete publication",
+                refusal: Cow::Borrowed("incomplete publication"),
+                via_symlink_dir: None,
+                extra_covered_languages: Vec::new(),
             }),
     );
-    sources
+    Ok(sources)
 }
 
 /// Record a content refusal's exact blob read. Path-only authority denials and
@@ -421,5 +603,315 @@ pub fn record_refused_source_read(analyzer: &dyn IAnalyzer, source: &RefusedSour
             variant,
         )),
         None => analyzer.record_unattributed_read(),
+    }
+}
+
+/// Whether a refused source falls within the selected language and path scope.
+///
+/// This is shared by RQL, policy, and tools so their source-gap scopes use the
+/// same coverage rules.
+pub fn refused_source_covers_scope(
+    source: &RefusedSource,
+    selected_as: Language,
+    languages: &[Language],
+    present_languages: &std::collections::BTreeSet<Language>,
+    path_matches: impl Fn(&str) -> bool,
+) -> bool {
+    match source.omission() {
+        None => {
+            (languages.is_empty() || languages.contains(&selected_as))
+                && (source.language_wide() || path_matches(&source.path))
+        }
+        Some(_) if source.covers_any_language() => true,
+        Some(omission) => {
+            (source.language_wide() || path_matches(&source.path))
+                && if languages.is_empty() {
+                    if source.via_symlink_dir().is_some() {
+                        match refused_source_coverage(source, selected_as, present_languages) {
+                            RefusalCoverage::AnyLanguage => true,
+                            RefusalCoverage::Languages(covered) => !covered.is_empty(),
+                        }
+                    } else {
+                        super::languages::omission_hides_workspace_source(
+                            present_languages.iter().copied(),
+                            omission,
+                        )
+                    }
+                } else {
+                    match refused_source_coverage(source, selected_as, present_languages) {
+                        RefusalCoverage::AnyLanguage => true,
+                        RefusalCoverage::Languages(covered) => {
+                            languages.iter().any(|language| covered.contains(language))
+                        }
+                    }
+                }
+        }
+    }
+}
+
+/// Return refused sources that fall within a path scope.
+///
+/// This includes content refusals, path evidence denials, workspace listing
+/// omissions except `NotSelected`, and unpublished source inventories.
+/// Ownerless omissions that can hide any language and language-wide inputs
+/// bypass the path scope.
+pub fn scoped_source_gaps(
+    analyzer: &dyn IAnalyzer,
+    path_matches: impl Fn(&str) -> bool,
+) -> Vec<RefusedSource> {
+    let sources = reverse_source_inventory(analyzer);
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let present_languages = analyzer.languages();
+    sources
+        .into_iter()
+        .filter(|source| {
+            refused_source_covers_scope(
+                source,
+                source.owner.unwrap_or(Language::None),
+                &[],
+                &present_languages,
+                &path_matches,
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
+    use brokk_bifrost_core::analyzer::project::TestProject;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    struct PublicationTestAnalyzer {
+        project: TestProject,
+    }
+
+    impl CodeUnitIndex for PublicationTestAnalyzer {
+        fn project(&self) -> &dyn super::super::Project {
+            &self.project
+        }
+
+        fn languages(&self) -> BTreeSet<Language> {
+            BTreeSet::from([Language::Rust])
+        }
+
+        fn all_declarations(
+            &self,
+        ) -> Box<dyn Iterator<Item = brokk_bifrost_core::analyzer::model::CodeUnit> + '_> {
+            Box::new(std::iter::empty())
+        }
+
+        fn search_definitions(
+            &self,
+            _pattern: &str,
+            _auto_quote: bool,
+        ) -> BTreeSet<brokk_bifrost_core::analyzer::model::CodeUnit> {
+            BTreeSet::new()
+        }
+
+        fn enclosing_code_unit(
+            &self,
+            _file: &ProjectFile,
+            _range: &brokk_bifrost_core::analyzer::model::Range,
+        ) -> Option<brokk_bifrost_core::analyzer::model::CodeUnit> {
+            None
+        }
+
+        fn enclosing_code_unit_for_lines(
+            &self,
+            _file: &ProjectFile,
+            _start_line: usize,
+            _end_line: usize,
+        ) -> Option<brokk_bifrost_core::analyzer::model::CodeUnit> {
+            None
+        }
+
+        fn get_skeleton(
+            &self,
+            _code_unit: &brokk_bifrost_core::analyzer::model::CodeUnit,
+        ) -> Option<String> {
+            None
+        }
+
+        fn get_skeleton_header(
+            &self,
+            _code_unit: &brokk_bifrost_core::analyzer::model::CodeUnit,
+        ) -> Option<String> {
+            None
+        }
+
+        fn get_sources(
+            &self,
+            _code_unit: &brokk_bifrost_core::analyzer::model::CodeUnit,
+            _include_comments: bool,
+        ) -> BTreeSet<String> {
+            BTreeSet::new()
+        }
+    }
+
+    impl IAnalyzer for PublicationTestAnalyzer {
+        fn is_access_expression(
+            &self,
+            _file: &ProjectFile,
+            _start_byte: usize,
+            _end_byte: usize,
+        ) -> bool {
+            false
+        }
+
+        fn source_publication_incomplete_languages(&self) -> Vec<Language> {
+            vec![Language::Rust]
+        }
+
+        fn update_with_listing(
+            &self,
+            _changed_files: &BTreeSet<ProjectFile>,
+            _listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Self {
+            unimplemented!()
+        }
+
+        fn update_all(&self) -> Self {
+            unimplemented!()
+        }
+
+        fn find_nearest_declaration(
+            &self,
+            _file: &ProjectFile,
+            _start_byte: usize,
+            _end_byte: usize,
+            _ident: &str,
+        ) -> Option<crate::analyzer::DeclarationInfo> {
+            None
+        }
+    }
+
+    fn source(
+        path: &str,
+        owner: Option<Language>,
+        omission: Option<WorkspaceFileOmission>,
+        language_wide: bool,
+    ) -> RefusedSource {
+        let root = std::env::temp_dir().join("selected-source-gaps-test");
+        RefusedSource {
+            path: path.to_owned(),
+            file: ProjectFile::new(root, Path::new(path)),
+            blob: None,
+            class: if omission.is_some() {
+                RefusedSourceClass::ListingOmission
+            } else {
+                RefusedSourceClass::PathEvidenceDenial
+            },
+            owner,
+            omission,
+            unattributable: false,
+            language_wide,
+            refusal: "test refusal".into(),
+            via_symlink_dir: None,
+            extra_covered_languages: Vec::new(),
+        }
+    }
+
+    fn omission(path: &str, reason: WorkspaceFileOmissionReason) -> WorkspaceFileOmission {
+        WorkspaceFileOmission {
+            path: PathBuf::from(path),
+            reason,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        }
+    }
+
+    #[test]
+    fn known_path_refusals_follow_path_and_language_scope() {
+        let mut source = source("src/Main.java", Some(Language::Java), None, false);
+        let present = std::collections::BTreeSet::from([Language::Java]);
+        for class in [
+            RefusedSourceClass::PathEvidenceDenial,
+            RefusedSourceClass::Content(
+                brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode::Budget,
+            ),
+        ] {
+            source.class = class;
+            assert!(refused_source_covers_scope(
+                &source,
+                Language::Java,
+                &[],
+                &present,
+                |_| true
+            ));
+            assert!(!refused_source_covers_scope(
+                &source,
+                Language::Java,
+                &[],
+                &present,
+                |_| false
+            ));
+            assert!(!refused_source_covers_scope(
+                &source,
+                Language::Java,
+                &[Language::Python],
+                &present,
+                |_| true
+            ));
+        }
+    }
+
+    #[test]
+    fn ownerless_hiding_omissions_bypass_path_scope() {
+        let source = source(
+            "vendor",
+            None,
+            Some(omission(
+                "vendor",
+                WorkspaceFileOmissionReason::SymlinkToDirectory,
+            )),
+            false,
+        );
+        let present = std::collections::BTreeSet::from([Language::Java]);
+        assert!(source.covers_any_language());
+        assert!(refused_source_covers_scope(
+            &source,
+            Language::Java,
+            &[Language::Python],
+            &present,
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn language_wide_omissions_bypass_path_scope() {
+        let source = source(
+            "src/Main.java",
+            Some(Language::Java),
+            Some(omission(
+                "src/Main.java",
+                WorkspaceFileOmissionReason::NotSupplied,
+            )),
+            true,
+        );
+        let present = std::collections::BTreeSet::from([Language::Java]);
+        assert!(refused_source_covers_scope(
+            &source,
+            Language::Java,
+            &[],
+            &present,
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn scoped_gaps_include_unpublished_source_inventories() {
+        let project = TestProject::new(std::env::temp_dir(), Language::Rust);
+        let analyzer = PublicationTestAnalyzer { project };
+        let gaps = scoped_source_gaps(&analyzer, |_| false);
+        assert!(gaps.iter().any(|source| {
+            source.class == RefusedSourceClass::UnpublishedSource
+                && source.owner == Some(Language::Rust)
+        }));
     }
 }

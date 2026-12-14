@@ -2046,6 +2046,7 @@ fn report_dispatches_a_sink_call_not_seen_by_search() {
     graph.models.insert(
         (caller.durable_key(), call.id),
         CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: false,
             summary: None,
             summary_target: None,
@@ -2716,6 +2717,7 @@ fn a_model_replaces_the_callee_with_a_receiver_to_result_transfer() {
     graph.models.insert(
         (target.durable_key(), call),
         CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: false,
             summary: None,
             summary_target: None,
@@ -3670,6 +3672,7 @@ fn certified_slot_transfer_supersedes_selected_coarse_flow_in_search() {
     graph.models.insert(
         key.clone(),
         CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: false,
             summary: None,
             summary_target: None,
@@ -5534,6 +5537,7 @@ fn returned_member_refusal_preserves_all_operational_contributors() {
         graph.models.insert(
             (caller.durable_key(), call),
             CallModel {
+                absent_returned_variants: Box::default(),
                 transfers: vec![],
                 endpoint_projections: false,
                 summary: None,
@@ -5634,6 +5638,7 @@ fn returned_member_hop_quality_is_demand_scoped_and_retained() {
         graph.models.insert(
             (caller.durable_key(), call),
             CallModel {
+                absent_returned_variants: Box::default(),
                 transfers: if let Some(output) = modeled_output {
                     vec![ModelTransfer {
                         actual: argument(call, 0),
@@ -5720,6 +5725,7 @@ fn returned_member_refusal_checks_every_overlapping_transfer() {
         })
         .collect::<Vec<_>>();
     let model = CallModel {
+        absent_returned_variants: Box::default(),
         transfers,
         endpoint_projections: true,
         summary: None,
@@ -5851,6 +5857,7 @@ fn projected_sink_crossing_keeps_returned_member_uncertainty() {
     graph.models.insert(
         (caller.durable_key(), call.id),
         CallModel {
+            absent_returned_variants: Box::default(),
             transfers: Vec::new(),
             endpoint_projections: true,
             summary: None,
@@ -5921,6 +5928,7 @@ fn returned_member_alias_demands_keep_prefixes_tails_and_each_origin() {
         vec![port(&["outer", "inner"], AccessPathTail::Exact)]
     );
     let mut model = CallModel {
+        absent_returned_variants: Box::default(),
         transfers: vec![ModelTransfer {
             actual: argument(producer.id, 0),
             output: mapped[0].clone(),
@@ -6097,6 +6105,7 @@ fn selected_frontier_decisions_keep_endpoints_once_and_preserve_report() {
         graph.models.insert(
             (pair.durable_key(), call),
             CallModel {
+                absent_returned_variants: Box::default(),
                 endpoint_projections: false,
                 summary: None,
                 summary_target: None,
@@ -7032,6 +7041,7 @@ fn certified_member_lane_barrier_keeps_proven_nonmatch_and_removes_match() {
         graph.models.insert(
             (root.durable_key(), call),
             CallModel {
+                absent_returned_variants: Box::default(),
                 endpoint_projections: true,
                 summary: None,
                 summary_target: None,
@@ -7338,6 +7348,7 @@ fn member_model_then_scalar_certified_slot_keeps_root_and_changes_lane() {
     graph.models.insert(
         (root.durable_key(), pop.id),
         CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: true,
             summary: None,
             summary_target: None,
@@ -7509,6 +7520,7 @@ fn mixed_lane_barrier_replays_the_selected_scalar_partition() {
     graph.models.insert(
         (root.durable_key(), pop.id),
         CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: true,
             summary: None,
             summary_target: None,
@@ -7903,6 +7915,7 @@ fn member_model_provenance_can_span_distinct_certified_and_ordinary_calls() {
         graph.models.insert(
             (root.durable_key(), wrap.id),
             CallModel {
+                absent_returned_variants: Box::default(),
                 endpoint_projections: true,
                 summary: None,
                 summary_target: None,
@@ -8236,6 +8249,7 @@ fn empty_frontier_reuses_scalar_and_member_products_without_candidate_reservatio
     graph.models.insert(
         (caller.durable_key(), call),
         CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: true,
             summary: None,
             summary_target: None,
@@ -8529,6 +8543,7 @@ fn certified_frontier_keeps_scalar_and_member_products_separate() {
     graph.models.insert(
         (root.durable_key(), pop.id),
         CallModel {
+            absent_returned_variants: Box::default(),
             endpoint_projections: true,
             summary: None,
             summary_target: None,
@@ -8634,4 +8649,186 @@ fn selected_empty_inventory_requires_the_exact_paired_body() {
             );
         }
     }
+}
+
+#[test]
+fn exclusive_variant_discharge_requires_the_exact_returned_head() {
+    let fixture = fixture();
+    let plan = fixture.plan(&["caller"], &["caller"], None);
+    let call = fixture.helper_call().id;
+    let port = |root, names: &[&str], tail| PartialFlowPort::Heap {
+        root: Box::new(root),
+        selectors: names
+            .iter()
+            .map(|name| HeapSelector::Property((*name).into()))
+            .collect(),
+        tail,
+    };
+    let absent = port(result(call), &["ok", "0"], AccessPathTail::Exact);
+    let mut model = CallModel {
+        absent_returned_variants: vec![absent].into_boxed_slice(),
+        transfers: Vec::new(),
+        endpoint_projections: true,
+        summary: None,
+        summary_target: None,
+        retains_dispatch: false,
+        writeback: Box::default(),
+        receiver_reads: Box::default(),
+        proven: true,
+        completeness: Completeness::Complete,
+        authored: None,
+    };
+    for tail in [AccessPathTail::Exact, AccessPathTail::Summary] {
+        for names in [&["ok"][..], &["ok", "0", "field"][..]] {
+            assert_eq!(
+                model.returned_member_refusal(&port(result(call), names, tail), true),
+                None
+            );
+        }
+    }
+    for demand in [
+        port(result(call), &[], AccessPathTail::Summary),
+        port(result(call), &["err", "1"], AccessPathTail::Exact),
+        port(result(call), &["foreign"], AccessPathTail::Exact),
+    ] {
+        assert_eq!(
+            model.returned_member_refusal(&demand, true),
+            Some(ModelOutputRefusal::ReturnedMemberNotDescribed)
+        );
+    }
+    assert_eq!(model.returned_member_refusal(&result(call), true), None);
+    assert_eq!(
+        model.returned_member_refusal(&port(result(call), &["ok"], AccessPathTail::Exact), false),
+        Some(ModelOutputRefusal::ReturnedMemberNotDescribed)
+    );
+    model.transfers.push(ModelTransfer {
+        actual: argument(call, 0),
+        output: result(call),
+        function: TaintEdgeFunction::identity(plan.universe()),
+        proven: true,
+        unresolved_output_storage: false,
+        preserves_member_contents: false,
+    });
+    assert_eq!(
+        model.returned_member_refusal(&port(result(call), &["ok"], AccessPathTail::Exact), true),
+        Some(ModelOutputRefusal::MissingMemberPreservation)
+    );
+}
+
+#[test]
+fn crossed_sink_absence_witness_preserves_quality_on_same_graph() {
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        AbstractLocation, AccessPath, AccessPathRoot, AccessSelector, IndexSelector, OracleLimits,
+    };
+    let fixture = fixture();
+    let base = fixture.plan(&["caller"], &["caller"], None);
+    let caller = &fixture.procedures["caller"];
+    let call = fixture.helper_call();
+    let point = caller.point_handle(call.point).unwrap();
+    let value = caller.value_handle(call.result.unwrap()).unwrap();
+    let root = AccessPathRoot::Value(value);
+    let location = AbstractLocation::new(
+        AbstractObject::new(root.clone(), ObjectCardinality::Unknown).unwrap(),
+        AccessPath::bounded(
+            root,
+            vec![AccessSelector::Index(IndexSelector::Constant(0))],
+            AccessPathTail::Exact,
+            OracleLimits::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let sink = ValueFlowSinkSpec::new(
+        ValueFlowEventKey::at_point(&point, 0, ValueFlowEventKind::Sink).unwrap(),
+        point,
+        ValueFlowObservationPhase::AfterEffects,
+        ValueFlowCarrier::Location(Box::new(location)),
+        ProofStatus::Proven,
+        EvidenceCompleteness::Complete,
+    );
+    let value_flow = ValueFlowPlan::try_new(
+        caller.clone(),
+        fixture.inputs.clone(),
+        Vec::new(),
+        base.value_flow()
+            .sources()
+            .map(|(_, spec)| spec.clone())
+            .collect::<Vec<_>>(),
+        vec![sink],
+    )
+    .unwrap();
+    let plan = TaintAnalysisPlan::new(
+        value_flow,
+        base.universe().clone(),
+        base.sources().to_vec(),
+        base.sinks().to_vec(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut graph = FakeGraph::new(&fixture);
+    graph.endpoint_projections = true;
+    graph.model_content_cause = Some(IncompleteCause::Content);
+    graph.filtering.set(true);
+    graph
+        .filtered_crossed
+        .insert(caller.durable_key(), vec![call.id].into_boxed_slice());
+    graph.stored(caller, &[], &[]);
+    graph.interior(
+        caller,
+        seed_of_source(&plan, caller),
+        sink_in(&plan, caller),
+    );
+    graph.route(caller, call.id, vec![], Completeness::Complete);
+    graph.models.insert(
+        (caller.durable_key(), call.id),
+        CallModel {
+            absent_returned_variants: Box::default(),
+            transfers: Vec::new(),
+            endpoint_projections: true,
+            summary: None,
+            summary_target: None,
+            retains_dispatch: false,
+            writeback: Box::default(),
+            receiver_reads: Box::default(),
+            proven: true,
+            completeness: Completeness::Complete,
+            authored: None,
+        },
+    );
+    let outcome = compose(&plan, &graph, BUDGET);
+    assert_eq!(outcome.report.findings().len(), 1, "{outcome:#?}");
+    assert!(!outcome.report.findings()[0].origins().evidence()[0].has_certain_path());
+    assert!(outcome.incompleteness.iter().any(|note| matches!(note,
+        Incompleteness::Model {call: owner,reason,..}
+            if owner == &(caller.durable_key(), call.id)
+            && reason.as_ref() == "a call model does not describe a returned member")));
+
+    let model = graph
+        .models
+        .get_mut(&(caller.durable_key(), call.id))
+        .unwrap();
+    model.absent_returned_variants = vec![PartialFlowPort::Heap {
+        root: Box::new(result(call.id)),
+        selectors: vec![HeapSelector::ConstantIndex("0".into())].into_boxed_slice(),
+        tail: AccessPathTail::Exact,
+    }]
+    .into_boxed_slice();
+    let proven_absent = compose(&plan, &graph, BUDGET);
+    assert_eq!(
+        proven_absent.report.findings().len(),
+        1,
+        "{proven_absent:#?}"
+    );
+    assert!(proven_absent.report.findings()[0].origins().evidence()[0].has_certain_path());
+    assert!(
+        !proven_absent
+            .incompleteness
+            .iter()
+            .any(|note| matches!(note,
+        Incompleteness::Model {call: owner, reason,..}
+            if owner == &(caller.durable_key(), call.id)
+            && reason.as_ref() == "a call model does not describe a returned member")),
+        "{proven_absent:#?}"
+    );
 }

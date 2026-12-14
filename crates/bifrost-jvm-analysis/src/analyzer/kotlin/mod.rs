@@ -482,7 +482,10 @@ impl KotlinAnalyzer {
 
     pub(crate) fn external_declaration_acquisition(
         &self,
-    ) -> crate::analyzer::jvm::authority::JvmExternalAcquisition {
+    ) -> Result<
+        crate::analyzer::jvm::authority::JvmExternalAcquisition,
+        brokk_bifrost_jvm::ExternalDataStop,
+    > {
         let acquisition = crate::analyzer::jvm::external::acquire_external_declaration_index(
             self,
             &self.external_index,
@@ -492,12 +495,14 @@ impl KotlinAnalyzer {
             ),
             &self.jvm_config,
             self.inner.analyzer_store().as_ref(),
-        );
+        )?;
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&acquisition.index);
-        acquisition
+        Ok(acquisition)
     }
 
-    pub(crate) fn external_declaration_index(&self) -> Arc<JvmExternalDeclarationIndex> {
+    pub(crate) fn external_declaration_index(
+        &self,
+    ) -> Result<Arc<JvmExternalDeclarationIndex>, brokk_bifrost_jvm::ExternalDataStop> {
         let index = crate::analyzer::jvm::external::get_or_build_external_declaration_index(
             self,
             &self.external_index,
@@ -507,9 +512,9 @@ impl KotlinAnalyzer {
             ),
             &self.jvm_config,
             self.inner.analyzer_store().as_ref(),
-        );
+        )?;
         crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&index);
-        index
+        Ok(index)
     }
 
     /// The external declaration surface Kotlin resolution reads: the shared
@@ -522,8 +527,11 @@ impl KotlinAnalyzer {
     pub(crate) fn external_declarations(
         &self,
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
-    ) -> JvmExternalDeclarations<'_> {
-        JvmExternalDeclarations::acquired(self.external_declaration_acquisition(), packs)
+    ) -> Result<JvmExternalDeclarations<'_>, brokk_bifrost_jvm::ExternalDataStop> {
+        Ok(JvmExternalDeclarations::acquired(
+            self.external_declaration_acquisition()?,
+            packs,
+        ))
     }
 
     /// How far a lookup for `name` from `file` could see past the workspace,
@@ -564,7 +572,10 @@ impl KotlinAnalyzer {
             KotlinNameScope, KotlinTypeName, resolve_kotlin_type_name,
         };
 
-        let external = self.external_declarations(packs.clone());
+        let external = match self.external_declarations(packs.clone()) {
+            Ok(external) => external,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
         let recorder = QueryGapRecorder::new(self);
         let package_name = self.inner.package_name_of(file).unwrap_or_default();
         let imports = self.inner.import_info_of(token, file);
@@ -606,17 +617,30 @@ impl KotlinAnalyzer {
         // (#1900). A member the surface does not declare changes nothing.
         // One ladder answers here and in the resolver's own boundary gate, so
         // a trace and a definition cannot disagree about a spelling (#2287).
+        if let brokk_bifrost_analysis::analyzer::languages::ExternalTypeBoundaryEvidence::Indexed(
+            fqn,
+        ) = type_evidence
+        {
+            return (BoundaryStatus::ExternalIndexed, fqn);
+        }
+        let member = match self.resolve_member_name_with_external(token, packs, file, name) {
+            Ok(Some(member)) => {
+                return (
+                    BoundaryStatus::ExternalIndexed,
+                    Some(member.fqn().to_owned()),
+                );
+            }
+            Ok(None) => None,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
+        let index = match self.external_declaration_index() {
+            Ok(index) => index,
+            Err(_) => return (BoundaryStatus::ExternalUnknown, None),
+        };
         brokk_bifrost_analysis::analyzer::languages::classify_jvm_external_boundary_evidence(
             type_evidence,
-            || {
-                self.resolve_member_name_with_external(token, packs, file, name)
-                    .map(|member| member.fqn().to_owned())
-            },
-            || {
-                self.external_declaration_index()
-                    .production_diagnostic_count()
-                    > 0
-            },
+            || member,
+            || index.production_diagnostic_count() > 0,
         )
     }
 
@@ -641,19 +665,22 @@ impl KotlinAnalyzer {
         packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
-    ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
+    ) -> Result<
+        Option<crate::analyzer::jvm::external::JvmExternalMember>,
+        brokk_bifrost_jvm::ExternalDataStop,
+    > {
         use brokk_bifrost_jvm::kotlin::types::{
             KotlinNameScope, KotlinTypeName, resolve_kotlin_type_name,
         };
 
         let normalized = raw_name.trim();
         if normalized.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let external = self.external_declarations(packs);
+        let external = self.external_declarations(packs)?;
         let recorder = QueryGapRecorder::new(self);
         if external.empty_surface(&recorder) {
-            return None;
+            return Ok(None);
         }
         let package_name = self.inner.package_name_of(file).unwrap_or_default();
         let imports = self.inner.import_info_of(token, file);
@@ -665,27 +692,32 @@ impl KotlinAnalyzer {
             // sees, and it is the same scope the trace's evidence tier uses.
             scope_owners: Vec::new(),
         };
-        external.resolve_member_spelling(&recorder, normalized, &package_name, |owner_spelling| {
-            let misses = LadderMisses::default();
-            let declares = |candidate: &str| {
-                misses
-                    .probe(external.resolve_qualified_name(&recorder, candidate, &package_name))
-                    .is_some()
-            };
-            let resolution = resolve_kotlin_type_name(owner_spelling, &scope, declares);
-            external.finish_ladder(
-                &recorder,
-                &misses,
-                matches!(resolution, KotlinTypeName::Resolved(_)),
-            );
-            match resolution {
-                KotlinTypeName::Resolved(fqn) => external.or_record_miss(
+        Ok(external.resolve_member_spelling(
+            &recorder,
+            normalized,
+            &package_name,
+            |owner_spelling| {
+                let misses = LadderMisses::default();
+                let declares = |candidate: &str| {
+                    misses
+                        .probe(external.resolve_qualified_name(&recorder, candidate, &package_name))
+                        .is_some()
+                };
+                let resolution = resolve_kotlin_type_name(owner_spelling, &scope, declares);
+                external.finish_ladder(
                     &recorder,
-                    external.resolve_qualified_name(&recorder, &fqn, &package_name),
-                ),
-                KotlinTypeName::Ambiguous | KotlinTypeName::Unresolved => None,
-            }
-        })
+                    &misses,
+                    matches!(resolution, KotlinTypeName::Resolved(_)),
+                );
+                match resolution {
+                    KotlinTypeName::Resolved(fqn) => external.or_record_miss(
+                        &recorder,
+                        external.resolve_qualified_name(&recorder, &fqn, &package_name),
+                    ),
+                    KotlinTypeName::Ambiguous | KotlinTypeName::Unresolved => None,
+                }
+            },
+        ))
     }
 
     /// Row-capped projections for bounded receiver queries (issue #1242).
@@ -770,12 +802,20 @@ impl KotlinSource for KotlinAnalyzer {
         )
     }
 
-    fn external_index_is_empty(&self) -> bool {
-        self.external_declaration_index().is_empty()
+    fn external_index_is_empty(&self) -> Result<bool, brokk_bifrost_jvm::ExternalDataStop> {
+        Ok(self.external_declaration_index()?.is_empty())
     }
 
-    fn external_qualified_name_exists(&self, fqn: &str, access_package: &str) -> bool {
-        jvm_external_qualified_name_exists(&self.external_declaration_index(), fqn, access_package)
+    fn external_qualified_name_exists(
+        &self,
+        fqn: &str,
+        access_package: &str,
+    ) -> Result<bool, brokk_bifrost_jvm::ExternalDataStop> {
+        Ok(jvm_external_qualified_name_exists(
+            self.external_declaration_index()?.as_ref(),
+            fqn,
+            access_package,
+        ))
     }
 
     fn retained_external_index(&self) -> JvmRetainedExternalIndex {
@@ -1160,8 +1200,15 @@ impl IAnalyzer for KotlinAnalyzer {
     /// See `JavaAnalyzer::warm_query_indexes`; the three JVM analyzers share
     /// one dependency universe and one reason not to build it under a
     /// diagnostic.
+    fn warm_jvm_external_inventory(&self) {
+        self.warm_query_indexes();
+    }
+
     fn warm_query_indexes(&self) {
-        self.external_declaration_index();
+        match self.external_declaration_index() {
+            Ok(_) => (),
+            Err(brokk_bifrost_jvm::ExternalDataStop::NotPrepared) => (),
+        }
     }
 
     fn query_indexes_warm(&self) -> bool {
@@ -1173,8 +1220,10 @@ impl IAnalyzer for KotlinAnalyzer {
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
         let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(self);
         Some(
-            self.external_declaration_index()
-                .dispatch_behavior_identity(),
+            crate::analyzer::jvm::external::external_identity_or_unprepared(
+                self.external_declaration_index(),
+                Language::Kotlin,
+            ),
         )
     }
 
@@ -1619,6 +1668,10 @@ impl brokk_bifrost_analysis::analyzer::languages::WorkspaceImportResolver
 }
 
 impl LanguageSupport for KotlinSupport {
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+    }
+
     fn identity_trailing_comma_kinds(&self) -> &'static [&'static str] {
         &["value_arguments"]
     }
@@ -1999,7 +2052,8 @@ impl LanguageSupport for KotlinSupport {
         &self,
         analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
         models: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, brokk_bifrost_resolution::operation::services::ExternalInventoryStop>
+    {
         crate::analyzer::jvm::external::kotlin_inventory_providers(analyzer, models)
     }
 
@@ -2038,6 +2092,9 @@ impl LanguageSupport for KotlinSupport {
                 file,
                 callee_text,
             )
+            .map_err(|_| {
+                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider
+            })?
             .map(|member| ImportedExternalCallee::text(member.fqn())))
     }
 
@@ -2111,6 +2168,23 @@ impl LanguageSupport for KotlinSupport {
             strategy: Some(&KOTLIN_USAGE_STRATEGY),
             bulk: Some(&KOTLIN_DEAD_CODE_BULK),
         }
+    }
+
+    fn dead_code_coverage(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        candidates: &[CodeUnit],
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
+    > {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+
+        let _ = resolve_analyzer::<KotlinAnalyzer>(analyzer).ok_or_else(|| {
+            brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                "resolved Kotlin analyzer unavailable for dead-code vetoes",
+            )
+        })?;
+        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates)
     }
 
     fn structural_receiver(&self) -> Option<&'static dyn StructuralReceiverResolver> {

@@ -20,7 +20,7 @@ use ignore::{WalkBuilder, WalkState};
 #[doc(hidden)]
 pub use ignore_inputs::observe_next_preflight_for_tests;
 pub use ignore_inputs::{IgnoreInputPreflight, InputReceiptUnavailable};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -591,7 +591,6 @@ impl BifrostIgnoreMatcher {
         self.is_ignored(&ProjectFile::new(self.root.clone(), rel_path.to_path_buf()))
     }
 
-    #[cfg(any(windows, test))]
     fn is_ignored_directory_path(&self, rel_path: &Path) -> bool {
         self.is_ignored_with_kind(
             &ProjectFile::new(self.root.clone(), rel_path.to_path_buf()),
@@ -908,174 +907,203 @@ fn check_git_ignore_class(class: &[u8]) -> Result<(), ()> {
 /// evaluated in the order `ignore`'s walk uses: the global excludes, the
 /// configured `core.excludesfile`, `info/exclude`, then each directory's
 /// `.gitignore` from the root down, an ancestor before its children.
-fn is_path_gitignored_for_absence_probe(root: &Path, rel_path: &Path) -> Result<bool, ()> {
-    let abs_path = root.join(rel_path);
-    let repo = crate::gitblob::discover(root);
-    let base_root = repo
-        .as_ref()
-        .and_then(|repo| repo.workdir())
-        .filter(|workdir| abs_path.starts_with(workdir))
-        .unwrap_or(root);
-    let rel_from_base = abs_path.strip_prefix(base_root).map_err(|_| ())?;
-    let config = repo
-        .as_ref()
-        .map(|repo| repo.config())
-        .transpose()
-        .map_err(|_| ())?;
-    let ignore_case = match config
-        .as_ref()
-        .map(|config| config.get_bool("core.ignorecase"))
-        .transpose()
-    {
-        Ok(value) => value.unwrap_or(false),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => false,
-        Err(_) => return Err(()),
-    };
-    // Preserve Git's built-in .git exclusion. The caller has already
-    // rejected "." and ".." components.
-    if repo.is_some()
-        && rel_from_base.components().any(|part| {
-            let name = part.as_os_str();
-            name == ".git" || (ignore_case && name.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
-        })
-    {
-        return Ok(true);
-    }
+struct AbsenceGitignoreMatcher {
+    root: PathBuf,
+    base_root: PathBuf,
+    checkout: ContainedRoot,
+    has_repo: bool,
+    ignore_case: bool,
+    base_matchers: Vec<Arc<Gitignore>>,
+    dir_matchers: HashMap<PathBuf, Result<Option<Arc<Gitignore>>, ()>>,
+}
 
-    let builder_for = |directory: &Path| -> Result<GitignoreBuilder, ()> {
-        let mut builder = GitignoreBuilder::new(directory);
-        builder.case_insensitive(ignore_case).map_err(|_| ())?;
-        Ok(builder)
-    };
-    // `GitignoreBuilder` treats `{a,b}` as globset brace alternation, whereas
-    // Git treats braces literally. Fail closed if the probed path itself
-    // contains braces (covering ambient global ignore files) or if any loaded
-    // non-comment rule contains braces.
-    if rel_from_base
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .any(|&byte| byte == b'{' || byte == b'}')
-    {
-        return Err(());
-    }
-    let add_rules =
-        |builder: &mut GitignoreBuilder, source_path: &Path, rules: &str| -> Result<(), ()> {
-            for line in git_ignore_rules(rules)? {
-                builder
-                    .add_line(Some(source_path.to_path_buf()), line)
-                    .map_err(|_| ())?;
-            }
-            Ok(())
-        };
-    // These exclusions are explicitly supplied by the repository's Git
-    // metadata or Git configuration, including paths outside the checkout.
-    // Open them with the nonblocking regular-file guard so a FIFO cannot block,
-    // and check both the ambient global ignore file (used by `ignore`'s walk)
-    // and any repository-configured `core.excludesfile`.
-    let read_external_ignore_file = |path: &Path| -> Result<Option<String>, ()> {
-        let file = match crate::content_digest::open_regular_file(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+impl AbsenceGitignoreMatcher {
+    fn open(root: &Path) -> Result<Self, ()> {
+        let repo = crate::gitblob::discover(root);
+        let base_root = repo
+            .as_ref()
+            .and_then(|repo| repo.workdir())
+            .filter(|workdir| root.starts_with(workdir))
+            .unwrap_or(root);
+        let config = repo
+            .as_ref()
+            .map(|repo| repo.config())
+            .transpose()
+            .map_err(|_| ())?;
+        let ignore_case = match config
+            .as_ref()
+            .map(|config| config.get_bool("core.ignorecase"))
+            .transpose()
+        {
+            Ok(value) => value.unwrap_or(false),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => false,
             Err(_) => return Err(()),
         };
-        read_bounded_ignore_text(file).map(Some)
-    };
-    // `get_path` expands a leading `~/`, so a path that is still relative is
-    // relative to the process's working directory, which is not part of the
-    // question. Anchor it at the working tree, as Git does when run from
-    // there, and fail closed when there is none.
-    let anchor_external_path = |path: PathBuf| -> Result<PathBuf, ()> {
-        if path.is_relative() {
-            repo.as_ref().and_then(|repo| repo.workdir()).ok_or(())?;
-            Ok(base_root.join(path))
-        } else {
-            Ok(path)
-        }
-    };
-    let configured_excludes = match config
-        .as_ref()
-        .map(|config| config.get_path("core.excludesfile"))
-        .transpose()
-    {
-        Ok(path) => path,
-        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
-        Err(_) => return Err(()),
-    };
-    let mut matchers = Vec::new();
-    let default_global = match ignore::gitignore::gitconfig_excludes_path() {
-        Some(path) if path.is_relative() => {
-            // `ignore`'s walk resolves a relative global excludes path against
-            // the process working directory, whereas Git anchors relative
-            // exclude paths at the repository root. Fail closed whenever those
-            // two interpretations could differ, and keep the common path when
-            // they agree.
-            let cwd = std::env::current_dir().map_err(|_| ())?;
-            if cwd != base_root {
-                return Err(());
+        let builder_for = |directory: &Path| -> Result<GitignoreBuilder, ()> {
+            let mut builder = GitignoreBuilder::new(directory);
+            builder.case_insensitive(ignore_case).map_err(|_| ())?;
+            Ok(builder)
+        };
+        let add_rules =
+            |builder: &mut GitignoreBuilder, source_path: &Path, rules: &str| -> Result<(), ()> {
+                for line in git_ignore_rules(rules)? {
+                    builder
+                        .add_line(Some(source_path.to_path_buf()), line)
+                        .map_err(|_| ())?;
+                }
+                Ok(())
+            };
+        // These exclusions are explicitly supplied by the repository's Git
+        // metadata or Git configuration, including paths outside the checkout.
+        // Open them with the nonblocking regular-file guard so a FIFO cannot block,
+        // and check both the ambient global ignore file (used by `ignore`'s walk)
+        // and any repository-configured `core.excludesfile`.
+        let read_external_ignore_file = |path: &Path| -> Result<Option<String>, ()> {
+            let file = match crate::content_digest::open_regular_file(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(()),
+            };
+            read_bounded_ignore_text(file).map(Some)
+        };
+        // `get_path` expands a leading `~/`, so a path that is still relative is
+        // relative to the process's working directory, which is not part of the
+        // question. Anchor it at the working tree, as Git does when run from
+        // there, and fail closed when there is none.
+        let anchor_external_path = |path: PathBuf| -> Result<PathBuf, ()> {
+            if path.is_relative() {
+                repo.as_ref().and_then(|repo| repo.workdir()).ok_or(())?;
+                Ok(base_root.join(path))
+            } else {
+                Ok(path)
             }
-            Some(base_root.join(path))
+        };
+        let configured_excludes = match config
+            .as_ref()
+            .map(|config| config.get_path("core.excludesfile"))
+            .transpose()
+        {
+            Ok(path) => path,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+            Err(_) => return Err(()),
+        };
+        let mut matchers = Vec::new();
+        let default_global = match ignore::gitignore::gitconfig_excludes_path() {
+            Some(path) if path.is_relative() => {
+                // `ignore`'s walk resolves a relative global excludes path against
+                // the process working directory, whereas Git anchors relative
+                // exclude paths at the repository root. Fail closed whenever those
+                // two interpretations could differ, and keep the common path when
+                // they agree.
+                let cwd = std::env::current_dir().map_err(|_| ())?;
+                if cwd != base_root {
+                    return Err(());
+                }
+                Some(base_root.join(path))
+            }
+            other => other,
+        };
+        let distinct_configured = configured_excludes
+            .map(anchor_external_path)
+            .transpose()?
+            .filter(|path| default_global.as_deref() != Some(path.as_path()));
+        for external_path in [default_global.as_deref(), distinct_configured.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(rules) = read_external_ignore_file(external_path)? {
+                let mut builder = builder_for(base_root)?;
+                add_rules(&mut builder, external_path, &rules)?;
+                matchers.push(Arc::new(builder.build().map_err(|_| ())?));
+            }
         }
-        other => other,
-    };
-    let distinct_configured = configured_excludes
-        .map(anchor_external_path)
-        .transpose()?
-        .filter(|path| default_global.as_deref() != Some(path.as_path()));
-    for external_path in [default_global.as_deref(), distinct_configured.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(rules) = read_external_ignore_file(external_path)? {
-            let mut builder = builder_for(base_root)?;
-            add_rules(&mut builder, external_path, &rules)?;
-            matchers.push(builder.build().map_err(|_| ())?);
+        if let Some(repo) = repo.as_ref() {
+            let path = repo.commondir().join("info").join("exclude");
+            if let Some(rules) = read_external_ignore_file(&path)? {
+                let mut builder = builder_for(base_root)?;
+                add_rules(&mut builder, &path, &rules)?;
+                matchers.push(Arc::new(builder.build().map_err(|_| ())?));
+            }
         }
-    }
-    if let Some(repo) = repo.as_ref() {
-        let path = repo.commondir().join("info").join("exclude");
-        if let Some(rules) = read_external_ignore_file(&path)? {
-            let mut builder = builder_for(base_root)?;
-            add_rules(&mut builder, &path, &rules)?;
-            matchers.push(builder.build().map_err(|_| ())?);
-        }
+
+        let checkout = ContainedRoot::open(base_root).map_err(|_| ())?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            base_root: base_root.to_path_buf(),
+            checkout,
+            has_repo: repo.is_some(),
+            ignore_case,
+            base_matchers: matchers,
+            dir_matchers: HashMap::new(),
+        })
     }
 
-    // libgit2's path-ignore probe opens each ancestor's .gitignore by
-    // ambient path. Compile the same per-directory layers from contained
-    // reads so a link or a concurrent directory swap cannot redirect them.
-    let checkout = crate::contained_read::ContainedRoot::open(base_root).map_err(|_| ())?;
-    let mut dir = base_root.to_path_buf();
-    let add_gitignore_in = |dir: &Path, matchers: &mut Vec<Gitignore>| -> Result<(), ()> {
-        let path = dir.join(".gitignore");
-        let rel = path.strip_prefix(base_root).map_err(|_| ())?;
-        match checkout.symlink_metadata(rel) {
-            Ok(metadata) if metadata.is_file() => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Ok(_) | Err(_) => return Err(()),
+    fn is_ignored(&mut self, rel_path: &Path) -> Result<bool, ()> {
+        let abs_path = self.root.join(rel_path);
+        let rel_from_base = abs_path.strip_prefix(&self.base_root).map_err(|_| ())?;
+        if self.has_repo
+            && rel_from_base.components().any(|part| {
+                let name = part.as_os_str();
+                name == ".git"
+                    || (self.ignore_case && name.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
+            })
+        {
+            return Ok(true);
         }
-        let rules = read_bounded_ignore_text(checkout.open_file(rel).map_err(|_| ())?)?;
-        let mut builder = builder_for(dir)?;
-        add_rules(&mut builder, &path, &rules)?;
-        matchers.push(builder.build().map_err(|_| ())?);
-        Ok(())
-    };
-
-    add_gitignore_in(&dir, &mut matchers)?;
-    if let Some(parent) = rel_from_base.parent() {
-        for component in parent.components() {
-            dir.push(component);
-            let refs: Vec<&Gitignore> = matchers.iter().collect();
-            if BifrostIgnoreMatcher::last_match_is_ignored(&refs, &dir, true) {
-                return Ok(true);
+        if rel_from_base
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&b| b == b'{' || b == b'}')
+        {
+            return Err(());
+        }
+        let mut matchers = self.base_matchers.clone();
+        let mut dir = self.base_root.clone();
+        let mut directories = vec![dir.clone()];
+        if let Some(parent) = rel_from_base.parent() {
+            for component in parent.components() {
+                dir.push(component);
+                directories.push(dir.clone());
             }
-            add_gitignore_in(&dir, &mut matchers)?;
         }
+        for (i, dir) in directories.iter().enumerate() {
+            if i > 0 {
+                let refs: Vec<&Gitignore> = matchers.iter().map(AsRef::as_ref).collect();
+                if BifrostIgnoreMatcher::last_match_is_ignored(&refs, dir, true) {
+                    return Ok(true);
+                }
+            }
+            let cached = self.dir_matchers.entry(dir.clone()).or_insert_with(|| {
+                let path = dir.join(".gitignore");
+                let rel = path.strip_prefix(&self.base_root).map_err(|_| ())?;
+                match self.checkout.symlink_metadata(rel) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Ok(_) | Err(_) => return Err(()),
+                }
+                let rules =
+                    read_bounded_ignore_text(self.checkout.open_file(rel).map_err(|_| ())?)?;
+                let mut builder = GitignoreBuilder::new(dir);
+                builder.case_insensitive(self.ignore_case).map_err(|_| ())?;
+                for line in git_ignore_rules(&rules)? {
+                    builder.add_line(Some(path.clone()), line).map_err(|_| ())?;
+                }
+                Ok(Some(Arc::new(builder.build().map_err(|_| ())?)))
+            });
+            if let Some(matcher) = cached.as_ref().map_err(|_| ())? {
+                matchers.push(Arc::clone(matcher));
+            }
+        }
+        let refs: Vec<&Gitignore> = matchers.iter().map(AsRef::as_ref).collect();
+        Ok(BifrostIgnoreMatcher::last_match_is_ignored(
+            &refs, &abs_path, false,
+        ))
     }
-    let refs: Vec<&Gitignore> = matchers.iter().collect();
-    Ok(BifrostIgnoreMatcher::last_match_is_ignored(
-        &refs, &abs_path, false,
-    ))
+}
+
+fn is_path_gitignored_for_absence_probe(root: &Path, rel_path: &Path) -> Result<bool, ()> {
+    AbsenceGitignoreMatcher::open(root)?.is_ignored(rel_path)
 }
 
 /// Origin captured together with one immutable project source snapshot.
@@ -2033,6 +2061,7 @@ pub trait Project: AsProject + Send + Sync {
             .map(|slot| slot.inventory(self.as_project()));
         let files = self.all_files_shared()?;
         let omissions = Arc::new(vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::new(),
             reason: WorkspaceFileOmissionReason::Unknown,
@@ -2393,6 +2422,15 @@ pub trait Project: AsProject + Send + Sync {
     /// identity evidence and does not permit memo admission.
     fn file_listing_stamp(&self) -> Option<Vec<ProjectViewStamp>> {
         self.view_stamp().map(|stamp| vec![stamp])
+    }
+
+    /// Conservatively detect an unlisted changed entry requiring enumeration.
+    #[doc(hidden)]
+    fn unlisted_changed_path_requires_listing_refresh(
+        &self,
+        _file: &ProjectFile,
+    ) -> io::Result<bool> {
+        Ok(true)
     }
 
     /// Whether the exact reported name exists, including omitted entries.
@@ -2861,6 +2899,14 @@ fn resolve_update_paths_with_listing_refresh(
         refresh |= changed
             .iter()
             .any(|file| project.watcher_path_requires_listing_refresh(file));
+    }
+    // Inspect reported names before observation filters out dangling or refused
+    // paths. Explicitly read inputs can also acquire an omission.
+    for file in changed
+        .iter()
+        .filter(|file| !listing.files().contains(*file))
+    {
+        refresh |= project.unlisted_changed_path_requires_listing_refresh(file)?;
     }
     // Patch watcher deletions before capture so removed configuration inputs
     // leave cached membership without walking the workspace again.
@@ -3710,6 +3756,95 @@ impl CachedFileListing {
     }
 }
 
+fn is_unlinked_regular_file(root: &ContainedRoot, rel: &Path) -> bool {
+    if rel.as_os_str().is_empty()
+        || !rel
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    let Some(name) = rel.file_name() else {
+        return false;
+    };
+    root.open_sub_dir(rel.parent().unwrap_or_else(|| Path::new("")))
+        .and_then(|dir| dir.symlink_metadata_at_component(name))
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+fn is_ignore_control_file(rel_path: &Path) -> bool {
+    rel_path
+        .file_name()
+        .is_some_and(|name| name == BIFROST_IGNORE_FILE_NAME || name == ".gitignore")
+}
+
+fn has_certified_directory_link(omissions: &[WorkspaceFileOmission]) -> bool {
+    omissions.iter().any(|o| {
+        o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory && o.directory_entries.is_some()
+    })
+}
+
+// A certificate depends on its link, target, and recursively nested links.
+fn certified_directory_link_closure(
+    omissions: &[WorkspaceFileOmission],
+) -> Vec<&WorkspaceFileOmission> {
+    use WorkspaceFileOmissionReason as Reason;
+    let dir_links: Vec<_> = omissions
+        .iter()
+        .filter(|o| o.reason == Reason::SymlinkToDirectory)
+        .collect();
+    let mut visited = vec![false; dir_links.len()];
+    let mut links = Vec::new();
+    for (i, link) in dir_links.iter().enumerate() {
+        if link.directory_entries.is_some() {
+            visited[i] = true;
+            links.push(*link);
+        }
+    }
+    let mut i = 0;
+    while i < links.len() {
+        if let Some(target) = &links[i].link_target {
+            for (j, nested) in dir_links.iter().enumerate() {
+                if !visited[j] && nested.path.starts_with(target) {
+                    visited[j] = true;
+                    links.push(*nested);
+                }
+            }
+        }
+        i += 1;
+    }
+    links
+}
+
+fn certificate_link_affected(o: &WorkspaceFileOmission, p: &ProjectFile) -> bool {
+    let rel = p.rel_path();
+    rel.starts_with(&o.path)
+        || o.path.starts_with(rel)
+        || o.link_target.as_ref().is_none_or(|target| {
+            rel.starts_with(target)
+                || target.starts_with(rel)
+                || rel.ancestors().any(|component| {
+                    component.file_name().is_some_and(|name| name == ".git")
+                        && component
+                            .parent()
+                            .is_some_and(|parent| target.starts_with(parent))
+                })
+        })
+}
+
+fn certified_directory_links_affected<'a>(
+    omissions: &[WorkspaceFileOmission],
+    changed: impl IntoIterator<Item = &'a ProjectFile> + Clone,
+) -> bool {
+    has_certified_directory_link(omissions)
+        && certified_directory_link_closure(omissions).iter().any(|o| {
+            changed
+                .clone()
+                .into_iter()
+                .any(|p| certificate_link_affected(o, p))
+        })
+}
+
 impl WorkspaceFileListingCache {
     /// Observe only retained listing storage. A cold cache stays cold.
     #[cfg(feature = "test-support")]
@@ -3795,6 +3930,7 @@ impl WorkspaceFileListingCache {
                 .iter()
                 .map(|omission| {
                     omission.path.capacity()
+                        + omission.directory_entries_retained_bytes()
                         + omission
                             .bounded
                             .as_ref()
@@ -4362,7 +4498,7 @@ impl WorkspaceFileListingCache {
             return;
         }
         drop(slot);
-        let (omissions, symlinks) = {
+        let (omissions, symlinks, files) = {
             let slot = self
                 .cached
                 .lock()
@@ -4373,28 +4509,45 @@ impl WorkspaceFileListingCache {
             (
                 Arc::clone(cached.listing.omissions()),
                 Arc::clone(&cached.symlinks),
+                Arc::clone(cached.listing.files()),
             )
         };
-        let changed = symlinks.affected_by(changed).any(|link| {
-            #[cfg(any(test, feature = "test-support"))]
-            super::project_reads::count_project_io(super::project_reads::ProjectIo::SymlinkRecheck);
-            let absolute = self.root.join(&link.path);
-            !absolute
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_symlink())
-                || {
-                    let now = classify_symlink_with_owned(
-                        &symlinks.canonical_root,
-                        &absolute,
-                        link.path.clone(),
-                        &self.owned_paths.snapshot(),
-                    );
-                    now.reason != link.reason
-                        || now.target != link.target
-                        || now.link_target != link.link_target
-                        || now.admitted != link.admitted
-                }
-        });
+        // Only an already-listed, UTF-8, ordinary non-ignore file still
+        // known to be regular (without following symlinks) is a content edit.
+        let certificate_changed = if !changed.is_empty() && has_certified_directory_link(&omissions)
+        {
+            let links = certified_directory_link_closure(&omissions);
+            let root = OnceLock::new();
+            changed.iter().any(|p| {
+                links.iter().any(|o| certificate_link_affected(o, p))
+                    && !(files.contains(p)
+                        && p.rel_path().to_str().is_some()
+                        && !is_ignore_control_file(p.rel_path())
+                        && root
+                            .get_or_init(|| ContainedRoot::open(&self.root).ok())
+                            .as_ref()
+                            .is_some_and(|root| is_unlinked_regular_file(root, p.rel_path())))
+            })
+        } else {
+            false
+        };
+        if certificate_changed {
+            let mut slot = self
+                .cached
+                .lock()
+                .expect("workspace file listing cache poisoned");
+            if slot
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached.listing.omissions(), &omissions))
+            {
+                self.ignore_inputs_verified.store(false, Ordering::Release);
+                *slot = None;
+                self.generation.fetch_add(1, Ordering::Release);
+                self.walk_lineage.fetch_add(1, Ordering::Release);
+            }
+            return;
+        }
+        let changed = self.symlink_candidates_changed(&symlinks, changed);
         if !changed {
             return;
         }
@@ -4413,6 +4566,67 @@ impl WorkspaceFileListingCache {
             self.generation.fetch_add(1, Ordering::Release);
             self.walk_lineage.fetch_add(1, Ordering::Release);
         }
+    }
+
+    fn symlink_candidates_changed(
+        &self,
+        symlinks: &SymlinkTargets,
+        changed: &BTreeSet<ProjectFile>,
+    ) -> bool {
+        self.symlink_records_changed(symlinks, symlinks.affected_by(changed))
+    }
+
+    fn symlink_records_changed<'a>(
+        &self,
+        symlinks: &SymlinkTargets,
+        mut links: impl Iterator<Item = &'a SymlinkRecord>,
+    ) -> bool {
+        links.any(|link| {
+            #[cfg(any(test, feature = "test-support"))]
+            super::project_reads::count_project_io(super::project_reads::ProjectIo::SymlinkRecheck);
+            let absolute = self.root.join(&link.path);
+            !absolute
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_symlink())
+                || {
+                    let now = classify_symlink_with_owned(
+                        &symlinks.canonical_root,
+                        &absolute,
+                        link.path.clone(),
+                        &self.owned_paths.snapshot(),
+                    );
+                    now.reason != link.reason
+                        || now.target != link.target
+                        || now.link_target != link.link_target
+                        || now.admitted != link.admitted
+                }
+        })
+    }
+
+    fn certified_link_candidates_require_relisting(
+        &self,
+        symlinks: &SymlinkTargets,
+        changed: &BTreeSet<ProjectFile>,
+    ) -> bool {
+        // Indirect routes can affect a subtree without changing the record;
+        // unresolved routes cannot establish which subtree they affect.
+        let candidates: Vec<&SymlinkRecord> = symlinks.affected_by(changed).collect();
+        candidates.iter().any(|link| {
+            matches!(
+                link.target,
+                SymlinkTarget::Indirect | SymlinkTarget::Unresolved
+            )
+        }) || self.symlink_records_changed(symlinks, candidates.into_iter())
+    }
+
+    fn certified_point_path_affected(&self, file: &ProjectFile) -> bool {
+        let slot = self
+            .cached
+            .lock()
+            .expect("workspace file listing cache poisoned");
+        slot.as_ref().is_some_and(|cached| {
+            certified_directory_links_affected(cached.listing.omissions(), std::iter::once(file))
+        })
     }
 
     /// Record one path's membership in the cached listing without walking.
@@ -4439,7 +4653,7 @@ impl WorkspaceFileListingCache {
                 .snapshot()
                 .admits_live_path(file.rel_path())
         {
-            return true;
+            return !self.certified_point_path_affected(file);
         }
         if listed {
             let files = {
@@ -4460,7 +4674,7 @@ impl WorkspaceFileListingCache {
                     return false;
                 }
                 if !paths.contains(file) {
-                    return true;
+                    return !self.certified_point_path_affected(file);
                 }
             }
         }
@@ -4512,11 +4726,7 @@ impl WorkspaceFileListingCache {
         // Removing an ignore file can admit paths it used to exclude, which a
         // removal cannot add, so the caller re-lists instead.
         if removed.iter().any(|file| {
-            file.rel_path().to_str().is_none()
-                || file
-                    .rel_path()
-                    .file_name()
-                    .is_some_and(|name| name == BIFROST_IGNORE_FILE_NAME || name == ".gitignore")
+            file.rel_path().to_str().is_none() || is_ignore_control_file(file.rel_path())
         }) {
             return false;
         }
@@ -4531,6 +4741,35 @@ impl WorkspaceFileListingCache {
         else {
             return true;
         };
+        if certified_directory_links_affected(cached.listing.omissions(), removed.iter()) {
+            return false;
+        }
+        if has_certified_directory_link(cached.listing.omissions()) {
+            let omissions = Arc::clone(cached.listing.omissions());
+            let symlinks = Arc::clone(&cached.symlinks);
+            drop(slot);
+            if self.certified_link_candidates_require_relisting(
+                &symlinks,
+                &removed.iter().cloned().collect(),
+            ) {
+                return false;
+            }
+            slot = self
+                .cached
+                .lock()
+                .expect("workspace file listing cache poisoned");
+            if self.generation.load(Ordering::Acquire) != generation
+                || !slot.as_ref().is_some_and(|cached| {
+                    !cached.revalidation_pending
+                        && cached.generation == generation
+                        && Arc::ptr_eq(cached.listing.omissions(), &omissions)
+                        && Arc::ptr_eq(&cached.symlinks, &symlinks)
+                })
+            {
+                return false;
+            }
+        }
+        let cached = slot.as_mut().expect("validated listing");
         for file in removed {
             // A listed file cannot also be a directory. Only unlisted paths
             // need the prefix check that refuses directory removals.
@@ -4558,9 +4797,12 @@ impl WorkspaceFileListingCache {
         cached.receipt = matcher.receipt_for(&files);
         // A point update is a different listing: the old handle is refused.
         // Its ignore evidence is this entry's unchanged receipt.
-        cached.listing = cached
-            .listing
-            .with_files_witnessed(files, cached.point_update_witness());
+        cached.listing = SharedWorkspaceFileListing::from_parts_witnessed(
+            files,
+            Arc::clone(cached.listing.omissions()),
+            Arc::clone(cached.listing.aliases()),
+            cached.point_update_witness(),
+        );
         cached.generation = self.generation.fetch_add(1, Ordering::Release) + 1;
         true
     }
@@ -4577,7 +4819,7 @@ impl WorkspaceFileListingCache {
                 .snapshot()
                 .admits_live_path(file.rel_path())
         {
-            return true;
+            return !self.certified_point_path_affected(file);
         }
         // A point update cannot certify an omission's cause. Re-list when a
         // watcher sees a path whose metadata may be skipped by enumeration.
@@ -4598,11 +4840,7 @@ impl WorkspaceFileListingCache {
             .cached
             .lock()
             .expect("workspace file listing cache poisoned");
-        if file
-            .rel_path()
-            .file_name()
-            .is_some_and(|name| name == BIFROST_IGNORE_FILE_NAME)
-        {
+        if is_ignore_control_file(file.rel_path()) {
             return false;
         }
         let generation = self.generation.load(Ordering::Acquire);
@@ -4612,7 +4850,47 @@ impl WorkspaceFileListingCache {
         else {
             return true;
         };
-        if cached.listing.files().contains(file) == listed {
+        let was_listed = cached.listing.files().contains(file);
+        if listed && was_listed {
+            let affects_certified = certified_directory_links_affected(
+                cached.listing.omissions(),
+                std::iter::once(file),
+            );
+            drop(slot);
+            return !affects_certified
+                || ContainedRoot::open(&self.root)
+                    .is_ok_and(|root| is_unlinked_regular_file(&root, file.rel_path()));
+        }
+        if certified_directory_links_affected(cached.listing.omissions(), std::iter::once(file)) {
+            return false;
+        }
+        if has_certified_directory_link(cached.listing.omissions()) {
+            let omissions = Arc::clone(cached.listing.omissions());
+            let symlinks = Arc::clone(&cached.symlinks);
+            drop(slot);
+            if self.certified_link_candidates_require_relisting(
+                &symlinks,
+                &BTreeSet::from([file.clone()]),
+            ) {
+                return false;
+            }
+            slot = self
+                .cached
+                .lock()
+                .expect("workspace file listing cache poisoned");
+            if self.generation.load(Ordering::Acquire) != generation
+                || !slot.as_ref().is_some_and(|cached| {
+                    !cached.revalidation_pending
+                        && cached.generation == generation
+                        && Arc::ptr_eq(cached.listing.omissions(), &omissions)
+                        && Arc::ptr_eq(&cached.symlinks, &symlinks)
+                })
+            {
+                return false;
+            }
+        }
+        let cached = slot.as_mut().expect("validated listing");
+        if was_listed == listed {
             return true;
         }
         // An empty Git listing falls back to Walk. A new entry can switch
@@ -4658,9 +4936,12 @@ impl WorkspaceFileListingCache {
         let receipt = matcher.receipt_for(&files);
         // A point update is a different listing: the old handle is refused.
         // Its ignore evidence is this entry's unchanged receipt.
-        cached.listing = cached
-            .listing
-            .with_files_witnessed(files, cached.point_update_witness());
+        cached.listing = SharedWorkspaceFileListing::from_parts_witnessed(
+            files,
+            Arc::clone(cached.listing.omissions()),
+            Arc::clone(cached.listing.aliases()),
+            cached.point_update_witness(),
+        );
         cached.receipt = receipt;
         let next = self.generation.fetch_add(1, Ordering::Release) + 1;
         cached.generation = next;
@@ -6038,6 +6319,39 @@ impl Project for FilesystemProject {
         };
         retained_ignore_observation_of(&listing.matcher, &listing.ignore_inputs)
     }
+    fn unlisted_changed_path_requires_listing_refresh(
+        &self,
+        file: &ProjectFile,
+    ) -> io::Result<bool> {
+        let Ok(rel) = self.disk_coordinate(file) else {
+            return Ok(true);
+        };
+        let mut parts = rel.components().peekable();
+        let mut dir = match self
+            .held_root()
+            .and_then(|root| root.open_sub_dir(Path::new("")))
+        {
+            Ok(dir) => dir,
+            Err(_) => return Ok(true),
+        };
+        while let Some(part) = parts.next() {
+            match dir.probe_child_component(part.as_os_str()) {
+                ChildComponentProbe::Directory(child) if parts.peek().is_some() => dir = child,
+                ChildComponentProbe::Directory(_) => return Ok(true),
+                ChildComponentProbe::NonDirectory {
+                    is_symlink: false,
+                    is_regular: true,
+                } => return Ok(false),
+                ChildComponentProbe::Absent => return Ok(false),
+                ChildComponentProbe::NonDirectory { .. }
+                | ChildComponentProbe::Refused
+                | ChildComponentProbe::Indeterminate(_) => return Ok(true),
+            }
+        }
+        // The root itself represents a directory and requires enumeration.
+        Ok(true)
+    }
+
     fn has_exact_directory_entry(&self, file: &ProjectFile) -> io::Result<bool> {
         let rel = self.disk_coordinate(file)?;
         let Some((parent, name)) = rel.parent().zip(rel.file_name()) else {
@@ -6080,7 +6394,7 @@ impl Project for FilesystemProject {
             return disk_directory_entries(self, parent);
         }
         let root = self.held_root()?;
-        let (tracked, mut rules) = held_git_inputs(root)?;
+        let (tracked, _, mut rules) = held_git_inputs(root)?;
         let mut dir = root.open_sub_dir(Path::new(""))?;
         let mut excluded = false;
         rules.push(held_gitignore(&dir, Path::new(".gitignore"))?);
@@ -6641,7 +6955,29 @@ pub struct FileSetProject {
     languages: BTreeSet<Language>,
 }
 
+fn has_directory_symlink_omission_covering(
+    omissions: &[WorkspaceFileOmission],
+    rel: &Path,
+) -> bool {
+    omissions.iter().any(|o| {
+        o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+            && !o.path.as_os_str().is_empty()
+            && (rel == o.path || strict_descendant(rel, &o.path))
+    })
+}
+
 impl FileSetProject {
+    fn omits_unselected_directory_symlink(&self, relative: &Path) -> bool {
+        has_directory_symlink_omission_covering(&self.omissions, relative)
+            && !self
+                .files
+                .contains(&ProjectFile::new(self.root.clone(), relative))
+            && !self
+                .files
+                .iter()
+                .any(|file| strict_descendant(file.rel_path(), relative))
+    }
+
     /// Warm live membership already certifies admitted paths. Explicit paths
     /// absent from that listing can still override ignore rules, so resolve
     /// only those paths through one shared root for this pass.
@@ -6704,6 +7040,7 @@ impl FileSetProject {
             root,
             rel_paths,
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::new(),
                 reason: WorkspaceFileOmissionReason::Unknown,
@@ -6801,6 +7138,11 @@ impl FileSetProject {
             } else {
                 hash.value(b"unbounded");
             }
+            if let Some(entries) = &omission.directory_entries {
+                hash.sequence("directory-entries:v1", entries, |hash, entry| {
+                    hash.value(entry.as_os_str().as_encoded_bytes());
+                });
+            }
         });
         hash.finish()
     }
@@ -6881,6 +7223,11 @@ impl Project for FileSetProject {
         )
     }
     fn source_path_refusal(&self, relative: &Path) -> Option<SourcePathRefusal> {
+        if let Some(normalized) = crate::analyzer_owned_paths::normalize_relative(relative)
+            && self.omits_unselected_directory_symlink(&normalized)
+        {
+            return Some(SourcePathRefusal::Unresolvable);
+        }
         if let Some(delegate) = &self.live_delegate {
             return delegate.source_path_refusal(relative);
         }
@@ -7132,6 +7479,8 @@ impl Project for FileSetProject {
             .any(|file| strict_descendant(file.rel_path(), rel_path))
         {
             WorkspacePathKind::Directory
+        } else if has_directory_symlink_omission_covering(&self.omissions, rel_path) {
+            WorkspacePathKind::Refused
         } else {
             WorkspacePathKind::Absent
         };
@@ -8375,6 +8724,7 @@ impl Project for MultiRootProject {
             };
             omissions.extend(rows.iter().map(|omission| {
                 WorkspaceFileOmission {
+                    directory_entries: omission.directory_entries.clone(),
                     link_target: omission.link_target.as_ref().map(|target| {
                         root.root()
                             .strip_prefix(&self.root)
@@ -8391,6 +8741,7 @@ impl Project for MultiRootProject {
                 }
             }));
         }
+        enforce_total_certified_entries_cap(&mut omissions, MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES);
         Ok(Some(Arc::new(omissions)))
     }
     fn cached_listing_if_available(&self) -> io::Result<Option<SharedWorkspaceFileListing>> {
@@ -8418,6 +8769,7 @@ impl Project for MultiRootProject {
             parts.push(child);
             omissions.extend(rows.iter().map(|omission| {
                 WorkspaceFileOmission {
+                    directory_entries: omission.directory_entries.clone(),
                     link_target: omission.link_target.as_ref().map(|target| {
                         root.root()
                             .strip_prefix(&self.root)
@@ -8434,6 +8786,7 @@ impl Project for MultiRootProject {
                 }
             }));
         }
+        enforce_total_certified_entries_cap(&mut omissions, MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES);
         let witness = self.combined_witness(&parts);
         let listing = SharedWorkspaceFileListing::from_parts_witnessed(
             Arc::new(files),
@@ -8532,6 +8885,7 @@ impl Project for MultiRootProject {
             parts.push(child);
             omissions.extend(root_omissions.iter().map(|omission| {
                 WorkspaceFileOmission {
+                    directory_entries: omission.directory_entries.clone(),
                     link_target: omission.link_target.as_ref().map(|target| {
                         root.root()
                             .strip_prefix(&self.root)
@@ -8548,6 +8902,7 @@ impl Project for MultiRootProject {
                 }
             }));
         }
+        enforce_total_certified_entries_cap(&mut omissions, MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES);
         // The read ledger records the decisions this acquisition captured,
         // never ones recomputed through the live child projects: a child whose
         // rules changed after its capture would otherwise record newer
@@ -8758,6 +9113,21 @@ impl Project for MultiRootProject {
             }
             _ => ProjectPathAbsence::PresentOrUnproven,
         }
+    }
+
+    fn unlisted_changed_path_requires_listing_refresh(
+        &self,
+        file: &ProjectFile,
+    ) -> io::Result<bool> {
+        let Ok(owned) = self.owning_file(file) else {
+            return Ok(true);
+        };
+        owned
+            .checkout
+            .unlisted_changed_path_requires_listing_refresh(&ProjectFile::new(
+                owned.checkout.root(),
+                owned.checkout_rel,
+            ))
     }
 
     fn has_exact_directory_entry(&self, file: &ProjectFile) -> io::Result<bool> {
@@ -9186,6 +9556,547 @@ pub struct WorkspaceFileOmission {
     pub link_target: Option<PathBuf>,
     /// The typed record of a `BoundedTree` row; `None` for every other row.
     pub bounded: Option<Arc<BoundedTreeOmission>>,
+    /// Sorted relative paths beneath a directory link, when its target closure
+    /// was completely enumerated. None makes no completeness claim.
+    pub directory_entries: Option<Arc<[PathBuf]>>,
+}
+
+impl WorkspaceFileOmission {
+    /// Expand a certified directory link into workspace-relative entry paths.
+    pub fn certified_directory_entry_paths(&self) -> Option<impl Iterator<Item = PathBuf> + '_> {
+        (self.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+            .then_some(self.directory_entries.as_deref())
+            .flatten()
+            .map(|entries| entries.iter().map(|suffix| self.path.join(suffix)))
+    }
+
+    /// Whether this row can hide a path selected by a named-input reader.
+    /// `NotSelected` is the caller's declared subset domain (#17169 D1);
+    /// subset census semantics are tracked separately in #20958.
+    /// Unlike `WorkspaceListingOmissions::may_hide_source`, which asks whether
+    /// readable source can be hidden, named-input readers cannot claim absence
+    /// when a dangling link or non-regular entry occupies the exact path.
+    /// `NonUtf8Name` carries the entry path, not its parent directory.
+    /// `all_omissions` must be the full raw listing: certificates exclude
+    /// dangling links and non-regular entries, which must be projected through
+    /// link prefixes. `dir_may_contain` must accept every directory with a
+    /// matching strict descendant, including the empty workspace root when
+    /// workspace-wide inputs are eligible.
+    /// Admitted in-workspace file symlinks also have `Symlink` rows; callers
+    /// allowing them should skip rows whose paths are already in listing files.
+    pub fn may_hide_matching_path(
+        &self,
+        all_omissions: &[WorkspaceFileOmission],
+        dir_may_contain: impl FnMut(&Path) -> bool,
+        file_matches: impl FnMut(&Path) -> bool,
+    ) -> bool {
+        ListingOmissionMatcher::new(all_omissions).omission_may_hide(
+            self,
+            dir_may_contain,
+            file_matches,
+        )
+    }
+
+    /// Allocation held by a certified suffix list, for listing memory budgets.
+    pub fn directory_entries_retained_bytes(&self) -> usize {
+        self.directory_entries.as_ref().map_or(0, |entries| {
+            std::mem::size_of_val(entries.as_ref())
+                + entries.iter().map(PathBuf::capacity).sum::<usize>()
+        })
+    }
+}
+
+fn is_normal_rel_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+/// Reusable, listing-wide matcher for named-input omission checks.
+/// Indexes directory links and special entries once and shares the work budget
+/// across the listing. With no directory links it allocates nothing.
+/// `dir_may_contain` must accept every directory with a matching strict
+/// descendant, including the empty root for workspace-wide inputs.
+/// When [`Self::has_directory_links`] is true, pass omissions in sorted order so
+/// budget exhaustion is deterministic regardless of walk arrival order.
+pub struct ListingOmissionMatcher<'a> {
+    special_entries: Vec<&'a Path>,
+    dir_links: Vec<&'a WorkspaceFileOmission>,
+    remaining_work: usize,
+}
+
+impl<'a> ListingOmissionMatcher<'a> {
+    pub fn new(all_omissions: &'a [WorkspaceFileOmission]) -> Self {
+        use WorkspaceFileOmissionReason::{DanglingSymlink, NonRegular, SymlinkToDirectory};
+        if !all_omissions.iter().any(|o| o.reason == SymlinkToDirectory) {
+            return Self {
+                special_entries: Vec::new(),
+                dir_links: Vec::new(),
+                remaining_work: MAX_TOTAL_CERTIFIED_DIR_LINK_WORK,
+            };
+        }
+        let mut special_entries = Vec::new();
+        let mut dir_links = Vec::new();
+        let mut normalized = true;
+        for omission in all_omissions {
+            match omission.reason {
+                DanglingSymlink | NonRegular => {
+                    normalized &= is_normal_rel_path(&omission.path);
+                    special_entries.push(omission.path.as_path());
+                }
+                SymlinkToDirectory => {
+                    normalized &= is_normal_rel_path(&omission.path);
+                    dir_links.push(omission);
+                }
+                _ => {}
+            }
+        }
+        special_entries.sort_unstable();
+        dir_links.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        Self {
+            special_entries,
+            dir_links,
+            remaining_work: if normalized {
+                MAX_TOTAL_CERTIFIED_DIR_LINK_WORK
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn has_directory_links(&self) -> bool {
+        !self.dir_links.is_empty()
+    }
+
+    pub fn omission_may_hide(
+        &mut self,
+        omission: &WorkspaceFileOmission,
+        mut dir_may_contain: impl FnMut(&Path) -> bool,
+        mut file_matches: impl FnMut(&Path) -> bool,
+    ) -> bool {
+        use WorkspaceFileOmissionReason::*;
+        match omission.reason {
+            NotSelected => false,
+            SymlinkToDirectory => {
+                if file_matches(&omission.path) {
+                    return true;
+                }
+                if !dir_may_contain(&omission.path) {
+                    return false;
+                }
+                match omission.certified_directory_entry_paths() {
+                    Some(mut entries) => {
+                        entries.any(|path| file_matches(&path))
+                            || self.certified_link_may_hide_non_entry_slot(
+                                omission,
+                                &mut dir_may_contain,
+                                &mut file_matches,
+                            )
+                    }
+                    None => true,
+                }
+            }
+            WalkError | NonUtf8GitPath | NonUtf8Directory | Unknown | UnreadableSymlink
+            | BoundedTree => file_matches(&omission.path) || dir_may_contain(&omission.path),
+            DanglingSymlink | NonRegular | NotSupplied | Symlink | NonUtf8Name => {
+                file_matches(&omission.path)
+            }
+        }
+    }
+
+    fn consume_work(&mut self) -> bool {
+        let Some(remaining) = self.remaining_work.checked_sub(1) else {
+            return false;
+        };
+        self.remaining_work = remaining;
+        true
+    }
+
+    fn certified_link_may_hide_non_entry_slot<'b>(
+        &mut self,
+        root_link: &'b WorkspaceFileOmission,
+        dir_may_contain: &mut impl FnMut(&Path) -> bool,
+        file_matches: &mut impl FnMut(&Path) -> bool,
+    ) -> bool
+    where
+        'a: 'b,
+    {
+        enum Frame<'b> {
+            Enter {
+                prefix: PathBuf,
+                link: &'b WorkspaceFileOmission,
+            },
+            Exit,
+        }
+        let mut visiting: Vec<&'b Path> = Vec::new();
+        let mut stack = vec![Frame::Enter {
+            prefix: root_link.path.clone(),
+            link: root_link,
+        }];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Exit => {
+                    visiting.pop().expect("entered link has an active target");
+                }
+                Frame::Enter { prefix, link } => {
+                    if !self.consume_work() {
+                        return true;
+                    }
+                    let Some(target) = link.link_target.as_deref() else {
+                        return true;
+                    };
+                    if link.directory_entries.is_none()
+                        || !is_normal_rel_path(target)
+                        || link.path.starts_with(target)
+                        || visiting.len() >= MAX_CERTIFIED_DIR_LINK_DEPTH
+                        || visiting.contains(&target)
+                    {
+                        return true;
+                    }
+                    visiting.push(target);
+                    stack.push(Frame::Exit);
+                    let special_start = self.special_entries.partition_point(|path| *path < target);
+                    for index in special_start..self.special_entries.len() {
+                        let special = self.special_entries[index];
+                        let Ok(suffix) = special.strip_prefix(target) else {
+                            break;
+                        };
+                        if !self.consume_work() || suffix.as_os_str().is_empty() {
+                            return true;
+                        }
+                        if file_matches(&prefix.join(suffix)) {
+                            return true;
+                        }
+                    }
+                    let link_start = self
+                        .dir_links
+                        .partition_point(|nested| nested.path.as_path() < target);
+                    for index in link_start..self.dir_links.len() {
+                        let nested = self.dir_links[index];
+                        let Ok(suffix) = nested.path.strip_prefix(target) else {
+                            break;
+                        };
+                        if !self.consume_work() || suffix.as_os_str().is_empty() {
+                            return true;
+                        }
+                        let nested_prefix = prefix.join(suffix);
+                        if file_matches(&nested_prefix) {
+                            return true;
+                        }
+                        if dir_may_contain(&nested_prefix) {
+                            stack.push(Frame::Enter {
+                                prefix: nested_prefix,
+                                link: nested,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+const MAX_CERTIFIED_DIR_LINK_ENTRIES: usize = 4096;
+const MAX_CERTIFIED_DIR_LINK_DEPTH: usize = 16;
+const MAX_TOTAL_CERTIFIED_DIR_LINK_WORK: usize = 65_536;
+const MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES: usize = 32_768;
+const MAX_CERTIFIED_DIR_LINKS: usize = 256;
+
+fn exceeds_certified_directory_link_cap(omissions: &[WorkspaceFileOmission]) -> bool {
+    omissions
+        .iter()
+        .filter(|o| o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+        .count()
+        > MAX_CERTIFIED_DIR_LINKS
+}
+
+fn has_certifiable_directory_link_count(omissions: &[WorkspaceFileOmission]) -> bool {
+    let count = omissions
+        .iter()
+        .filter(|o| o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+        .count();
+    (1..=MAX_CERTIFIED_DIR_LINKS).contains(&count)
+}
+
+fn enforce_total_certified_entries_cap(
+    omissions: &mut [WorkspaceFileOmission],
+    max_total_entries: usize,
+) {
+    let total = omissions.iter().try_fold(0usize, |sum, o| {
+        sum.checked_add(o.directory_entries.as_ref().map_or(0, |e| e.len()))
+    });
+    if total.is_none_or(|n| n > max_total_entries)
+        || exceeds_certified_directory_link_cap(omissions)
+    {
+        for o in omissions {
+            o.directory_entries = None;
+        }
+    }
+}
+const MAX_CERTIFIED_GIT_TARGETS: usize = 256;
+
+/// Certify directory links against a whole inventory and its skipped paths.
+fn certify_directory_link_entries(
+    files: &[PathBuf],
+    omissions: &mut [WorkspaceFileOmission],
+    skipped_paths: &BTreeSet<PathBuf>,
+) {
+    certify_directory_link_entries_with_budget(
+        files,
+        omissions,
+        skipped_paths,
+        MAX_TOTAL_CERTIFIED_DIR_LINK_WORK,
+        MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES,
+    );
+}
+
+fn certify_directory_link_entries_with_budget(
+    files: &[PathBuf],
+    omissions: &mut [WorkspaceFileOmission],
+    skipped: &BTreeSet<PathBuf>,
+    max_total_work: usize,
+    max_total_entries: usize,
+) {
+    use WorkspaceFileOmissionReason as Reason;
+    if exceeds_certified_directory_link_cap(omissions) {
+        for o in omissions {
+            o.directory_entries = None;
+        }
+        return;
+    }
+    if !omissions
+        .iter()
+        .any(|o| o.reason == Reason::SymlinkToDirectory)
+    {
+        return;
+    }
+    if skipped.contains(Path::new(""))
+        || omissions.iter().any(|o| {
+            matches!(
+                o.reason,
+                Reason::Unknown | Reason::BoundedTree | Reason::NotSelected
+            )
+        })
+    {
+        for o in omissions {
+            o.directory_entries = None;
+        }
+        return;
+    }
+    #[derive(Clone)]
+    struct Verified {
+        entries: Arc<[PathBuf]>,
+        max_nested_depth: usize,
+    }
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Permanent,
+        Contextual,
+        Budget,
+    }
+    struct Index<'a> {
+        files: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+        dirs: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+        links: BTreeMap<PathBuf, Vec<usize>>,
+        occupied: HashSet<PathBuf>,
+        blocked_exact: HashSet<PathBuf>,
+        blocked_ancestors: HashSet<PathBuf>,
+        omissions: &'a [WorkspaceFileOmission],
+    }
+    fn add_path(index: &mut Index<'_>, path: &Path, file: bool) {
+        let Some(parent) = path.parent() else { return };
+        if file {
+            index
+                .files
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(path.to_path_buf());
+        }
+        let mut child = parent;
+        while let Some(grandparent) = child.parent() {
+            index
+                .dirs
+                .entry(grandparent.to_path_buf())
+                .or_default()
+                .insert(child.to_path_buf());
+            child = grandparent;
+        }
+    }
+    let mut index = Index {
+        files: BTreeMap::new(),
+        dirs: BTreeMap::new(),
+        links: BTreeMap::new(),
+        occupied: HashSet::new(),
+        blocked_exact: skipped.iter().cloned().collect(),
+        blocked_ancestors: HashSet::new(),
+        omissions,
+    };
+    for path in files {
+        index.occupied.insert(path.clone());
+        add_path(&mut index, path, true);
+    }
+    for (i, o) in omissions.iter().enumerate() {
+        index.occupied.insert(o.path.clone());
+        match o.reason {
+            Reason::Symlink | Reason::NotSupplied => add_path(&mut index, &o.path, true),
+            Reason::SymlinkToDirectory => {
+                add_path(&mut index, &o.path, false);
+                if let Some(parent) = o.path.parent() {
+                    index.links.entry(parent.to_path_buf()).or_default().push(i);
+                }
+            }
+            Reason::WalkError
+            | Reason::NonUtf8GitPath
+            | Reason::NonUtf8Directory
+            | Reason::UnreadableSymlink
+            | Reason::NonUtf8Name => {
+                index.blocked_exact.insert(o.path.clone());
+            }
+            _ => {}
+        }
+    }
+    for blocked in &index.blocked_exact {
+        index
+            .blocked_ancestors
+            .extend(blocked.ancestors().map(Path::to_path_buf));
+    }
+    fn charge(work: &mut usize, amount: usize) -> Result<(), Failure> {
+        *work = work.checked_sub(amount).ok_or(Failure::Budget)?;
+        Ok(())
+    }
+    fn expand(
+        link: &WorkspaceFileOmission,
+        index: &Index<'_>,
+        visiting: &mut Vec<PathBuf>,
+        memo: &mut BTreeMap<PathBuf, Result<Verified, ()>>,
+        work: &mut usize,
+    ) -> Result<Verified, Failure> {
+        use std::path::Component;
+        charge(work, 1)?;
+        let target = link.link_target.as_deref().ok_or(Failure::Permanent)?;
+        if target.as_os_str().is_empty()
+            || !target
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+            || link.path.starts_with(target)
+            || index.occupied.contains(target)
+            || index.blocked_ancestors.contains(target)
+            || target.ancestors().any(|p| index.blocked_exact.contains(p))
+        {
+            return Err(Failure::Permanent);
+        }
+        if visiting.len() >= MAX_CERTIFIED_DIR_LINK_DEPTH || visiting.iter().any(|p| p == target) {
+            return Err(Failure::Contextual);
+        }
+        if let Some(cached) = memo.get(target) {
+            let result = cached.clone().map_err(|()| Failure::Permanent)?;
+            return if visiting.len() + result.max_nested_depth < MAX_CERTIFIED_DIR_LINK_DEPTH {
+                Ok(result)
+            } else {
+                Err(Failure::Contextual)
+            };
+        }
+        visiting.push(target.to_path_buf());
+        let result = (|| {
+            let mut result = BTreeSet::new();
+            let mut max_nested_depth = 0;
+            let mut dirs = vec![target.to_path_buf()];
+            while let Some(dir) = dirs.pop() {
+                charge(work, 1)?;
+                if let Some(children) = index.dirs.get(&dir) {
+                    dirs.extend(children.iter().cloned());
+                }
+                if let Some(files) = index.files.get(&dir) {
+                    for file in files {
+                        charge(work, 1)?;
+                        result.insert(
+                            file.strip_prefix(target)
+                                .expect("indexed descendant")
+                                .to_path_buf(),
+                        );
+                        if result.len() > MAX_CERTIFIED_DIR_LINK_ENTRIES {
+                            return Err(Failure::Permanent);
+                        }
+                    }
+                }
+                if let Some(links) = index.links.get(&dir) {
+                    for &id in links {
+                        let nested = &index.omissions[id];
+                        let children = expand(nested, index, visiting, memo, work)?;
+                        max_nested_depth = max_nested_depth.max(1 + children.max_nested_depth);
+                        let prefix = nested
+                            .path
+                            .strip_prefix(target)
+                            .expect("indexed descendant");
+                        for suffix in children.entries.iter() {
+                            charge(work, 1)?;
+                            result.insert(prefix.join(suffix));
+                            if result.len() > MAX_CERTIFIED_DIR_LINK_ENTRIES {
+                                return Err(Failure::Permanent);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Verified {
+                entries: Arc::from(result.into_iter().collect::<Vec<_>>()),
+                max_nested_depth,
+            })
+        })();
+        visiting.pop();
+        match &result {
+            Ok(value) => {
+                memo.insert(target.to_path_buf(), Ok(value.clone()));
+            }
+            Err(Failure::Permanent) => {
+                memo.insert(target.to_path_buf(), Err(()));
+            }
+            _ => {}
+        }
+        result
+    }
+    let mut work = max_total_work;
+    let mut memo = BTreeMap::new();
+    let mut computed = Vec::with_capacity(omissions.len());
+    let mut exhausted = false;
+    let mut total_entries = 0usize;
+    for o in omissions.iter() {
+        if o.reason == Reason::SymlinkToDirectory {
+            match expand(o, &index, &mut Vec::new(), &mut memo, &mut work) {
+                Ok(v) => {
+                    let Some(total) = total_entries.checked_add(v.entries.len()) else {
+                        exhausted = true;
+                        break;
+                    };
+                    if total > max_total_entries {
+                        exhausted = true;
+                        break;
+                    }
+                    total_entries = total;
+                    computed.push(Some(Arc::clone(&v.entries)));
+                }
+                Err(Failure::Budget) => {
+                    exhausted = true;
+                    break;
+                }
+                Err(_) => computed.push(None),
+            }
+        } else {
+            computed.push(None);
+        }
+    }
+    drop(index);
+    if exhausted {
+        for o in omissions {
+            o.directory_entries = None;
+        }
+        return;
+    }
+    for (o, entries) in omissions.iter_mut().zip(computed) {
+        o.directory_entries = entries;
+    }
 }
 
 /// What a bounded revision image left out, in constant space: the Git tree of
@@ -9692,14 +10603,16 @@ impl SharedWorkspaceFileListing {
     /// A different listing that shares this one's omissions and aliases with
     /// its own members, for an owner whose evidence is unchanged (a point
     /// update). The caller recomputes `witness` from that evidence.
+    #[allow(dead_code)] // Retained for conservative witnessed callers.
     pub(crate) fn with_files_witnessed(
         &self,
         files: Arc<BTreeSet<ProjectFile>>,
         witness: Option<[u8; 32]>,
     ) -> Self {
+        let omissions = self.omissions_for_changed_files(&files);
         Self(Arc::new(ListingValue {
             files,
-            omissions: Arc::clone(&self.0.omissions),
+            omissions,
             aliases: Arc::clone(&self.0.aliases),
             witness,
         }))
@@ -9745,12 +10658,39 @@ impl SharedWorkspaceFileListing {
     /// its own members. A witness certifies only the value it was computed
     /// for, so none carries over.
     pub fn with_files(&self, files: Arc<BTreeSet<ProjectFile>>) -> Self {
+        let omissions = self.omissions_for_changed_files(&files);
         Self(Arc::new(ListingValue {
             files,
-            omissions: Arc::clone(&self.0.omissions),
+            omissions,
             aliases: Arc::clone(&self.0.aliases),
             witness: None,
         }))
+    }
+
+    fn omissions_for_changed_files(
+        &self,
+        files: &Arc<BTreeSet<ProjectFile>>,
+    ) -> Arc<Vec<WorkspaceFileOmission>> {
+        if Arc::ptr_eq(files, &self.0.files)
+            || !self
+                .0
+                .omissions
+                .iter()
+                .any(|o| o.directory_entries.is_some())
+        {
+            return Arc::clone(&self.0.omissions);
+        }
+        Arc::new(
+            self.0
+                .omissions
+                .iter()
+                .cloned()
+                .map(|mut o| {
+                    o.directory_entries = None;
+                    o
+                })
+                .collect(),
+        )
     }
 
     /// A different listing that shares this one's members and aliases with its
@@ -9808,7 +10748,7 @@ impl SharedWorkspaceFileListing {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum WorkspaceFileOmissionReason {
     Unknown,
     /// A regular file at a known path that this listing deliberately does not
@@ -10044,6 +10984,7 @@ fn checked_live_link_target(
 impl SymlinkRecord {
     fn omission(&self) -> WorkspaceFileOmission {
         WorkspaceFileOmission {
+            directory_entries: None,
             link_target: self.link_target.clone(),
             path: self.path.clone(),
             reason: self.reason,
@@ -10058,6 +10999,7 @@ impl SymlinkRecord {
 #[cfg(any(windows, test))]
 fn reserved_listing_omission(path: PathBuf, regular_leaf: bool) -> WorkspaceFileOmission {
     WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path,
         reason: if regular_leaf {
@@ -10194,8 +11136,7 @@ fn git_workspace_listing(
     owned_paths: &AnalyzerOwnedPaths,
     canonical_root: &Path,
     canonical_workdir: &Path,
-    active_paths: impl IntoIterator<Item = String>,
-    non_utf8_paths: impl IntoIterator<Item = PathBuf>,
+    scan: &crate::gitblob::WorkingTreeListing,
 ) -> Option<WorkspaceFileListing> {
     let checkout = crate::contained_read::ContainedRoot::open(canonical_root).ok()?;
     let mut ancestor_links = std::collections::HashMap::<PathBuf, bool>::new();
@@ -10205,13 +11146,14 @@ fn git_workspace_listing(
     // that leaves the workspace, or a non-regular entry). That is still Git
     // membership: the caller must not fall back to a walk, which does not
     // apply an enclosing repository's ignore rules.
-    let mut git_named_omission = false;
+    let mut git_named_omission =
+        scan.has_scoped_skip_worktree() || !scan.unresolved_skip_worktree.is_empty();
     let mut omissions = Vec::new();
     #[cfg(windows)]
     let mut reserved_directories = HashMap::new();
     #[cfg(windows)]
     let mut reserved_parents = HashMap::new();
-    for path in non_utf8_paths {
+    for path in &scan.non_utf8 {
         let absolute = canonical_workdir.join(path);
         let Ok(rel) = absolute.strip_prefix(canonical_root) else {
             continue;
@@ -10223,13 +11165,14 @@ fn git_workspace_listing(
             git_named_omission = true;
         }
         omissions.push(WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: rel.to_path_buf(),
             reason: WorkspaceFileOmissionReason::NonUtf8GitPath,
             bounded: None,
         });
     }
-    for rel in active_paths {
+    for rel in &scan.paths {
         let absolute = canonical_workdir.join(rel);
         let Ok(project_rel) = absolute.strip_prefix(canonical_root) else {
             continue;
@@ -10286,6 +11229,7 @@ fn git_workspace_listing(
             if let Some(reason) = reason {
                 git_named_omission = true;
                 omissions.push(WorkspaceFileOmission {
+                    directory_entries: None,
                     link_target: symlinks
                         .last()
                         .filter(|record| record.path == project_rel)
@@ -10310,6 +11254,51 @@ fn git_workspace_listing(
             root.to_path_buf(),
             project_rel.to_path_buf(),
         ));
+    }
+    if !scan.unresolved_skip_worktree.is_empty() {
+        let mut seen_omissions: HashSet<(PathBuf, WorkspaceFileOmissionReason)> = omissions
+            .iter()
+            .map(|o| (o.path.clone(), o.reason))
+            .collect();
+        for (blocked_rel, kind) in &scan.unresolved_skip_worktree {
+            let absolute = canonical_workdir.join(blocked_rel);
+            if owned_paths.contains(&absolute) {
+                continue;
+            }
+            let rel = if let Ok(rel) = absolute.strip_prefix(canonical_root) {
+                rel.to_path_buf()
+            } else if canonical_root.starts_with(&absolute) {
+                PathBuf::new()
+            } else {
+                continue;
+            };
+            let (reason, link_target) = if *kind
+                == crate::gitblob::SkipWorktreeUnresolvedKind::AncestorSymlink
+                && !rel.as_os_str().is_empty()
+            {
+                let record = classify_symlink_with_owned(
+                    canonical_root,
+                    &absolute,
+                    rel.clone(),
+                    owned_paths,
+                );
+                let result = (record.reason, record.link_target.clone());
+                symlinks.push(record);
+                result
+            } else {
+                (WorkspaceFileOmissionReason::WalkError, None)
+            };
+            if seen_omissions.insert((rel.clone(), reason)) {
+                omissions.push(WorkspaceFileOmission {
+                    path: rel,
+                    reason,
+                    link_target,
+                    directory_entries: None,
+                    bounded: None,
+                });
+            }
+            git_named_omission = true;
+        }
     }
     #[cfg(windows)]
     {
@@ -10508,10 +11497,416 @@ fn collect_workspace_files_once(
             ) || !matcher.is_ignored_path(&omission.path)
         });
     }
+    #[cfg(test)]
+    LAST_LIVE_HELD_CERTIFICATION_RAN.with(|ran| ran.set(false));
+    if exceeds_certified_directory_link_cap(&listing.omissions) {
+        for omission in &mut listing.omissions {
+            omission.directory_entries = None;
+        }
+    }
+    if has_certifiable_directory_link_count(&listing.omissions) && matcher.is_ok() {
+        certify_live_listing_from_held(root, owned_paths, &mut listing);
+    }
     // Receipt refusal is a performance fallback. Preserve its full typed error
     // in ignore_inputs for callers; it is not a CLI stderr diagnostic.
     listing.matcher = Some(matcher);
     Ok(listing)
+}
+
+/// Independently observe skipped entries before transferring a certificate to
+/// a listing. A disagreement or unavailable evidence retains the raw omission.
+fn certify_live_listing_from_held(
+    root: &Path,
+    owned: &AnalyzerOwnedPaths,
+    listing: &mut WorkspaceFileListing,
+) {
+    #[cfg(test)]
+    LAST_LIVE_HELD_CERTIFICATION_RAN.with(|ran| ran.set(true));
+    let Ok(held_root) = ContainedRoot::open(root) else {
+        return;
+    };
+    let Ok(held) = collect_held_listing(&held_root, &HashSet::new(), owned) else {
+        return;
+    };
+    reconcile_live_directory_certificates(root, listing, &held);
+}
+
+fn reconcile_live_directory_certificates(
+    root: &Path,
+    listing: &mut WorkspaceFileListing,
+    held: &WorkspaceFileListing,
+) {
+    let comparable = |rows: &[WorkspaceFileOmission]| {
+        rows.iter()
+            .filter(|o| {
+                !(o.reason == WorkspaceFileOmissionReason::Symlink
+                    && listing.files.contains(&ProjectFile::new(root, &o.path)))
+            })
+            .map(|o| (o.path.clone(), o.reason, o.link_target.clone()))
+            .collect::<BTreeSet<_>>()
+    };
+    let mut differences: BTreeSet<PathBuf> = held
+        .files
+        .symmetric_difference(&listing.files)
+        .map(|file| file.rel_path().to_path_buf())
+        .collect();
+    let left = comparable(&held.omissions);
+    let right = comparable(&listing.omissions);
+    for (path, reason, target) in left.symmetric_difference(&right) {
+        if *reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+            && let Some(target) = target
+        {
+            differences.insert(target.clone());
+        }
+        if matches!(
+            reason,
+            WorkspaceFileOmissionReason::Unknown
+                | WorkspaceFileOmissionReason::BoundedTree
+                | WorkspaceFileOmissionReason::NotSelected
+        ) {
+            differences.insert(PathBuf::new());
+        } else {
+            differences.insert(path.clone());
+        }
+    }
+    let paths = listing
+        .files
+        .iter()
+        .map(|file| file.rel_path().to_path_buf())
+        .collect::<Vec<_>>();
+    let mut assessed = listing.omissions.clone();
+    certify_directory_link_entries(&paths, &mut assessed, &differences);
+    let mut held_links: BTreeMap<&Path, Option<&WorkspaceFileOmission>> = BTreeMap::new();
+    for o in held
+        .omissions
+        .iter()
+        .filter(|o| o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+    {
+        held_links
+            .entry(o.path.as_path())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(o));
+    }
+    for (omission, proof) in listing.omissions.iter_mut().zip(assessed) {
+        omission.directory_entries = None;
+        if omission.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+            && omission.path == proof.path
+            && let Some(Some(candidate)) = held_links.get(omission.path.as_path())
+            && omission.link_target.is_some()
+            && omission.link_target == candidate.link_target
+            && proof.directory_entries.is_some()
+            && proof.directory_entries == candidate.directory_entries
+        {
+            omission.directory_entries = candidate.directory_entries.clone();
+        }
+    }
+}
+
+fn git_certificate_authority(root: &Path) -> Option<bool> {
+    let redirected = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some());
+    let repo = crate::gitblob::discover(root);
+    let wrong_root = repo.as_ref().is_some_and(|repo| !matches!((repo.workdir().and_then(|p| p.canonicalize().ok()), root.canonicalize()), (Some(workdir), Ok(root)) if workdir == root));
+    (!redirected && !wrong_root).then_some(repo.is_some())
+}
+
+const GIT_CERTIFICATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GIT_CERTIFICATE_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+const GIT_CERTIFICATE_STDERR_LIMIT: usize = 1024 * 1024;
+
+fn run_bounded_git(
+    root: &Path,
+    program: &std::ffi::OsStr,
+    args: Vec<std::ffi::OsString>,
+    stdin: Option<Vec<u8>>,
+    timeout: std::time::Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<crate::process::BoundedProcessOutput, String> {
+    let caller_cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let repo_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        caller_cwd.join(root)
+    };
+    let mut argv = vec!["-C".into(), repo_root.as_os_str().to_owned()];
+    argv.extend(args);
+    crate::process::run_bounded_process(
+        &crate::process::BoundedProcessRequest {
+            program: program.to_owned(),
+            args: argv,
+            env: Vec::new(),
+            clear_env: false,
+            cwd: caller_cwd,
+            stdin,
+            timeout,
+            stdout_limit,
+            stderr_limit,
+            description: "git workspace certificate query".into(),
+        },
+        || false,
+    )
+}
+
+fn check_git_ignored_paths(
+    root: &Path,
+    candidates: &[(PathBuf, bool)],
+    program: &std::ffi::OsStr,
+    timeout: std::time::Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Option<BTreeSet<PathBuf>> {
+    let mut input = Vec::new();
+    for (path, is_dir) in candidates {
+        input.extend_from_slice(path.to_str()?.as_bytes());
+        if *is_dir {
+            input.push(b'/');
+        }
+        input.push(0);
+    }
+    if input.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let args = ["check-ignore", "--no-index", "-z", "--stdin"]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    let output = run_bounded_git(
+        root,
+        program,
+        args,
+        Some(input),
+        timeout,
+        stdout_limit,
+        stderr_limit,
+    )
+    .ok()?;
+    if output.stdin_broken_pipe || !matches!(output.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let output = std::str::from_utf8(&output.stdout).ok()?;
+    Some(
+        output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| PathBuf::from(path.trim_end_matches('/')))
+            .collect(),
+    )
+}
+
+fn record_git_check_ignore_result(
+    checked: Option<BTreeSet<PathBuf>>,
+    skipped_paths: &mut BTreeSet<PathBuf>,
+) {
+    match checked {
+        Some(paths) => skipped_paths.extend(paths),
+        None => {
+            skipped_paths.insert(PathBuf::new());
+        }
+    }
+}
+
+fn verify_git_directory_certificates(root: &Path, omissions: &mut [WorkspaceFileOmission]) {
+    verify_git_directory_certificates_with_limits(
+        root,
+        omissions,
+        GIT_CERTIFICATE_STDOUT_LIMIT,
+        GIT_CERTIFICATE_STDERR_LIMIT,
+        GIT_CERTIFICATE_TIMEOUT,
+    );
+}
+
+fn verify_git_directory_certificates_with_limits(
+    root: &Path,
+    omissions: &mut [WorkspaceFileOmission],
+    stdout_limit: usize,
+    stderr_limit: usize,
+    timeout: std::time::Duration,
+) {
+    use WorkspaceFileOmissionReason as Reason;
+    let clear = |rows: &mut [WorkspaceFileOmission]| {
+        for o in rows {
+            o.directory_entries = None;
+        }
+    };
+    let Some(git) = git_certificate_authority(root) else {
+        clear(omissions);
+        return;
+    };
+    let targets: BTreeSet<&Path> = omissions
+        .iter()
+        .filter(|o| o.reason == Reason::SymlinkToDirectory && o.directory_entries.is_some())
+        .filter_map(|o| o.link_target.as_deref())
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    if targets.len() > MAX_CERTIFIED_GIT_TARGETS {
+        clear(omissions);
+        return;
+    }
+    let mut denied = BTreeSet::new();
+    if git {
+        let query = |args: &[&str]| {
+            let mut argv: Vec<std::ffi::OsString> = vec!["--literal-pathspecs".into()];
+            argv.extend(args.iter().map(|arg| std::ffi::OsString::from(*arg)));
+            argv.push("--".into());
+            argv.extend(targets.iter().map(|target| target.as_os_str().to_owned()));
+            run_bounded_git(
+                root,
+                std::ffi::OsStr::new("git"),
+                argv,
+                None,
+                timeout,
+                stdout_limit,
+                stderr_limit,
+            )
+        };
+        let Ok(ignored) = query(&[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ]) else {
+            clear(omissions);
+            return;
+        };
+        if !ignored.status.success() {
+            clear(omissions);
+            return;
+        }
+        for row in ignored.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let path = crate::gitblob::bytes_to_path(row);
+            for target in &targets {
+                if path.starts_with(target) || target.starts_with(&path) {
+                    denied.insert((*target).to_path_buf());
+                }
+            }
+        }
+        let Ok(stage) = query(&["ls-files", "--stage", "-z"]) else {
+            clear(omissions);
+            return;
+        };
+        if !stage.status.success() {
+            clear(omissions);
+            return;
+        }
+        for row in stage.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let Ok(row) = std::str::from_utf8(row) else {
+                clear(omissions);
+                return;
+            };
+            let Some((header, path)) = row.split_once('\t') else {
+                clear(omissions);
+                return;
+            };
+            if header.starts_with("160000 ") {
+                let path = Path::new(path);
+                for target in &targets {
+                    if path.starts_with(target) || target.starts_with(path) {
+                        denied.insert((*target).to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    let mut adjacency: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (i, o) in omissions
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.reason == Reason::SymlinkToDirectory)
+    {
+        for ancestor in o.path.ancestors().skip(1) {
+            adjacency.entry(ancestor.to_path_buf()).or_default().push(i);
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum DepthFailure {
+        Permanent,
+        Contextual,
+    }
+    fn depth(
+        i: usize,
+        rows: &[WorkspaceFileOmission],
+        adjacency: &BTreeMap<PathBuf, Vec<usize>>,
+        denied: &BTreeSet<PathBuf>,
+        visiting: &mut BTreeSet<usize>,
+        memo: &mut BTreeMap<usize, Result<usize, ()>>,
+    ) -> Result<usize, DepthFailure> {
+        if visiting.len() >= MAX_CERTIFIED_DIR_LINK_DEPTH || visiting.contains(&i) {
+            return Err(DepthFailure::Contextual);
+        }
+        if let Some(cached) = memo.get(&i) {
+            return match cached {
+                Ok(d) if visiting.len() + d < MAX_CERTIFIED_DIR_LINK_DEPTH => Ok(*d),
+                Ok(_) => Err(DepthFailure::Contextual),
+                Err(()) => Err(DepthFailure::Permanent),
+            };
+        }
+        let o = &rows[i];
+        let Some(target) = o.link_target.as_deref() else {
+            memo.insert(i, Err(()));
+            return Err(DepthFailure::Permanent);
+        };
+        if o.directory_entries.is_none() || denied.contains(target) {
+            memo.insert(i, Err(()));
+            return Err(DepthFailure::Permanent);
+        }
+        visiting.insert(i);
+        let result = (|| {
+            let mut max = 0;
+            if let Some(children) = adjacency.get(target) {
+                for &child in children {
+                    let d = depth(child, rows, adjacency, denied, visiting, memo)? + 1;
+                    if d >= MAX_CERTIFIED_DIR_LINK_DEPTH {
+                        return Err(DepthFailure::Contextual);
+                    }
+                    max = max.max(d);
+                }
+            }
+            Ok(max)
+        })();
+        visiting.remove(&i);
+        match result {
+            Ok(d) => {
+                memo.insert(i, Ok(d));
+            }
+            Err(DepthFailure::Permanent) => {
+                memo.insert(i, Err(()));
+            }
+            Err(DepthFailure::Contextual) => {}
+        }
+        result
+    }
+    let mut memo = BTreeMap::new();
+    let rejected: Vec<_> = (0..omissions.len())
+        .filter(|&i| {
+            omissions[i].reason == Reason::SymlinkToDirectory
+                && depth(
+                    i,
+                    omissions,
+                    &adjacency,
+                    &denied,
+                    &mut BTreeSet::new(),
+                    &mut memo,
+                )
+                .is_err()
+        })
+        .collect();
+    for i in rejected {
+        omissions[i].directory_entries = None;
+    }
 }
 
 #[cfg(test)]
@@ -10829,10 +12224,12 @@ fn held_git_dir(root: &ContainedRoot) -> io::Result<Option<HeldGitDirs>> {
     }
 }
 
-fn held_index(git: &ContainedRoot) -> io::Result<HashSet<PathBuf>> {
+fn held_index(git: &ContainedRoot) -> io::Result<(HashSet<PathBuf>, BTreeSet<PathBuf>)> {
     let bytes = match git.read(Path::new("index")) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((HashSet::new(), BTreeSet::new()));
+        }
         Err(error) => return Err(error),
     };
     // libgit2's index reader takes a filename. Give it a private copy of the
@@ -10841,24 +12238,96 @@ fn held_index(git: &ContainedRoot) -> io::Result<HashSet<PathBuf>> {
     let index_path = scratch.path().join("index");
     std::fs::write(&index_path, bytes)?;
     let index = git2::Index::open(&index_path).map_err(io::Error::other)?;
-    Ok(index
-        .iter()
-        .map(|entry| gitblob::bytes_to_path(&entry.path))
-        .collect())
+    let mut tracked = HashSet::new();
+    let mut gitlinks = BTreeSet::new();
+    for entry in index.iter() {
+        let path = gitblob::bytes_to_path(&entry.path);
+        if entry.mode == 0o160000 {
+            gitlinks.insert(path.clone());
+        }
+        tracked.insert(path);
+    }
+    Ok((tracked, gitlinks))
 }
 
-fn held_git_inputs(root: &ContainedRoot) -> io::Result<(HashSet<PathBuf>, Vec<Gitignore>)> {
+fn held_git_inputs(
+    root: &ContainedRoot,
+) -> io::Result<(HashSet<PathBuf>, BTreeSet<PathBuf>, Vec<Gitignore>)> {
     match held_git_dir(root)? {
-        Some(dirs) => Ok((
-            held_index(&dirs.git)?,
-            vec![read_held_gitignore(
-                dirs.exclude_dir(),
-                Path::new("info/exclude"),
-                root.root(),
-            )?],
-        )),
-        None => Ok((HashSet::new(), Vec::new())),
+        Some(dirs) => {
+            let (tracked, gitlinks) = held_index(&dirs.git)?;
+            Ok((
+                tracked,
+                gitlinks,
+                vec![read_held_gitignore(
+                    dirs.exclude_dir(),
+                    Path::new("info/exclude"),
+                    root.root(),
+                )?],
+            ))
+        }
+        None => Ok((HashSet::new(), BTreeSet::new(), Vec::new())),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_CERTIFIED_TARGET_REWALK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_LIVE_HELD_CERTIFICATION_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+type CertifiedTargetEnumeration = (Vec<(PathBuf, bool)>, Vec<PathBuf>, usize);
+
+fn enumerate_certified_targets(
+    root: &ContainedRoot,
+    targets: &BTreeSet<PathBuf>,
+    inventory: &HashSet<&Path>,
+    max_entries: usize,
+) -> Option<CertifiedTargetEnumeration> {
+    let mut remaining = max_entries;
+    let mut candidates = Vec::new();
+    let mut ancestors = HashSet::new();
+    let mut seen_dirs = HashSet::new();
+    let mut extra_skipped = Vec::new();
+    let mut rewalk_entries = 0;
+    for target in targets {
+        for ancestor in target.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            if !seen_dirs.contains(ancestor) && ancestors.insert(ancestor.to_path_buf()) {
+                remaining = remaining.checked_sub(1)?;
+                candidates.push((ancestor.to_path_buf(), true));
+            }
+        }
+        if seen_dirs.contains(target) {
+            continue;
+        }
+        let mut dir = root.open_sub_dir(Path::new("")).ok()?;
+        for component in target.components() {
+            dir = dir.open_child_dir(component.as_os_str()).ok()?;
+        }
+        seen_dirs.insert(target.clone());
+        let mut stack = vec![(target.clone(), dir)];
+        while let Some((parent, dir)) = stack.pop() {
+            for entry in dir.read_dir_held().ok()? {
+                let entry = entry.ok()?;
+                rewalk_entries += 1;
+                remaining = remaining.checked_sub(1)?;
+                let name = entry.file_name();
+                let rel = parent.join(&name);
+                let ty = entry.file_type().ok()?;
+                if ty.is_dir() {
+                    if seen_dirs.insert(rel.clone()) {
+                        candidates.push((rel.clone(), true));
+                        stack.push((rel, dir.open_child_dir(&name).ok()?));
+                    }
+                } else if inventory.contains(rel.as_path()) {
+                    candidates.push((rel, false));
+                } else {
+                    extra_skipped.push(rel);
+                }
+            }
+        }
+    }
+    Some((candidates, extra_skipped, rewalk_entries))
 }
 
 fn collect_held_listing(
@@ -10866,6 +12335,8 @@ fn collect_held_listing(
     nested: &HashSet<DirectoryIdentity>,
     owned_paths: &AnalyzerOwnedPaths,
 ) -> io::Result<WorkspaceFileListing> {
+    #[cfg(test)]
+    LAST_CERTIFIED_TARGET_REWALK_COUNT.with(|count| count.set(0));
     #[cfg(any(test, feature = "test-support"))]
     super::project_reads::count_project_io(super::project_reads::ProjectIo::Walk);
     let canonical_root = root.root().canonicalize()?.normalize();
@@ -10887,7 +12358,7 @@ fn collect_held_listing(
         }
     }
 
-    let (tracked, mut rules) = held_git_inputs(root)?;
+    let (tracked, gitlinks, mut rules) = held_git_inputs(root)?;
     let tracked_dirs = tracked
         .iter()
         .flat_map(|path| path.ancestors().skip(1))
@@ -10901,6 +12372,7 @@ fn collect_held_listing(
     let mut files = BTreeSet::new();
     let mut omissions = Vec::new();
     let mut rule_candidates = BTreeSet::new();
+    let mut skipped_paths = gitlinks;
     let mut served_links = Vec::new();
     #[cfg(windows)]
     let mut reserved_directories = HashMap::new();
@@ -10913,6 +12385,7 @@ fn collect_held_listing(
         let name = entry.file_name();
         let rel = frame.relative.join(&name);
         if name == ".git" || owned_paths.contains(&root.root().join(&rel)) {
+            skipped_paths.insert(rel);
             continue;
         }
         #[cfg(windows)]
@@ -10959,6 +12432,7 @@ fn collect_held_listing(
                 WorkspaceFileOmissionReason::NonRegular
             };
             omissions.push(WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: if ty.is_symlink() {
                     checked_live_link_target(root, &rel, reason)
                 } else {
@@ -10972,12 +12446,16 @@ fn collect_held_listing(
         }
         let git_ignored =
             frame.git_ignored || held_ignore_matches(&rules, &root.root().join(&rel), ty.is_dir());
+        if git_ignored {
+            skipped_paths.insert(rel.clone());
+        }
         if git_ignored && !tracked.contains(&rel) && !tracked_dirs.contains(rel.as_path()) {
             continue;
         }
         if ty.is_dir() {
             let child = frame.dir.open_child_dir(&name)?;
             if nested.contains(&child.directory_identity()) {
+                skipped_paths.insert(rel);
                 continue;
             }
             rules.push(held_gitignore(&child, Path::new(".gitignore"))?);
@@ -11010,6 +12488,7 @@ fn collect_held_listing(
                 WorkspaceFileOmissionReason::NonRegular
             };
             omissions.push(WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: if ty.is_symlink() {
                     checked_live_link_target(root, &rel, reason)
                 } else {
@@ -11036,6 +12515,105 @@ fn collect_held_listing(
         .map_err(|cause| {
             IgnoreObservationError::new(root.root(), IgnoreObservationOperation::Matcher, cause)
         });
+    if let Ok(matcher) = &matcher
+        && has_certifiable_directory_link_count(&omissions)
+    {
+        if let Some(git) = git_certificate_authority(root.root()) {
+            let paths = files
+                .iter()
+                .map(|f| f.rel_path().to_path_buf())
+                .collect::<Vec<_>>();
+            certify_directory_link_entries(&paths, &mut omissions, &skipped_paths);
+            let targets: BTreeSet<PathBuf> = omissions
+                .iter()
+                .filter(|o| {
+                    o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+                        && o.directory_entries.is_some()
+                })
+                .filter_map(|o| o.link_target.clone())
+                .collect();
+            if !targets.is_empty() {
+                'certification: {
+                    let inventory: HashSet<&Path> = files
+                        .iter()
+                        .map(|f| f.rel_path())
+                        .chain(omissions.iter().map(|o| o.path.as_path()))
+                        .collect();
+                    let Some((candidate_paths, extra_skipped, _rewalk_entries)) =
+                        enumerate_certified_targets(
+                            root,
+                            &targets,
+                            &inventory,
+                            MAX_TOTAL_CERTIFIED_DIR_LINK_WORK,
+                        )
+                    else {
+                        for o in &mut omissions {
+                            o.directory_entries = None;
+                        }
+                        break 'certification;
+                    };
+                    #[cfg(test)]
+                    LAST_CERTIFIED_TARGET_REWALK_COUNT.with(|count| count.set(_rewalk_entries));
+                    let skipped_before = skipped_paths.len();
+                    skipped_paths.extend(extra_skipped);
+                    for (path, is_dir) in &candidate_paths {
+                        if if *is_dir {
+                            matcher.is_ignored_directory_path(path)
+                        } else {
+                            matcher.is_ignored_path(path)
+                        } {
+                            skipped_paths.insert(path.clone());
+                        }
+                    }
+                    for (path, is_dir) in &candidate_paths {
+                        if *is_dir
+                            && !matches!(root.symlink_metadata(&path.join(".git")), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                        {
+                            skipped_paths.insert(path.clone());
+                        }
+                    }
+                    if !git {
+                        let mut ignore = AbsenceGitignoreMatcher::open(root.root())
+                            .ok()
+                            .filter(|m| !m.has_repo);
+                        for (path, is_dir) in candidate_paths.iter() {
+                            let Some(ignore) = ignore.as_mut() else {
+                                skipped_paths.insert(PathBuf::new());
+                                break;
+                            };
+                            let probe = if *is_dir {
+                                path.join("__bifrost_certification_probe__")
+                            } else {
+                                path.clone()
+                            };
+                            if !matches!(ignore.is_ignored(&probe), Ok(false)) {
+                                skipped_paths.insert(path.clone());
+                            }
+                        }
+                    }
+                    if git {
+                        let checked = check_git_ignored_paths(
+                            root.root(),
+                            &candidate_paths,
+                            std::ffi::OsStr::new("git"),
+                            GIT_CERTIFICATE_TIMEOUT,
+                            GIT_CERTIFICATE_STDOUT_LIMIT,
+                            GIT_CERTIFICATE_STDERR_LIMIT,
+                        );
+                        record_git_check_ignore_result(checked, &mut skipped_paths);
+                    }
+                    if skipped_paths.len() > skipped_before {
+                        certify_directory_link_entries(&paths, &mut omissions, &skipped_paths);
+                    }
+                    verify_git_directory_certificates(root.root(), &mut omissions);
+                }
+            }
+        } else {
+            for o in &mut omissions {
+                o.directory_entries = None;
+            }
+        }
+    }
     #[cfg(windows)]
     if let Ok(matcher) = &matcher {
         omissions.retain(|omission| {
@@ -11121,8 +12699,7 @@ fn collect_workspace_listing(
             owned_paths,
             &canonical_root,
             &canonical_workdir,
-            scan.paths,
-            scan.non_utf8,
+            &scan,
         ) {
             let mut listing = listing;
             listing.ignore_inputs = ignore_inputs::git_receipt(
@@ -11132,6 +12709,7 @@ fn collect_workspace_listing(
                 started,
                 scan.index_receipt
                     .and_then(|index| index.for_repository(&repo)),
+                scan.skip_worktree_witness,
             );
             return Ok(listing);
         }
@@ -11143,6 +12721,7 @@ fn collect_workspace_listing(
             scan.directories,
             scan.index_receipt
                 .and_then(|index| index.for_repository(&repo)),
+            scan.skip_worktree_witness,
         ));
         // An ancestor repository can discover this root while its ignore rules
         // hide the complete subtree. In that case, Git cannot represent the
@@ -11254,6 +12833,7 @@ fn collect_workspace_listing(
                         return WalkState::Continue;
                     }
                     let _ = tx.send(Walked::Omission(WorkspaceFileOmission {
+                        directory_entries: None,
                         link_target: None,
                         path: path.to_path_buf(),
                         reason: WorkspaceFileOmissionReason::WalkError,
@@ -11315,6 +12895,7 @@ fn collect_workspace_listing(
                 )));
                 if rel.file_name().is_some_and(|name| name.to_str().is_none()) {
                     let _ = tx.send(Walked::Omission(WorkspaceFileOmission {
+                        directory_entries: None,
                         link_target: None,
                         path: rel.to_path_buf(),
                         reason: WorkspaceFileOmissionReason::NonUtf8Name,
@@ -11337,6 +12918,7 @@ fn collect_workspace_listing(
                     ))
                 } else {
                     Walked::Omission(WorkspaceFileOmission {
+                        directory_entries: None,
                         link_target: None,
                         path: rel.to_path_buf(),
                         reason: WorkspaceFileOmissionReason::NonRegular,
@@ -11576,6 +13158,469 @@ pub fn age_ignore_test_inputs(root: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn matching_omission_paths_distinguish_certificates_and_exact_entries() {
+        use super::{WorkspaceFileOmission, WorkspaceFileOmissionReason as R};
+        use std::{
+            path::{Path, PathBuf},
+            sync::Arc,
+        };
+        let mut row = WorkspaceFileOmission {
+            path: PathBuf::from("link"),
+            reason: R::SymlinkToDirectory,
+            link_target: Some(PathBuf::from("data")),
+            bounded: None,
+            directory_entries: Some(Arc::from([
+                PathBuf::from("README.md"),
+                PathBuf::from("Cargo.toml"),
+            ])),
+        };
+        let matches = |path: &Path| path.file_name().is_some_and(|name| name == "Cargo.toml");
+        assert_eq!(
+            row.certified_directory_entry_paths()
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![
+                PathBuf::from("link/README.md"),
+                PathBuf::from("link/Cargo.toml")
+            ]
+        );
+        assert!(row.may_hide_matching_path(&[], |_| true, matches));
+        row.directory_entries = Some(Arc::from([PathBuf::from("README.md")]));
+        assert!(!row.may_hide_matching_path(&[], |_| true, matches));
+        row.directory_entries = Some(Arc::from([]));
+        assert_eq!(row.certified_directory_entry_paths().unwrap().count(), 0);
+        assert!(!row.may_hide_matching_path(&[], |_| true, matches));
+        row.directory_entries = None;
+        assert!(row.certified_directory_entry_paths().is_none());
+        assert!(row.may_hide_matching_path(&[], |p| p == Path::new("link"), matches));
+        for reason in [
+            R::NotSupplied,
+            R::DanglingSymlink,
+            R::NonRegular,
+            R::Symlink,
+            R::NonUtf8Name,
+        ] {
+            row.reason = reason;
+            row.directory_entries = Some(Arc::from([]));
+            assert!(row.certified_directory_entry_paths().is_none());
+            row.path = PathBuf::from("dir/Cargo.toml");
+            assert!(row.may_hide_matching_path(&[], |_| panic!("exact path only"), matches));
+            row.path = PathBuf::from("dir/README.md");
+            assert!(!row.may_hide_matching_path(&[], |_| panic!("exact path only"), matches));
+        }
+        row.reason = R::NotSelected;
+        assert!(!row.may_hide_matching_path(&[], |_| panic!("subset"), |_| panic!("subset")));
+        for reason in [R::WalkError, R::BoundedTree, R::UnreadableSymlink] {
+            row.reason = reason;
+            assert!(row.may_hide_matching_path(&[], |_| true, |_| false));
+            assert!(!row.may_hide_matching_path(&[], |_| false, |_| false));
+            assert!(row.may_hide_matching_path(&[], |_| false, |_| true));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20912: certified links can hide special dependency inputs"
+    )]
+    fn certified_links_project_special_entries_and_fail_closed() {
+        use super::{WorkspaceFileOmission as O, WorkspaceFileOmissionReason as R};
+        use std::{
+            path::{Path, PathBuf},
+            sync::Arc,
+        };
+        fn row(path: &str, reason: R, target: Option<&str>, certified: bool) -> O {
+            O {
+                path: PathBuf::from(path),
+                reason,
+                link_target: target.map(PathBuf::from),
+                bounded: None,
+                directory_entries: certified.then(|| Arc::from([PathBuf::from("README.md")])),
+            }
+        }
+        let npm = |p: &Path| {
+            !p.components().any(|c| c.as_os_str() == "node_modules")
+                && p.file_name().is_some_and(|n| n == "package-lock.json")
+        };
+        let scope = |p: &Path| !p.components().any(|c| c.as_os_str() == "node_modules");
+        for reason in [R::DanglingSymlink, R::NonRegular] {
+            let rows = vec![
+                row(
+                    "app",
+                    R::SymlinkToDirectory,
+                    Some("node_modules/vendor"),
+                    true,
+                ),
+                row("node_modules/vendor/package-lock.json", reason, None, false),
+            ];
+            assert!(!npm(&rows[1].path));
+            assert!(rows[0].may_hide_matching_path(&rows, scope, npm));
+        }
+        let rows = vec![
+            row(
+                "app",
+                R::SymlinkToDirectory,
+                Some("node_modules/vendor"),
+                true,
+            ),
+            row(
+                "node_modules/vendor/unrelated.txt",
+                R::DanglingSymlink,
+                None,
+                false,
+            ),
+        ];
+        assert!(!rows[0].may_hide_matching_path(&rows, scope, npm));
+        let rows = vec![
+            row("app", R::SymlinkToDirectory, Some("sub"), true),
+            row(
+                "sub/inner",
+                R::SymlinkToDirectory,
+                Some("node_modules/vendor"),
+                true,
+            ),
+            row(
+                "node_modules/vendor/package-lock.json",
+                R::DanglingSymlink,
+                None,
+                false,
+            ),
+        ];
+        assert!(rows[0].may_hide_matching_path(&rows, scope, npm));
+        let rows = vec![
+            row("root", R::SymlinkToDirectory, Some("app"), true),
+            row("app/a", R::SymlinkToDirectory, Some("shared"), true),
+            row("app/b", R::SymlinkToDirectory, Some("shared"), true),
+            row("shared/other.txt", R::DanglingSymlink, None, false),
+        ];
+        assert!(!rows[0].may_hide_matching_path(&rows, |_| true, npm));
+        let special = row("other/file", R::DanglingSymlink, None, false);
+        for rows in [
+            vec![
+                row("app", R::SymlinkToDirectory, None, true),
+                special.clone(),
+            ],
+            vec![
+                row("app", R::SymlinkToDirectory, Some("sub"), true),
+                row("sub/inner", R::SymlinkToDirectory, Some("other"), false),
+                special.clone(),
+            ],
+            vec![
+                row("app", R::SymlinkToDirectory, Some("sub"), true),
+                row("sub/inner", R::SymlinkToDirectory, Some("app"), true),
+                special.clone(),
+            ],
+        ] {
+            assert!(rows[0].may_hide_matching_path(&rows, |_| true, npm));
+            assert!(!rows[0].may_hide_matching_path(&rows, |_| false, npm));
+        }
+        let excluded = row("node_modules/ext", R::SymlinkToDirectory, None, false);
+        assert!(!excluded.may_hide_matching_path(&[], scope, npm));
+        let mut direct = row(
+            "package-lock.json",
+            R::SymlinkToDirectory,
+            Some("empty_dir"),
+            true,
+        );
+        direct.directory_entries = Some(Arc::from([]));
+        assert!(direct.may_hide_matching_path(std::slice::from_ref(&direct), scope, npm));
+        let mut outer = row("app", R::SymlinkToDirectory, Some("data"), true);
+        outer.directory_entries = Some(Arc::from([]));
+        let mut nested = row(
+            "data/package-lock.json",
+            R::SymlinkToDirectory,
+            Some("empty_dir"),
+            true,
+        );
+        nested.directory_entries = Some(Arc::from([]));
+        let rows = vec![outer, nested];
+        assert!(rows[0].may_hide_matching_path(&rows, scope, npm));
+
+        let rows = vec![
+            row(
+                "node_modules/ext",
+                R::SymlinkToDirectory,
+                Some("shared"),
+                true,
+            ),
+            row("app", R::SymlinkToDirectory, Some("clean"), true),
+            row("shared/other.txt", R::DanglingSymlink, None, false),
+        ];
+        let mut matcher = super::ListingOmissionMatcher::new(&rows);
+        matcher.remaining_work = 1;
+        assert!(!matcher.omission_may_hide(&rows[0], scope, npm));
+        assert_eq!(matcher.remaining_work, 1);
+        assert!(!matcher.omission_may_hide(&rows[1], scope, npm));
+        assert_eq!(matcher.remaining_work, 0);
+
+        let rows = vec![
+            row("app", R::SymlinkToDirectory, Some("data"), true),
+            row(
+                "data/node_modules/ext",
+                R::SymlinkToDirectory,
+                Some("shared"),
+                true,
+            ),
+            row("shared/other.txt", R::DanglingSymlink, None, false),
+        ];
+        let mut matcher = super::ListingOmissionMatcher::new(&rows);
+        matcher.remaining_work = 2;
+        assert!(!matcher.omission_may_hide(&rows[0], scope, npm));
+        assert_eq!(matcher.remaining_work, 0);
+
+        let unreadable = row("package-lock.json", R::UnreadableSymlink, None, false);
+        assert!(unreadable.may_hide_matching_path(&[], |_| false, npm));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: unreadable skipped ancestors must remain incomplete"
+    )]
+    fn skip_worktree_unreadable_ancestor_is_an_omission() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        struct Restore(PathBuf, std::fs::Permissions);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, self.1.clone())
+                    .expect("restore directory permissions");
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::create_dir(root.join("blocked")).unwrap();
+        std::fs::write(root.join("blocked/skip.rs"), "old").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "blocked/skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("blocked/skip.rs")).unwrap();
+        let dir = root.join("blocked");
+        let _restore = Restore(dir.clone(), std::fs::metadata(&dir).unwrap().permissions());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let listing = collect_workspace_files_with_omissions(root).unwrap();
+        assert!(
+            !listing
+                .files
+                .iter()
+                .any(|f| f.rel_path() == Path::new("blocked/skip.rs"))
+        );
+        assert!(
+            listing
+                .omissions
+                .iter()
+                .any(|o| o.path == Path::new("blocked")
+                    && o.reason == WorkspaceFileOmissionReason::WalkError
+                    && omission_may_hide_source(o.reason))
+        );
+        assert!(listing.ignore_inputs.is_err());
+        assert!(
+            crate::gitblob::working_tree_identity(&repo)
+                .unwrap()
+                .working_tree_paths(None, None)
+                .is_err()
+        );
+        assert!(crate::gitblob::all_working_tree_paths(&repo).is_err());
+        assert!(
+            crate::gitblob::WorkingTreeMembership::new(&repo)
+                .unwrap()
+                .contains(Path::new("blocked/skip.rs"))
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: a skipped path behind a symlink must report the omitted ancestor"
+    )]
+    fn skip_worktree_external_symlink_ancestor_is_an_omission() {
+        use super::*;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::create_dir(root.join("blocked")).unwrap();
+        std::fs::write(root.join("blocked/skip.rs"), "old").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "blocked/skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_dir_all(root.join("blocked")).unwrap();
+        symlink(outside.path(), root.join("blocked")).unwrap();
+        let listing = collect_workspace_files_with_omissions(root).unwrap();
+        assert!(
+            !listing
+                .files
+                .iter()
+                .any(|f| f.rel_path() == Path::new("blocked/skip.rs"))
+        );
+        assert!(
+            listing
+                .omissions
+                .iter()
+                .any(|o| o.path == Path::new("blocked")
+                    && matches!(
+                        o.reason,
+                        WorkspaceFileOmissionReason::SymlinkToDirectory
+                            | WorkspaceFileOmissionReason::UnreadableSymlink
+                    )
+                    && omission_may_hide_source(o.reason))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: an absent skipped file must not force a nested workspace walk"
+    )]
+    fn nested_workspace_with_only_absent_skips_keeps_parent_ignores() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::fs::write(root.join(".gitignore"), "pkg/ignored.txt\n").unwrap();
+        std::fs::write(root.join("pkg/skip.rs"), "old").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "pkg/skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("pkg/skip.rs")).unwrap();
+        std::fs::write(root.join("pkg/ignored.txt"), "ignored").unwrap();
+        let listing = collect_workspace_files_with_omissions(&root.join("pkg")).unwrap();
+        assert_eq!(listing.enumeration, WorkspaceEnumeration::Git);
+        assert!(listing.files.is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: witness caps must not make a workspace listing fail"
+    )]
+    fn skip_worktree_cap_keeps_listing_but_refuses_receipt() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::write(root.join("skip.rs"), "old").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("skip.rs")).unwrap();
+        let _limit = crate::gitblob::set_skip_worktree_witness_limit_for_test(0);
+        let listing = collect_workspace_files_with_omissions(root).unwrap();
+        let error = listing.ignore_inputs.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("at least 1 distinct boundaries (limit 0)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: sparse skip-worktree checkouts retain a reusable ignore-input receipt once past the racy window"
+    )]
+    fn skip_worktree_listing_reuses_witness_receipt_after_racy_window() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(root.join("docs/lock.json"), "{}\n").unwrap();
+        let repo = crate::gitblob::test_repo::init_repo(&root);
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["update-index", "--skip-worktree", "docs/lock.json"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("docs/lock.json")).unwrap();
+        // Wait past the 2s racy-input window so receipt reuse is exercised end to end.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let first = collect_workspace_files_with_omissions(&root).unwrap();
+        let first_inputs = first.ignore_inputs.expect("witness receipt captured");
+        assert!(first_inputs.valid().unwrap());
+        let second = collect_workspace_files_with_omissions(&root).unwrap();
+        let second_inputs = second.ignore_inputs.expect("second receipt captured");
+        assert!(first_inputs.same_inputs(&second_inputs));
+        assert_eq!(first.files.len(), 1);
+        assert!(first.omissions.is_empty());
+        // Materializing the skipped entry invalidates the retained witness receipt.
+        std::fs::write(root.join("docs/lock.json"), "{}\n").unwrap();
+        assert!(!first_inputs.valid().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: literal backslashes in Unix directory names stay intact when classifying unresolved skip-worktree ancestors"
+    )]
+    fn skip_worktree_unresolved_preserves_literal_backslash_in_scope() {
+        use super::*;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let sub = root.join(r"a\b");
+        std::fs::create_dir_all(sub.join("link")).unwrap();
+        std::fs::write(sub.join("link/skip.rs"), "pub fn skipped() {}\n").unwrap();
+        let repo = crate::gitblob::test_repo::init_repo(&root);
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["update-index", "--skip-worktree", r"a\b/link/skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_dir_all(sub.join("link")).unwrap();
+        symlink(outside.path(), sub.join("link")).unwrap();
+        let listing = collect_workspace_files_with_omissions(&sub).unwrap();
+        assert!(
+            !listing.omissions.is_empty(),
+            "expected symlink omission inside literal-backslash scope: {listing:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn construction_alias_map_is_released_with_seed() {
@@ -11902,6 +13947,7 @@ mod tests {
         })
         .unwrap();
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("NUL"),
             reason: WorkspaceFileOmissionReason::WalkError,
@@ -11930,6 +13976,7 @@ mod tests {
         assert!(!reserved_omission_ignored(
             &both,
             &WorkspaceFileOmission {
+                directory_entries: None,
                 reason: WorkspaceFileOmissionReason::NonUtf8GitPath,
                 ..omission.clone()
             },
@@ -11938,6 +13985,7 @@ mod tests {
         assert!(reserved_omission_ignored(
             &matcher,
             &WorkspaceFileOmission {
+                directory_entries: None,
                 reason: WorkspaceFileOmissionReason::NotSupplied,
                 ..omission
             },
@@ -11961,6 +14009,7 @@ mod tests {
         .unwrap();
         assert_eq!(matcher.root, root);
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("NUL"),
             reason: WorkspaceFileOmissionReason::WalkError,
@@ -11986,8 +14035,7 @@ mod tests {
             &owned,
             &root,
             &root,
-            ["NUL/caller.ts".to_owned()],
-            [],
+            &crate::gitblob::WorkingTreeListing::for_test(["NUL/caller.ts".to_owned()], []),
         )
         .unwrap();
         assert_eq!(git.reserved_directories.get(Path::new("NUL")), Some(&true));
@@ -12030,14 +14078,17 @@ mod tests {
             &AnalyzerOwnedPaths::lexical_namespace(&root),
             &root,
             &root,
-            ["NUL.rs", "COM1/one.rs", "COM1/two.rs"].map(String::from),
-            [],
+            &crate::gitblob::WorkingTreeListing::for_test(
+                ["NUL.rs", "COM1/one.rs", "COM1/two.rs"].map(String::from),
+                [],
+            ),
         )
         .expect("reserved candidates still select the Git listing");
         assert!(listing.files.is_empty());
         assert_eq!(
             listing.omissions,
             ["COM1", "NUL.rs"].map(|path| WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::from(path),
                 reason: WorkspaceFileOmissionReason::WalkError,
@@ -16329,6 +18380,7 @@ mod tests {
         let base = FileSetProject::from_listing(delegate.root(), [PathBuf::from("a.rs")], vec![])
             .with_project_build(delegate);
         let omission = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("b.rs"),
             reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -16342,12 +18394,14 @@ mod tests {
         let reordered = base.clone().with_omissions(Arc::new(vec![
             omission.clone(),
             WorkspaceFileOmission {
+                directory_entries: None,
                 path: PathBuf::from("c.rs"),
                 ..omission.clone()
             },
         ]));
         let reverse = base.with_omissions(Arc::new(vec![
             WorkspaceFileOmission {
+                directory_entries: None,
                 path: PathBuf::from("c.rs"),
                 ..omission.clone()
             },
@@ -17333,6 +19387,7 @@ mod tests {
         );
         // An authoritative listing states its own.
         let linked = WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("linked"),
             reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
@@ -18081,6 +20136,118 @@ mod tests {
             omission.path == Path::new("replaced.rs")
                 && omission.reason == WorkspaceFileOmissionReason::DanglingSymlink
         }));
+    }
+
+    #[cfg(unix)]
+    fn check_new_unlisted_entry(case: &str) {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        write_file(&root, "kept.rs", "fn kept() {}\n");
+        write_file(&root, "target/child.rs", "fn child() {}\n");
+        let repo = crate::gitblob::test_repo::init_repo(&root);
+        crate::gitblob::test_repo::commit_all(&repo, "initial files");
+        let outside = temp.path().join("outside.rs");
+        std::fs::write(&outside, "fn outside() {}\n").unwrap();
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap();
+        let mut listing = project.all_files_with_omissions().unwrap();
+        assert_eq!(cache.walk_count(), 1);
+
+        let changed = match case {
+            "dangling" => {
+                symlink("missing.rs", root.join("new.rs")).unwrap();
+                "new.rs"
+            }
+            "escaping" => {
+                symlink(&outside, root.join("new.rs")).unwrap();
+                "new.rs"
+            }
+            "file_link" => {
+                symlink("kept.rs", root.join("new.rs")).unwrap();
+                "new.rs"
+            }
+            "dir_link" => {
+                symlink("target", root.join("new.rs")).unwrap();
+                "new.rs"
+            }
+            "ancestor_link" => {
+                symlink("target", root.join("link_dir")).unwrap();
+                "link_dir/child.rs"
+            }
+            "regular" => {
+                write_file(&root, "new.rs", "fn new() {}\n");
+                "new.rs"
+            }
+            _ => panic!("unknown case"),
+        };
+        resolve_update_paths_with_refresh(
+            &project,
+            &BTreeSet::from([ProjectFile::new(&root, changed)]),
+            &mut listing,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(cache.walk_count(), if case == "regular" { 1 } else { 2 });
+        let fresh = FilesystemProject::new(&root)
+            .unwrap()
+            .all_files_with_omissions()
+            .unwrap();
+        assert_eq!(listing.files(), fresh.files(), "{case}");
+        let mut warm_omissions = listing.omissions().as_ref().clone();
+        let mut cold_omissions = fresh.omissions().as_ref().clone();
+        warm_omissions.sort();
+        cold_omissions.sort();
+        assert_eq!(warm_omissions, cold_omissions, "{case}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21013: unlisted changed symlinks lost omission evidence"
+    )]
+    fn new_unlisted_dangling_symlink_refreshes() {
+        check_new_unlisted_entry("dangling");
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21013: unlisted changed symlinks lost omission evidence"
+    )]
+    fn new_unlisted_escaping_symlink_refreshes() {
+        check_new_unlisted_entry("escaping");
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21013: unlisted changed symlinks lost omission evidence"
+    )]
+    fn new_unlisted_file_symlink_refreshes() {
+        check_new_unlisted_entry("file_link");
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21013: unlisted changed symlinks lost omission evidence"
+    )]
+    fn new_unlisted_directory_symlink_refreshes() {
+        check_new_unlisted_entry("dir_link");
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21013: unlisted changes under symlink ancestors lost omission evidence"
+    )]
+    fn new_unlisted_ancestor_symlink_refreshes() {
+        check_new_unlisted_entry("ancestor_link");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn new_unlisted_regular_file_updates_without_walk() {
+        check_new_unlisted_entry("regular");
     }
 
     #[test]
@@ -19044,6 +21211,7 @@ mod s1_listing_tests {
         let live = Arc::new(FilesystemProject::new(&root).unwrap());
         let inventory = live.all_files_shared().unwrap(); // consume construction seed
         let omissions = vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("frozen-hole"),
             reason: WorkspaceFileOmissionReason::Unknown,
@@ -19130,6 +21298,7 @@ mod s1_listing_tests {
             &root,
             inventory.iter().map(|file| file.rel_path().to_path_buf()),
             vec![WorkspaceFileOmission {
+                directory_entries: None,
                 link_target: None,
                 path: PathBuf::from("frozen-hole"),
                 reason: WorkspaceFileOmissionReason::Unknown,
@@ -21317,9 +23486,14 @@ mod analyzer_owned_path_regressions {
         std::fs::write(root.join(".bifrost/cache/a.rs"), "private").unwrap();
         symlink(".bifrost/cache", root.join("dir")).unwrap();
         let owned = AnalyzerOwnedPaths::new(&root);
-        let listing =
-            git_workspace_listing(&root, &owned, &root, &root, ["dir/a.rs".to_string()], [])
-                .unwrap();
+        let listing = git_workspace_listing(
+            &root,
+            &owned,
+            &root,
+            &root,
+            &crate::gitblob::WorkingTreeListing::for_test(["dir/a.rs".to_string()], []),
+        )
+        .unwrap();
         assert!(listing.files.is_empty());
         assert!(!listing.omissions.is_empty());
         let state = AnalyzerOwnedPathsState::from_base(owned);
@@ -22296,5 +24470,1352 @@ mod ignore_witness_tests {
     ) -> Option<ObservedWorkspaceFileListing> {
         let generation = project.bifrost_ignore.lock().unwrap().generation;
         super::super::carried_context::request_held_listing((project.view_id, generation))
+    }
+}
+
+#[cfg(test)]
+mod certified_directory_link_tests {
+    use super::*;
+
+    fn link(path: &str, target: &str) -> WorkspaceFileOmission {
+        WorkspaceFileOmission {
+            path: path.into(),
+            reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+            link_target: Some(target.into()),
+            bounded: None,
+            directory_entries: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20897: bound git check-ignore before certifying directory links"
+    )]
+    fn git_check_ignore_timeout_and_output_overflow_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        fn fake_git(root: &Path, script: &str) -> PathBuf {
+            let program = root.join("fake-git");
+            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+            let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&program, permissions).unwrap();
+            program
+        }
+
+        fn assert_fail_closed(
+            root: &Path,
+            program: &Path,
+            timeout: Duration,
+            candidates: &[(PathBuf, bool)],
+        ) {
+            let checked =
+                check_git_ignored_paths(root, candidates, program.as_os_str(), timeout, 64, 64);
+            assert!(
+                checked.is_none(),
+                "bounded check-ignore unexpectedly succeeded"
+            );
+
+            let files = vec![PathBuf::from("data/visible.rs")];
+            let mut omissions = vec![link("alias", "data")];
+            omissions[0].directory_entries = Some(Arc::from([PathBuf::from("visible.rs")]));
+            let mut skipped_paths = BTreeSet::new();
+            record_git_check_ignore_result(checked, &mut skipped_paths);
+            certify_directory_link_entries(&files, &mut omissions, &skipped_paths);
+
+            assert_eq!(files, [PathBuf::from("data/visible.rs")]);
+            assert_eq!(omissions.len(), 1);
+            assert_eq!(omissions[0].path, Path::new("alias"));
+            assert!(omissions[0].directory_entries.is_none());
+        }
+
+        let caller_cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let cwd_probe_temp = tempfile::tempdir().unwrap();
+        let cwd_probe_root = cwd_probe_temp.path().canonicalize().unwrap();
+        let cwd_probe = fake_git(&cwd_probe_root, "pwd -P\nprintf '%s\\n%s\\n' \"$1\" \"$2\"");
+        let cwd_probe_output = run_bounded_git(
+            &cwd_probe_root,
+            cwd_probe.as_os_str(),
+            Vec::new(),
+            None,
+            Duration::from_secs(2),
+            1024,
+            1024,
+        )
+        .unwrap();
+        assert!(cwd_probe_output.status.success());
+        let cwd_probe_stdout = String::from_utf8(cwd_probe_output.stdout).unwrap();
+        let mut cwd_probe_lines = cwd_probe_stdout.lines();
+        assert_eq!(
+            cwd_probe_lines.next(),
+            Some(caller_cwd.to_str().unwrap()),
+            "git executable must start in the caller directory"
+        );
+        assert_eq!(cwd_probe_lines.next(), Some("-C"));
+        assert_eq!(
+            cwd_probe_lines.next(),
+            Some(cwd_probe_root.to_str().unwrap()),
+            "repository root must be passed through -C"
+        );
+        assert!(cwd_probe_lines.next().is_none());
+
+        let timeout_temp = tempfile::tempdir().unwrap();
+        let timeout_root = timeout_temp.path().canonicalize().unwrap();
+        let candidates = vec![(PathBuf::from("data/visible.rs"), false)];
+        let timeout_program = fake_git(&timeout_root, "exec sleep 30");
+        let started = Instant::now();
+        assert_fail_closed(
+            &timeout_root,
+            &timeout_program,
+            Duration::from_millis(200),
+            &candidates,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout did not bound git"
+        );
+        let overflow_temp = tempfile::tempdir().unwrap();
+        let overflow_root = overflow_temp.path().canonicalize().unwrap();
+        let overflow_program = fake_git(&overflow_root, "cat >/dev/null\nprintf '%128s' x");
+        assert_fail_closed(
+            &overflow_root,
+            &overflow_program,
+            Duration::from_secs(2),
+            &candidates,
+        );
+
+        let stderr_temp = tempfile::tempdir().unwrap();
+        let stderr_root = stderr_temp.path().canonicalize().unwrap();
+        let stderr_program = fake_git(&stderr_root, "cat >/dev/null\nprintf '%128s' x >&2");
+        assert_fail_closed(
+            &stderr_root,
+            &stderr_program,
+            Duration::from_secs(2),
+            &candidates,
+        );
+
+        let broken_pipe_temp = tempfile::tempdir().unwrap();
+        let broken_pipe_root = broken_pipe_temp.path().canonicalize().unwrap();
+        let broken_pipe_program = fake_git(&broken_pipe_root, "exit 1");
+        let broken_pipe_candidates = std::iter::once((PathBuf::from("data/visible.rs"), false))
+            .chain((0..32_768).map(|i| (PathBuf::from(format!("paths/{i:08}")), false)))
+            .collect::<Vec<_>>();
+        assert_fail_closed(
+            &broken_pipe_root,
+            &broken_pipe_program,
+            Duration::from_secs(2),
+            &broken_pipe_candidates,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20848: live listing skips held certification walk above directory link cap"
+    )]
+    fn certified_directory_over_cap_skips_live_held_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        for i in 0..=MAX_CERTIFIED_DIR_LINKS {
+            std::os::unix::fs::symlink("data", root.join(format!("link_{i}"))).unwrap();
+        }
+        let project = FilesystemProject::new(&root).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        let links: Vec<_> = listing
+            .omissions()
+            .iter()
+            .filter(|o| o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+            .collect();
+        assert_eq!(links.len(), MAX_CERTIFIED_DIR_LINKS + 1);
+        assert!(links.iter().all(|o| o.directory_entries.is_none()));
+        LAST_LIVE_HELD_CERTIFICATION_RAN.with(|ran| assert!(!ran.get()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20848: directory link count above cap certifies no links"
+    )]
+    fn certified_directory_link_count_cap() {
+        for count in [MAX_CERTIFIED_DIR_LINKS, MAX_CERTIFIED_DIR_LINKS + 1] {
+            let mut rows: Vec<_> = (0..count)
+                .map(|i| link(&format!("link_{i}"), "data"))
+                .collect();
+            certify_directory_link_entries(
+                &[PathBuf::from("data/a.txt")],
+                &mut rows,
+                &BTreeSet::new(),
+            );
+            assert_eq!(
+                rows.iter()
+                    .filter(|o| o.directory_entries.is_some())
+                    .count(),
+                if count == MAX_CERTIFIED_DIR_LINKS {
+                    count
+                } else {
+                    0
+                }
+            );
+            for row in &mut rows {
+                row.directory_entries = Some(Arc::from([]));
+            }
+            enforce_total_certified_entries_cap(&mut rows, MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES);
+            assert_eq!(
+                rows.iter()
+                    .filter(|o| o.directory_entries.is_some())
+                    .count(),
+                if count == MAX_CERTIFIED_DIR_LINKS {
+                    count
+                } else {
+                    0
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20757: do not rewalk without directory links")]
+    fn certified_directory_rewalk_no_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/a"), "a").unwrap();
+        let held = ContainedRoot::open(&root).unwrap();
+        collect_held_listing(&held, &HashSet::new(), &AnalyzerOwnedPaths::new(&root)).unwrap();
+        LAST_CERTIFIED_TARGET_REWALK_COUNT.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20757: rewalk only certified targets")]
+    fn certified_directory_rewalk_excludes_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("data/sub")).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        for path in [
+            "data/a",
+            "data/sub/b",
+            "other/x.txt",
+            "other/y.txt",
+            "other/sub/z.txt",
+        ] {
+            std::fs::write(root.join(path), "x").unwrap();
+        }
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let held = ContainedRoot::open(&root).unwrap();
+        let listing =
+            collect_held_listing(&held, &HashSet::new(), &AnalyzerOwnedPaths::new(&root)).unwrap();
+        assert!(
+            listing
+                .omissions
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        LAST_CERTIFIED_TARGET_REWALK_COUNT.with(|count| assert_eq!(count.get(), 3));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: bound target enumeration and record unknown entries"
+    )]
+    fn certified_directory_rewalk_budget_and_extra() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/known"), "a").unwrap();
+        std::fs::write(root.join("data/extra"), "b").unwrap();
+        let held = ContainedRoot::open(&root).unwrap();
+        let targets = BTreeSet::from([PathBuf::from("data")]);
+        let inventory = HashSet::from([Path::new("data/known")]);
+        assert!(enumerate_certified_targets(&held, &targets, &inventory, 1).is_none());
+        let (_, skipped, count) =
+            enumerate_certified_targets(&held, &targets, &inventory, 10).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(skipped, vec![PathBuf::from("data/extra")]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20757: held proof must match the primary target")]
+    fn certified_directory_reconcile_target_and_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let make = |target: &str| {
+            let mut listing = collect_workspace_files_with_omissions(&root).unwrap();
+            let mut row = link("link", target);
+            row.directory_entries = Some(Arc::from([]));
+            listing.omissions = vec![row];
+            listing
+        };
+        let mut primary = make("target_a");
+        let held = make("target_b");
+        reconcile_live_directory_certificates(&root, &mut primary, &held);
+        assert!(primary.omissions[0].directory_entries.is_none());
+        let mut primary = make("target_a");
+        let mut held = make("target_a");
+        reconcile_live_directory_certificates(&root, &mut primary, &held);
+        assert!(primary.omissions[0].directory_entries.is_some());
+        held.omissions.push(held.omissions[0].clone());
+        reconcile_live_directory_certificates(&root, &mut primary, &held);
+        assert!(primary.omissions[0].directory_entries.is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20757: bound published aliases even for shared targets")]
+    fn certified_directory_published_entry_cap() {
+        let files: Vec<_> = (0..4).map(|n| PathBuf::from(format!("data/{n}"))).collect();
+        let rows: Vec<_> = (0..5).map(|n| link(&format!("link{n}"), "data")).collect();
+        let mut accepted = rows.clone();
+        certify_directory_link_entries_with_budget(
+            &files,
+            &mut accepted,
+            &BTreeSet::new(),
+            10_000,
+            20,
+        );
+        assert!(accepted.iter().all(|o| Arc::ptr_eq(
+            o.directory_entries.as_ref().unwrap(),
+            accepted[0].directory_entries.as_ref().unwrap()
+        )));
+        for mut rows in [rows.clone(), rows.into_iter().rev().collect()] {
+            certify_directory_link_entries_with_budget(
+                &files,
+                &mut rows,
+                &BTreeSet::new(),
+                10_000,
+                19,
+            );
+            assert!(rows.iter().all(|o| o.directory_entries.is_none()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: reuse ignore evidence and fail closed in non-Git directories"
+    )]
+    fn certified_directory_non_git_ignore_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("data/sub")).unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        for file in ["data/a", "data/b", "data/sub/c"] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        std::fs::write(
+            root.join("data/sub/.gitignore"),
+            "nothing
+",
+        )
+        .unwrap();
+        let get = || {
+            collect_workspace_files_with_omissions(&root)
+                .unwrap()
+                .omissions
+                .into_iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+        };
+        assert!(get().is_some());
+        std::fs::write(
+            root.join("data/sub/.gitignore"),
+            "c
+",
+        )
+        .unwrap();
+        assert!(get().is_none());
+        std::fs::write(
+            root.join("data/sub/.gitignore"),
+            "{a,b}
+",
+        )
+        .unwrap();
+        assert!(get().is_none());
+        std::fs::remove_file(root.join("data/sub/.gitignore")).unwrap();
+        for n in 0..=MAX_CERTIFIED_DIR_LINK_ENTRIES {
+            std::fs::write(root.join(format!("data/{n}")), "x").unwrap();
+        }
+        assert!(get().is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: bounded memoization must not certify cycles or occupied targets"
+    )]
+    fn certified_directory_index_memo_depth_and_budget() {
+        let files = vec![PathBuf::from("data/file.rs")];
+        let mut shared = vec![link("a", "data"), link("b", "data")];
+        certify_directory_link_entries(&files, &mut shared, &BTreeSet::new());
+        assert!(Arc::ptr_eq(
+            shared[0].directory_entries.as_ref().unwrap(),
+            shared[1].directory_entries.as_ref().unwrap()
+        ));
+        let mut exact = vec![
+            link("a", "data/file.rs"),
+            link("b", "occupied"),
+            WorkspaceFileOmission {
+                path: "occupied".into(),
+                reason: WorkspaceFileOmissionReason::NonRegular,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            },
+        ];
+        certify_directory_link_entries(&files, &mut exact, &BTreeSet::new());
+        assert!(exact[0].directory_entries.is_none() && exact[1].directory_entries.is_none());
+        for count in [
+            MAX_CERTIFIED_DIR_LINK_DEPTH - 1,
+            MAX_CERTIFIED_DIR_LINK_DEPTH,
+        ] {
+            let mut rows = vec![link("root", "d0")];
+            for n in 0..count {
+                rows.push(link(&format!("d{n}/a"), &format!("d{}", n + 1)));
+                rows.push(link(&format!("d{n}/b"), &format!("d{}", n + 1)));
+            }
+            certify_directory_link_entries(&[], &mut rows, &BTreeSet::new());
+            assert_eq!(
+                rows[0].directory_entries.is_some(),
+                count < MAX_CERTIFIED_DIR_LINK_DEPTH
+            );
+            for row in &mut rows {
+                row.directory_entries = Some(Arc::from([]));
+            }
+            let root = tempfile::tempdir().unwrap();
+            verify_git_directory_certificates(&root.path().canonicalize().unwrap(), &mut rows);
+            assert_eq!(
+                rows[0].directory_entries.is_some(),
+                count < MAX_CERTIFIED_DIR_LINK_DEPTH
+            );
+        }
+        let rows = vec![link("a", "data"), link("b", "data")];
+        let mut forward = rows.clone();
+        let mut reverse = rows.into_iter().rev().collect::<Vec<_>>();
+        certify_directory_link_entries_with_budget(
+            &files,
+            &mut forward,
+            &BTreeSet::new(),
+            1,
+            MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES,
+        );
+        certify_directory_link_entries_with_budget(
+            &files,
+            &mut reverse,
+            &BTreeSet::new(),
+            1,
+            MAX_TOTAL_CERTIFIED_DIR_LINK_ENTRIES,
+        );
+        assert!(
+            forward
+                .iter()
+                .chain(&reverse)
+                .all(|o| o.directory_entries.is_none())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: batched ignored targets must not poison clean siblings"
+    )]
+    fn certified_directory_git_targets_are_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("clean_dir")).unwrap();
+        std::fs::create_dir(root.join("dirty_dir")).unwrap();
+        std::fs::write(root.join("clean_dir/a.txt"), "a").unwrap();
+        std::fs::write(root.join("dirty_dir/secret"), "x").unwrap();
+        std::fs::write(root.join(".gitignore"), "/dirty_dir/secret\n").unwrap();
+        std::os::unix::fs::symlink("clean_dir", root.join("clean_link")).unwrap();
+        std::os::unix::fs::symlink("dirty_dir", root.join("dirty_link")).unwrap();
+        let listing = collect_workspace_files_with_omissions(&root).unwrap();
+        let get = |name: &str| {
+            listing
+                .omissions
+                .iter()
+                .find(|o| o.path == Path::new(name))
+                .unwrap()
+                .directory_entries
+                .is_some()
+        };
+        assert!(get("clean_link"));
+        assert!(!get("dirty_link"));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20757: certify only a complete directory-link closure")]
+    fn certified_directory_closure_and_fail_closed_bounds() {
+        let mut rows = vec![link("alias", "data"), link("data/nested", "more")];
+        let files = vec![PathBuf::from("data/a.txt"), PathBuf::from("more/b.py")];
+        certify_directory_link_entries(&files, &mut rows, &BTreeSet::new());
+        assert_eq!(
+            rows[0].directory_entries.as_deref().unwrap(),
+            &[PathBuf::from("a.txt"), PathBuf::from("nested/b.py")]
+        );
+        let mut blocked = BTreeSet::from([PathBuf::from("data/secret.py")]);
+        certify_directory_link_entries(&files, &mut rows, &blocked);
+        assert!(rows[0].directory_entries.is_none());
+        blocked = BTreeSet::from([PathBuf::from("unrelated")]);
+        certify_directory_link_entries(&files, &mut rows, &blocked);
+        assert!(rows[0].directory_entries.is_some());
+        let mut cycle = vec![link("a/x", "b"), link("b/y", "a")];
+        certify_directory_link_entries(&[], &mut cycle, &BTreeSet::new());
+        assert!(cycle.iter().all(|o| o.directory_entries.is_none()));
+        let mut ancestor = vec![link("a/b/loop", "a"), link("root", "")];
+        certify_directory_link_entries(&[], &mut ancestor, &BTreeSet::new());
+        assert!(ancestor.iter().all(|o| o.directory_entries.is_none()));
+        let mut many = vec![link("alias", "data")];
+        let files = (0..=MAX_CERTIFIED_DIR_LINK_ENTRIES)
+            .map(|n| PathBuf::from(format!("data/{n}")))
+            .collect::<Vec<_>>();
+        certify_directory_link_entries(&files, &mut many, &BTreeSet::new());
+        assert!(many[0].directory_entries.is_none());
+        let mut empty = vec![link("alias", "data")];
+        certify_directory_link_entries(&[], &mut empty, &BTreeSet::new());
+        assert_eq!(empty[0].directory_entries.as_deref(), Some([].as_slice()));
+        let mut depth = (0..=MAX_CERTIFIED_DIR_LINK_DEPTH)
+            .map(|n| link(&format!("d{n}/next"), &format!("d{}", n + 1)))
+            .collect::<Vec<_>>();
+        depth.insert(0, link("alias", "d0"));
+        certify_directory_link_entries(&[], &mut depth, &BTreeSet::new());
+        assert!(depth[0].directory_entries.is_none());
+        let mut opaque = vec![
+            link("alias", "data"),
+            WorkspaceFileOmission {
+                path: "data/submodule".into(),
+                reason: WorkspaceFileOmissionReason::Unknown,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            },
+        ];
+        certify_directory_link_entries(&[], &mut opaque, &BTreeSet::new());
+        assert!(opaque[0].directory_entries.is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: file-set view identity must change with a directory-link certificate"
+    )]
+    fn certified_directory_link_changes_file_set_view_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
+        let base = FileSetProject::new(&root, Vec::new()).with_project_build(delegate);
+        let raw = link("alias", "data");
+        let without = base.clone().with_omissions(Arc::new(vec![raw.clone()]));
+        let mut certified = raw;
+        certified.directory_entries = Some(Arc::from([PathBuf::from("a.py")]));
+        let with = base.with_omissions(Arc::new(vec![certified]));
+        assert_ne!(without.view_stamp(), with.view_stamp());
+        assert_ne!(without.file_listing_stamp(), with.file_listing_stamp());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: directory link certificates track target edits and ignored entries"
+    )]
+    fn certified_directory_live_listing_and_update() {
+        use crate::analyzer::project_reads::workspace_omission_digest;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/notes.txt"), "notes").unwrap();
+        std::fs::write(root.join("app.py"), "def target(): pass\n").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let first = cache.listing().unwrap();
+        let row = first
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("link"))
+            .unwrap();
+        assert_eq!(
+            row.directory_entries.as_deref(),
+            Some([PathBuf::from("notes.txt")].as_slice())
+        );
+        let before = workspace_omission_digest(true, first.omissions());
+        std::fs::write(root.join("data/new.py"), "pass\n").unwrap();
+        let changed = BTreeSet::from([ProjectFile::new(&root, "data/new.py")]);
+        cache.revalidate_symlink_omissions(&changed);
+        if !cache.update_path(&ProjectFile::new(&root, "data/new.py"), true) {
+            cache.invalidate();
+        }
+        let second = cache.listing().unwrap();
+        let row = second
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("link"))
+            .unwrap();
+        assert_eq!(
+            row.directory_entries.as_deref(),
+            Some([PathBuf::from("new.py"), PathBuf::from("notes.txt")].as_slice())
+        );
+        assert_ne!(before, workspace_omission_digest(true, second.omissions()));
+        std::fs::write(root.join(".gitignore"), "/data/*.secret\n").unwrap();
+        std::fs::write(root.join("data/file.secret"), "hidden").unwrap();
+        let ignored = collect_workspace_files_with_omissions(&root).unwrap();
+        let row = ignored
+            .omissions
+            .iter()
+            .find(|o| o.path == Path::new("link"))
+            .unwrap();
+        assert!(row.directory_entries.is_none());
+        let ignored_cache = WorkspaceFileListingCache::new(root.clone());
+        let before_removal = ignored_cache.listing().unwrap();
+        assert!(
+            before_removal
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+                .is_none()
+        );
+        std::fs::remove_file(root.join("data/file.secret")).unwrap();
+        let removed = ProjectFile::new(&root, "data/file.secret");
+        if !ignored_cache.update_path(&removed, false) {
+            ignored_cache.invalidate();
+        }
+        let after_removal = ignored_cache.listing().unwrap();
+        assert_eq!(ignored_cache.walk_count(), 1);
+        assert!(
+            after_removal
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    fn ancestor_link_fixture() -> (tempfile::TempDir, PathBuf, WorkspaceFileListingCache) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir_all(root.join("data/sub")).unwrap();
+        std::fs::create_dir(root.join("sibling")).unwrap();
+        std::fs::write(root.join("data/sub/notes.txt"), "same").unwrap();
+        std::fs::write(root.join("sibling/notes.txt"), "same").unwrap();
+        std::fs::write(root.join("sibling/helper.py"), "pass\n").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        age_ignore_test_inputs(&root);
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let listing = cache.listing().unwrap();
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        (temp, root, cache)
+    }
+
+    #[cfg(unix)]
+    fn replace_ancestor_with_sibling(root: &Path) {
+        std::fs::remove_dir_all(root.join("data/sub")).unwrap();
+        std::os::unix::fs::symlink("../sibling", root.join("data/sub")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20848: revalidation detects an ancestor replaced by a symlink"
+    )]
+    fn certified_directory_revalidation_replaced_ancestor() {
+        let (_temp, root, cache) = ancestor_link_fixture();
+        replace_ancestor_with_sibling(&root);
+        let changed = ProjectFile::new(&root, "data/sub/notes.txt");
+        cache.revalidate_symlink_omissions(&BTreeSet::from([changed]));
+        let warm = cache.listing().unwrap();
+        let cold = WorkspaceFileListingCache::new(root).listing().unwrap();
+        assert_eq!(warm.omissions(), cold.omissions());
+        assert!(
+            warm.omissions()
+                .iter()
+                .any(|o| o.path == Path::new("data/sub")
+                    && o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20848: point updates detect an ancestor replaced by a symlink"
+    )]
+    fn certified_directory_point_update_replaced_ancestor() {
+        let (_temp, root, cache) = ancestor_link_fixture();
+        replace_ancestor_with_sibling(&root);
+        let changed = ProjectFile::new(&root, "data/sub/notes.txt");
+        assert!(!cache.update_path(&changed, true));
+        assert!(!cache.update_resolved_path(&changed, true));
+        cache.invalidate();
+        let warm = cache.listing().unwrap();
+        let cold = WorkspaceFileListingCache::new(root).listing().unwrap();
+        assert_eq!(warm.omissions(), cold.omissions());
+        assert!(
+            warm.omissions()
+                .iter()
+                .any(|o| o.path == Path::new("data/sub")
+                    && o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20848: owned path shortcut cannot retain a stale directory certificate"
+    )]
+    fn certified_directory_owned_path_replaced_ancestor() {
+        let (_temp, root, cache) = ancestor_link_fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("notes.txt"), "same").unwrap();
+        std::fs::remove_dir_all(root.join("data/sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("data/sub")).unwrap();
+        let changed = ProjectFile::new(&root, "data/sub/notes.txt");
+        assert!(
+            !cache
+                .owned_paths
+                .snapshot()
+                .admits_live_path(changed.rel_path())
+        );
+        assert!(!cache.update_path(&changed, true));
+        assert!(!cache.update_resolved_path(&changed, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: truncated git inventory cannot certify directory links"
+    )]
+    fn certified_directory_git_inventory_overflow_clears_certificates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::create_dir(root.join("clean")).unwrap();
+        std::fs::write(root.join("data/a.txt"), "a").unwrap();
+        let head = crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let mut index = repo.index().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: head,
+                flags: 0,
+                flags_extended: 0,
+                path: b"data/zsub".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["ls-files", "--stage", "-z", "--", "data"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let gitlink = output
+            .stdout
+            .windows(7)
+            .position(|s| s == b"160000 ")
+            .unwrap();
+        assert!(gitlink > 0);
+        let mut rows = vec![link("link", "data"), link("other", "clean")];
+        for row in &mut rows {
+            row.directory_entries = Some(Arc::from([]));
+        }
+        let mut control = rows.clone();
+        verify_git_directory_certificates_with_limits(
+            &root,
+            &mut control,
+            4096,
+            4096,
+            std::time::Duration::from_secs(30),
+        );
+        assert!(control[0].directory_entries.is_none());
+        assert!(control[1].directory_entries.is_some());
+        verify_git_directory_certificates_with_limits(
+            &root,
+            &mut rows,
+            gitlink,
+            4096,
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(
+            |o| o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+                && o.directory_entries.is_none()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20848: revalidation distinguishes content edits from membership changes"
+    )]
+    fn certified_directory_revalidation_content_edits() {
+        use std::os::unix::fs::symlink;
+        for change in ["edit", "symlink", "delete", "ignored", "ignore"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let _env = IgnoreTestEnvironment::new(&tmp.path().join("home"));
+            let root = tmp.path().join("source");
+            std::fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let repo = git2::Repository::init(&root).unwrap();
+            std::fs::create_dir_all(root.join("pkg/data")).unwrap();
+            std::fs::write(root.join("pkg/data/a.txt"), "a").unwrap();
+            std::fs::write(root.join(".gitignore"), "*.secret\n").unwrap();
+            symlink("pkg/data", root.join("link")).unwrap();
+            crate::gitblob::test_repo::commit_all(&repo, "initial");
+            age_ignore_test_inputs(&root);
+            let cache = WorkspaceFileListingCache::new(root.clone());
+            let initial = cache.listing().unwrap();
+            assert!(
+                initial
+                    .omissions()
+                    .iter()
+                    .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+            );
+            let walks = cache.walk_count();
+            let path = match change {
+                "edit" => {
+                    std::fs::write(root.join("pkg/data/a.txt"), "changed").unwrap();
+                    "pkg/data/a.txt"
+                }
+                "symlink" => {
+                    std::fs::remove_file(root.join("pkg/data/a.txt")).unwrap();
+                    symlink("../other", root.join("pkg/data/a.txt")).unwrap();
+                    "pkg/data/a.txt"
+                }
+                "delete" => {
+                    std::fs::remove_file(root.join("pkg/data/a.txt")).unwrap();
+                    "pkg/data/a.txt"
+                }
+                "ignored" => {
+                    std::fs::write(root.join("pkg/data/file.secret"), "secret").unwrap();
+                    "pkg/data/file.secret"
+                }
+                _ => {
+                    std::fs::write(root.join(".gitignore"), "*.secret\nother\n").unwrap();
+                    ".gitignore"
+                }
+            };
+            cache.revalidate_symlink_omissions(&BTreeSet::from([ProjectFile::new(&root, path)]));
+            let after = cache.listing().unwrap();
+            if change == "edit" {
+                assert_eq!(cache.walk_count(), walks);
+                assert!(Arc::ptr_eq(initial.omissions(), after.omissions()));
+            } else {
+                assert!(cache.walk_count() > walks, "{change}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20848: uncertified links do not trigger certificate filtering"
+    )]
+    fn uncertified_directory_revalidation_content_edit() {
+        use crate::analyzer::project_reads::measure_project_io;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&tmp.path().join("home"));
+        let root = tmp.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/file.secret"), "hidden").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.secret\n").unwrap();
+        std::fs::write(root.join("other.txt"), "before").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        age_ignore_test_inputs(&root);
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let initial = cache.listing().unwrap();
+        assert!(
+            initial
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_none())
+        );
+        let walks = cache.walk_count();
+        std::fs::write(root.join("other.txt"), "after").unwrap();
+        let (_, io) = measure_project_io(|| {
+            cache.revalidate_symlink_omissions(&BTreeSet::from([ProjectFile::new(
+                &root,
+                "other.txt",
+            )]))
+        });
+        assert_eq!(io.symlink_rechecks, 0);
+        let after = cache.listing().unwrap();
+        assert_eq!(cache.walk_count(), walks);
+        assert!(Arc::ptr_eq(initial.omissions(), after.omissions()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21044: unrelated dangling links forced certified listing removals to rewalk"
+    )]
+    fn certified_directory_unrelated_dangling_removals() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/in.txt"), "in").unwrap();
+        for name in ["one.txt", "two.txt", "target.txt"] {
+            std::fs::write(root.join(name), "data").unwrap();
+        }
+        symlink("dir", root.join("dir-link")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+        symlink("target.txt", root.join("file-link")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let initial = cache.listing().unwrap();
+        assert!(
+            initial
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("dir-link") && o.directory_entries.is_some())
+        );
+        let walks = cache.walk_count();
+        std::fs::remove_file(root.join("one.txt")).unwrap();
+        let (patched, io) = crate::analyzer::project_reads::measure_project_io(|| {
+            cache.update_resolved_path(&ProjectFile::new(&root, "one.txt"), false)
+        });
+        assert!(patched);
+        assert_eq!(io.symlink_rechecks, 1);
+        std::fs::remove_file(root.join("two.txt")).unwrap();
+        assert!(cache.remove_paths(&[ProjectFile::new(&root, "two.txt")]));
+        assert_eq!(cache.walk_count(), walks);
+        assert_eq!(
+            cache.listing().unwrap().files().as_ref(),
+            &collect_workspace_files_with_omissions(&root).unwrap().files
+        );
+        std::fs::remove_file(root.join("target.txt")).unwrap();
+        let (patched, io) = crate::analyzer::project_reads::measure_project_io(|| {
+            cache.update_resolved_path(&ProjectFile::new(&root, "target.txt"), false)
+        });
+        assert!(!patched);
+        assert_eq!(io.symlink_candidates, 1);
+        assert!(!cache.remove_paths(&[ProjectFile::new(&root, "target.txt")]));
+        cache.invalidate();
+        assert_eq!(
+            cache.listing().unwrap().files().as_ref(),
+            &collect_workspace_files_with_omissions(&root).unwrap().files
+        );
+        assert_eq!(cache.walk_count(), walks + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21044: distinguish unchanged external and indirect candidates"
+    )]
+    fn certified_directory_external_and_indirect_candidates() {
+        use std::os::unix::fs::symlink;
+        for indirect in [false, true] {
+            for batch in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let repo = git2::Repository::init(&root).unwrap();
+                std::fs::create_dir(root.join("dir")).unwrap();
+                std::fs::write(root.join("dir/in"), "in").unwrap();
+                std::fs::write(root.join("change"), "old").unwrap();
+                std::fs::write(root.join("target"), "data").unwrap();
+                std::fs::write(outside.path().join("target"), "outside").unwrap();
+                symlink("dir", root.join("dir-link")).unwrap();
+                if indirect {
+                    symlink("target", root.join("anchor")).unwrap();
+                    symlink("anchor", root.join("candidate")).unwrap();
+                } else {
+                    symlink(outside.path().join("target"), root.join("candidate")).unwrap();
+                }
+                crate::gitblob::test_repo::commit_all(&repo, "initial");
+                let cache = WorkspaceFileListingCache::new(root.clone());
+                let listing = cache.listing().unwrap();
+                assert!(
+                    listing
+                        .omissions()
+                        .iter()
+                        .any(|o| o.path == Path::new("dir-link") && o.directory_entries.is_some())
+                );
+                std::fs::remove_file(root.join("change")).unwrap();
+                let file = ProjectFile::new(&root, "change");
+                let patched = if batch {
+                    cache.remove_paths(&[file])
+                } else {
+                    cache.update_resolved_path(&file, false)
+                };
+                assert_eq!(patched, !indirect, "indirect={indirect} batch={batch}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21044: candidate revalidation must retain certified listing invalidation"
+    )]
+    fn certified_directory_changed_candidates_relist() {
+        use std::os::unix::fs::symlink;
+        for batch in [false, true] {
+            for scenario in ["retarget", "resolve", "external"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let repo = git2::Repository::init(&root).unwrap();
+                std::fs::create_dir(root.join("dir")).unwrap();
+                std::fs::create_dir(root.join("other-dir")).unwrap();
+                std::fs::write(root.join("dir/in.txt"), "in").unwrap();
+                std::fs::write(root.join("other-dir/other.txt"), "other").unwrap();
+                std::fs::write(root.join("change"), "old").unwrap();
+                std::fs::write(outside.path().join("target"), "outside").unwrap();
+                symlink("dir", root.join("dir-link")).unwrap();
+                if scenario == "resolve" {
+                    symlink("missing", root.join("candidate")).unwrap();
+                } else if scenario == "external" {
+                    symlink(outside.path().join("target"), root.join("candidate")).unwrap();
+                }
+                crate::gitblob::test_repo::commit_all(&repo, "initial");
+                let cache = WorkspaceFileListingCache::new(root.clone());
+                let initial = cache.listing().unwrap();
+                assert!(
+                    initial
+                        .omissions()
+                        .iter()
+                        .any(|o| o.path == Path::new("dir-link") && o.directory_entries.is_some()),
+                    "{scenario} {batch}"
+                );
+                let changed = if scenario == "retarget" {
+                    std::fs::remove_file(root.join("dir-link")).unwrap();
+                    symlink("other-dir", root.join("dir-link")).unwrap();
+                    "dir-link"
+                } else {
+                    std::fs::remove_file(root.join("change")).unwrap();
+                    if scenario == "resolve" {
+                        std::fs::write(root.join("missing"), "new").unwrap();
+                    } else {
+                        std::fs::remove_file(outside.path().join("target")).unwrap();
+                    }
+                    "change"
+                };
+                let file = ProjectFile::new(&root, changed);
+                let patched = if batch {
+                    cache.remove_paths(&[file])
+                } else {
+                    cache.update_resolved_path(&file, false)
+                };
+                assert!(!patched, "{scenario} batch={batch}");
+                cache.invalidate();
+                let after = cache.listing().unwrap();
+                let fresh = collect_workspace_files_with_omissions(&root).unwrap();
+                assert_eq!(
+                    after.files().as_ref(),
+                    &fresh.files,
+                    "{scenario} batch={batch}"
+                );
+                let mut actual = after.omissions().as_ref().clone();
+                let mut expected = fresh.omissions;
+                actual.sort();
+                expected.sort();
+                assert_eq!(actual, expected, "{scenario} batch={batch}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: warm certificate updates must track dependent paths"
+    )]
+    fn certified_directory_point_updates() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir_all(root.join("pkg/data")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::write(root.join("pkg/data/a.txt"), "a").unwrap();
+        std::fs::write(root.join("other/a.txt"), "a").unwrap();
+        symlink("pkg/data", root.join("link")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let initial = cache.listing().unwrap();
+        assert!(
+            initial
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        let walks = cache.walk_count();
+        std::fs::write(root.join("pkg/data/a.txt"), "edit").unwrap();
+        assert!(cache.update_resolved_path(&ProjectFile::new(&root, "pkg/data/a.txt"), true));
+        std::fs::write(root.join("other/a.txt"), "edit").unwrap();
+        assert!(cache.update_resolved_path(&ProjectFile::new(&root, "other/a.txt"), true));
+        std::fs::write(root.join("other/b.txt"), "b").unwrap();
+        assert!(cache.update_resolved_path(&ProjectFile::new(&root, "other/b.txt"), true));
+        std::fs::remove_file(root.join("other/b.txt")).unwrap();
+        assert!(cache.remove_paths(&[ProjectFile::new(&root, "other/b.txt")]));
+        let after = cache.listing().unwrap();
+        assert_eq!(cache.walk_count(), walks);
+        assert!(Arc::ptr_eq(initial.omissions(), after.omissions()));
+        assert_eq!(
+            after.omissions().as_ref(),
+            &collect_workspace_files_with_omissions(&root)
+                .unwrap()
+                .omissions
+        );
+        std::fs::write(root.join("pkg/data/b.txt"), "b").unwrap();
+        assert!(!cache.update_resolved_path(&ProjectFile::new(&root, "pkg/data/b.txt"), true));
+        cache.invalidate();
+        let after = cache.listing().unwrap();
+        assert_eq!(cache.walk_count(), walks + 1);
+        assert_eq!(
+            after.omissions().as_ref(),
+            &collect_workspace_files_with_omissions(&root)
+                .unwrap()
+                .omissions
+        );
+        std::fs::create_dir(root.join("pkg/.git")).unwrap();
+        assert!(!cache.update_resolved_path(&ProjectFile::new(&root, "pkg/.git"), false));
+        cache.invalidate();
+        let after_marker = cache.listing().unwrap();
+        assert!(
+            after_marker
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+                .is_none()
+        );
+        std::fs::remove_dir(root.join("pkg/.git")).unwrap();
+        cache.invalidate();
+        assert!(
+            cache
+                .listing()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        std::fs::remove_file(root.join("link")).unwrap();
+        assert!(!cache.update_resolved_path(&ProjectFile::new(&root, "link"), false));
+        cache.invalidate();
+        assert!(
+            !cache
+                .listing()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        symlink("pkg/data", root.join("link")).unwrap();
+        cache.invalidate();
+        assert!(
+            cache
+                .listing()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::fs::write(root.join("link"), "regular").unwrap();
+        assert!(!cache.update_resolved_path(&ProjectFile::new(&root, "link"), true));
+        cache.invalidate();
+        assert!(
+            !cache
+                .listing()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: ignored additions invalidate certified links and uncertified links stay conservative"
+    )]
+    fn certified_directory_ignored_point_updates() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::write(root.join("data/a.txt"), "a").unwrap();
+        std::fs::write(root.join("other/a.txt"), "a").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.secret\n").unwrap();
+        symlink("data", root.join("link")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        assert!(
+            cache
+                .listing()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        std::fs::write(root.join("data/file.secret"), "secret").unwrap();
+        assert!(!cache.update_resolved_path(&ProjectFile::new(&root, "data/file.secret"), false));
+        cache.invalidate();
+        let listing = cache.listing().unwrap();
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+                .is_none()
+        );
+        let walks = cache.walk_count();
+        std::fs::write(root.join("data/b.txt"), "b").unwrap();
+        assert!(cache.update_resolved_path(&ProjectFile::new(&root, "data/b.txt"), true));
+        std::fs::write(root.join("other/b.txt"), "b").unwrap();
+        assert!(cache.update_resolved_path(&ProjectFile::new(&root, "other/b.txt"), true));
+        let listing = cache.listing().unwrap();
+        assert_eq!(cache.walk_count(), walks);
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: dangling symlink target changes invalidate a directory proof"
+    )]
+    fn certified_directory_dangling_target_update() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/a.txt"), "a").unwrap();
+        symlink("../new-file", root.join("data/hidden.rs")).unwrap();
+        symlink("data", root.join("link")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let listing = cache.listing().unwrap();
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link") && o.directory_entries.is_some())
+        );
+        std::fs::write(root.join("new-file"), "fn main() {} ").unwrap();
+        assert!(!cache.update_resolved_path(&ProjectFile::new(&root, "new-file"), true));
+        cache.invalidate();
+        let listing = cache.listing().unwrap();
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap()
+                .directory_entries
+                .as_ref()
+                .is_some_and(|entries| entries.contains(&PathBuf::from("hidden.rs")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20757: ignored siblings must not poison a proof, while skipped descendants must"
+    )]
+    fn certified_directory_live_skip_and_link_edges() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("data/sub")).unwrap();
+        std::fs::create_dir_all(root.join("ignored")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink("../workspace/data", outside.join("reentry")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("data/a.txt"), "a").unwrap();
+        std::fs::write(root.join("ignored/skip.py"), "pass").unwrap();
+        std::fs::write(root.join(".gitignore"), "/ignored/\n").unwrap();
+        git2::Repository::init(&root).unwrap();
+        symlink("data", root.join("via")).unwrap();
+        symlink("via", root.join("alias")).unwrap();
+        symlink(".git", root.join("metadata_link")).unwrap();
+        symlink(".", root.join("root_link")).unwrap();
+        symlink("../outside", root.join("outside_link")).unwrap();
+        symlink("../outside/reentry", root.join("reentry_link")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        symlink("empty", root.join("empty_link")).unwrap();
+        let read = || collect_workspace_files_with_omissions(&root).unwrap();
+        let first = read();
+        let get = |listing: &WorkspaceFileListing, name: &str| {
+            listing
+                .omissions
+                .iter()
+                .find(|o| o.path == Path::new(name))
+                .unwrap()
+                .directory_entries
+                .clone()
+        };
+        assert_eq!(
+            get(&first, "alias").as_deref(),
+            Some([PathBuf::from("a.txt")].as_slice()),
+            "{:?}",
+            first.omissions
+        );
+        assert!(get(&first, "metadata_link").is_none());
+        assert!(get(&first, "root_link").is_none());
+        assert!(get(&first, "outside_link").is_none());
+        assert!(get(&first, "reentry_link").is_none());
+        assert_eq!(get(&first, "empty_link").as_deref(), Some([].as_slice()));
+        assert_eq!(
+            first
+                .omissions
+                .iter()
+                .find(|o| o.path == Path::new("dangling"))
+                .unwrap()
+                .reason,
+            WorkspaceFileOmissionReason::DanglingSymlink
+        );
+        symlink("../../outside", root.join("data/escape")).unwrap();
+        assert!(get(&read(), "alias").is_none());
+        std::fs::remove_file(root.join("data/escape")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/ignored/\n/data/\n").unwrap();
+        assert!(get(&read(), "alias").is_none());
+        std::fs::write(root.join(".gitignore"), "/ignored/\n").unwrap();
+        git2::Repository::init(root.join("data/sub")).unwrap();
+        assert!(get(&read(), "alias").is_none());
     }
 }

@@ -19,7 +19,6 @@ use crate::analyzer::semantic::{
 };
 #[cfg(test)]
 use crate::analyzer::semantic::{MemberAccessKind, MemberReceiverQuery};
-use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::store::StoreError;
 use crate::analyzer::store::class_set_field_slots::{
     CLASS_SET_FIELD_SLOT_SOURCE_KINDS, CLASS_SET_FIELD_SLOT_UNKNOWN_REASONS,
@@ -503,7 +502,7 @@ impl FieldSlotIndex {
             workspace,
             adapter,
             provider_behavior,
-            semantic_model_input.snapshot().map(Arc::as_ref),
+            &semantic_model_input,
         ) else {
             return Ok(FieldSlotIndexAcquisition {
                 index: Arc::new(CachedFieldSlotIndex::new(Self::build_checked(
@@ -1900,13 +1899,13 @@ fn field_slot_persistence_key(
     workspace: &WorkspaceAnalyzer,
     adapter: &dyn TypeFlowAdapter,
     provider_behavior: IcfgProviderBehaviorIdentity,
-    active_semantic_model_snapshot: Option<&ActiveSemanticModelSnapshot>,
+    semantic_model_input: &SemanticModelInput,
 ) -> Option<ClassSetFieldSlotIndexKey> {
     let workspace_content = workspace
         .analyzer()
         .workspace_content_identities()?
         .language(adapter.language())?;
-    let active_pack_digest = active_semantic_model_pack_digest(active_semantic_model_snapshot);
+    let active_pack_digest = active_semantic_model_pack_digest(semantic_model_input);
     let adapter_semantics = field_slot_semantics_digest(adapter);
     Some(field_slot_persistence_key_from_components(
         adapter.language(),
@@ -1918,20 +1917,92 @@ fn field_slot_persistence_key(
     ))
 }
 
-/// Stable digest of the exact active semantic-model pack set used by
-/// class-set analysis.
-///
-/// This is shared by every persisted class-set representation so field-slot
-/// and final-result keys cannot silently disagree about the no-pack case.
-pub fn active_semantic_model_pack_digest(
-    active_semantic_model_snapshot: Option<&ActiveSemanticModelSnapshot>,
-) -> StableDigest {
-    match active_semantic_model_snapshot {
-        Some(snapshot) => {
-            StableDigest::sha256(snapshot.active_models().active_model_set_hash().as_bytes())
+/// Digest every semantic-model activation input that can affect class-set behavior.
+pub fn active_semantic_model_pack_digest(input: &SemanticModelInput) -> StableDigest {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        PendingSemanticPackAcquisition, SemanticModelOverlayBudgetExceeded,
+        SemanticModelOverlayStatus, SemanticModelWarmStage,
+    };
+
+    let mut digest = LengthDelimitedDigest::new(b"bifrost-class-set-semantic-model-input:v2");
+    match input {
+        SemanticModelInput::ModelFree => digest.push(b"model_free"),
+        SemanticModelInput::Activation(read) => {
+            digest.push(b"activation");
+            match read.snapshot() {
+                None => digest.push(b"none"),
+                Some(snapshot) => {
+                    digest.push(b"some");
+                    digest.push(snapshot.active_models().active_model_set_hash().as_bytes());
+                    digest.push(&[u8::from(snapshot.semantic_model_overlay().is_some())]);
+                }
+            }
+            match read.status() {
+                SemanticModelOverlayStatus::Ready => digest.push(b"ready"),
+                SemanticModelOverlayStatus::NoModels => digest.push(b"no_models"),
+                SemanticModelOverlayStatus::Pending {
+                    stage,
+                    pending_acquisitions,
+                    shipped_pack_acquisition,
+                } => {
+                    digest.push(b"pending");
+                    digest.push(match stage {
+                        SemanticModelWarmStage::ActivatingInstalledPacks => {
+                            b"activating_installed_packs"
+                        }
+                        SemanticModelWarmStage::ActivatingConfiguredPacks => {
+                            b"activating_configured_packs"
+                        }
+                        SemanticModelWarmStage::AcquisitionPending => b"acquisition_pending",
+                        SemanticModelWarmStage::SelectedNotPublished => b"selected_not_published",
+                    });
+                    digest.push(&(pending_acquisitions.len() as u64).to_le_bytes());
+                    for PendingSemanticPackAcquisition {
+                        ecosystem,
+                        dependency_id,
+                    } in pending_acquisitions
+                    {
+                        digest.push(ecosystem.as_bytes());
+                        digest.push(dependency_id.as_bytes());
+                    }
+                    match shipped_pack_acquisition {
+                        None => digest.push(&[0]),
+                        Some(value) => {
+                            digest.push(&[1]);
+                            digest.push(value.as_bytes());
+                        }
+                    }
+                }
+                SemanticModelOverlayStatus::Partial { reasons } => {
+                    digest.push(b"partial");
+                    digest.push(&(reasons.len() as u64).to_le_bytes());
+                    for reason in reasons {
+                        digest.push(reason.as_bytes());
+                    }
+                }
+                SemanticModelOverlayStatus::Unavailable { reason, budget } => {
+                    digest.push(b"unavailable");
+                    digest.push(reason.as_bytes());
+                    match budget {
+                        None => digest.push(&[0]),
+                        Some(SemanticModelOverlayBudgetExceeded {
+                            loaded_records,
+                            models_retained_bytes,
+                            overlay_working_bytes,
+                            combined_budget_bytes,
+                        }) => {
+                            digest.push(&[1]);
+                            digest.push(&(*loaded_records as u64).to_le_bytes());
+                            digest.push(&models_retained_bytes.to_le_bytes());
+                            digest.push(&overlay_working_bytes.to_le_bytes());
+                            digest.push(&combined_budget_bytes.to_le_bytes());
+                        }
+                    }
+                }
+            }
         }
-        None => StableDigest::sha256(b"bifrost-class-set-field-slots:no-active-packs:v1"),
     }
+    digest.finish()
 }
 
 fn field_slot_persistence_key_from_components(
@@ -3031,6 +3102,499 @@ mod tests {
         }));
     }
 
+    #[test]
+    #[hardwon("#21304: activation states and status payloads shared field-slot identities")]
+    fn semantic_model_input_digest_separates_activation_states() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            ActiveSemanticModelSnapshot, PendingSemanticPackAcquisition,
+            ResolvedActiveSemanticModels, SemanticModelActivationRead,
+            SemanticModelOverlayBudgetExceeded, SemanticModelOverlayStatus as Status,
+            SemanticModelWarmStage as Stage,
+        };
+        let snapshot = ActiveSemanticModelSnapshot::for_test_with_active_models_only(Arc::new(
+            ResolvedActiveSemanticModels::default(),
+        ));
+        let with_overlay = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::new(
+            brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::overlay(
+                vec![],
+                vec![],
+            ),
+        ));
+        let activation = |snapshot, status| {
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(snapshot, status))
+        };
+        let pending = |stage| Status::Pending {
+            stage,
+            pending_acquisitions: vec![],
+            shipped_pack_acquisition: None,
+        };
+        let unavailable = |reason: &str| Status::Unavailable {
+            reason: reason.into(),
+            budget: None,
+        };
+        let inputs = vec![
+            SemanticModelInput::ModelFree,
+            activation(None, Status::NoModels),
+            activation(Some(snapshot.clone()), Status::NoModels),
+            activation(Some(snapshot.clone()), Status::Ready),
+            activation(Some(with_overlay), Status::Ready),
+            activation(None, pending(Stage::AcquisitionPending)),
+            activation(Some(snapshot.clone()), pending(Stage::AcquisitionPending)),
+            activation(
+                None,
+                Status::Partial {
+                    reasons: vec!["one".into()],
+                },
+            ),
+            activation(
+                Some(snapshot.clone()),
+                Status::Partial {
+                    reasons: vec!["one".into()],
+                },
+            ),
+            activation(None, unavailable("one")),
+            activation(Some(snapshot.clone()), unavailable("one")),
+            activation(None, unavailable("two")),
+            activation(None, pending(Stage::SelectedNotPublished)),
+            activation(
+                None,
+                Status::Pending {
+                    stage: Stage::AcquisitionPending,
+                    pending_acquisitions: vec![PendingSemanticPackAcquisition {
+                        ecosystem: "python".into(),
+                        dependency_id: "a".into(),
+                    }],
+                    shipped_pack_acquisition: None,
+                },
+            ),
+            activation(
+                None,
+                Status::Partial {
+                    reasons: vec!["two".into()],
+                },
+            ),
+            activation(
+                None,
+                Status::Unavailable {
+                    reason: "one".into(),
+                    budget: Some(SemanticModelOverlayBudgetExceeded {
+                        loaded_records: 1,
+                        models_retained_bytes: 2,
+                        overlay_working_bytes: 3,
+                        combined_budget_bytes: 4,
+                    }),
+                },
+            ),
+        ];
+        let digests: Vec<_> = inputs
+            .iter()
+            .map(active_semantic_model_pack_digest)
+            .collect();
+        for (i, input) in inputs.iter().enumerate() {
+            assert_eq!(digests[i], active_semantic_model_pack_digest(input));
+            assert_ne!(
+                digests[i],
+                StableDigest::sha256(b"bifrost-class-set-field-slots:no-active-packs:v1")
+            );
+            assert_ne!(
+                digests[i],
+                StableDigest::sha256(snapshot.active_models().active_model_set_hash().as_bytes())
+            );
+            for other in &digests[..i] {
+                assert_ne!(&digests[i], other);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21304: field-slot memory and durable keys reused a model-free index for incomplete activation"
+    )]
+    fn field_slot_acquisition_isolates_activation_inputs() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            ActiveSemanticModelSnapshot, SemanticModelActivationRead,
+            SemanticModelOverlayStatus as Status, SemanticModelWarmStage as Stage,
+        };
+        let project = field_slot_project();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let adapter = type_flow_adapter(Language::Python).unwrap();
+        let cancellation = crate::analyzer::semantic::CancellationToken::new();
+        let cache = FieldSlotIndexCache::default();
+        let acquire_input = |workspace: &WorkspaceAnalyzer,
+                             cache: &FieldSlotIndexCache,
+                             input: SemanticModelInput| {
+            FieldSlotIndex::acquire(
+                workspace,
+                adapter,
+                WorkspaceIcfgProvider::new(workspace).behavior_identity(),
+                input,
+                cache,
+                ValueFlowCache::default(),
+                &mut SemanticBudget::default(),
+                &cancellation,
+            )
+            .unwrap()
+        };
+        let base = acquire_input(&workspace, &cache, SemanticModelInput::ModelFree);
+        assert_eq!(base.kind, FieldSlotIndexAcquisitionKind::Built);
+        assert!(base.published);
+        assert_eq!(base.index.admission, FieldSlotAdmission::Durable);
+        assert!(base.index.slots().iter().any(
+            |slot| slot.class.qualified_name() == "app.Box" && slot.member.as_ref() == "value"
+        ));
+        assert_eq!(
+            acquire_input(&workspace, &cache, SemanticModelInput::ModelFree).kind,
+            FieldSlotIndexAcquisitionKind::MemoryHit
+        );
+        let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::new(
+            brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::overlay(
+                vec![],
+                vec![],
+            ),
+        ));
+        let ready = SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+            Some(snapshot),
+            Status::Ready,
+        ));
+        let ready_first = acquire_input(&workspace, &cache, ready.clone());
+        assert_eq!(ready_first.kind, FieldSlotIndexAcquisitionKind::Built);
+        assert_eq!(
+            acquire_input(&workspace, &cache, ready).kind,
+            FieldSlotIndexAcquisitionKind::MemoryHit
+        );
+        let inputs = [
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                None,
+                Status::Pending {
+                    stage: Stage::SelectedNotPublished,
+                    pending_acquisitions: vec![],
+                    shipped_pack_acquisition: None,
+                },
+            )),
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(
+                None,
+                Status::Unavailable {
+                    reason: "failed".into(),
+                    budget: None,
+                },
+            )),
+        ];
+        for input in &inputs {
+            let (observed, observed_receipt) =
+                crate::analyzer::i_analyzer::QueryReadReceipt::capture(
+                    workspace.analyzer(),
+                    || acquire_input(&workspace, &cache, input.clone()),
+                );
+            let (cold, cold_receipt) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(
+                workspace.analyzer(),
+                || acquire_input(&workspace, &FieldSlotIndexCache::default(), input.clone()),
+            );
+            assert_eq!(observed_receipt.channels(), cold_receipt.channels());
+            assert!(!observed_receipt.incomplete_reasons().is_empty());
+            assert_eq!(
+                observed_receipt.incomplete_reasons(),
+                cold_receipt.incomplete_reasons()
+            );
+            assert_eq!(observed.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(cold.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(observed.index.digest(), cold.index.digest());
+            assert_eq!(observed.index.slots(), cold.index.slots());
+            assert_eq!(observed.index.admission, FieldSlotAdmission::RequestOnly);
+            assert_eq!(observed.index.admission, cold.index.admission);
+            let slot = observed
+                .index
+                .slots()
+                .iter()
+                .find(|slot| {
+                    slot.class.qualified_name() == "app.Box" && slot.member.as_ref() == "value"
+                })
+                .expect("Box.value was surveyed");
+            assert!(
+                slot.atoms.iter().any(
+                    |(atom, _)| *atom == ClassAtom::Unknown(UnknownReason::FieldSlotIncomplete)
+                )
+            );
+        }
+        drop(workspace);
+        let reopened =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        crate::test_support::ensure_test_semantic_ir(&reopened);
+        assert_eq!(
+            acquire_input(
+                &reopened,
+                &FieldSlotIndexCache::default(),
+                SemanticModelInput::ModelFree
+            )
+            .kind,
+            FieldSlotIndexAcquisitionKind::PersistentHit
+        );
+        for input in inputs {
+            let (observed, observed_receipt) =
+                crate::analyzer::i_analyzer::QueryReadReceipt::capture(reopened.analyzer(), || {
+                    acquire_input(&reopened, &FieldSlotIndexCache::default(), input.clone())
+                });
+            let (cold, cold_receipt) =
+                crate::analyzer::i_analyzer::QueryReadReceipt::capture(reopened.analyzer(), || {
+                    acquire_input(&reopened, &FieldSlotIndexCache::default(), input.clone())
+                });
+            assert_eq!(observed.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(cold.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(observed.index.digest(), cold.index.digest());
+            assert_eq!(observed.index.slots(), cold.index.slots());
+            assert_eq!(observed.index.admission, FieldSlotAdmission::RequestOnly);
+            assert_eq!(observed.index.admission, cold.index.admission);
+            assert_eq!(observed_receipt.channels(), cold_receipt.channels());
+            assert!(!observed_receipt.incomplete_reasons().is_empty());
+            assert_eq!(
+                observed_receipt.incomplete_reasons(),
+                cold_receipt.incomplete_reasons()
+            );
+            let slot = observed
+                .index
+                .slots()
+                .iter()
+                .find(|slot| {
+                    slot.class.qualified_name() == "app.Box" && slot.member.as_ref() == "value"
+                })
+                .expect("reopened Box.value was surveyed");
+            assert!(
+                slot.atoms.iter().any(
+                    |(atom, _)| *atom == ClassAtom::Unknown(UnknownReason::FieldSlotIncomplete)
+                )
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21304: model-view memoization lost incomplete activation across field-slot acquisitions"
+    )]
+    fn field_slot_model_view_transitions_match_fresh_analyzers() {
+        use crate::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            ActiveSemanticModelSnapshot, SemanticModelActivationRead,
+            SemanticModelOverlayStatus as Status, SemanticModelWarmStage as Stage,
+        };
+        use brokk_bifrost_core::analyzer::memo_attribution::ReadChannels;
+
+        struct Observation {
+            acquired: FieldSlotIndexAcquisition,
+            incomplete: Vec<QueryReadIncomplete>,
+            channels: ReadChannels,
+        }
+        fn observe(
+            workspace: &WorkspaceAnalyzer,
+            cache: &FieldSlotIndexCache,
+            input: SemanticModelInput,
+        ) -> Observation {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+            let (acquired, receipt) = crate::analyzer::i_analyzer::QueryReadReceipt::capture(
+                workspace.analyzer(),
+                || {
+                    FieldSlotIndex::acquire(
+                        workspace,
+                        type_flow_adapter(Language::Python).unwrap(),
+                        WorkspaceIcfgProvider::new(workspace).behavior_identity(),
+                        input,
+                        cache,
+                        ValueFlowCache::default(),
+                        &mut SemanticBudget::default(),
+                        &crate::analyzer::semantic::CancellationToken::new(),
+                    )
+                    .unwrap()
+                },
+            );
+            Observation {
+                acquired,
+                incomplete: scope.captured_read_incompleteness(),
+                channels: receipt.channels(),
+            }
+        }
+        fn box_value(observation: &Observation) -> &FieldSlot {
+            observation
+                .acquired
+                .index
+                .slots()
+                .iter()
+                .find(|slot| {
+                    slot.class.qualified_name() == "app.Box" && slot.member.as_ref() == "value"
+                })
+                .expect("Box.value was actually surveyed")
+        }
+        #[derive(Debug, PartialEq, Eq)]
+        enum ComparableAtom {
+            Class(StableDigest),
+            Unknown(UnknownReason),
+        }
+        fn box_atoms(
+            observation: &Observation,
+        ) -> Vec<(
+            ComparableAtom,
+            SourceSpan,
+            SourceSiteKind,
+            std::path::PathBuf,
+        )> {
+            box_value(observation)
+                .atoms
+                .iter()
+                .map(|(atom, site)| {
+                    let atom = match atom {
+                        ClassAtom::Class(class) => {
+                            ComparableAtom::Class(field_slot_class_identity(class))
+                        }
+                        ClassAtom::Unknown(reason) => ComparableAtom::Unknown(reason.clone()),
+                    };
+                    (
+                        atom,
+                        site.span,
+                        site.kind,
+                        site.file.rel_path().to_path_buf(),
+                    )
+                })
+                .collect()
+        }
+        fn assert_same_incomplete(actual: &Observation, expected: &Observation) {
+            assert_eq!(actual.acquired.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(expected.acquired.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(
+                actual.acquired.index.admission,
+                FieldSlotAdmission::RequestOnly
+            );
+            assert_eq!(
+                actual.acquired.index.admission,
+                expected.acquired.index.admission
+            );
+            assert_eq!(
+                actual.acquired.index.digest(),
+                expected.acquired.index.digest()
+            );
+            assert_eq!(box_atoms(actual), box_atoms(expected));
+            assert!(
+                box_value(actual).atoms.iter().any(
+                    |(atom, _)| *atom == ClassAtom::Unknown(UnknownReason::FieldSlotIncomplete)
+                )
+            );
+            assert!(!actual.incomplete.is_empty());
+            assert_eq!(actual.incomplete, expected.incomplete);
+            assert_eq!(actual.channels, expected.channels);
+        }
+        fn activation(
+            snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
+            status: Status,
+        ) -> SemanticModelInput {
+            SemanticModelInput::Activation(SemanticModelActivationRead::for_test(snapshot, status))
+        }
+        fn pending(snapshot: Option<Arc<ActiveSemanticModelSnapshot>>) -> SemanticModelInput {
+            activation(
+                snapshot,
+                Status::Pending {
+                    stage: Stage::SelectedNotPublished,
+                    pending_acquisitions: vec![],
+                    shipped_pack_acquisition: None,
+                },
+            )
+        }
+        fn failed(snapshot: Option<Arc<ActiveSemanticModelSnapshot>>) -> SemanticModelInput {
+            activation(
+                snapshot,
+                Status::Unavailable {
+                    reason: "failed".into(),
+                    budget: None,
+                },
+            )
+        }
+        let project = field_slot_project();
+        let workspace = |project: &BuiltInlineTestProject| {
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                project.project_dyn(),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            crate::test_support::ensure_test_semantic_ir(&workspace);
+            workspace
+        };
+        let fresh_project = field_slot_project();
+        let fresh_workspace = workspace(&fresh_project);
+        let fresh_failed = observe(
+            &fresh_workspace,
+            &FieldSlotIndexCache::default(),
+            failed(None),
+        );
+        let sequential = workspace(&project);
+        let model_free = observe(
+            &sequential,
+            &FieldSlotIndexCache::default(),
+            SemanticModelInput::ModelFree,
+        );
+        assert_eq!(
+            model_free.acquired.index.admission,
+            FieldSlotAdmission::Durable
+        );
+        let _pending = observe(&sequential, &FieldSlotIndexCache::default(), pending(None));
+        let after_pending = observe(&sequential, &FieldSlotIndexCache::default(), failed(None));
+        assert_same_incomplete(&after_pending, &fresh_failed);
+
+        let isolated_project = field_slot_project();
+        let isolated = workspace(&isolated_project);
+        let _pending = observe(&isolated, &FieldSlotIndexCache::default(), pending(None));
+        let failed_after_pending =
+            observe(&isolated, &FieldSlotIndexCache::default(), failed(None));
+        assert_same_incomplete(&failed_after_pending, &fresh_failed);
+
+        for incomplete in [
+            pending as fn(Option<Arc<ActiveSemanticModelSnapshot>>) -> SemanticModelInput,
+            failed as fn(Option<Arc<ActiveSemanticModelSnapshot>>) -> SemanticModelInput,
+        ] {
+            let primed_project = field_slot_project();
+            let primed = workspace(&primed_project);
+            let snapshot = ActiveSemanticModelSnapshot::for_test_with_overlay(Arc::new(
+                brokk_bifrost_analysis::analyzer::semantic_model::overlay::test_support::overlay(
+                    vec![],
+                    vec![],
+                ),
+            ));
+            let ready = activation(Some(snapshot.clone()), Status::Ready);
+            let cache = FieldSlotIndexCache::default();
+            let first = observe(&primed, &cache, ready.clone());
+            assert_eq!(first.acquired.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(first.acquired.index.admission, FieldSlotAdmission::Durable);
+            let repeated = observe(&primed, &cache, ready);
+            assert_eq!(
+                repeated.acquired.kind,
+                FieldSlotIndexAcquisitionKind::MemoryHit
+            );
+            let input = incomplete(Some(snapshot));
+            let shared = observe(&primed, &cache, input.clone());
+            let cold_project = field_slot_project();
+            let cold_workspace = workspace(&cold_project);
+            let cold = observe(&cold_workspace, &FieldSlotIndexCache::default(), input);
+            assert_eq!(shared.acquired.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(cold.acquired.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(shared.acquired.index.digest(), cold.acquired.index.digest());
+            assert_eq!(box_atoms(&shared), box_atoms(&cold));
+            assert_eq!(
+                shared.acquired.index.admission,
+                cold.acquired.index.admission
+            );
+            assert_eq!(shared.incomplete, cold.incomplete);
+            assert_eq!(shared.channels, cold.channels);
+            assert!(!Arc::ptr_eq(&shared.acquired.index, &first.acquired.index));
+            let no_overlay = ActiveSemanticModelSnapshot::for_test_with_active_models_only(
+                Arc::new(crate::analyzer::semantic_model::ResolvedActiveSemanticModels::default()),
+            );
+            let input = incomplete(Some(no_overlay));
+            let shared = observe(&primed, &cache, input.clone());
+            let cold_project = field_slot_project();
+            let cold_workspace = workspace(&cold_project);
+            let cold = observe(&cold_workspace, &FieldSlotIndexCache::default(), input);
+            assert_same_incomplete(&shared, &cold);
+        }
+    }
+
     fn field_slot_project() -> BuiltInlineTestProject {
         InlineTestProject::with_language(Language::Python)
             .with_git()
@@ -3610,11 +4174,16 @@ mod tests {
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         let adapter = type_flow_adapter(Language::Python).expect("Python type-flow adapter");
         let provider = IcfgProviderBehaviorIdentity::hash_bytes(b"provider-v1");
-        let baseline = field_slot_persistence_key(&workspace, adapter, provider, None)
-            .expect("a git-backed workspace has a semantic key");
+        let baseline = field_slot_persistence_key(
+            &workspace,
+            adapter,
+            provider,
+            &SemanticModelInput::ModelFree,
+        )
+        .expect("a git-backed workspace has a semantic key");
         assert_eq!(
             baseline.active_pack_digest,
-            *active_semantic_model_pack_digest(None).as_bytes(),
+            *active_semantic_model_pack_digest(&SemanticModelInput::ModelFree).as_bytes(),
             "the field-slot key and shared class-set pack identity are identical"
         );
 
@@ -3622,7 +4191,7 @@ mod tests {
             &workspace,
             adapter,
             IcfgProviderBehaviorIdentity::hash_bytes(b"provider-v2"),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .expect("provider change retains a key");
         assert_ne!(baseline, changed_provider);
@@ -3634,9 +4203,13 @@ mod tests {
             )
             .expect("adapter identity is named"),
         );
-        let changed_adapter =
-            field_slot_persistence_key(&workspace, &changed_adapter, provider, None)
-                .expect("adapter change retains a key");
+        let changed_adapter = field_slot_persistence_key(
+            &workspace,
+            &changed_adapter,
+            provider,
+            &SemanticModelInput::ModelFree,
+        )
+        .expect("adapter change retains a key");
         assert_ne!(baseline, changed_adapter);
 
         let changed_pack = field_slot_persistence_key_from_components(
@@ -3667,9 +4240,13 @@ mod tests {
             .write("class Added:\n    pass\n")
             .expect("write changed workspace content");
         let changed_workspace = project.workspace_analyzer(AnalyzerConfig::default());
-        let changed_content =
-            field_slot_persistence_key(&changed_workspace, adapter, provider, None)
-                .expect("changed workspace retains a key");
+        let changed_content = field_slot_persistence_key(
+            &changed_workspace,
+            adapter,
+            provider,
+            &SemanticModelInput::ModelFree,
+        )
+        .expect("changed workspace retains a key");
         assert_ne!(baseline, changed_content);
     }
 
@@ -4030,8 +4607,13 @@ mod tests {
         crate::test_support::ensure_test_semantic_ir(&workspace);
         let adapter = type_flow_adapter(Language::Python).expect("Python has a type-flow adapter");
         let provider = WorkspaceIcfgProvider::new(&workspace).behavior_identity();
-        let key = field_slot_persistence_key(&workspace, adapter, provider, None)
-            .expect("a git-backed workspace has a semantic key");
+        let key = field_slot_persistence_key(
+            &workspace,
+            adapter,
+            provider,
+            &SemanticModelInput::ModelFree,
+        )
+        .expect("a git-backed workspace has a semantic key");
         let cancellation = crate::analyzer::semantic::CancellationToken::new();
         let mut winner_build_budget = SemanticBudget::default();
         let winner =
@@ -4224,8 +4806,13 @@ mod tests {
             let adapter =
                 type_flow_adapter(Language::Python).expect("Python has a type-flow adapter");
             let provider_behavior = WorkspaceIcfgProvider::new(workspace).behavior_identity();
-            let key = field_slot_persistence_key(workspace, adapter, provider_behavior, None)
-                .expect("a persisted workspace has an exact field-slot key");
+            let key = field_slot_persistence_key(
+                workspace,
+                adapter,
+                provider_behavior,
+                &SemanticModelInput::ModelFree,
+            )
+            .expect("a persisted workspace has an exact field-slot key");
             let cancellation = crate::analyzer::semantic::CancellationToken::new();
             let mut budget = SemanticBudget::default();
             let index = FieldSlotIndex::build(workspace, adapter, &mut budget, &cancellation)
@@ -4576,7 +5163,7 @@ mod tests {
             &control,
             adapter,
             WorkspaceIcfgProvider::new(&control).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         assert_no_reusable_field_slots(&control, &control_key, &cancellation);
@@ -4632,7 +5219,7 @@ mod tests {
             &base,
             adapter,
             WorkspaceIcfgProvider::new(&base).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         assert_eq!(base_content, control_content);
@@ -4651,7 +5238,7 @@ mod tests {
             &updated,
             adapter,
             WorkspaceIcfgProvider::new(&updated).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         assert_eq!(updated_content, base_content);
@@ -4721,7 +5308,7 @@ mod tests {
             &reopened,
             adapter,
             WorkspaceIcfgProvider::new(&reopened).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         let reopen_content = reopened.analyzer().workspace_content_identity().unwrap();
@@ -4799,7 +5386,7 @@ mod tests {
             &control_workspace,
             adapter,
             WorkspaceIcfgProvider::new(&control_workspace).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         let control = FieldSlotIndex::build(
@@ -4894,7 +5481,7 @@ mod tests {
                 &healthy_workspace,
                 adapter,
                 WorkspaceIcfgProvider::new(&healthy_workspace).behavior_identity(),
-                None,
+                &SemanticModelInput::ModelFree,
             )
             .unwrap(),
             key
@@ -4995,7 +5582,7 @@ mod tests {
             &workspace,
             adapter,
             WorkspaceIcfgProvider::new(&workspace).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         assert_eq!(owned.admission, FieldSlotAdmission::Durable);
@@ -5046,7 +5633,7 @@ mod tests {
             &workspace,
             adapter,
             WorkspaceIcfgProvider::new(&workspace).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         let cache = FieldSlotIndexCache::default();
@@ -5134,7 +5721,7 @@ mod tests {
             &reopened,
             adapter,
             WorkspaceIcfgProvider::new(&reopened).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         assert_eq!(reopened_key, key);
@@ -5166,7 +5753,7 @@ mod tests {
             &workspace,
             adapter,
             WorkspaceIcfgProvider::new(&workspace).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         let store = workspace.store().unwrap();
@@ -5242,7 +5829,7 @@ mod tests {
             &reopened,
             adapter,
             WorkspaceIcfgProvider::new(&reopened).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .unwrap();
         assert_eq!(reopened_key, key);
@@ -5670,7 +6257,7 @@ mod tests {
             &workspace,
             &adapter,
             WorkspaceIcfgProvider::new(&workspace).behavior_identity(),
-            None,
+            &SemanticModelInput::ModelFree,
         )
         .expect("persisted workspace has a field-slot key");
         assert!(
@@ -5788,6 +6375,7 @@ mod tests {
                 .current_thread_read_ledger()
                 .is_none()
         );
+        let semantic_model_input = SemanticModelInput::capture(cold_workspace.analyzer());
         solve_type_flow_workspace(
             &cold_workspace,
             ClosureLimits { max_procedures: 64 },
@@ -5801,13 +6389,16 @@ mod tests {
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("warm persisted workspace builds");
         let adapter = type_flow_adapter(Language::Python).expect("Python has a type-flow adapter");
-        let provider = WorkspaceIcfgProvider::new(&warm_workspace);
+        let provider = WorkspaceIcfgProvider::with_semantic_model_input(
+            &warm_workspace,
+            semantic_model_input.clone(),
+        );
         let mut warm_budget = SemanticBudget::default();
         let warm = FieldSlotIndex::acquire(
             &warm_workspace,
             adapter,
             provider.behavior_identity(),
-            SemanticModelInput::ModelFree,
+            semantic_model_input,
             &FieldSlotIndexCache::default(),
             ValueFlowCache::default(),
             &mut warm_budget,

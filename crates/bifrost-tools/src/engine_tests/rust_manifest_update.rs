@@ -174,6 +174,7 @@ mod rust_manifest_update_tests {
     /// paths to `update`.
     fn edit_and_rebuild(project: &BuiltInlineTestProject, edits: &[(&str, &str)]) -> Edited {
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer.analyzer());
         let before = observe(&analyzer);
         let root = analyzer.analyzer().project().root().to_path_buf();
         let full_updates =
@@ -187,11 +188,13 @@ mod rust_manifest_update_tests {
             changed.insert(file);
         }
         let updated = analyzer.update(&changed);
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let full_updates =
             brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::full_update_count_for_test(
                 &root,
             ) - full_updates;
         let fresh = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
         Edited {
             before,
             updated,

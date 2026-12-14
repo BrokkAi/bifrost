@@ -880,11 +880,11 @@ impl RowBuilder<'_, '_> {
         &mut self,
         segment: &Segment,
         choices: &HashMap<Vec<usize>, usize>,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
     ) -> Result<MemberHeld, Truncation> {
         let member = segment.representative(choices, self.cancellation)?;
         let mut bindings = BTreeMap::new();
-        let (held, opens) = self.held_values_with_inputs(
+        let (held, opens) = self.held_values_for_target(
             &LocalPath {
                 points: &member.points,
                 edges: &member.edges,
@@ -1081,7 +1081,7 @@ impl RowBuilder<'_, '_> {
     fn held_contributions(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         variations: &FoldVariations,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
     ) -> Result<Option<HeldContributions>, Truncation> {
@@ -1410,7 +1410,7 @@ impl RowBuilder<'_, '_> {
     fn split_families(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
     ) -> Result<Vec<(Segment, usize)>, Truncation> {
         let initial = segment.clone();
@@ -1891,7 +1891,7 @@ impl RowBuilder<'_, '_> {
         segment: &Segment,
         path: &[usize],
         bindings: &BTreeSet<ValueId>,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
     ) -> Result<Vec<Vec<usize>>, Truncation> {
         assert!(!path.is_empty() && !path.len().is_multiple_of(2));
@@ -2194,7 +2194,7 @@ impl RowBuilder<'_, '_> {
     fn fold_variations(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
     ) -> Result<FoldVariations, Truncation> {
         struct Pending<'a> {
@@ -2689,7 +2689,12 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         reason = "the seam a contract-case consumer sets; tests exercise it"
     )]
     pub(in super::super) fn set_fold_blockers(&mut self, blockers: HashSet<ProgramPointId>) {
+        assert!(
+            self.regions.is_empty() && self.entries.is_empty() && self.hammocks.is_empty(),
+            "fold blockers must be fixed before traversal"
+        );
         self.fold_blockers = blockers;
+        self.fold_blockers.extend(self.waypoint);
     }
 
     /// The points strictly between the branch and the join of a fold, sorted,
@@ -3462,6 +3467,10 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                 Err(error) => panic!("validated feasible CFG reachability failed: {error:?}"),
             }
             *states = states.saturating_add(1);
+            if self.walk_state_limit.is_some_and(|limit| *states >= limit) {
+                self.walk_limit_reached = true;
+                return Advance::Stop(Truncation::BudgetRefused);
+            }
             if (*states).is_multiple_of(256) && self.cancellation.is_cancelled() {
                 return Advance::Stop(Truncation::Cancelled);
             }
@@ -3605,12 +3614,21 @@ pub(in super::super) struct EdgeGuard {
     bytes: usize,
 }
 
+type FamilyVisitor<'a> = dyn FnMut(
+        &Segment,
+        PathParts,
+        usize,
+        &mut SemanticQueryContext<'_>,
+        &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
+    ) -> Result<(), Truncation>
+    + 'a;
+
 /// A refined family that `build_family_row` rendered. A promoted row's
 /// optional output charge is already admitted; a collapsed row still needs
 /// the caller's admission.
 enum RefinedFamilyRow {
-    Collapsed(PathParts, usize),
-    Promoted(PathParts, usize),
+    Collapsed(PathParts, usize, Option<Segment>),
+    Promoted(PathParts, usize, Option<Segment>),
 }
 
 impl<'a, 'p> RowBuilder<'a, 'p> {
@@ -4277,24 +4295,68 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         }
     }
 
+    /// Visit either an existing classified event or an explicit point target.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn visit_witness_paths(
+        &mut self,
+        target: WitnessTarget<'_>,
+        reaches_target: &Reachability<ProgramPointId>,
+        states: &mut usize,
+        semantic: &mut SemanticQueryContext<'_>,
+        account: &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
+        observe: &mut SkeletonObserver<'_>,
+    ) -> Truncation {
+        self.visit_local_paths(
+            target,
+            reaches_target,
+            states,
+            semantic,
+            account,
+            |segment, parts, bytes, semantic, account| {
+                let collapsed: Vec<_> = segment.collapsed.iter().map(|(point, _)| *point).collect();
+                let path = LocalPath {
+                    points: &segment.points,
+                    edges: &segment.edges,
+                    collapsed_branches: &collapsed,
+                    may_prior: &segment.may_prior,
+                    folds: &segment.folds,
+                    identity: parts.identity_key(),
+                };
+                let result = observe(&path, &parts, semantic, account);
+                drop(parts);
+                account.release_using(semantic, bytes);
+                result
+            },
+        )
+    }
+
     /// Enumerate the families of routes from the entry to `event_index`.
     /// `states` records work without imposing a limit. `visit` receives each
     /// family's parts and the bytes admitted for them.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn visit_local_paths(
         &mut self,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         reaches_target: &Reachability<ProgramPointId>,
         states: &mut usize,
         semantic: &mut SemanticQueryContext<'_>,
         account: &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
-        mut visit: impl FnMut(PathParts, usize),
+        mut visit: impl FnMut(
+            &Segment,
+            PathParts,
+            usize,
+            &mut SemanticQueryContext<'_>,
+            &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
+        ) -> Result<(), Truncation>,
     ) -> Truncation {
         #[cfg(test)]
         super::VALUE_FALLBACK_BRANCHES.with(|branches| branches.borrow_mut().clear());
         let sem = self.analysis.sem;
         let entry = self.analysis.control.entry_point();
-        let target = self.analysis.events[event_index].point;
+        let target = match event_index {
+            WitnessTarget::Event(index) => self.analysis.events[index].point,
+            WitnessTarget::Point(point) => point.point,
+        };
         debug_assert!(self.analysis.control.live(target));
         if !reaches_target.contains(&self.analysis.control, entry) {
             return Truncation::None;
@@ -4354,11 +4416,11 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn emit_held_families(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         env: &Env<'_>,
         states: &mut usize,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
-        visit: &mut dyn FnMut(PathParts, usize),
+        visit: &mut FamilyVisitor<'_>,
     ) -> Result<(), Truncation> {
         let mut pending: Vec<(Segment, usize)> =
             match self.split_families(segment, event_index, budget) {
@@ -4376,7 +4438,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         // Staged rows keep their charge in the budget until the caller really
         // receives them. Every early exit then drops their bytes as well, so
         // no path can leak a charge for a row the caller never saw.
-        let mut staged: Vec<(PathParts, usize)> = Vec::new();
+        let mut staged: Vec<(PathParts, usize, Option<Segment>)> = Vec::new();
         pending.reverse();
         while let Some((view, view_charge)) = pending.pop() {
             if self.cancellation.is_cancelled() {
@@ -4384,10 +4446,10 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             }
             match self.build_family_row(&view, event_index, env, states, budget) {
                 Ok(Some(row)) => {
-                    let (parts, bytes) = match row {
-                        RefinedFamilyRow::Collapsed(parts, bytes) => {
+                    let (parts, bytes, skeleton) = match row {
+                        RefinedFamilyRow::Collapsed(parts, bytes, skeleton) => {
                             match budget.admit(self, bytes) {
-                                Ok(()) => (parts, bytes),
+                                Ok(()) => (parts, bytes, skeleton),
                                 Err(Truncation::BudgetRefused) if refined => {
                                     return self.emit_unsplit_fallback(
                                         segment,
@@ -4406,9 +4468,11 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                         // A promoted row's optional output charge is already
                         // admitted; staging leaves it in the budget until
                         // delivery, exactly like a collapsed row's admission.
-                        RefinedFamilyRow::Promoted(parts, bytes) => (parts, bytes),
+                        RefinedFamilyRow::Promoted(parts, bytes, skeleton) => {
+                            (parts, bytes, skeleton)
+                        }
                     };
-                    staged.push((parts, bytes));
+                    staged.push((parts, bytes, skeleton));
                     // The row that now stands for this view is charged; the
                     // view's own storage can go and so can its charge.
                     drop(view);
@@ -4457,9 +4521,15 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                 Err(stop) => return Err(stop),
             }
         }
-        for (parts, bytes) in staged {
+        for (parts, bytes, skeleton) in staged {
             budget.retain(bytes);
-            visit(parts, bytes);
+            visit(
+                skeleton.as_ref().unwrap_or(segment),
+                parts,
+                bytes,
+                budget.semantic,
+                budget.account,
+            )?;
         }
         Ok(())
     }
@@ -4468,7 +4538,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn promote_unresolved_owner(
         &mut self,
         view: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
         pending: &mut Vec<(Segment, usize)>,
     ) -> Result<(), Truncation> {
@@ -4499,7 +4569,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn build_family_row(
         &mut self,
         view: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         env: &Env<'_>,
         states: &mut usize,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
@@ -4534,7 +4604,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             });
             let identity = self.segment_identity(selected, true);
             #[allow(unused_mut)]
-            let mut parts = self.path_parts_with_held(
+            let mut parts = self.path_parts_for_target(
                 event_index,
                 &LocalPath {
                     points: &selected.points,
@@ -4563,6 +4633,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                     if self.try_admit_promoted_output(budget, bytes) {
                         // The output admission includes the retained view; the
                         // promotion and measurement reservations are temporary.
+                        let skeleton = promoted.take();
                         drop(promoted);
                         budget.release(budget.charged - before_promotion - bytes);
                         #[cfg(test)]
@@ -4571,7 +4642,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                                 .borrow_mut()
                                 .push((before_promotion, budget.charged, bytes))
                         });
-                        return Ok(Some(RefinedFamilyRow::Promoted(parts, bytes)));
+                        return Ok(Some(RefinedFamilyRow::Promoted(parts, bytes, skeleton)));
                     }
                 } else {
                     budget.semantic.mark_execution_dependent();
@@ -4579,7 +4650,8 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             } else {
                 let bytes = super::super::summary::estimate_bytes(&parts)
                     .saturating_add(self.retained_view_bytes(selected, budget)?);
-                return Ok(Some(RefinedFamilyRow::Collapsed(parts, bytes)));
+                let skeleton = Some(attached);
+                return Ok(Some(RefinedFamilyRow::Collapsed(parts, bytes, skeleton)));
             }
             // Dropping the promoted view and every reservation acquired for it
             // leaves the original family available for admission.
@@ -4604,13 +4676,13 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn emit_unsplit_fallback(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         env: &Env<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
-        visit: &mut dyn FnMut(PathParts, usize),
+        visit: &mut FamilyVisitor<'_>,
         pending: &mut Vec<(Segment, usize)>,
         view: Segment,
-        staged: &mut Vec<(PathParts, usize)>,
+        staged: &mut Vec<(PathParts, usize, Option<Segment>)>,
     ) -> Result<(), Truncation> {
         // Free the buffers themselves, not only their contents, before the
         // refinement charge is released.
@@ -4628,10 +4700,10 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn emit_raw_fallback(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         env: &Env<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
-        visit: &mut dyn FnMut(PathParts, usize),
+        visit: &mut FamilyVisitor<'_>,
     ) -> Result<(), Truncation> {
         budget.release_refinement();
         self.drop_guard_cache(budget.account, budget.semantic);
@@ -4639,7 +4711,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         let (parts, bytes) = self.unsplit_family_parts(segment, event_index, env, budget)?;
         budget.admit(self, bytes)?;
         budget.retain(bytes);
-        visit(parts, bytes);
+        visit(segment, parts, bytes, budget.semantic, budget.account)?;
         Ok(())
     }
 
@@ -4650,7 +4722,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn unsplit_family_parts(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         env: &Env<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
     ) -> Result<(PathParts, usize), Truncation> {
@@ -4668,7 +4740,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         // This row makes no held claim, so render it through the held-aware
         // entry with empty contributions: no held evaluation, position map,
         // acquisition data or guard-cache state is allocated at all.
-        let mut parts = self.path_parts_with_held(
+        let mut parts = self.path_parts_for_target(
             event_index,
             &LocalPath {
                 points: &segment.points,
@@ -4681,14 +4753,27 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             env.full,
             (Vec::new(), Vec::new()),
         )?;
-        let record = self.event_record(event_index);
+        let (file, range) = match event_index {
+            WitnessTarget::Event(index) => {
+                let record = self.event_record(index);
+                (record.file, record.range)
+            }
+            WitnessTarget::Point(point) => {
+                let located =
+                    !super::super::analysis::mapping_is_synthetic(self.analysis.sem, point.source);
+                (
+                    located.then(|| self.path_string()),
+                    located.then(|| self.range_of(&self.analysis.span_of(point.source))),
+                )
+            }
+        };
         push_open(
             &mut parts.open,
             GuardedPathOpenKind::BudgetExceeded,
             "resident memory refused per-route held refinement; this family makes no held claim"
                 .to_owned(),
-            record.file,
-            record.range,
+            file,
+            range,
         );
         let bytes = super::super::summary::estimate_bytes(&parts)
             .saturating_add(self.retained_view_bytes(segment, budget)?);
@@ -5279,10 +5364,10 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
     fn emit_unheld_promotion(
         &mut self,
         segment: &Segment,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         env: &Env<'_>,
         budget: &mut PostWalkBudget<'_, '_, '_, '_>,
-        visit: &mut dyn FnMut(PathParts, usize),
+        visit: &mut FamilyVisitor<'_>,
     ) -> Result<bool, Truncation> {
         self.admit_held_segment_guards(segment, budget.account, budget.semantic)?;
         let collapsed: Vec<_> = segment
@@ -5297,7 +5382,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
         });
         let identity = self.segment_identity(segment, true);
         #[allow(unused_mut)]
-        let mut parts = self.path_parts(
+        let mut parts = self.path_parts_target(
             event_index,
             &LocalPath {
                 points: &segment.points,
@@ -5328,18 +5413,18 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
             return Ok(false);
         }
         budget.retain(bytes);
-        visit(parts, bytes);
+        visit(segment, parts, bytes, budget.semantic, budget.account)?;
         Ok(true)
     }
 
     fn run_walks(
         &mut self,
-        event_index: usize,
+        event_index: WitnessTarget<'_>,
         env: &Env<'_>,
         states: &mut usize,
         semantic: &mut SemanticQueryContext<'_>,
         account: &super::super::semantic::GuardedPathsResidentAccount<'_, '_>,
-        visit: &mut dyn FnMut(PathParts, usize),
+        visit: &mut FamilyVisitor<'_>,
     ) -> Truncation {
         let sem = self.analysis.sem;
         let entry = self.analysis.control.entry_point();
@@ -5495,6 +5580,12 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                     self.finish_region(finished);
                 }
                 Advance::Emit if tasks[top].region.is_none() => {
+                    if self
+                        .waypoint
+                        .is_some_and(|point| !tasks[top].seg.points.contains(&point))
+                    {
+                        continue;
+                    }
                     if self.held.has_acquisitions()
                         && (!tasks[top].seg.folds.is_empty() || !tasks[top].seg.deferred.is_empty())
                     {
@@ -5572,7 +5663,7 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                     });
                     let identity = self.segment_identity(&walk.seg, true);
                     #[allow(unused_mut)]
-                    let mut parts = match self.path_parts(
+                    let mut parts = match self.path_parts_target(
                         event_index,
                         &LocalPath {
                             points: &walk.seg.points,
@@ -5716,7 +5807,9 @@ impl<'a, 'p> RowBuilder<'a, 'p> {
                     if !self.admit_required(&mut tasks, account, semantic, bytes) {
                         break Truncation::BudgetRefused;
                     }
-                    visit(parts, bytes);
+                    if let Err(stop) = visit(&tasks[top].seg, parts, bytes, semantic, account) {
+                        break stop;
+                    }
                 }
                 Advance::Emit => {
                     // One arm of a region: charge it as it is found, so a

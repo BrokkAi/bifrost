@@ -307,8 +307,9 @@ use super::coverage::{
     RelationalObligationKind,
 };
 use super::eval::{
-    RelationalAssertionEvaluation, RelationalViolationRow, evaluate_plan_ir,
-    evaluate_plan_ir_with_file_inputs,
+    MayEvidencePolicy, RelationalAssertionEvaluation, RelationalViolationRow, ReplayInput,
+    evaluate_plan_ir, evaluate_plan_ir_with_file_inputs, evaluate_plan_ir_with_owner_inputs,
+    replay_candidate_ir, replay_candidate_ir_with_may_evidence,
 };
 use super::ir::{
     IrAggregate, IrAggregateOp, IrAssertion, IrColumn, IrCompareOp, IrEquiKey, IrJoinKind,
@@ -1302,6 +1303,7 @@ fn evaluate_owner_left(
         ExecutionMemoryBudget::unlimited(),
         Some(&evidence),
         Some(&proof),
+        MayEvidencePolicy::WithholdAsObligation,
     )
     .unwrap()
 }
@@ -1701,6 +1703,7 @@ fn owner_self_join_local_group_cut_preserves_other_group_but_global_cut_does_not
             ExecutionMemoryBudget::unlimited(),
             Some(&evidence),
             Some(&proof),
+            MayEvidencePolicy::WithholdAsObligation,
         )
         .unwrap()
     };
@@ -1824,6 +1827,7 @@ fn owner_self_join_keeps_open_rows_with_known_ordinals_as_count_witnesses() {
         ExecutionMemoryBudget::unlimited(),
         Some(&evidence),
         Some(&proof),
+        MayEvidencePolicy::WithholdAsObligation,
     )
     .unwrap();
     assert_eq!(result.violations.len(), 1, "{result:?}");
@@ -2832,6 +2836,38 @@ fn cancellation_during_assertion_discards_already_computed_violations() {
 
 /// Certainty must come from all contributing rows, not the bounded source
 /// locations retained for display. Coverage limits remain independent.
+fn evaluate_with_may_evidence(
+    plan: &RelationalPlanIr,
+    inputs: &[(&str, &[UnitRowItem], RelationCoverage)],
+    may_evidence: MayEvidencePolicy,
+) -> RelationalAssertionEvaluation {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    validate_plan_ir(plan).expect("the plan under test validates");
+    let names = inputs
+        .iter()
+        .map(|(name, _, _)| binding(name))
+        .collect::<Vec<_>>();
+    let inputs = inputs
+        .iter()
+        .zip(&names)
+        .map(|((_, rows, coverage), name)| RelationalInput {
+            binding: name,
+            rows,
+            coverage: coverage.clone(),
+        })
+        .collect::<Vec<_>>();
+    evaluate_plan_ir_with_owner_inputs(
+        plan,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::unlimited(),
+        None,
+        None,
+        may_evidence,
+    )
+    .expect("evaluation concludes")
+}
+
 #[test]
 fn may_evidence_survives_grouping_beyond_retained_representatives() {
     let mut rows = two_rows_at_one_site();
@@ -2845,8 +2881,130 @@ fn may_evidence_survives_grouping_beyond_retained_representatives() {
     });
     let mut plan = counting_plan(AssertCardinality::AtMost(0));
     plan.limits.max_representative_tuples = 1;
-    let result = evaluate(&plan, &[("arg", &rows, RelationCoverage::exhaustive())]);
+    // Definite row 0 independently exceeds AtMost(0) under default withholding,
+    // reporting only the definite count and definite representative row.
+    let definite = evaluate(&plan, &[("arg", &rows, RelationCoverage::exhaustive())]);
+    assert_eq!(definite.violations.len(), 1, "{definite:?}");
+    assert_eq!(definite.violations[0].actual, 1);
+    assert!(definite.violations[0].is_lower_bound);
+    assert_eq!(
+        definite.violations[0].certainty,
+        crate::finding::FindingCertainty::Definite
+    );
+    assert_eq!(definite.violations[0].representatives.len(), 1);
+    assert_eq!(definite.violations[0].representatives[0][0].row, 0);
+    assert!(definite.unmet_obligations.is_empty(), "{definite:?}");
+    for candidate_index in [0usize, 1usize] {
+        let replay_definite = replay_candidate_ir(
+            &plan,
+            ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[candidate_index],
+            &mut |_, _| {
+                Ok(ReplayInput {
+                    rows: rows.clone(),
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+        )
+        .expect("replay concludes");
+        assert_eq!(
+            replay_definite.outcome,
+            crate::explain::ExplanationOutcome::Satisfied,
+            "candidate {candidate_index}: {replay_definite:?}"
+        );
+    }
+    // Definite row 0 alone also discharges AtLeast(1).
+    let satisfied = evaluate(
+        &counting_plan(AssertCardinality::AtLeast(1)),
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+    );
+    assert!(satisfied.violations.is_empty(), "{satisfied:?}");
+    assert!(satisfied.unmet_obligations.is_empty(), "{satisfied:?}");
+
+    // When the definite row alone does not decide AtMost(1), withhold the verdict.
+    let boundary_plan = counting_plan(AssertCardinality::AtMost(1));
+    let withheld = evaluate(
+        &boundary_plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+    );
+    assert!(withheld.violations.is_empty());
+    assert_eq!(withheld.unmet_obligations.len(), 1);
+    assert_eq!(
+        withheld.unmet_obligations[0].kind,
+        RelationalObligationKind::VerdictRequiresWitnessedRows
+    );
+    assert!(withheld.unmet_obligations[0].withheld_may_evidence);
+    assert_eq!(
+        withheld.unmet_obligations[0].reasons,
+        vec![PolicyIncompleteReason::CapabilityIncomplete]
+    );
+    assert!(withheld.exhaustive);
+
+    let replay_withheld = replay_candidate_ir(
+        &boundary_plan,
+        ReplayInput {
+            rows: rows.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+    )
+    .expect("replay concludes");
+    assert_eq!(
+        replay_withheld.outcome,
+        crate::explain::ExplanationOutcome::Unknown,
+        "{replay_withheld:?}"
+    );
+    assert!(
+        replay_withheld.observations.iter().any(|obs| {
+            obs.reasons
+                .contains(&PolicyIncompleteReason::CapabilityIncomplete)
+                && obs.actual.contains("only may")
+                && obs.representative.is_none()
+        }),
+        "{replay_withheld:?}"
+    );
+    let replay_published = replay_candidate_ir_with_may_evidence(
+        &boundary_plan,
+        ReplayInput {
+            rows: rows.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .expect("replay concludes");
+    assert_eq!(
+        replay_published.outcome,
+        crate::explain::ExplanationOutcome::Satisfied,
+        "{replay_published:?}"
+    );
+
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
     assert_eq!(result.violations.len(), 1);
+    assert_eq!(result.violations[0].actual, 2);
+    assert!(!result.violations[0].is_lower_bound);
     assert_eq!(result.violations[0].representatives.len(), 1);
     assert_eq!(
         result.violations[0].certainty,
@@ -2860,10 +3018,179 @@ fn may_evidence_survives_grouping_beyond_retained_representatives() {
     assert!(result.exhaustive);
 
     plan.limits.max_values_per_group = 1;
-    let truncated = evaluate(&plan, &[("arg", &rows, RelationCoverage::exhaustive())]);
+    let truncated = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
     assert!(truncated.violations.is_empty());
     assert!(!truncated.unmet_obligations.is_empty());
     assert!(!truncated.exhaustive);
+}
+
+fn budgeted_may_reason_group(distinct: bool) -> RelationalAssertionEvaluation {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let rows = (0..24)
+        .map(|index| {
+            let mut row = argument("same-site", &format!("arg-{index}"), index, None, false);
+            row.fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            let mut reason = "x".repeat(if distinct { 2996 } else { 128 });
+            if distinct {
+                reason.push_str(&format!("-{index}"));
+            }
+            row.fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String(reason.into()),
+            });
+            row
+        })
+        .collect::<Vec<_>>();
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let budget = ExecutionMemoryBudget::new(64 * 1024, None);
+    super::evaluate_plan_ir_with_owner_inputs(
+        &counting_plan(AssertCardinality::AtMost(0)),
+        &inputs,
+        None,
+        budget,
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap()
+}
+
+#[test]
+#[hardwon("#20974: duplicate may reasons must be deduplicated before budgeted cloning")]
+fn duplicate_may_reasons_fit_tight_group_budget() {
+    let result = budgeted_may_reason_group(false);
+    assert!(
+        result.exhaustive && !result.memory_budget_refused,
+        "{result:?}"
+    );
+    assert_eq!(result.work.produced_groups, 1);
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Possible {
+            reasons: vec![crate::finding::CertaintyReason::MayEvidence {
+                reason: "x".repeat(128)
+            }],
+        }
+    );
+}
+
+#[test]
+#[hardwon("#20974: distinct may reasons must truncate when live payloads exceed the budget")]
+fn distinct_may_reasons_truncate_tight_group_budget() {
+    let result = budgeted_may_reason_group(true);
+    assert!(
+        result.memory_budget_refused && !result.exhaustive,
+        "{result:?}"
+    );
+    assert!(
+        result
+            .incomplete_reasons
+            .contains(&PolicyIncompleteReason::ExecutionMemoryBudget),
+        "{result:?}"
+    );
+    assert!(result.work.input_rows < 24, "{result:?}");
+}
+
+#[hardwon(
+    "#20974: aggregate :where filters isolate may uncertainty from unrelated rows in the same group"
+)]
+#[test]
+fn filtered_aggregate_may_evidence_ignores_unmatched_may_rows() {
+    use crate::definition::RowLiteral;
+    let filtered_plan = |wanted: &str, cardinality: AssertCardinality| {
+        let arg = source(0, "arg");
+        let mut agg = fold("by-site", "calls", IrAggregateOp::Count, None);
+        agg.predicates.push(IrPredicate::Compare {
+            left: column("arg", "name"),
+            op: IrCompareOp::Eq,
+            right: IrOperand::Literal(RowLiteral::String(wanted.to_string())),
+        });
+        let grouped = group(
+            1,
+            "by-site",
+            &arg,
+            vec![column("arg", "site_id")],
+            vec![agg],
+        );
+        let check = assertion("one-call", &grouped, "calls", cardinality);
+        plan(vec![arg, grouped], vec![check])
+    };
+    let mut mixed = two_rows_at_one_site();
+    mixed[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    mixed[1].fields.push(UnitRowField {
+        name: "reason".into(),
+        value: UnitRowScalar::String("unrelated may row".into()),
+    });
+    let match_definite = filtered_plan("name", AssertCardinality::Exactly(0));
+    for policy in [
+        MayEvidencePolicy::WithholdAsObligation,
+        MayEvidencePolicy::PublishAsPossible,
+    ] {
+        let result = evaluate_with_may_evidence(
+            &match_definite,
+            &[("arg", &mixed, RelationCoverage::exhaustive())],
+            policy,
+        );
+        assert_eq!(result.violations.len(), 1, "{policy:?}: {result:?}");
+        assert_eq!(
+            result.violations[0].certainty,
+            crate::finding::FindingCertainty::Definite,
+            "{policy:?}: {result:?}"
+        );
+        assert!(
+            result.unmet_obligations.is_empty(),
+            "{policy:?}: {result:?}"
+        );
+    }
+    let mut match_none = filtered_plan("other", AssertCardinality::AtLeast(1));
+    match_none.limits.max_representative_tuples = 1;
+    let may_first = vec![mixed[1].clone(), mixed[0].clone()];
+    let mixed_empty = evaluate(
+        &match_none,
+        &[("arg", &may_first, RelationCoverage::exhaustive())],
+    );
+    assert_eq!(mixed_empty.violations.len(), 1, "{mixed_empty:?}");
+    assert_eq!(
+        mixed_empty.violations[0].certainty,
+        crate::finding::FindingCertainty::Definite
+    );
+    assert_eq!(mixed_empty.violations[0].representatives.len(), 1);
+    assert_eq!(
+        mixed_empty.violations[0].representatives[0][0].row, 1,
+        "empty-aggregate definite verdict must cite the definite group row, not a leading may row: {mixed_empty:?}"
+    );
+    let mut all_may = mixed;
+    all_may[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    all_may[0].fields.push(UnitRowField {
+        name: "reason".into(),
+        value: UnitRowScalar::String("may-only group".into()),
+    });
+    let may_only_empty = evaluate(
+        &match_none,
+        &[("arg", &all_may, RelationCoverage::exhaustive())],
+    );
+    assert!(may_only_empty.violations.is_empty(), "{may_only_empty:?}");
+    assert_eq!(may_only_empty.unmet_obligations.len(), 1);
+    assert!(may_only_empty.unmet_obligations[0].withheld_may_evidence);
 }
 
 // ---------------------------------------------------------------------------
@@ -4074,7 +4401,7 @@ fn ordered_equal_one_sided_scope_agrees_across_duplicate_file_positions() {
         };
 
     let left = domain_source(0, "left", DetailedCodeQueryDomain::CallBinding);
-    let right = domain_source(1, "right", DetailedCodeQueryDomain::CallBinding);
+    let right = domain_source(1, "right", DetailedCodeQueryDomain::ProgramPoint);
     let joined = join(
         2,
         &left,
@@ -4082,17 +4409,17 @@ fn ordered_equal_one_sided_scope_agrees_across_duplicate_file_positions() {
         IrJoinKind::Inner,
         vec![IrEquiKey {
             left: column("left", "dispatch_target_count"),
-            right: column("right", "dispatch_target_count"),
+            right: column("right", "event_count"),
         }],
     );
-    // Left compares RowFile-scoped `site_id`; right compares PathScoped `program_point_id`.
+    // Left compares RowFile-scoped `site_id`; right compares PathScoped `id`.
     // Two left rows from different files share position 1 and scalar value "site-1",
-    // which must agree once same_file is false and match right's program_point_id "site-1".
+    // which must agree once same_file is false and match right's id "site-1".
     let grouped = group(
         3,
         "by-pos",
         &joined,
-        vec![column("right", "program_point_id")],
+        vec![column("right", "id")],
         vec![IrAggregate {
             name: RowAggregateName::from_str("ordered-eq").unwrap(),
             output: column("by-pos", "ordered-eq"),
@@ -4105,8 +4432,8 @@ fn ordered_equal_one_sided_scope_agrees_across_duplicate_file_positions() {
                     value: column("left", "site_id"),
                 },
                 right: super::ir::IrOrderedSequence {
-                    position: column("right", "dispatch_target_count"),
-                    value: column("right", "program_point_id"),
+                    position: column("right", "event_count"),
+                    value: column("right", "id"),
                 },
             }),
             predicates: Vec::new(),
@@ -4125,7 +4452,19 @@ fn ordered_equal_one_sided_scope_agrees_across_duplicate_file_positions() {
         call_binding_row("a.py", "site-1", "pp-a", 1),
         call_binding_row("b.py", "site-1", "pp-b", 1),
     ];
-    let right_rows = vec![call_binding_row("c.py", "other", "site-1", 1)];
+    let mut right_row = call_binding_row("c.py", "other", "site-1", 1);
+    right_row.domain = DetailedCodeQueryDomain::ProgramPoint;
+    right_row.fields = vec![
+        UnitRowField {
+            name: "id".into(),
+            value: UnitRowScalar::StableId("site-1".into()),
+        },
+        UnitRowField {
+            name: "event_count".into(),
+            value: UnitRowScalar::Integer(1),
+        },
+    ];
+    let right_rows = vec![right_row];
     let result = evaluate(
         &plan_ordered,
         &[
@@ -4550,7 +4889,7 @@ fn presence_only_ir_rejects_composed_nested_groups() {
             AssertCardinality::Exactly(0),
         )],
     );
-    assert!(!nested.is_presence_only_monotone_single_binding());
+    assert!(!nested.is_presence_only_monotone());
 
     let mut single = plan(
         vec![arg, inner.clone()],
@@ -4561,9 +4900,9 @@ fn presence_only_ir_rejects_composed_nested_groups() {
             AssertCardinality::Exactly(0),
         )],
     );
-    assert!(single.is_presence_only_monotone_single_binding());
+    assert!(single.is_presence_only_monotone());
     single.relations.push(source(2, "unused"));
-    assert!(!single.is_presence_only_monotone_single_binding());
+    assert!(single.is_presence_only_monotone());
 }
 
 #[test]
@@ -5238,4 +5577,856 @@ fn missed_row_anchor_requires_an_own_file_key_even_for_present_cross_file_ids() 
             "{domain:?}.{key}"
         );
     }
+}
+
+#[test]
+fn presence_only_ir_requires_file_isolation_and_pre_group_inner_joins() {
+    use super::ir::{FileKeyProof, OwnFileIdentity};
+    let mut left = source(0, "left");
+    let mut right = source(1, "right");
+    for (rel, name) in [(&mut left, "left"), (&mut right, "right")] {
+        let IrRelationOp::Source { schema, .. } = &mut rel.op else {
+            unreachable!()
+        };
+        schema.source_file_keys.insert(
+            column(name, "site_id"),
+            FileKeyProof {
+                identity: OwnFileIdentity::ProgramPointWireId,
+                non_null: true,
+            },
+        );
+    }
+    let edge = || {
+        vec![IrEquiKey {
+            left: column("left", "site_id"),
+            right: column("right", "site_id"),
+        }]
+    };
+    let make = |kind, on| {
+        let joined = join(2, &left, &right, kind, on);
+        let grouped = group(
+            3,
+            "by-site",
+            &joined,
+            vec![column("left", "site_id")],
+            vec![fold("by-site", "n", IrAggregateOp::Count, None)],
+        );
+        plan(
+            vec![left.clone(), right.clone(), joined, grouped.clone()],
+            vec![assertion(
+                "check",
+                &grouped,
+                "n",
+                AssertCardinality::Exactly(0),
+            )],
+        )
+    };
+    assert!(make(IrJoinKind::Inner, edge()).is_presence_only_monotone());
+    assert!(!make(IrJoinKind::Inner, Vec::new()).is_presence_only_monotone());
+    for kind in [IrJoinKind::Left, IrJoinKind::Semi, IrJoinKind::Anti] {
+        assert!(!make(kind, edge()).is_presence_only_monotone());
+    }
+    let grouped = group(
+        2,
+        "first",
+        &left,
+        vec![column("left", "site_id")],
+        vec![fold("first", "n", IrAggregateOp::Count, None)],
+    );
+    let joined = join(3, &grouped, &right, IrJoinKind::Inner, edge());
+    let final_group = group(
+        4,
+        "last",
+        &joined,
+        vec![column("left", "site_id")],
+        vec![fold("last", "n", IrAggregateOp::Count, None)],
+    );
+    let post = plan(
+        vec![left, right, grouped, joined, final_group.clone()],
+        vec![assertion(
+            "check",
+            &final_group,
+            "n",
+            AssertCardinality::Exactly(0),
+        )],
+    );
+    assert!(!post.is_presence_only_monotone());
+}
+
+#[test]
+fn nullable_program_point_inner_join_preserves_incomplete_coverage() {
+    let left = domain_source(0, "site", DetailedCodeQueryDomain::CallBinding);
+    let right = domain_source(1, "reach", DetailedCodeQueryDomain::ControlRelation);
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Inner,
+        vec![IrEquiKey {
+            left: column("site", "program_point_id"),
+            right: column("reach", "source_id"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &joined,
+        vec![column("site", "id")],
+        vec![fold("by-site", "n", IrAggregateOp::Count, None)],
+    );
+    let plan = plan(
+        vec![left, right, joined, grouped.clone()],
+        vec![assertion(
+            "check",
+            &grouped,
+            "n",
+            AssertCardinality::Exactly(0),
+        )],
+    );
+    let mut call = binding_row_at("one.js", "call", "check", 0);
+    call.domain = DetailedCodeQueryDomain::CallBinding;
+    call.fields.retain(|f| f.name.as_ref() == "id"); // No program_point_id: the production wire lookup was incomplete.
+    let mut relation = binding_row_at("one.js", "relation", "check", 0);
+    relation.domain = DetailedCodeQueryDomain::ControlRelation;
+    relation.fields = vec![UnitRowField {
+        name: "source_id".into(),
+        value: UnitRowScalar::StableId("point".into()),
+    }];
+    let result = evaluate(
+        &plan,
+        &[
+            (
+                "site",
+                &[call],
+                RelationCoverage::incomplete(vec![PolicyIncompleteReason::PartialDiscovery]),
+            ),
+            ("reach", &[relation], RelationCoverage::exhaustive()),
+        ],
+    );
+    assert!(result.violations.is_empty());
+    assert!(
+        !result.exhaustive,
+        "a null key with a producer gap must not yield a clean result: {result:#?}"
+    );
+    assert!(!result.unmet_obligations.is_empty(), "{result:#?}");
+}
+
+#[test]
+#[hardwon("#20974: terminal groups must not charge unused may reasons excluded by :where")]
+fn terminal_group_does_not_charge_excluded_may_reasons() {
+    use crate::definition::RowLiteral;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let arg = source(0, "arg");
+    let mut agg = fold("by-site", "calls", IrAggregateOp::Count, None);
+    agg.predicates.push(IrPredicate::Compare {
+        left: column("arg", "argument_index"),
+        op: IrCompareOp::Eq,
+        right: IrOperand::Literal(RowLiteral::Integer(0)),
+    });
+    let grouped = group(
+        1,
+        "by-site",
+        &arg,
+        vec![column("arg", "site_id")],
+        vec![agg],
+    );
+    let check = assertion("one-call", &grouped, "calls", AssertCardinality::AtMost(0));
+    let filtered = plan(vec![arg, grouped], vec![check]);
+    let mut rows = vec![argument("same-site", "wanted", 0, None, false)];
+    for index in 1..=24 {
+        let mut excluded = argument(
+            "same-site",
+            &format!("excluded-{index}"),
+            index,
+            None,
+            false,
+        );
+        excluded.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+        excluded.fields.push(UnitRowField {
+            name: "reason".into(),
+            value: UnitRowScalar::String(format!("{}-{index}", "x".repeat(4096)).into()),
+        });
+        rows.push(excluded);
+    }
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    // 24 excluded 4 KiB reasons live in the source relation (~108 KiB);
+    // cloning them into unused group-wide tuple.may_reasons would add ~98 KiB
+    // and exceed 160 KiB.
+    let result = super::evaluate_plan_ir_with_budget(
+        &filtered,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(160 * 1024, None),
+    )
+    .unwrap();
+    assert!(
+        result.exhaustive && !result.memory_budget_refused,
+        "{result:?}"
+    );
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Definite
+    );
+    assert!(result.unmet_obligations.is_empty(), "{result:?}");
+}
+
+#[test]
+#[hardwon("#20974: a second definite fold must not retain the first fold's scratch")]
+fn mixed_count_distinct_lower_bound_fits_tight_budget() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let mut plan = counting_plan(AssertCardinality::AtMost(0));
+    let IrRelationOp::Group { aggregates, .. } = &mut plan.relations[1].op else {
+        unreachable!();
+    };
+    aggregates[0] = fold(
+        "by-site",
+        "calls",
+        IrAggregateOp::CountDistinct,
+        Some(column("arg", "argument_index")),
+    );
+    let rows = (0..256)
+        .map(|index| {
+            let mut row = argument("same-site", &format!("id-{index}"), index, None, false);
+            if index >= 128 {
+                row.fields.push(UnitRowField {
+                    name: "certainty".into(),
+                    value: UnitRowScalar::ConstrainedEnum("possible".into()),
+                });
+                row.fields.push(UnitRowField {
+                    name: "reason".into(),
+                    value: UnitRowScalar::String("uncertain".into()),
+                });
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    // All-definite withholding performs one fold with the same zero-byte markers.
+    let definite_rows = (0..256)
+        .map(|index| argument("same-site", &format!("id-{index}"), index, None, false))
+        .collect::<Vec<_>>();
+    let definite_inputs = [RelationalInput {
+        binding: &name,
+        rows: &definite_rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let control_budget = ExecutionMemoryBudget::new(64 * 1024 * 1024, None);
+    let control = super::evaluate_plan_ir_with_owner_inputs(
+        &plan,
+        &definite_inputs,
+        None,
+        std::sync::Arc::clone(&control_budget),
+        None,
+        None,
+        MayEvidencePolicy::WithholdAsObligation,
+    )
+    .unwrap();
+    assert!(
+        control.exhaustive && !control.memory_budget_refused,
+        "{control:?}"
+    );
+    let single_fold_peak = control_budget.local_peak_bytes();
+    let second_fold_set_bytes =
+        128 * (std::mem::size_of::<(Option<RowScalar>, Option<std::sync::Arc<str>>)>() + 32);
+    // Allow bounded headroom for definite contributor rows (capped at
+    // max_representative_tuples), strictly less than keeping both distinct
+    // sets live simultaneously.
+    let independent_limit = single_fold_peak + second_fold_set_bytes / 2;
+    assert!(independent_limit < single_fold_peak + second_fold_set_bytes);
+    let budget = ExecutionMemoryBudget::new(independent_limit, None);
+    let result =
+        super::evaluate_plan_ir_with_budget(&plan, &inputs, None, std::sync::Arc::clone(&budget))
+            .unwrap();
+    assert!(
+        result.exhaustive && !result.memory_budget_refused,
+        "{result:?}"
+    );
+    assert!(budget.local_peak_bytes() <= independent_limit);
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert!(result.violations[0].is_lower_bound);
+    assert_eq!(result.violations[0].actual, 128);
+}
+
+#[test]
+#[hardwon(
+    "#20974: aggregate values above u32::MAX must compare consistently across certainty paths"
+)]
+fn max_aggregate_above_u32_max_agrees_across_certainty_paths_and_replay() {
+    let arg = source(0, "arg");
+    let grouped = group(
+        1,
+        "by-site",
+        &arg,
+        vec![column("arg", "site_id")],
+        vec![fold(
+            "by-site",
+            "max_arg",
+            IrAggregateOp::Max,
+            Some(column("arg", "argument_index")),
+        )],
+    );
+    let check = assertion(
+        "max-check",
+        &grouped,
+        "max_arg",
+        AssertCardinality::AtMost(u32::MAX),
+    );
+    let max_plan = plan(vec![arg, grouped], vec![check]);
+    let arg_with_value = |id: &str, value: u64| {
+        let mut row = argument("same-site", id, 0, None, false);
+        let field = row
+            .fields
+            .iter_mut()
+            .find(|field| field.name.as_ref() == "argument_index")
+            .expect("argument row carries argument_index");
+        field.value = UnitRowScalar::Integer(value);
+        row
+    };
+    let above_max = u64::from(u32::MAX) + 1;
+    let definite_above = arg_with_value("big", above_max);
+    let mut may_small = arg_with_value("small", 1);
+    may_small.fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    may_small.fields.push(UnitRowField {
+        name: "reason".into(),
+        value: UnitRowScalar::String("uncertain".into()),
+    });
+
+    // Definite-only rows exceeding u32::MAX must violate AtMost(u32::MAX).
+    let definite_only_rows = vec![definite_above.clone()];
+    let definite_only = evaluate_with_may_evidence(
+        &max_plan,
+        &[("arg", &definite_only_rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::WithholdAsObligation,
+    );
+    assert_eq!(definite_only.violations.len(), 1, "{definite_only:?}");
+    assert_eq!(definite_only.violations[0].actual, above_max);
+    assert!(!definite_only.violations[0].is_lower_bound);
+    assert_eq!(
+        definite_only.violations[0].certainty,
+        crate::finding::FindingCertainty::Definite
+    );
+
+    // Adding an unchanged may row must agree across both abstain and treat-may-as-finding.
+    let mixed_rows = vec![definite_above, may_small];
+    let withheld = evaluate_with_may_evidence(
+        &max_plan,
+        &[("arg", &mixed_rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::WithholdAsObligation,
+    );
+    assert_eq!(withheld.violations.len(), 1, "{withheld:?}");
+    assert_eq!(withheld.violations[0].actual, above_max);
+    assert!(withheld.violations[0].is_lower_bound);
+    assert_eq!(
+        withheld.violations[0].certainty,
+        crate::finding::FindingCertainty::Definite
+    );
+
+    let published = evaluate_with_may_evidence(
+        &max_plan,
+        &[("arg", &mixed_rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(published.violations.len(), 1, "{published:?}");
+    assert_eq!(published.violations[0].actual, above_max);
+    assert!(!published.violations[0].is_lower_bound);
+    assert!(matches!(
+        published.violations[0].certainty,
+        crate::finding::FindingCertainty::Possible { .. }
+    ));
+
+    for (rows, policy) in [
+        (&definite_only_rows, MayEvidencePolicy::WithholdAsObligation),
+        (&mixed_rows, MayEvidencePolicy::WithholdAsObligation),
+        (&mixed_rows, MayEvidencePolicy::PublishAsPossible),
+    ] {
+        let replayed = replay_candidate_ir_with_may_evidence(
+            &max_plan,
+            ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |_, _| {
+                Ok(ReplayInput {
+                    rows: rows.clone(),
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            policy,
+        )
+        .expect("replay concludes");
+        assert_eq!(
+            replayed.outcome,
+            crate::explain::ExplanationOutcome::Satisfied,
+            "{policy:?}: {replayed:?}"
+        );
+    }
+
+    // Boundary: u32::MAX itself satisfies AtMost(u32::MAX) in both eval and replay.
+    let at_max_rows = vec![arg_with_value("exact", u64::from(u32::MAX))];
+    let at_max = evaluate_with_may_evidence(
+        &max_plan,
+        &[("arg", &at_max_rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::WithholdAsObligation,
+    );
+    assert!(at_max.violations.is_empty(), "{at_max:?}");
+    let replayed_at_max = replay_candidate_ir_with_may_evidence(
+        &max_plan,
+        ReplayInput {
+            rows: at_max_rows.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: at_max_rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::WithholdAsObligation,
+    )
+    .expect("replay concludes");
+    assert_eq!(
+        replayed_at_max.outcome,
+        crate::explain::ExplanationOutcome::Failed,
+        "{replayed_at_max:?}"
+    );
+}
+
+#[test]
+#[hardwon("#20974: unasserted aggregates must not charge certainty evidence against tight budgets")]
+fn terminal_group_does_not_charge_unasserted_aggregate_may_reasons() {
+    use crate::definition::RowLiteral;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let arg = source(0, "arg");
+    let mut asserted_agg = fold("by-site", "wanted_calls", IrAggregateOp::Count, None);
+    asserted_agg.predicates.push(IrPredicate::Compare {
+        left: column("arg", "argument_index"),
+        op: IrCompareOp::Eq,
+        right: IrOperand::Literal(RowLiteral::Integer(0)),
+    });
+    let unasserted_agg = fold("by-site", "all_calls", IrAggregateOp::Count, None);
+    let grouped = group(
+        1,
+        "by-site",
+        &arg,
+        vec![column("arg", "site_id")],
+        vec![asserted_agg, unasserted_agg],
+    );
+    let check = assertion(
+        "one-call",
+        &grouped,
+        "wanted_calls",
+        AssertCardinality::AtMost(0),
+    );
+    let multi_agg_plan = plan(vec![arg, grouped], vec![check]);
+    let mut rows = vec![argument("same-site", "wanted", 0, None, false)];
+    for index in 1..=24 {
+        let mut excluded = argument(
+            "same-site",
+            &format!("excluded-{index}"),
+            index,
+            None,
+            false,
+        );
+        excluded.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+        excluded.fields.push(UnitRowField {
+            name: "reason".into(),
+            value: UnitRowScalar::String(format!("{}-{index}", "x".repeat(4096)).into()),
+        });
+        rows.push(excluded);
+    }
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    // 24 distinct 4 KiB may reasons match `all_calls` (unasserted); charging
+    // them into AggregateEvidence would add ~98 KiB and exceed 160 KiB.
+    let result = super::evaluate_plan_ir_with_budget(
+        &multi_agg_plan,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(160 * 1024, None),
+    )
+    .unwrap();
+    assert!(
+        result.exhaustive && !result.memory_budget_refused,
+        "{result:?}"
+    );
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Definite
+    );
+    assert!(result.unmet_obligations.is_empty(), "{result:?}");
+}
+
+#[test]
+#[hardwon("#20974: overlapping possible aggregates share reason payloads")]
+fn publish_possible_overlapping_asserted_aggregates_share_reasons_and_preserve_sorted_output() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let source_rel = source(0, "arg");
+    let mut first = fold("by-site", "first", IrAggregateOp::Count, None);
+    let mut second = fold("by-site", "second", IrAggregateOp::Count, None);
+    let mut third = fold("by-site", "third", IrAggregateOp::Count, None);
+    let fourth = fold("by-site", "fourth", IrAggregateOp::Count, None);
+    for (aggregate, excluded) in [(&mut first, 0), (&mut second, 2), (&mut third, 1)] {
+        aggregate.predicates.push(IrPredicate::Compare {
+            left: column("arg", "argument_index"),
+            op: IrCompareOp::Ne,
+            right: IrOperand::Literal(RowLiteral::Integer(excluded)),
+        });
+    }
+    let grouped = group(
+        1,
+        "by-site",
+        &source_rel,
+        vec![column("arg", "site_id")],
+        vec![first, second, third, fourth],
+    );
+    let checks = vec![
+        assertion("first", &grouped, "first", AssertCardinality::AtMost(0)),
+        assertion("second", &grouped, "second", AssertCardinality::AtMost(0)),
+        assertion("third", &grouped, "third", AssertCardinality::AtMost(100)),
+        assertion("fourth", &grouped, "fourth", AssertCardinality::AtMost(100)),
+    ];
+    let plan = plan(vec![source_rel, grouped], checks);
+    let rows = (0..24)
+        .map(|index| {
+            let mut row = argument("same-site", &format!("row-{index}"), index % 3, None, false);
+            row.fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            row.fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String(format!("{index:02}{}", "x".repeat(2990)).into()),
+            });
+            row
+        })
+        .collect::<Vec<_>>();
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    // 24 distinct ~3 KiB shared reasons (~73 KiB) plus owned copies for the two
+    // violating assertions (~96 KiB) fit within 192 KiB; cloning reason strings
+    // into all four overlapping asserted aggregates would exceed 280 KiB.
+    let result = super::evaluate_plan_ir_with_owner_inputs(
+        &plan,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(192 * 1024, None),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert!(
+        result.exhaustive && !result.memory_budget_refused,
+        "{result:?}"
+    );
+    assert_eq!(result.violations.len(), 2, "{result:?}");
+    for (violation, excluded) in result.violations.iter().zip([0, 2]) {
+        let expected = (0..24)
+            .filter(|index| index % 3 != excluded)
+            .map(|index| crate::finding::CertaintyReason::MayEvidence {
+                reason: format!("{index:02}{}", "x".repeat(2990)),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            violation.certainty,
+            crate::finding::FindingCertainty::Possible { reasons: expected }
+        );
+    }
+}
+
+#[test]
+#[hardwon("#20974: withholding must not retain unreferenced may reason text")]
+fn withhold_definite_lower_bound_is_invariant_to_unreferenced_may_reason_text_length() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let source_rel = source(0, "arg");
+    let grouped = group(
+        1,
+        "by-site",
+        &source_rel,
+        vec![column("arg", "site_id")],
+        vec![
+            fold("by-site", "first", IrAggregateOp::Count, None),
+            fold("by-site", "second", IrAggregateOp::Count, None),
+        ],
+    );
+    let checks = vec![
+        assertion("first", &grouped, "first", AssertCardinality::AtMost(0)),
+        assertion("second", &grouped, "second", AssertCardinality::AtMost(0)),
+    ];
+    let plan = plan(vec![source_rel, grouped], checks);
+    let run = |len: usize| {
+        let mut rows = vec![argument("same-site", "definite", 0, None, false)];
+        for index in 0..24 {
+            let mut row = argument("same-site", &format!("may-{index}"), index + 1, None, false);
+            row.fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            row.fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String(format!("{index:02}{}", "x".repeat(len - 2)).into()),
+            });
+            rows.push(row);
+        }
+        let name = binding("arg");
+        let inputs = [RelationalInput {
+            binding: &name,
+            rows: &rows,
+            coverage: RelationCoverage::exhaustive(),
+        }];
+        let budget = ExecutionMemoryBudget::new(64 * 1024, None);
+        let result = super::evaluate_plan_ir_with_owner_inputs(
+            &plan,
+            &inputs,
+            None,
+            std::sync::Arc::clone(&budget),
+            None,
+            None,
+            MayEvidencePolicy::WithholdAsObligation,
+        )
+        .unwrap();
+        assert!(
+            result.exhaustive && !result.memory_budget_refused,
+            "{result:?}"
+        );
+        assert_eq!(result.violations.len(), 2);
+        assert!(result.violations.iter().all(|v| v.is_lower_bound
+            && v.actual == 1
+            && v.certainty == crate::finding::FindingCertainty::Definite));
+        (result.violations, budget.local_peak_bytes())
+    };
+    assert_eq!(run(16), run(3000));
+}
+
+#[test]
+#[hardwon("#20974: at-least lower bounds do not need violation representatives")]
+fn at_least_definite_lower_bound_skips_unused_representatives_under_tight_budget() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let mut rows = (0..128)
+        .map(|index| argument("same-site", &format!("row-{index}"), index, None, false))
+        .collect::<Vec<_>>();
+    for index in 0..24 {
+        let mut row = argument(
+            "same-site",
+            &format!("may-{index}"),
+            index + 128,
+            None,
+            false,
+        );
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+        rows.push(row);
+    }
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let make_plan = |cardinality| {
+        let mut p = counting_plan(cardinality);
+        p.limits.max_representative_tuples = 128;
+        p
+    };
+    let at_least = make_plan(AssertCardinality::AtLeast(1));
+    let at_most = make_plan(AssertCardinality::AtMost(0));
+    let control_budget = ExecutionMemoryBudget::new(16 * 1024 * 1024, None);
+    let control = super::evaluate_plan_ir_with_budget(
+        &at_least,
+        &inputs,
+        None,
+        std::sync::Arc::clone(&control_budget),
+    )
+    .unwrap();
+    assert!(
+        control.exhaustive && control.violations.is_empty() && control.unmet_obligations.is_empty(),
+        "{control:?}"
+    );
+    let limit = control_budget.local_peak_bytes();
+    let bounded = super::evaluate_plan_ir_with_budget(
+        &at_least,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(limit, None),
+    )
+    .unwrap();
+    assert!(
+        bounded.exhaustive && bounded.violations.is_empty() && bounded.unmet_obligations.is_empty(),
+        "{bounded:?}"
+    );
+    let needs_rows = super::evaluate_plan_ir_with_budget(
+        &at_most,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(limit, None),
+    )
+    .unwrap();
+    assert!(
+        needs_rows.memory_budget_refused && !needs_rows.exhaustive,
+        "{needs_rows:?}"
+    );
+}
+
+#[test]
+#[hardwon("#20974: possible violation reason copies must obey the execution memory budget")]
+fn publish_possible_join_fanout_budgets_owned_violation_reason_copies() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let may_side = source(0, "may_side");
+    let fanout = source(1, "fanout");
+    let joined = join(
+        2,
+        &may_side,
+        &fanout,
+        IrJoinKind::Inner,
+        vec![IrEquiKey {
+            left: column("may_side", "site_id"),
+            right: column("fanout", "site_id"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-fanout",
+        &joined,
+        vec![column("fanout", "argument_index")],
+        vec![fold("by-fanout", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("no-fanout", &grouped, "calls", AssertCardinality::AtMost(0));
+    let fanout_plan = plan(vec![may_side, fanout, joined, grouped], vec![check]);
+
+    let mut may_row = argument("shared", "may-0", 0, None, false);
+    may_row.fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    may_row.fields.push(UnitRowField {
+        name: "reason".into(),
+        value: UnitRowScalar::String("r".repeat(4096).into()),
+    });
+    let may_rows = [may_row];
+    let fanout_rows = (0..32)
+        .map(|index| argument("shared", &format!("fan-{index}"), index, None, false))
+        .collect::<Vec<_>>();
+    let may_binding = binding("may_side");
+    let fanout_binding = binding("fanout");
+    let inputs = [
+        RelationalInput {
+            binding: &may_binding,
+            rows: &may_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &fanout_binding,
+            rows: &fanout_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+
+    // One 4 KiB shared reason fans out to 32 groups (~132 KiB of owned copies
+    // in violations). A 64 KiB execution budget comfortably holds the join and
+    // groups, then refuses excess possible violation copies cleanly.
+    let tight_budget = ExecutionMemoryBudget::new(64 * 1024, None);
+    let tight = super::evaluate_plan_ir_with_owner_inputs(
+        &fanout_plan,
+        &inputs,
+        None,
+        std::sync::Arc::clone(&tight_budget),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert!(
+        tight.memory_budget_refused && !tight.exhaustive,
+        "{tight:?}"
+    );
+    assert!(
+        tight
+            .incomplete_reasons
+            .contains(&PolicyIncompleteReason::ExecutionMemoryBudget),
+        "{tight:?}"
+    );
+    assert!(
+        !tight.violations.is_empty() && tight.violations.len() < 32,
+        "{tight:?}"
+    );
+    assert_eq!(
+        tight.violations.len() + tight.unmet_obligations.len(),
+        32,
+        "{tight:?}"
+    );
+    assert!(
+        tight.unmet_obligations.iter().all(|obligation| {
+            !obligation.withheld_may_evidence
+                && obligation.reasons == vec![PolicyIncompleteReason::ExecutionMemoryBudget]
+        }),
+        "{tight:?}"
+    );
+    assert!(tight_budget.local_peak_bytes() <= 64 * 1024);
+    let expected_live_bytes: usize = tight
+        .violations
+        .iter()
+        .map(|violation| match &violation.certainty {
+            crate::finding::FindingCertainty::Possible { reasons } => reasons
+                .iter()
+                .map(crate::retained::RetainedSize::retained_size)
+                .sum::<usize>(),
+            crate::finding::FindingCertainty::Definite => 0,
+        })
+        .sum();
+    assert_eq!(tight_budget.local_live_bytes(), expected_live_bytes);
+    drop(tight);
+    assert_eq!(tight_budget.local_live_bytes(), 0);
+
+    let full_budget = ExecutionMemoryBudget::new(256 * 1024, None);
+    let full = super::evaluate_plan_ir_with_owner_inputs(
+        &fanout_plan,
+        &inputs,
+        None,
+        std::sync::Arc::clone(&full_budget),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert!(full.exhaustive && !full.memory_budget_refused, "{full:?}");
+    assert_eq!(full.violations.len(), 32, "{full:?}");
+    assert!(full.unmet_obligations.is_empty(), "{full:?}");
+    assert!(full_budget.local_live_bytes() > 0);
+    drop(full);
+    assert_eq!(full_budget.local_live_bytes(), 0);
 }

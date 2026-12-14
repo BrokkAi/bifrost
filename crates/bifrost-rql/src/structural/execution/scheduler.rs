@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
+use brokk_bifrost_core::POLICY_HOST_STACK_BYTES;
 use brokk_bifrost_core::util::elapsed_ns;
 use serde::Serialize;
 
@@ -118,48 +119,53 @@ impl BoundedReadyScheduler {
             let spawn_started = Instant::now();
             let mut handles = Vec::with_capacity(workers_spawned);
             for _ in 0..workers_spawned {
-                let spawned = std::thread::Builder::new().spawn_scoped(scope, || {
-                    let mut worker_results = Vec::new();
-                    // Announce readiness, then remain blocked until the
-                    // coordinator closes setup accounting and releases every
-                    // successfully created worker together.
-                    let (start_lock, start_changed) = &start_gate;
-                    let mut start = start_lock.lock().expect("worker start gate poisoned");
-                    start.ready_workers = start.ready_workers.saturating_add(1);
-                    start_changed.notify_all();
-                    while !start.released {
-                        start = start_changed
-                            .wait(start)
-                            .expect("worker start gate poisoned while waiting");
-                    }
-                    if start.aborted {
-                        return worker_results;
-                    }
-                    drop(start);
-                    let queue_epoch = Instant::now();
-                    loop {
-                        let task = next_task.fetch_add(1, Ordering::AcqRel);
-                        if task >= task_count {
-                            break;
+                let spawned = std::thread::Builder::new()
+                    .stack_size(POLICY_HOST_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        let mut worker_results = Vec::new();
+                        // Announce readiness, then remain blocked until the
+                        // coordinator closes setup accounting and releases every
+                        // successfully created worker together.
+                        let (start_lock, start_changed) = &start_gate;
+                        let mut start = start_lock.lock().expect("worker start gate poisoned");
+                        start.ready_workers = start.ready_workers.saturating_add(1);
+                        start_changed.notify_all();
+                        while !start.released {
+                            start = start_changed
+                                .wait(start)
+                                .expect("worker start gate poisoned while waiting");
                         }
-                        queue_wait_ns.fetch_add(elapsed_ns(queue_epoch), Ordering::Relaxed);
-                        if context.run(|| cancellation.is_some_and(CancellationToken::is_cancelled))
-                        {
-                            tasks_observed_cancelled_before_start.fetch_add(1, Ordering::Relaxed);
+                        if start.aborted {
+                            return worker_results;
                         }
-                        tasks_started.fetch_add(1, Ordering::Relaxed);
-                        let now_active = active.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-                        peak_concurrency.fetch_max(now_active, Ordering::AcqRel);
-                        let task_started = Instant::now();
-                        let result = context.run(|| run_task(task));
-                        worker_task_elapsed_ns
-                            .fetch_add(elapsed_ns(task_started), Ordering::Relaxed);
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        tasks_completed.fetch_add(1, Ordering::Relaxed);
-                        worker_results.push((task, result));
-                    }
-                    worker_results
-                });
+                        drop(start);
+                        let queue_epoch = Instant::now();
+                        loop {
+                            let task = next_task.fetch_add(1, Ordering::AcqRel);
+                            if task >= task_count {
+                                break;
+                            }
+                            queue_wait_ns.fetch_add(elapsed_ns(queue_epoch), Ordering::Relaxed);
+                            if context
+                                .run(|| cancellation.is_some_and(CancellationToken::is_cancelled))
+                            {
+                                tasks_observed_cancelled_before_start
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            tasks_started.fetch_add(1, Ordering::Relaxed);
+                            let now_active =
+                                active.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+                            peak_concurrency.fetch_max(now_active, Ordering::AcqRel);
+                            let task_started = Instant::now();
+                            let result = context.run(|| run_task(task));
+                            worker_task_elapsed_ns
+                                .fetch_add(elapsed_ns(task_started), Ordering::Relaxed);
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            tasks_completed.fetch_add(1, Ordering::Relaxed);
+                            worker_results.push((task, result));
+                        }
+                        worker_results
+                    });
                 match spawned {
                     Ok(handle) => handles.push(handle),
                     Err(error) => {
@@ -231,6 +237,18 @@ impl BoundedReadyScheduler {
 mod tests {
     use super::*;
 
+    #[inline(never)]
+    fn consume_stack(depth: usize) -> usize {
+        let frame = [0_u8; 64 * 1024];
+        let result = if depth == 0 {
+            0
+        } else {
+            consume_stack(depth - 1)
+        };
+        std::hint::black_box(&frame);
+        result + usize::from(frame[depth % frame.len()])
+    }
+
     #[test]
     fn dispatch_is_bounded_and_results_are_in_task_order() {
         let barrier = Barrier::new(2);
@@ -247,5 +265,15 @@ mod tests {
         assert_eq!(run.profile.tasks_started, 4);
         assert_eq!(run.profile.tasks_completed, 4);
         assert_eq!(run.profile.peak_concurrency, 2);
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20580: policy coordinator and RQL scheduler workers ran evaluation on default 2 MiB stacks below the #4573 host stack contract"
+    )]
+    #[test]
+    fn scheduler_workers_have_the_host_evaluation_stack() {
+        let run = BoundedReadyScheduler::new(2).run(2, None, |_| consume_stack(40));
+        assert_eq!(run.results, [0, 0]);
+        assert_eq!(run.profile.workers_spawned, 2);
     }
 }

@@ -52,6 +52,7 @@ mod native_navigation_tests {
         .file("src/lib.rs", source)
         .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         (fixture, analyzer)
     }
 

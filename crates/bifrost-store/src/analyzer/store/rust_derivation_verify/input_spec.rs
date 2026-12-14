@@ -189,7 +189,7 @@ pub const NON_COLUMN_INPUTS: &[NonColumnInput] = &[
     },
     NonColumnInput {
         name: "scheduled units and live topology selection",
-        verified_by: "temp.rust_schedule_live, copied into a verification pass",
+        verified_by: "the immutable frozen topology selection shared by both attempts",
     },
     NonColumnInput {
         name: "workspace snapshot (generation and revision)",

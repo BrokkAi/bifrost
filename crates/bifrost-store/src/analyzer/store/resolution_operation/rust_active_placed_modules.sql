@@ -37,23 +37,24 @@ GROUP BY membership.mount_ordinal,membership.reason,membership.blob_id,membershi
 -- A group must contain an Active view; all-Inactive keeps the old global proof.
 HAVING MAX(membership.activation)=1
  AND MIN(CASE membership.activation WHEN 0 THEN 1 WHEN 1 THEN
+-- Seek the walk row by the occurrence, rather than scanning rows for each summary.
 EXISTS (
     SELECT 1 FROM main.rust_resolution_unit_summary_walk_occurrences AS parent
-    JOIN main.rust_resolution_unit_summary_walk_rows AS parent_row
+    CROSS JOIN main.rust_resolution_unit_summary_walk_rows AS parent_row
      ON parent_row.summary_id=parent.summary_id AND parent_row.walk_ordinal=parent.walk_ordinal
     WHERE parent.summary_id=membership.summary_id AND parent.rel_path=membership.persisted_relative_path
      AND parent_row.placement<>'inline' AND parent_row.source_oid=membership.blob_oid
      AND parent_row.parse_variant=membership.parse_variant)
    AND NOT EXISTS (
     SELECT 1 FROM main.rust_resolution_unit_summary_walk_occurrences AS parent
-    JOIN main.rust_resolution_unit_summary_walk_rows AS parent_row
+    CROSS JOIN main.rust_resolution_unit_summary_walk_rows AS parent_row
      ON parent_row.summary_id=parent.summary_id AND parent_row.walk_ordinal=parent.walk_ordinal
     WHERE parent.summary_id=membership.summary_id AND parent.rel_path=membership.persisted_relative_path
      AND parent_row.placement<>'inline' AND parent_row.source_oid=membership.blob_oid
      AND parent_row.parse_variant=membership.parse_variant
      AND NOT EXISTS (
       SELECT 1 FROM main.rust_resolution_unit_summary_walk_occurrences AS child
-      JOIN main.rust_resolution_unit_summary_walk_rows AS child_row
+      CROSS JOIN main.rust_resolution_unit_summary_walk_rows AS child_row
        ON child_row.summary_id=child.summary_id AND child_row.walk_ordinal=child.walk_ordinal
       JOIN temp.surface_dense AS surface
        ON surface.blob_id=membership.blob_id AND surface.id_space=2

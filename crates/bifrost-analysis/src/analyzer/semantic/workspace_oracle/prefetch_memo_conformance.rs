@@ -29,6 +29,9 @@ pub fn concrete_prefetch_memo_completion() {
                 &std::collections::BTreeSet::from([Language::Rust]),
             )
             .unwrap();
+            // This fixture drives declaration lookup below the host
+            // ensure-resolution choke point.
+            crate::test_support::ensure_workspace_resolution(&workspace);
             let analyzer = workspace.analyzer();
             let caller = analyzer
                 .search_definitions("run", false)

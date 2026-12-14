@@ -433,6 +433,7 @@ fn definition_outcome_key_reuses_declaration_context() {
     let fixture =
         AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn target() {}\n")]);
     let analyzer = fixture.analyzer.analyzer();
+    crate::engine_tests::ensure_test_analyzer_resolution(analyzer);
     let unit = analyzer
         .search_definitions("target", false)
         .into_iter()

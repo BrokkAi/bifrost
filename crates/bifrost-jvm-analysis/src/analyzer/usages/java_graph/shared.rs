@@ -234,10 +234,33 @@ impl JavaQueryResolver<'_> {
                     "JavaUsageGraphStrategy",
                 );
             }
-            let cache_key =
-                java_evidence_cache_key(analyzer, file, std::slice::from_ref(target), &spec);
+            let (cache_key, stopped) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                    analyzer,
+                    || java_evidence_cache_key(analyzer, file, std::slice::from_ref(target), &spec),
+                );
+            if stopped {
+                super::record_stopped_graph_work(
+                    analyzer,
+                    target,
+                    &usages,
+                    scan_scope.max_unproven(),
+                    max_usages,
+                );
+                return GraphUsageOutcome::fallback_safe(
+                    target.fq_name(),
+                    GraphFailureReason::MissingAnalyzerCapability(
+                        "JVM external provider is not prepared",
+                    ),
+                    "JavaUsageGraphStrategy",
+                );
+            }
             if let (Some(caches), Some((key, content))) = (analyzer.snapshot_caches(), cache_key) {
-                match caches.usage_evidence().acquire(
+                let (acquisition, stopped) =
+                    brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                        analyzer,
+                        || {
+                            caches.usage_evidence().acquire(
                     analyzer,
                     key,
                     cancellation,
@@ -248,7 +271,7 @@ impl JavaQueryResolver<'_> {
                                 cancellation,
                             )
                         });
-                        let evidence = build_java_file_cache_evidence(
+                        let (evidence, stopped) = brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || build_java_file_cache_evidence(
                             relational_session,
                             analyzer,
                             self.java,
@@ -257,7 +280,13 @@ impl JavaQueryResolver<'_> {
                             &spec,
                             &return_caches,
                             cancellation,
-                        );
+                        ));
+                        if stopped {
+                            if let brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Complete(evidence) = evidence {
+                                merge_java_cached_file_evidence(&evidence, &mut usages);
+                            }
+                            return brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Omitted(brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceOmission::Failed);
+                        }
                         match evidence {
                             brokk_bifrost_analysis::analyzer::usages::usage_evidence_cache::UsageEvidenceBuildOutcome::Complete(_)
                                 if scope.store_error().is_some() =>
@@ -276,7 +305,26 @@ impl JavaQueryResolver<'_> {
                             )
                             .is_ok()
                     },
-                ) {
+                )
+                        },
+                    );
+                if stopped {
+                    super::record_stopped_graph_work(
+                        analyzer,
+                        target,
+                        &usages,
+                        scan_scope.max_unproven(),
+                        max_usages,
+                    );
+                    return GraphUsageOutcome::fallback_safe(
+                        target.fq_name(),
+                        GraphFailureReason::MissingAnalyzerCapability(
+                            "JVM external provider is not prepared",
+                        ),
+                        "JavaUsageGraphStrategy",
+                    );
+                }
+                match acquisition {
                     UsageEvidenceCacheAcquisition::Ready {
                         evidence,
                         lifecycle,
@@ -355,16 +403,41 @@ impl JavaQueryResolver<'_> {
                         cancellation,
                     )
                 });
-                let evidence = build_java_file_usage_evidence(
-                    relational_session,
-                    analyzer,
-                    self.java,
-                    token,
-                    file,
-                    &spec,
-                    &return_caches,
-                    cancellation,
-                );
+                let (evidence, stopped) =
+                    brokk_bifrost_analysis::analyzer::i_analyzer::capture_provider_stop_during(
+                        analyzer,
+                        || {
+                            build_java_file_usage_evidence(
+                                relational_session,
+                                analyzer,
+                                self.java,
+                                token,
+                                file,
+                                &spec,
+                                &return_caches,
+                                cancellation,
+                            )
+                        },
+                    );
+                if stopped {
+                    if let JavaFileEvidenceBuildOutcome::Complete(evidence) = evidence {
+                        merge_java_file_evidence(evidence, &mut usages);
+                    }
+                    super::record_stopped_graph_work(
+                        analyzer,
+                        target,
+                        &usages,
+                        scan_scope.max_unproven(),
+                        max_usages,
+                    );
+                    return GraphUsageOutcome::fallback_safe(
+                        target.fq_name(),
+                        GraphFailureReason::MissingAnalyzerCapability(
+                            "JVM external provider is not prepared",
+                        ),
+                        "JavaUsageGraphStrategy",
+                    );
+                }
                 match evidence {
                     JavaFileEvidenceBuildOutcome::Complete(evidence) => {
                         if scope.store_error().is_some() {

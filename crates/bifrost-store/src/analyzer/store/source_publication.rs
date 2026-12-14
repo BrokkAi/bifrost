@@ -44,10 +44,19 @@ impl SourceReadPublication {
     pub(super) fn withdraw(self, store: &AnalyzerStore) -> Result<()> {
         let key = self.key;
         let withdrawal_epoch = store.conn.withdrawal_epoch();
+        let rust_epochs = (key.lang == "rust").then(|| store.conn.rust_resolution_epoch());
         store.conn.execute(move |conn| {
             // Mark the entire transaction, including commit, as in flight.
             let _withdrawal = super::writer::WriteEpoch::begin(&withdrawal_epoch);
+            let mut _rust_write = None;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(epochs) = &rust_epochs {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM blob_meta WHERE blob_id=?1 AND publication_witness IS ?2 AND is_complete=1 AND EXISTS(SELECT 1 FROM blobs WHERE id=?1 AND blob_oid=?3 AND lang=?4 AND parse_variant=?5 AND generation=?6))",
+                    params![self.blob_id, self.witness, key.oid.to_string(), key.lang, key.variant, self.generation.get()], |row| row.get(0),
+                )?;
+                if exists { _rust_write = Some(super::writer::enter_rust_blob_write_guard(&tx, epochs, &[key.oid.to_string()], None, super::writer::UnreferencedRustBlobGuard::Global)?); }
+            }
             let withdrawn = tx.execute(
                 "UPDATE blob_meta SET is_complete = 0
                  WHERE blob_id = ?1 AND publication_witness IS ?2 AND is_complete = 1
@@ -472,6 +481,8 @@ fn replacement_cost(
             counters
                 .replacement_fallbacks
                 .fetch_add(1, Ordering::SeqCst);
+            #[cfg(any(test, feature = "test-support"))]
+            let _audit = super::test_support::enter_existing_blob_cost_audit_scope();
             let mut statement = tx.prepare_cached(persisted_blob_mutation_cost_fallback_sql())?;
             persisted_blob_mutation_cost_fallback_statement(&mut statement, &blob.key)?
         }
@@ -522,12 +533,102 @@ impl SourceReplacement<'_, '_> {
     }
 }
 
+pub(super) fn guard_rust_publication_plans(
+    tx: &Transaction<'_>,
+    plans: &[PublicationPlan<'_, '_>],
+    epochs: Option<&super::writer::RustResolutionEpochs>,
+    owner_workspace: Option<&super::WorkspaceId>,
+) -> Result<Option<super::writer::RustResolutionWriteGuard>> {
+    let Some(epochs) = epochs else {
+        return Ok(None);
+    };
+    let mut fresh = std::collections::HashSet::new();
+    let mut existing = std::collections::HashSet::new();
+    for plan in plans {
+        match &plan.write {
+            PublicationWrite::Source(source) if source.prepared.key.lang == "rust" => {
+                if plan.known_damaged() || source.replaces_existing {
+                    return Ok(Some(epochs.enter_global()));
+                }
+                fresh.insert(source.prepared.key.oid.to_string());
+            }
+            PublicationWrite::PinnedDerived {
+                products,
+                replacement,
+            } if products.source().key().lang == "rust" => {
+                if plan.known_damaged() {
+                    return Ok(Some(epochs.enter_global()));
+                }
+                if replacement.writes_resolution()
+                    || (products.has_resolution()
+                        && !surface_relations::surface_set_current(
+                            tx,
+                            products.source().blob_id(),
+                            "rust",
+                        )?)
+                {
+                    existing.insert(products.source().key().oid.to_string());
+                }
+            }
+            PublicationWrite::AdoptedDerived {
+                prepared,
+                source,
+                replacement,
+            } if source.key().lang == "rust" => {
+                if plan.known_damaged() {
+                    return Ok(Some(epochs.enter_global()));
+                }
+                if replacement.writes_resolution()
+                    || (prepared.resolution.is_some()
+                        && !surface_relations::surface_set_current(tx, source.blob_id(), "rust")?)
+                {
+                    existing.insert(source.key().oid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if fresh.is_empty() && existing.is_empty() {
+        return Ok(None);
+    }
+    let mut ids = owner_workspace.cloned().into_iter().collect::<Vec<_>>();
+    for oid in fresh.union(&existing) {
+        if super::writer::rust_blob_has_carried_consumers(tx, oid)? {
+            return Ok(Some(epochs.enter_global()));
+        }
+    }
+    for oid in &existing {
+        let mounted = super::writer::rust_blob_mounted_workspaces(tx, oid)?;
+        if mounted.is_empty() && owner_workspace.is_none() {
+            return Ok(Some(epochs.enter_global()));
+        }
+        ids.extend(mounted);
+    }
+    for oid in &fresh {
+        ids.extend(super::writer::rust_blob_mounted_workspaces(tx, oid)?);
+    }
+    if ids.is_empty() {
+        Ok(Some(super::writer::enter_rust_blob_write_guard(
+            tx,
+            epochs,
+            &[],
+            None,
+            super::writer::UnreferencedRustBlobGuard::AnyOnly,
+        )?))
+    } else {
+        Ok(Some(epochs.enter_workspaces(&ids)))
+    }
+}
+
 /// Selected content admission uses the same planner as ordinary persistence.
 /// Owner validation and the transaction belong to resolution_publication.
 pub(super) fn publish_selected_source_tx(
     tx: &Transaction<'_>,
     prepared: &PreparedParsedBlobRows,
     cancellation: &CancellationToken,
+    owner_workspace: &super::WorkspaceId,
+    epochs: Option<&super::writer::RustResolutionEpochs>,
+    rust_write: &mut Vec<super::writer::RustResolutionWriteGuard>,
 ) -> Result<(i64, bool)> {
     let fragments = prepared.publication_fragments();
     // Unlike the ordinary batch, this envelope is already one source plus
@@ -539,6 +640,9 @@ pub(super) fn publish_selected_source_tx(
     }));
     let plans = prepare_publication_plans(tx, &fragments, &PreparedWriteCounters::default())?;
     let known_damaged = plans.iter().any(PublicationPlan::known_damaged);
+    if let Some(guard) = guard_rust_publication_plans(tx, &plans, epochs, Some(owner_workspace))? {
+        rust_write.push(guard);
+    }
     let rust_oids = plans
         .iter()
         .filter_map(PublicationPlan::rust_source_oid)
@@ -577,8 +681,14 @@ pub(super) const INVALIDATE_RUST_HEAD_ATTEMPTS_SQL: &str = "
 
 pub(super) fn invalidate_rust_head_attempts(tx: &Transaction<'_>, oids: &[String]) -> Result<()> {
     if !oids.is_empty() {
-        tx.prepare_cached(INVALIDATE_RUST_HEAD_ATTEMPTS_SQL)?
-            .execute([serde_json::to_string(oids).expect("blob keys serialize")])?;
+        let bump = || {
+            tx.prepare_cached(INVALIDATE_RUST_HEAD_ATTEMPTS_SQL)?
+                .execute([serde_json::to_string(oids).expect("blob keys serialize")])
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_support::with_rust_head_parsed_seq_bump_audit_scope(bump)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        bump()?;
     }
     Ok(())
 }
@@ -629,6 +739,11 @@ fn withdraw_replaced_source(
     }
     // The delete below cascades away the old row's unit summary members, exports
     // and imports, so the summaries that listed it stop being live first.
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::with_existing_blob_withdrawal_audit_scope(|| {
+        unit_summaries::withdraw_versions_of_replaced_blob(tx, oid, lang, key.variant)
+    })?;
+    #[cfg(not(any(test, feature = "test-support")))]
     unit_summaries::withdraw_versions_of_replaced_blob(tx, oid, lang, key.variant)?;
     csharp_compilation::extent::before_blob_delete(tx, key)?;
     // Only C# blobs carry condition symbols (asserted at the insert below), so
@@ -647,26 +762,34 @@ fn withdraw_replaced_source(
     }
     {
         let _cascade = sealed_families::CascadeDelete::new(tx);
-        let removed = sealed_families::prepare_cached(
-            tx,
-            "DELETE FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3
-             RETURNING generation",
-        )?
-        .query_map(params![oid, lang, key.variant], |row| row.get::<_, i64>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| {
-            if replacement_id.is_some()
-                && error.sqlite_error().is_some_and(|sqlite| {
-                    sqlite.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+        let delete_blob = || -> Result<Vec<i64>> {
+            let mut delete = sealed_families::prepare_cached(
+                tx,
+                "DELETE FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3\n             RETURNING generation",
+            )?;
+            let rows =
+                delete.query_map(params![oid, lang, key.variant], |row| row.get::<_, i64>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| {
+                    if replacement_id.is_some()
+                        && error.sqlite_error().is_some_and(|sqlite| {
+                            sqlite.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+                        })
+                    {
+                        StoreError::corrupt(format!(
+                            "cannot replace stale Rust blob {oid}: an FK referrer remains: {error}"
+                        ))
+                    } else {
+                        error.into()
+                    }
                 })
-            {
-                StoreError::corrupt(format!(
-                    "cannot replace stale Rust blob {oid}: an FK referrer remains: {error}"
-                ))
-            } else {
-                error.into()
-            }
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let removed = super::test_support::with_existing_blob_withdrawal_audit_scope(|| {
+            super::test_support::with_blob_cascade_prepare_audit_scope(delete_blob)
         })?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let removed = delete_blob()?;
         // The delete cascaded away the name rows of every file version that
         // mounts the old row, whether or not this publication restores the blob.
         for removed_generation in removed {
@@ -700,14 +823,30 @@ fn write_prepared_blob_rows_tx(
     } else {
         (Vec::new(), None)
     };
-    tx.prepare_cached(rust_crates::REINSERT_BLOB_SQL)?
-        .execute(params![
-            previous_blob,
-            oid,
-            lang,
-            generation.0,
-            blob.key.variant
-        ])?;
+    let insert_blob = || -> Result<()> {
+        tx.prepare_cached(rust_crates::REINSERT_BLOB_SQL)?
+            .execute(params![
+                previous_blob,
+                oid,
+                lang,
+                generation.0,
+                blob.key.variant
+            ])?;
+        Ok(())
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    if publication.replaces_existing {
+        super::test_support::with_existing_blob_withdrawal_audit_scope(|| {
+            super::test_support::with_blob_cascade_prepare_audit_scope(insert_blob)
+        })?;
+    } else {
+        super::test_support::execute_reinsert_blob_under_audit(
+            tx,
+            params![previous_blob, oid, lang, generation.0, blob.key.variant],
+        )?;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    insert_blob()?;
     let blob_id = tx.last_insert_rowid();
     // The BlobRows tables, and the source and resolution families below, are
     // written only for a blob whose publication is still being built. The
@@ -1002,7 +1141,7 @@ fn write_prepared_blob_rows_tx(
         lang,
         usize_to_i64(blob.type_identifiers.len())?
     ])?;
-    tx.prepare_cached(
+    source_facts::prepare_source_admission(tx,
         "INSERT OR IGNORE INTO blob_meta(
            blob_id, lang, contains_tests, content_package, stored_unit_count,
            range_count, signature_count, signature_metadata_count, supertype_count,
@@ -1150,6 +1289,52 @@ fn write_prepared_blob_rows_tx(
 mod withdrawal_epoch_tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#3737: withdrawing a sealed Rust source invalidates sibling placement epochs only once"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "inspect the exact source witness in a withdrawal regression"
+    )]
+    fn rust_sealed_source_withdrawal_invalidates_sibling_epochs_once() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let oid = git2::Oid::from_str(&"a".repeat(40)).unwrap();
+        store.conn.execute_fixture(move |conn| conn.execute_batch(&format!(
+            "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,'{oid}','rust',0);
+             INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version) VALUES(1,'rust',0,'',0,0,0,0,0,0,0,0,1,1);
+             INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,zeroblob(32),'complete');
+             INSERT INTO rust_placement_root_route_seals VALUES(1,'src/a.rs',1,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,0,0,0);"
+        )).unwrap());
+        let key = BlobKey::unvaried(oid, "rust");
+        let capture = || {
+            let conn = store.read_conn().unwrap();
+            SourceReadPublication::capture(&conn, &key, GenerationId::from_persisted(0))
+                .unwrap()
+                .unwrap()
+        };
+        let first = capture();
+        let stale = capture();
+        let a = WorkspaceId("a".repeat(64));
+        let b = WorkspaceId("b".repeat(64));
+        let a_before = store.rust_resolution_write_epoch_for_workspace(&a).unwrap();
+        let b_before = store.rust_resolution_write_epoch_for_workspace(&b).unwrap();
+        first.withdraw(&store).unwrap();
+        let a_after = store.rust_resolution_write_epoch_for_workspace(&a).unwrap();
+        let b_after = store.rust_resolution_write_epoch_for_workspace(&b).unwrap();
+        assert_ne!(a_before, a_after);
+        assert_ne!(b_before, b_after);
+        stale.withdraw(&store).unwrap();
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&a),
+            Some(a_after)
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&b),
+            Some(b_after)
+        );
+    }
 
     #[test]
     #[hardwon("#17647: source withdrawal must invalidate every handle of its backing store")]

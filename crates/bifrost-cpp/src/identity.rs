@@ -760,13 +760,12 @@ pub struct CppReconciledGroup {
 impl CppReconciledGroup {
     pub fn allocated_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
-        let mut bytes = allocation_size(self.by_name.capacity().saturating_mul(
-            2 * std::mem::size_of::<(String, Arc<CppReconciledDefinitionIndex>)>() + 1,
-        ))
-        .saturating_add(allocation_size(
-            self.canonical_of
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(CodeUnit, CodeUnit)>() + 1),
+        let mut bytes = crate::allocated_cpp_table_bytes::<(
+            String,
+            Arc<CppReconciledDefinitionIndex>,
+        )>(self.by_name.capacity())
+        .saturating_add(crate::allocated_cpp_table_bytes::<(CodeUnit, CodeUnit)>(
+            self.canonical_of.capacity(),
         ));
         for (name, index) in &self.by_name {
             bytes = bytes
@@ -775,17 +774,11 @@ impl CppReconciledGroup {
                     std::mem::size_of::<CppReconciledDefinitionIndex>()
                         + 2 * std::mem::size_of::<usize>(),
                 ))
-                .saturating_add(allocation_size(
-                    index
-                        .rekeyed
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CodeUnit>()),
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(
+                    &index.rekeyed,
                 ))
-                .saturating_add(allocation_size(
-                    index
-                        .provisional_of
-                        .capacity()
-                        .saturating_mul(2 * std::mem::size_of::<(CodeUnit, CodeUnit)>() + 1),
+                .saturating_add(crate::allocated_cpp_table_bytes::<(CodeUnit, CodeUnit)>(
+                    index.provisional_of.capacity(),
                 ));
             for unit in &index.rekeyed {
                 bytes = bytes.saturating_add(unit.allocated_bytes());
@@ -906,27 +899,17 @@ pub struct CppReconcileCandidates {
 impl CppReconcileCandidates {
     pub fn allocated_bytes(&self) -> usize {
         use brokk_bifrost_core::allocation_size::allocation_size;
-        let mut bytes = allocation_size(
-            self.all
-                .capacity()
-                .saturating_mul(std::mem::size_of::<CodeUnit>()),
-        )
-        .saturating_add(allocation_size(
-            self.by_owner_terminal
-                .capacity()
-                .saturating_mul(2 * std::mem::size_of::<(String, Vec<CodeUnit>)>() + 1),
-        ));
+        let mut bytes = brokk_bifrost_core::hash::allocated_vec_slot_bytes(&self.all)
+            .saturating_add(crate::allocated_cpp_table_bytes::<(String, Vec<CodeUnit>)>(
+                self.by_owner_terminal.capacity(),
+            ));
         for unit in &self.all {
             bytes = bytes.saturating_add(unit.allocated_bytes());
         }
         for (name, units) in &self.by_owner_terminal {
             bytes = bytes
                 .saturating_add(allocation_size(name.capacity()))
-                .saturating_add(allocation_size(
-                    units
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<CodeUnit>()),
-                ));
+                .saturating_add(brokk_bifrost_core::hash::allocated_vec_slot_bytes(units));
             for unit in units {
                 bytes = bytes.saturating_add(unit.allocated_bytes());
             }

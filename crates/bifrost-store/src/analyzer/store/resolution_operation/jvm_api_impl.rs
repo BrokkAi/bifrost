@@ -47,7 +47,12 @@ impl<'store: 'input, 'input> JvmSelectedOperation<'input>
         &self,
         source_language: Language,
         caller_path: &str,
-    ) -> Result<JvmImportContextSnapshotKey> {
+    ) -> Result<
+        std::result::Result<
+            JvmImportContextSnapshotKey,
+            brokk_bifrost_resolution::operation::services::ExternalInventoryStop,
+        >,
+    > {
         SelectedResolutionOperation::jvm_import_context_snapshot_key(
             self,
             source_language,

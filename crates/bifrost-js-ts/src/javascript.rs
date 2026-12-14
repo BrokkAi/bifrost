@@ -19,10 +19,7 @@ use crate::imports::{
 use crate::model::*;
 use crate::parse::flow_dialect_blocks_extraction;
 use crate::primary::{JsTsParsedFile, StructuralOwnerClaim};
-use crate::syntax::{
-    expression_preserves_parameter_shape, function_returns_parameter_shape,
-    js_program_is_external_module, parameter_name_at_index,
-};
+use crate::syntax::{function_returns_parameter_shape, js_program_is_external_module};
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
 use brokk_bifrost_core::analyzer::model::{CodeUnit, ParameterMetadata, SignatureMetadata};
@@ -827,90 +824,24 @@ fn js_call_preserves_object_argument_shape(
         call,
         source,
         argument_index,
-        js_call_object_argument_shape_preservation(call, source, argument_index),
+        JS_SHAPE_DIALECT.call_shape(call, call, source, argument_index),
     )
 }
 
-fn js_call_object_argument_shape_preservation(
-    call: Node<'_>,
-    source: &str,
-    argument_index: usize,
-) -> ShapePreservation {
-    let Some(callee_name) = call_identifier_name(call, source) else {
-        return ShapePreservation::Unknown;
+const JS_SHAPE_DIALECT: crate::shape_preservation::ShapeDialect =
+    crate::shape_preservation::ShapeDialect {
+        boundary_kinds: &[
+            "function_declaration",
+            "function_expression",
+            "arrow_function",
+            "method_definition",
+            "class_declaration",
+            "class",
+        ],
+        parameter_name: js_parameter_label_node,
+        unwrap_expression: |node| Some(node),
+        text_matches: |node, source, name| node_text(node, source).trim() == name,
     };
-    js_source_function_preserves_parameter_shape(call, source, &callee_name, argument_index)
-}
-
-fn js_source_function_preserves_parameter_shape(
-    anchor: Node<'_>,
-    source: &str,
-    function_name: &str,
-    parameter_index: usize,
-) -> ShapePreservation {
-    source_function_shape_preservation(anchor, source, function_name, |function| {
-        js_function_node_preserves_parameter_shape(function, source, parameter_index)
-    })
-}
-
-fn js_function_node_preserves_parameter_shape(
-    function: Node<'_>,
-    source: &str,
-    parameter_index: usize,
-) -> bool {
-    let Some(parameter_name) = js_function_parameter_name(function, source, parameter_index) else {
-        return false;
-    };
-    if function.kind() == "arrow_function"
-        && let Some(body) = function.child_by_field_name("body")
-        && js_expression_preserves_parameter_shape(body, source, &parameter_name)
-    {
-        return true;
-    }
-    js_function_returns_parameter_shape(function, function.id(), source, &parameter_name)
-}
-
-fn js_function_parameter_name(
-    function: Node<'_>,
-    source: &str,
-    parameter_index: usize,
-) -> Option<String> {
-    parameter_name_at_index(function, source, parameter_index, js_parameter_label_node)
-}
-
-fn js_function_returns_parameter_shape(
-    node: Node<'_>,
-    root_id: usize,
-    source: &str,
-    parameter_name: &str,
-) -> bool {
-    function_returns_parameter_shape(
-        node,
-        root_id,
-        |kind| {
-            matches!(
-                kind,
-                "function_declaration"
-                    | "function_expression"
-                    | "arrow_function"
-                    | "method_definition"
-                    | "class_declaration"
-                    | "class"
-            )
-        },
-        |expression| js_expression_preserves_parameter_shape(expression, source, parameter_name),
-    )
-}
-
-fn js_expression_preserves_parameter_shape(
-    expression: Node<'_>,
-    source: &str,
-    parameter_name: &str,
-) -> bool {
-    expression_preserves_parameter_shape(expression, parameter_name, Some, |node, name| {
-        node_text(node, source).trim() == name
-    })
-}
 
 fn visit_js_return_object_literal_properties(
     file: &ProjectFile,

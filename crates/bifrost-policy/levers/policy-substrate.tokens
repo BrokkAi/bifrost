@@ -1080,5 +1080,91 @@
 20160-ruby-mixin-lexical-binding
 14198-no-spurious-semantic-provider-reason
 17811-rust-structural-auto-traits-primitives-ptrs-box
+
+# Call-relation read-cause diagnostic text changed; AssertFileProduct.diagnostics and policy evaluation rows persist it.
+20094-call-relation-read-cause-labels
+
+# Call-relation operand diagnostic text persists in policy products.
+20094-call-relation-operand-labels
+# #9853: access-filtered members cannot certify absence; private Rust fields now report incomplete.
+9853-access-filtered-absence
+# #17240: Scala external calls from the selected native answer carry the selected member identity, so model consumers bind the exact overload record instead of the family layout (as Kotlin did in #17165).
+17240-scala-selected-external-identity
+# #20308: contract cases carry observed receiver and formal state dependencies and writes, and a call on a depth-above-zero route opens the row; retire policy evaluation rows built over the old contract-case selections.
+20308-contract-cases-dependencies-contrast
 # #8971: the effects engine no longer discharges an operational (Snapshot or Provider) dispatch stop as the ordinary unresolved residual, so rows that were published exhaustive over such a stop are retired.
 8971-effects-no-exhaustive-promotion-on-unknown
+10157-python-singleton-stub-function-identity
+20419-rust-impl-trait-native-headers
+5658-r3-type-flow-probes
+# #6291: native Java resolution selects different targets for unchanged source (field obscures type, non-inherited private member types, union catch gap type).
+6291-java-native-wrong-answers
+20357-kotlin-malformed-enumeration-gap
+20333-rust-family-alias-spellings
+20473-go-import-frontier-context
+9281-scala-receiver-prefix-absence
+20478-go-route-gaps
+5658-r2-delete-python-call-refinement
+20469-go-commented-type-params
+20454-python-implicit-concat-group-and-proof
+20314-impl-trait-gap-external
+5658-c-open-constructor-seeds
+# #20558: a malformed Java parameter list scopes its gap to the damaged callable, so intact sibling lookups resolve under the native Java trial while references inside the damaged callable stay incomplete; a recovered parameter list also marks the declaration's call applicability open.
+20558-java-param-error-gap-scope
+10004-model-generic-formal-no-coercion
+# #20530: JVM native hierarchy keeps a parent open while an unacquired package provider could still supply its spelling (Kotlin is native in production).
+20530-jvm-hierarchy-provider-obligation-open
+# #20569: a Java scope body whose own brace delimiter is MISSING (an anonymous
+# token the named walk never visits) scopes its MalformedSyntax gap to the
+# innermost enclosing intact scope, so lookups across the moved boundary stay
+# incomplete instead of confidently absent.
+20569-java-missing-scope-delimiter
+20451-kotlin-closed-world-producer
+20451-scala-closed-world-producer
+20451-s3b-kotlin-conventions
+20451-scala-conventions
+20695-branch-relation-runs
+20451-s1a-java-closed-world
+20642-java-implicit-close-convention-reference
+20757-certified-dir-symlink-omissions
+20790-variant-ctor-absent-siblings
+5658-r4-type-fallback-removal
+20734-java-on-demand-default-import-tier
+
+20744-java-acquisition-rung
+20935-partial-result-contracts-fail-closed
+20928-request-local-fact-evidence
+20874-certified-dir-link-family-coverage
+20900-dir-link-config-input-coverage
+
+# Promote nilness operation and result contract failure use ids to row-file scope and scope content-level effect coverage diagnostics to the caller file.
+15246-go-selected-roots-effects-row-file-ids
+
+# Admit selected JS/TS control relations with Intersect and uniform pre-group inner-join presence-only monotone assertions (including whole-mode PresenceOnlyOptionIii for multi-binding row-local branch-relation assertions).
+15246-js-control-relations-selected-roots
+
+# Withhold relational assertion verdicts backed by explicit may evidence as unmet obligations (capability_incomplete) unless on-unknown is treat-may-as-finding (#20974).
+20974-withhold-relational-may-unless-opted-in
+# Certify direct Python collection element coverage.
+20000-python-element-coverage
+20964-jvm-binary-authoritative-pairs
+20985-jvm-mr-jar-partial-selection
+
+# Fail closed on uncovered element list misses and arity.
+20000-element-list-and-arity-coverage
+21101-java-pair-verified-source-parameter-names
+21024-coverage-reasons-aggregation
+7509-go-scoped-method-count
+# #20646: a Rust usage site bound to an accessible target ignores a refused same-FQN decoy, and a refused target stays a conclusive negative.
+20646-access-denial-survivor-discharge
+21150-reader-typed-hierarchy
+20613-java-record-header-member-inventory
+9654-model-owner-gap-attachments
+5658-r3b-type-checking-open
+21117-occurrence-target-diagnostic-sites
+20886-java-lang-default-import-self-competition
+21121-rust-ancestors-generated-surface
+# #21283: Kotlin recovered constructor property gaps.
+21283-kotlin-header-recovery
+21006-open-hierarchy-assertion-uncertainty
+21251-php-fixed-string-values

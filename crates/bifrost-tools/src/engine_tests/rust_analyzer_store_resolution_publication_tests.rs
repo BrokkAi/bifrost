@@ -101,6 +101,177 @@ mod rust_departing_root_tests {
     }
 
     #[test]
+    #[hardwon(
+        "#3737: adopting a healthy Rust blob in publish_selected_parsed_content_rows must preserve sibling placement readiness"
+    )]
+    fn rust_selected_healthy_blob_adoption_preserves_sibling_epoch() {
+        use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
+        let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "publication-test-v1")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let owner_snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &workspace,
+                "rust",
+                generation,
+                &[WorkspaceFileRow {
+                    rel_path: HOST.into(),
+                    blob_oid: oid(SOURCE.as_bytes()),
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let sibling = owner(&store, 'b');
+        store
+            .ensure_prepared_resolution_epochs(&[prepared(&owner_snapshot)])
+            .unwrap();
+        persist_one(&store, prepared(&owner_snapshot)).unwrap();
+        let owner_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&owner_snapshot.workspace_id)
+            .unwrap();
+        let sibling_epoch = store
+            .rust_resolution_write_epoch_for_workspace(&sibling.workspace_id)
+            .unwrap();
+        let first = publish(&store, &owner_snapshot);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&owner_snapshot.workspace_id),
+            Some(owner_epoch)
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling.workspace_id),
+            Some(sibling_epoch)
+        );
+        let id = first.witness().blob_id();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("UPDATE blob_meta SET is_complete=0 WHERE blob_id=?1", [id])
+                .unwrap();
+        });
+        publish(&store, &owner_snapshot);
+        assert_ne!(
+            store.rust_resolution_write_epoch_for_workspace(&owner_snapshot.workspace_id),
+            Some(owner_epoch)
+        );
+        assert_ne!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling.workspace_id),
+            Some(sibling_epoch)
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#3737: consumer-free Rust source writes must preserve sibling workspace epochs across selected and ordinary persistence"
+    )]
+    fn rust_consumer_free_publication_preserves_sibling_epochs() {
+        use brokk_bifrost_store::analyzer::store::WorkspaceFileRow;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='prepared_sibling'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct PreparedSibling;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        assert!(workspace.analyzer().rust_declaration_placement_ready());
+        let sibling = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let target = store
+            .sync_workspace_inputs_for_workspace(
+                &WorkspaceId("b".repeat(64)),
+                "rust",
+                sibling.generation,
+                &[WorkspaceFileRow {
+                    rel_path: HOST.into(),
+                    blob_oid: oid(SOURCE.as_bytes()),
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        store
+            .ensure_prepared_resolution_epochs(&[prepared(&target)])
+            .unwrap();
+        let a = store
+            .rust_resolution_write_epoch_for_workspace(&sibling.workspace_id)
+            .unwrap();
+        let b = store
+            .rust_resolution_write_epoch_for_workspace(&target.workspace_id)
+            .unwrap();
+        publish(store, &target);
+        assert!(workspace.analyzer().rust_declaration_placement_ready());
+        let b_written = store
+            .rust_resolution_write_epoch_for_workspace(&target.workspace_id)
+            .unwrap();
+        assert_ne!(b, b_written);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling.workspace_id),
+            Some(a)
+        );
+        let any = store.rust_resolution_write_epoch();
+        publish(store, &target);
+        assert_eq!(store.rust_resolution_write_epoch(), any);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&target.workspace_id),
+            Some(b_written)
+        );
+        let source = "pub fn pre_mount() {}\n";
+        let make = || {
+            ConcreteAnalyzerStore::prepare_parsed_blob(
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(source.as_bytes()), "rust"),
+                target.generation,
+                &RustAdapter::for_tests(),
+                parsed_fixture_state(&RustAdapter::for_tests(), "src/pre_mount.rs", source),
+            )
+            .unwrap()
+        };
+        let any = store.rust_resolution_write_epoch().unwrap();
+        persist_one(store, make()).unwrap();
+        let after = store.rust_resolution_write_epoch().unwrap();
+        assert_ne!(any, after);
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling.workspace_id),
+            Some(a)
+        );
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&target.workspace_id),
+            Some(b_written)
+        );
+        persist_one(store, make()).unwrap();
+        assert_eq!(store.rust_resolution_write_epoch(), Some(after));
+        assert_eq!(
+            store.rust_resolution_write_epoch_for_workspace(&sibling.workspace_id),
+            Some(a)
+        );
+        assert!(workspace.analyzer().rust_declaration_placement_ready());
+    }
+
+    #[test]
     fn surface_creation_cost_splits_a_small_batch_before_writing() {
         use brokk_bifrost_analysis::analyzer::store::PersistBatchTargets;
         let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
@@ -436,13 +607,18 @@ mod rust_departing_root_tests {
         )
             })
             .unwrap();
+        let content = publish(&store, &first);
+        assert_eq!(content.witness().owner(), &first);
+        assert_eq!(
+            roots(&store),
+            [(workspace.as_str().to_owned(), first.revision)]
+        );
+        assert!(
+            !store.rust_resolution_context_ready(&head).unwrap(),
+            "replacing a damaged blob must withdraw head summaries without piggybacking eager refresh"
+        );
         let failure = store
-            .publish_selected_parsed_content(
-                &first,
-                HOST,
-                prepared(&first),
-                &CancellationToken::default(),
-            )
+            .reconcile_rust_crates_unless_current(&head)
             .unwrap_err();
         assert!(
             failure.to_string().contains("blocked head summary"),
@@ -460,8 +636,8 @@ mod rust_departing_root_tests {
             assert_eq!(live, 0);
             conn.execute_batch("DROP TRIGGER block_head_summary").unwrap();
         });
-        let content = publish(&store, &first);
-        assert_eq!(content.witness().owner(), &first);
+        store.reconcile_rust_crates_unless_current(&head).unwrap();
+        assert!(store.rust_resolution_context_ready(&head).unwrap());
         assert_eq!(
             roots(&store),
             [(workspace.as_str().to_owned(), first.revision)]
@@ -685,7 +861,9 @@ mod rust_departing_root_tests {
             .execute(|conn| conn.execute("DELETE FROM workspace_resolution_content_roots", []))
             .unwrap();
         let before = store.conn.execute(|conn| conn.total_changes());
-        let cancelled = CancellationToken::cancel_after_checks_for_test(2);
+        // Checks 1 & 2 guard pre-lock and post-lock before validation; check 3
+        // fires inside `publication_receipt_tx` after `root_content_tx` writes.
+        let cancelled = CancellationToken::cancel_after_checks_for_test(3);
         assert!(matches!(
             store
                 .admit_cached_selected_content(

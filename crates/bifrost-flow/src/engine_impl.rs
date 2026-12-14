@@ -278,11 +278,8 @@ impl FlowEngine for FlowEngineImpl {
             .expect("FlowEngine handle must come from FlowEngineImpl");
         FieldSlotIndexCache::from_backend(Arc::new(state.field_slot_indexes()))
     }
-    fn active_semantic_model_pack_digest(
-        &self,
-        snapshot: Option<&ActiveSemanticModelSnapshot>,
-    ) -> StableDigest {
-        crate::type_flow::active_semantic_model_pack_digest(snapshot)
+    fn active_semantic_model_pack_digest(&self, input: &SemanticModelInput) -> StableDigest {
+        crate::type_flow::active_semantic_model_pack_digest(input)
     }
     fn field_slot_class_identity(&self, class: &ClassIdentity) -> StableDigest {
         crate::type_flow::field_slot_class_identity(class)
@@ -549,9 +546,7 @@ use brokk_bifrost_analysis::analyzer::semantic::{
     ClassIdentity, IcfgProviderBehaviorIdentity, SemanticBudgetExceeded, SemanticProviderError,
     SemanticWork, StableDigest, TypeFlowAdapter,
 };
-use brokk_bifrost_analysis::analyzer::semantic_model::{
-    ActiveSemanticModelSnapshot, SemanticModelInput,
-};
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_flow_api::{
     dataflow::budget::SolverWork,
     type_flow::{
@@ -1203,8 +1198,12 @@ mod tests {
                 .is::<crate::type_flow::ProcedureRefinements>()
         );
         assert_eq!(
-            backend.active_semantic_model_pack_digest(None),
-            crate::type_flow::active_semantic_model_pack_digest(None)
+            backend.active_semantic_model_pack_digest(
+                &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree
+            ),
+            crate::type_flow::active_semantic_model_pack_digest(
+                &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::ModelFree
+            )
         );
         backend.sort_unknown_reasons(&mut []);
         assert!(std::ptr::eq(

@@ -8,14 +8,63 @@ use brokk_bifrost_store::analyzer::store::rust_crates::derivation::{
 };
 
 #[test]
-#[hardwon("6b897c917dc5: an unchanged context-only retry cleared a failed Rust preparation")]
-fn failed_context_only_prepare_is_retried_without_changed_paths() {
-    use brokk_bifrost_analysis::analyzer::IAnalyzer;
-    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_preflight_for_test;
+#[hardwon("#21193: fresh Rust readiness filled every unit before checking attestation")]
+#[expect(clippy::disallowed_methods, reason = "inspect persisted frontier evidence and trace readiness SQL")]
+fn fresh_rust_ensure_fills_only_unattested_incomplete_units() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
-    use brokk_bifrost_core::analyzer::model::Language;
-    use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['a','b']\nresolver='2'\n")
+        .file("a/Cargo.toml", "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n")
+        .file("a/src/lib.rs", "pub struct Complete;\n")
+        .file("b/Cargo.toml", "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n")
+        .file("b/src/lib.rs", "mod absent; pub use missing::Unrelated; pub fn present() {}\n")
+        .build();
+    let open = || WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), AnalyzerConfig::default()).unwrap();
+    let seed = open();
+    prepare_rust_for_test(&seed);
+    let store = store_of(&seed);
+    let report = store.reconcile_rust_crates(&staged_rust_snapshot(store)).unwrap();
+    assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let rows: Vec<(String, bool, bool)> = store.read_conn().unwrap().prepare(
+        "SELECT c.crate_name,s.complete,EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL ORDER BY c.crate_name"
+    ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(rows, [("a".to_owned(), true, true), ("b".to_owned(), false, false)]);
+    drop(seed);
+    let fresh = open();
+    let store = store_of(&fresh);
+    let snapshot = staged_rust_snapshot(store);
+    let workspace = snapshot.workspace_id.as_str().to_owned();
+    let generation = snapshot.generation.0;
+    let revision = snapshot.revision;
+    store.conn.execute_fixture(move |conn| {
+        conn.execute("INSERT INTO rust_package_route_active_attempts(workspace_id,generation,revision,incarnation,attempt_id) VALUES(?1,?2,?3,0,zeroblob(16))", rusqlite::params![workspace,generation,revision])?;
+        Ok::<_, rusqlite::Error>(())
+    }).unwrap();
+    let candidate = fresh.clone_for_pack_activation();
+    let before = store.rust_pinned_selection_counts_for_test();
+    prepare_rust_for_test(&fresh);
+    let after = store.rust_pinned_selection_counts_for_test();
+    assert_eq!((after.0-before.0, after.1-before.1), (2,1));
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{begin_production_general_sql_trace, checkpoint_production_selected_sql_trace, finish_production_general_sql_trace};
+    let trace = begin_production_general_sql_trace(store);
+    { let conn = store.read_conn().unwrap(); conn.query_row("SELECT 1", [], |_| Ok(())).unwrap(); }
+    checkpoint_production_selected_sql_trace();
+    brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(&snapshot.workspace_id);
+    // Mirror installing the activation clone after the source has latched readiness.
+    let installed = candidate;
+    prepare_rust_for_test(&installed);
+    assert!(brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test().is_empty(), "the installed candidate must not reconcile again");
+    let cost = finish_production_general_sql_trace(store);
+    drop(trace);
+    assert_eq!(store.rust_pinned_selection_counts_for_test(), after);
+    assert_eq!(cost.statement_count(), 0);
+}
 
+#[test]
+#[hardwon("6b897c917dc5: an unchanged context-only retry cleared a failed Rust preparation; #21193: a later retry refilled every Rust unit")]
+#[expect(clippy::disallowed_methods, reason = "attach a test SQL trace to the general reader")]
+fn failed_context_only_prepare_is_retried_without_changed_paths() {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_preflight_for_test;
     let project = InlineTestProject::new()
         .with_git()
         .file(
@@ -26,80 +75,48 @@ fn failed_context_only_prepare_is_retried_without_changed_paths() {
             "src/lib.rs",
             "#[path = \"missing.inc\"] mod missing; pub struct Local;\n",
         )
-        .file("note.txt", "before\n")
         .build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
-    let WorkspaceAnalyzer::Multi(multi) = &workspace else {
-        panic!("Rust delegate missing")
-    };
-    let analyzer = multi.delegates()[&Language::Rust].analyzer();
-    let rust = (analyzer as &dyn std::any::Any)
-        .downcast_ref::<RustAnalyzer>()
-        .unwrap();
-    let published = rust.inner.selected_workspace_snapshots()["rust"].clone();
-    let fence = workspace.begin_pending_candidate_fence().unwrap().unwrap();
-    let scope = fence.enter_read_scope();
-    let note = project.file("note.txt");
-    note.write("after\n").unwrap();
+    prepare_rust_for_test(&workspace);
+    let generated = project.file("src/missing.inc");
+    generated.write("pub struct Generated;\n").unwrap();
+    let updated = workspace.update(&BTreeSet::from([generated]));
+    let token = brokk_bifrost_core::CancellationToken::new();
     fail_next_rust_context_preflight_for_test(project.root());
-    let failed = rust.inner.update(&BTreeSet::from([note]));
     assert!(
-        failed.workspace_input_publication_error().is_some(),
-        "preflight failure must remain visible"
+        updated
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .is_err()
     );
-    assert!(
-        failed.source_publication_error().is_some(),
-        "preflight failure must block candidate installation"
-    );
-    let before = failed.selected_workspace_snapshots()["rust"].clone();
-    assert_eq!(
-        before, published,
-        "preflight failure must retain the published snapshot"
-    );
-    std::fs::write(
-        project.root().join("src/missing.inc"),
-        "pub struct Generated;\n",
-    )
-    .unwrap();
-    brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(
-        &before.workspace_id,
-    );
-    let repaired = failed.update(&BTreeSet::new());
-    store_of(&workspace)
-        .run_candidate_context_preparations(&before.workspace_id)
-        .unwrap();
-    let counts =
-        brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test();
-    let after = repaired.selected_workspace_snapshots()["rust"].clone();
-    drop(scope);
-    drop(fence);
-    assert!(
-        repaired.workspace_input_publication_error().is_none(),
-        "retry must clear the context error"
-    );
-    assert!(
-        repaired.source_publication_error().is_none(),
-        "retry must clear the publication error"
-    );
-    assert!(
-        after.revision > before.revision,
-        "retry must open a candidate revision: {before:?} -> {after:?}"
-    );
-    assert!(
-        !counts.is_empty(),
-        "successful retry must reconcile Rust: {counts:?}"
-    );
+    let snapshot = updated.analyzer().selected_workspace_snapshots_for_reads().unwrap()["rust"].clone();
+    brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(&snapshot.workspace_id);
+    let store = store_of(&updated);
+    let before = store.rust_pinned_selection_counts_for_test();
+    prepare_rust_for_test(&updated);
+    let after = store.rust_pinned_selection_counts_for_test();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1), "one changed Rust unit needs one S1 probe and one fill");
+    use brokk_bifrost_store::analyzer::store::resolution_operation::selected_sql_trace::{begin_production_general_sql_trace, checkpoint_production_selected_sql_trace, finish_production_general_sql_trace};
+    let trace = begin_production_general_sql_trace(store);
+    {
+        let conn = store.read_conn().unwrap();
+        conn.query_row("SELECT 1", [], |_| Ok(())).unwrap();
+    }
+    checkpoint_production_selected_sql_trace();
+    prepare_rust_for_test(&updated);
+    let cost = finish_production_general_sql_trace(store);
+    drop(trace);
+    assert_eq!(cost.statement_count(), 0, "the second Rust ensure opens no readiness SQL reader");
+    assert_eq!(store.rust_pinned_selection_counts_for_test(), after, "the second Rust request performs no probes or fills");
+    let counts = brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test();
+    assert!(!counts.is_empty(), "created path must trigger reconciliation");
+    let scope: String = store_of(&updated).conn.execute(|conn| conn.query_row("SELECT t.broad_partial_scope FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND t.crate_name='context_retry'", [], |row| row.get(0)).unwrap());
+    assert_eq!(scope, "global", "existing non-Rust module must widen partial scope");
 }
 
 #[test]
 #[hardwon("6b897c917dc5: an unchanged context-only retry cleared a failed Rust preparation")]
 fn repeated_context_only_prepare_failure_remains_visible() {
-    use brokk_bifrost_analysis::analyzer::IAnalyzer;
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_prepare_for_test;
-    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
-    use brokk_bifrost_core::analyzer::model::Language;
-    use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
-
     let project = InlineTestProject::new()
         .with_git()
         .file(
@@ -109,75 +126,32 @@ fn repeated_context_only_prepare_failure_remains_visible() {
         .file("src/lib.rs", "pub struct Local;\n")
         .build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
-    let WorkspaceAnalyzer::Multi(multi) = &workspace else {
-        panic!("Rust delegate missing")
-    };
-    let analyzer = multi.delegates()[&Language::Rust].analyzer();
-    let rust = (analyzer as &dyn std::any::Any)
-        .downcast_ref::<RustAnalyzer>()
-        .unwrap();
-    let manifest = project.file("Cargo.toml");
-    manifest
-        .write("# comment only\n[package]\nname='context_retry'\nversion='0.1.0'\nedition='2021'\n")
-        .unwrap();
-    // Force preparation to fail on a context-only update.
-    fail_next_rust_context_prepare_for_test(project.root(), true);
-    let fence = workspace.begin_pending_candidate_fence().unwrap().unwrap();
-    let scope = fence.enter_read_scope();
-    let failed = rust.inner.update(&BTreeSet::from([manifest]));
+    prepare_rust_for_test(&workspace);
+    let source = project.file("src/lib.rs");
+    source.write("pub struct Changed;\n").unwrap();
+    let updated = workspace.update(&BTreeSet::from([source]));
+    let token = brokk_bifrost_core::CancellationToken::new();
+    for force in [true, false] {
+        fail_next_rust_context_prepare_for_test(project.root(), force);
+        assert!(
+            updated
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .is_err()
+        );
+    }
+    prepare_rust_for_test(&updated);
     assert!(
-        failed.workspace_input_publication_error().is_some(),
-        "the failed preparation must remain visible"
-    );
-
-    assert!(
-        failed.source_publication_error().is_some(),
-        "Rust context failure must block source publication"
-    );
-
-    // Model the unchanged preflight: a second failure proves the empty-path
-    // retry calls preparation instead of erasing the previous error.
-    fail_next_rust_context_prepare_for_test(project.root(), false);
-    let failed_again = failed.update(&BTreeSet::new());
-    assert!(
-        failed_again.workspace_input_publication_error().is_some(),
-        "retry must not mark stale context current"
-    );
-    let before = failed_again.selected_workspace_snapshots()["rust"].clone();
-    brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(
-        &before.workspace_id,
-    );
-    let repaired = failed_again.update(&BTreeSet::new());
-    store_of(&workspace)
-        .run_candidate_context_preparations(&before.workspace_id)
-        .unwrap();
-    let counts =
-        brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test();
-    let after = repaired.selected_workspace_snapshots()["rust"].clone();
-    drop(scope);
-    drop(fence);
-    assert!(
-        repaired.workspace_input_publication_error().is_none(),
-        "successful retry must clear the preparation error"
-    );
-    assert!(
-        repaired.source_publication_error().is_none(),
-        "successful retry must clear the publication error"
-    );
-    assert!(
-        after.revision > before.revision,
-        "retry must advance the context revision: {before:?} -> {after:?}"
-    );
-    assert!(
-        !counts.is_empty(),
-        "successful retry must reconcile Rust: {counts:?}"
+        updated
+            .analyzer()
+            .get_all_declarations()
+            .iter()
+            .any(|unit| unit.short_name() == "Changed")
     );
 }
 
 #[test]
 #[hardwon("#17224: Rust context failures must block workspace candidate installation")]
 fn rust_context_failure_blocks_workspace_candidate() {
-    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::fail_next_rust_context_preflight_for_test;
     let project = InlineTestProject::new()
         .with_git()
         .file(
@@ -188,35 +162,34 @@ fn rust_context_failure_blocks_workspace_candidate() {
             "src/lib.rs",
             "#[path = \"missing.inc\"] mod missing; pub struct Local;\n",
         )
-        .file("note.txt", "before\n")
         .build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let fence = workspace.begin_pending_candidate_fence().unwrap().unwrap();
     let scope = fence.enter_read_scope();
-    let note = project.file("note.txt");
-    note.write("after\n").unwrap();
-    fail_next_rust_context_preflight_for_test(project.root());
-    let candidate = workspace.update(&BTreeSet::from([note]));
+    let generated = project.file("src/missing.inc");
+    generated.write("pub struct Generated;\n").unwrap();
+    let candidate = workspace.update(&BTreeSet::from([generated]));
+    let token = brokk_bifrost_core::CancellationToken::new();
+    let outcome = candidate
+        .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+        .unwrap();
     assert!(
-        candidate.source_publication_error().is_some(),
-        "failed Rust context must reject installation"
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+        ),
+        "{outcome:?}"
     );
-    assert!(
-        !candidate.has_update_failure(),
-        "delegate source failure is not a composite update error"
-    );
-    std::fs::write(
-        project.root().join("src/missing.inc"),
-        "pub struct Generated;\n",
-    )
-    .unwrap();
-    let repaired = candidate.update(&BTreeSet::new());
     drop(scope);
-    drop(fence);
-    assert!(
-        repaired.source_publication_error().is_none(),
-        "successful retry must clear the error"
-    );
+    fence.commit().unwrap();
+    let snapshot = candidate.analyzer().selected_workspace_snapshots_for_reads().unwrap()["rust"].clone();
+    brokk_bifrost_store::analyzer::store::rust_crates::observe_rust_reconcile_counts_for_test(&snapshot.workspace_id);
+    prepare_rust_for_test(&candidate);
+    let counts = brokk_bifrost_store::analyzer::store::rust_crates::take_rust_reconcile_counts_for_test();
+    assert!(!counts.is_empty(), "created path must be reconciled after the fence commits");
+    let scope: String = store_of(&candidate).conn.execute(|conn| conn.query_row("SELECT t.broad_partial_scope FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND t.crate_name='candidate_health'", [], |row| row.get(0)).unwrap());
+    assert_eq!(scope, "global");
 }
 
 #[test]
@@ -234,6 +207,7 @@ fn multi_wave_censuses_missing_frontiers_once() {
         .file("top/src/lib.rs", "pub use census_mid::*;\n")
         .file("orphan/src/lib.rs", "pub struct Unrelated;\n").build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let orphan = take_derive_events_for_test(store)
         .into_iter()
@@ -257,6 +231,7 @@ fn multi_wave_censuses_missing_frontiers_once() {
     let leaf = project.file("leaf/src/lib.rs");
     leaf.write("pub struct After;\n").unwrap();
     let updated = workspace.update(&BTreeSet::from([leaf]));
+    prepare_rust_for_test(&updated);
     let store = store_of(&updated);
     let queries = store.take_rust_content_consumer_queries_for_test();
     assert!(
@@ -308,6 +283,7 @@ fn missing_consumer_frontier_rederives_on_provider_change() {
         .build();
     let config = AnalyzerConfig::default();
     let workspace = project.certified_workspace_analyzer(config.clone());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let consumer = take_derive_events_for_test(store)
         .into_iter()
@@ -337,6 +313,7 @@ fn missing_consumer_frontier_rederives_on_provider_change() {
         .write("pub struct Other;\npub fn added() {}\n")
         .unwrap();
     let workspace = workspace.update(&BTreeSet::from([unrelated]));
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let queries = store.take_rust_content_consumer_queries_for_test();
     // Missing frontier witnesses are examined during scheduler initialization,
@@ -370,6 +347,7 @@ fn missing_consumer_frontier_rederives_on_provider_change() {
         .write("pub struct Other;\npub fn added() {}\npub fn added_again() {}\n")
         .unwrap();
     let workspace = workspace.update(&BTreeSet::from([unrelated]));
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_s1_events_for_test(store);
     assert!(
@@ -385,6 +363,7 @@ fn missing_consumer_frontier_rederives_on_provider_change() {
         .write("pub mod nested {\n    pub struct Item;\n}\npub use nested::Item;\n")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([provider]));
+    prepare_rust_for_test(&updated);
     let store = store_of(&updated);
     let events = take_s1_events_for_test(store);
     assert_eq!(
@@ -411,6 +390,7 @@ fn missing_consumer_frontier_rederives_on_provider_change() {
             serde_json::to_value(answer).unwrap()
         };
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(definition(&updated), definition(&fresh));
     assert!(
         brokk_bifrost_store::analyzer::store::rust_inmem_solver::native_attempts_for_test()
@@ -441,6 +421,7 @@ fn incomplete_frontier_preserves_scoped_reconcile_and_missing_proofs() {
         .file("consumer/src/lib.rs", "mod absent; pub fn use_it(_: boundary_provider::Item) {}\n")
         .build();
     let mut workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let keys = take_derive_events_for_test(store);
     let consumer = keys
@@ -467,6 +448,7 @@ fn incomplete_frontier_preserves_scoped_reconcile_and_missing_proofs() {
         .write("pub struct Other; pub fn first() {}\n")
         .unwrap();
     workspace = workspace.update(&BTreeSet::from([unrelated]));
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_s1_events_for_test(store);
     assert!(!events.iter().any(|event| matches!(event, S1Event::ExporterStarted(key) | S1Event::SummaryDeriveStarted(key) if *key == consumer)), "{events:?}");
@@ -475,6 +457,7 @@ fn incomplete_frontier_preserves_scoped_reconcile_and_missing_proofs() {
         .write("pub struct Item { pub field: u8 }\n")
         .unwrap();
     workspace = workspace.update(&BTreeSet::from([provider]));
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_s1_events_for_test(store);
     assert!(
@@ -500,6 +483,7 @@ fn incomplete_frontier_preserves_scoped_reconcile_and_missing_proofs() {
         .write("pub struct Other; pub fn second() {}\n")
         .unwrap();
     workspace = workspace.update(&BTreeSet::from([unrelated]));
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_s1_events_for_test(store);
     assert!(
@@ -525,6 +509,7 @@ fn incomplete_frontier_preserves_scoped_reconcile_and_missing_proofs() {
         .write("pub struct Item { pub field: u8 } pub fn later() {}\n")
         .unwrap();
     workspace = workspace.update(&BTreeSet::from([provider]));
+    prepare_rust_for_test(&workspace);
     let events = take_s1_events_for_test(store_of(&workspace));
     assert!(
         events.contains(&S1Event::ExporterStarted(complete)),
@@ -546,6 +531,7 @@ fn seeded_transitive_capture_matches_a_fresh_build_without_restart() {
         .build();
     let config = AnalyzerConfig::default();
     let workspace = project.certified_workspace_analyzer(config.clone());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let consumer = take_derive_events_for_test(store)
         .into_iter()
@@ -557,6 +543,7 @@ fn seeded_transitive_capture_matches_a_fresh_build_without_restart() {
         .write("pub use restart_middle::Item;\npub fn take(_: Item) {}\npub fn updated() {}\n")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([source]));
+    prepare_rust_for_test(&updated);
     let events = take_derive_events_for_test(store_of(&updated));
     let event = events
         .iter()
@@ -579,6 +566,7 @@ fn seeded_transitive_capture_matches_a_fresh_build_without_restart() {
             serde_json::to_value(result).unwrap()
         };
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(definition(&updated), definition(&fresh));
 }
 
@@ -609,6 +597,7 @@ fn same_head_recipe_fill_retries_an_incomplete_native_consumer() {
         .build();
     let config = AnalyzerConfig::default();
     let workspace = project.certified_workspace_analyzer(config.clone());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let consumer = take_derive_events_for_test(store)
         .into_iter()
@@ -650,6 +639,10 @@ fn same_head_recipe_fill_retries_an_incomplete_native_consumer() {
         .write("pub fn other() {}\npub fn changed() {}\n")
         .unwrap();
     let incomplete = workspace.update(&BTreeSet::from([other]));
+    let token = brokk_bifrost_core::CancellationToken::new();
+    let error = incomplete.ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+        .expect_err("missing recipe must fail the reconciliation");
+    assert!(error.to_string().contains("recipe"), "{error:?}");
     assert!(
         brokk_bifrost_store::analyzer::store::rust_inmem_solver::missing_used_recipes_for_test()
             > before
@@ -698,6 +691,7 @@ fn same_head_recipe_fill_retries_an_incomplete_native_consumer() {
             &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
         .unwrap();
+    store.reconcile_rust_crates_unless_current(&snapshot).unwrap();
     let events = take_derive_events_for_test(store);
     assert!(
         events.iter().any(|event| event.consumer == consumer),
@@ -711,6 +705,8 @@ fn same_head_recipe_fill_retries_an_incomplete_native_consumer() {
         .unwrap();
     let repaired = incomplete.update(&BTreeSet::from([other]));
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&repaired);
+    prepare_rust_for_test(&fresh);
     let definition =
         |workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
             let result = crate::searchtools::get_definitions_by_location(
@@ -757,6 +753,7 @@ fn native_solver_reexport_chain_preserves_its_target() {
     brokk_bifrost_store::analyzer::store::rust_inmem_solver::take_solver_micros_for_test();
     brokk_bifrost_store::analyzer::store::rust_inmem_solver::take_native_binding_work_for_test();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let micros =
         brokk_bifrost_store::analyzer::store::rust_inmem_solver::take_solver_micros_for_test();
     assert!(micros > 0, "the native solver must run");
@@ -824,6 +821,7 @@ fn public_transitive_reexports_capture_the_surface_frontier() {
         .file("consumer/src/lib.rs", "pub use facade::api::*;\n")
         .build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_derive_events_for_test(store);
     let facade = events
@@ -867,6 +865,7 @@ fn public_transitive_reexports_capture_the_surface_frontier() {
     file.write("pub mod api { pub use middle::*; }\npub fn changed() {}\n")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&updated);
     let warm_store = store_of(&updated);
     let warm = take_derive_events_for_test(warm_store);
     let facade = warm
@@ -888,6 +887,7 @@ fn public_transitive_reexports_capture_the_surface_frontier() {
         describe(warm_store, &warm)
     );
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(warm_store),
         recorded_frontiers(store_of(&fresh))
@@ -974,6 +974,7 @@ struct RootPath {
 
 fn derive_root_path(project: &BuiltInlineTestProject) -> RootPath {
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_derive_events_for_test(store);
     let root = events
@@ -1069,6 +1070,7 @@ struct RootDerivation {
 
 fn derive_root(project: &BuiltInlineTestProject) -> RootDerivation {
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_derive_events_for_test(store);
     let root = events
@@ -1313,6 +1315,7 @@ fn reexport_closure_captures_providers_cold_and_warm() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let cold = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -1375,6 +1378,7 @@ fn reexport_closure_captures_providers_cold_and_warm() {
         })
         .collect();
     let updated = workspace.update(&files);
+    prepare_rust_for_test(&updated);
     let warm = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.store().unwrap().as_ref(),
@@ -1428,8 +1432,9 @@ fn incremental_and_fresh_derives_agree_across_seeded_route_edits() {
     let project = frontier_seed_project();
     let config = AnalyzerConfig::default();
     let workspace =
-        WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
+        WorkspaceAnalyzer::build_persisted_without_automatic_gc(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let _ = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -1462,6 +1467,7 @@ fn incremental_and_fresh_derives_agree_across_seeded_route_edits() {
         let file = project.file(path);
         file.write(text).unwrap();
         let updated = current.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&updated);
         let events = take_derive_events_for_test(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 updated.store().unwrap().as_ref(),
@@ -1490,6 +1496,7 @@ fn incremental_and_fresh_derives_agree_across_seeded_route_edits() {
             ),
         );
         let fresh_analyzer = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&fresh_analyzer);
         let fresh = recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 fresh_analyzer.store().unwrap().as_ref(),
@@ -1536,6 +1543,7 @@ fn body_path_use_without_an_import_needs_no_seed_and_matches_fresh() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let events = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -1579,6 +1587,7 @@ fn body_path_use_without_an_import_needs_no_seed_and_matches_fresh() {
         "a body path restarts for the declaring crate, by its own demand: {text:#?}"
     );
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -1651,6 +1660,7 @@ fn a_re_exported_crate_the_consumer_never_names_stays_out_of_its_frontier() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let cold = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -1707,6 +1717,7 @@ fn a_re_exported_crate_the_consumer_never_names_stays_out_of_its_frontier() {
     file.write("pub fn first() -> u32 { 1 }\npub struct Second;\n")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&updated);
     let warm = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             updated.store().unwrap().as_ref(),
@@ -1798,6 +1809,7 @@ fn capture_follows_globs_and_relative_heads_and_stays_precise() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let events = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -1870,6 +1882,7 @@ fn capture_follows_globs_and_relative_heads_and_stays_precise() {
         "{text:#?}"
     );
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -1934,6 +1947,76 @@ fn staged_rust_lookup(store: &ConcreteAnalyzerStore) -> Vec<u8> {
 }
 
 #[test]
+fn combined_rust_workers_reuse_connections_after_hit_and_production() {
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    use brokk_bifrost_store::analyzer::store::rust_unit_summaries::set_rust_worker_connection_hook_for_test;
+    use std::sync::{Arc, Mutex};
+
+    const CHILD: &str = "BIFROST_RUST_REUSE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "engine_tests::rust_crates::tests::combined_rust_workers_reuse_connections_after_hit_and_production", "--nocapture"])
+            .env(CHILD, "1").env("BIFROST_PARALLELISM", "1").env("RAYON_NUM_THREADS", "1")
+            .output().unwrap();
+        assert!(output.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let project = InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['a','b','c','d']\nresolver='2'\n")
+        .file("a/Cargo.toml", "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n")
+        .file("a/src/lib.rs", "pub struct A;\n")
+        .file("b/Cargo.toml", "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n")
+        .file("b/src/lib.rs", "pub struct B;\n")
+        .file("c/Cargo.toml", "[package]\nname='c'\nversion='0.1.0'\nedition='2021'\n")
+        .file("c/src/lib.rs", "pub struct C;\n")
+        .file("d/Cargo.toml", "[package]\nname='d'\nversion='0.1.0'\nedition='2021'\n")
+        .file("d/src/lib.rs", "pub struct D;\n").build();
+    let workspace = WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), AnalyzerConfig::default()).unwrap();
+    prepare_rust_for_test(&workspace);
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(workspace.store().unwrap().as_ref());
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let captured = observed.clone();
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = opens.clone();
+    set_rust_worker_connection_hook_for_test(Some(Arc::new(move |conn, attached| {
+        let id = match conn.query_row("SELECT test_rust_worker_connection_id()", [], |row| row.get::<_, i64>(0)) {
+            Ok(id) => id,
+            Err(_) => {
+                let id = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as i64 + 1;
+                conn.create_scalar_function("test_rust_worker_connection_id", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| Ok(id))?;
+                id
+            }
+        };
+        captured.lock().unwrap().push((id, attached));
+        Ok(())
+    })));
+    take_s1_events_for_test(store);
+    let before = opens.load(std::sync::atomic::Ordering::SeqCst);
+    let report = store.reconcile_rust_crates(&staged_rust_snapshot(store)).unwrap();
+    assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let events = take_s1_events_for_test(store);
+    let hits = events.iter().filter(|event| matches!(event, S1Event::Hit(_))).count();
+    let hits_reads = std::mem::take(&mut *observed.lock().unwrap());
+    assert!(hits >= 2 && hits_reads.len() >= 2 && hits_reads.iter().all(|(_, attached)| !attached), "{events:?} {hits_reads:?}");
+    assert!(opens.load(std::sync::atomic::Ordering::SeqCst) - before <= 1, "{hits_reads:?}");
+    assert!(hits_reads.windows(2).any(|pair| pair[0].0 == pair[1].0), "{hits_reads:?}");
+
+    store.conn.execute_fixture(|conn| { conn.execute("DELETE FROM rust_content_frontiers", [])?; Ok::<_, rusqlite::Error>(()) }).unwrap();
+    let before = opens.load(std::sync::atomic::Ordering::SeqCst);
+    let report = store.reconcile_rust_crates(&staged_rust_snapshot(store)).unwrap();
+    assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let events = take_s1_events_for_test(store);
+    let produced = std::mem::take(&mut *observed.lock().unwrap());
+    assert!(events.iter().filter(|event| matches!(event, S1Event::ExporterStarted(_))).count() >= 2, "{events:?}");
+    assert!(opens.load(std::sync::atomic::Ordering::SeqCst) - before <= 1, "{produced:?}");
+    assert!(produced.windows(2).any(|pair| pair[0].1 && pair[0].0 == pair[1].0), "{produced:?}");
+    set_rust_worker_connection_hook_for_test(None);
+}
+
+#[test]
+#[hardwon("#21193: an attested S1 hit needlessly filled the Rust unit selection")]
 fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
     use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
     use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
@@ -1969,8 +2052,10 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
         serde_json::to_value(answer).unwrap()
     };
     let fresh_original = project.certified_workspace_analyzer(config.clone());
+    prepare_rust_for_test(&fresh_original);
     let original_definition = definition(&fresh_original);
     let first = open();
+    prepare_rust_for_test(&first);
     let original = export_answers(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             first.store().unwrap().as_ref(),
@@ -1979,21 +2064,38 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
     drop(first);
 
     let reopened = open();
+    prepare_rust_for_test(&reopened);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         reopened.store().unwrap().as_ref(),
     );
     let before = staged_rust_lookup(store);
     take_s1_events_for_test(store);
+    let reservations = brokk_bifrost_store::analyzer::store::rust_unit_summaries::stage_reservations_for_test(store.db_path().unwrap());
+    let stage_attaches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_attaches = stage_attaches.clone();
+    *store.batch_summary_listener.lock().unwrap() = Some(std::sync::Arc::new(move |event| {
+        if let brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement { sql: Some(sql), .. } = event
+            && sql.starts_with("ATTACH DATABASE ?1 AS rust_summary_staging")
+        {
+            observed_attaches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
     // The currency certificate can skip the scheduler entirely on reopen.
     // Run the full staged turn to observe the actual candidate and barrier.
+    let (probes_before, fills_before) = store.rust_pinned_selection_counts_for_test();
     let report = store
         .reconcile_rust_crates(&staged_rust_snapshot(store))
         .unwrap();
     assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
+    let (probes_after, fills_after) = store.rust_pinned_selection_counts_for_test();
+    assert_eq!((probes_after - probes_before, fills_after - fills_before), (1, 0));
     let events = take_s1_events_for_test(store);
     let [S1Event::Hit(unit)] = events.as_slice() else {
         panic!("expected a staged hit with no exporter or summary starts: {events:?}");
     };
+    assert_eq!(stage_attaches.load(std::sync::atomic::Ordering::Relaxed), 0, "an attested turn must not attach a staging file");
+    assert_eq!(brokk_bifrost_store::analyzer::store::rust_unit_summaries::stage_reservations_for_test(store.db_path().unwrap()), reservations, "an attested turn must not reserve a staging file");
+    *store.batch_summary_listener.lock().unwrap() = None;
     assert_eq!(staged_rust_lookup(store), before);
     assert_eq!(export_answers(store), original);
     assert_eq!(definition(&reopened), original_definition);
@@ -2022,6 +2124,7 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
     file.write("pub struct Changed;\npub fn get() -> crate::Changed { Changed }")
         .unwrap();
     let changed = reopened.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&changed);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         changed.store().unwrap().as_ref(),
     );
@@ -2039,6 +2142,7 @@ fn rust_staged_s1_hit_skips_export_and_summary_and_repairs_lost_proof() {
     let edited = export_answers(store);
     assert_ne!(edited, original);
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         edited,
         export_answers(
@@ -2072,6 +2176,7 @@ fn rust_scheduled_s1_declared_reads_match_the_worker_until_a_body_edit() {
         AnalyzerConfig::default(),
     )
     .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -2107,6 +2212,7 @@ fn rust_scheduled_s1_declared_reads_match_the_worker_until_a_body_edit() {
     let file = project.file("src/child.rs");
     file.write("pub fn value() -> u8 { 2 }").unwrap();
     let edited = workspace.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&edited);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         edited.store().unwrap().as_ref(),
     );
@@ -2136,6 +2242,7 @@ fn rust_detached_s1_writer_refusal_retries_export_once() {
         .file("detached.rs", "pub struct Original;")
         .build();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -2177,9 +2284,27 @@ fn rust_detached_s1_writer_refusal_retries_export_once() {
     );
     assert_eq!(export_answers(store), before);
 
+    let db_path = store
+        .conn
+        .execute_fixture(|conn| Ok::<_, rusqlite::Error>(conn.path().map(std::path::PathBuf::from)))
+        .unwrap()
+        .expect("the detached test store is file-backed");
+    let reservations = brokk_bifrost_store::analyzer::store::rust_unit_summaries::stage_reservations_for_test(&db_path);
+    let stage_attaches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_attaches = stage_attaches.clone();
+    *store.batch_summary_listener.lock().unwrap() = Some(std::sync::Arc::new(move |event| {
+        if let brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement { sql: Some(sql), .. } = event
+            && sql.starts_with("ATTACH DATABASE ?1 AS rust_summary_staging")
+        {
+            observed_attaches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
     let report = store.reconcile_rust_crates(&snapshot).unwrap();
     assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
     assert_eq!(take_s1_events_for_test(store), [S1Event::Hit(unit)]);
+    *store.batch_summary_listener.lock().unwrap() = None;
+    assert_eq!(stage_attaches.load(std::sync::atomic::Ordering::Relaxed), 0, "an attested detached turn must not attach a staging file");
+    assert_eq!(brokk_bifrost_store::analyzer::store::rust_unit_summaries::stage_reservations_for_test(&db_path), reservations, "an attested detached turn must not reserve a staging file");
 }
 
 /// `units` crates in a dependency chain: `p0` declares `f`, each later crate re-exports it.
@@ -2227,12 +2352,15 @@ fn carried_reuse_chain_cost(units: usize) -> (u64, u64) {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let _ = take_carried_reuse_batch_stats_for_test(store_of(&workspace));
     let base = project.file("p0/src/lib.rs");
     base.write("pub fn f() -> u8 { 2 }\n").unwrap();
     let updated = workspace.update(&BTreeSet::from([base]));
+    prepare_rust_for_test(&updated);
     let stats = take_carried_reuse_batch_stats_for_test(store_of(&updated));
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -2305,6 +2433,7 @@ fn a_head_the_scope_binds_locally_does_not_seed_the_same_named_dependency() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let frontier = |workspace: &WorkspaceAnalyzer| {
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -2329,7 +2458,9 @@ fn a_head_the_scope_binds_locally_does_not_seed_the_same_named_dependency() {
     edit.write("pub use leaf::Item;\npub fn extra() {}\n")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([edit]));
+    prepare_rust_for_test(&updated);
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -2375,6 +2506,7 @@ fn a_crate_without_workspace_dependencies_has_no_foreign_frontier() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(standalone.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_derive_events_for_test(store);
     assert!(!events.is_empty(), "the standalone crates derive");
@@ -2390,6 +2522,7 @@ fn a_crate_without_workspace_dependencies_has_no_foreign_frontier() {
         "{frontiers:?}"
     );
     let fresh = standalone.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(export_answers(store), export_answers(store_of(&fresh)));
     assert_eq!(frontiers, recorded_frontiers(store_of(&fresh)));
 }
@@ -2505,6 +2638,7 @@ fn family_certificate_cost(pairs: usize) -> ((u64, u64), (u64, u64)) {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     // The counters are kept per workspace, so parallel tests never mix samples.
     let workspace_id = rust_workspace_id(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -2520,10 +2654,12 @@ fn family_certificate_cost(pairs: usize) -> ((u64, u64), (u64, u64)) {
         })
         .collect();
     let updated = workspace.update(&files);
+    prepare_rust_for_test(&updated);
     let [certificates, membership, carried, proven, ..] =
         take_warm_path_stats_for_test(&workspace_id);
     let stats = ((certificates, membership), (carried, proven));
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -2606,6 +2742,7 @@ fn body_edit_family_diff_cost(declarations: usize) -> (u64, u64) {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let workspace_id = rust_workspace_id(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -2615,8 +2752,10 @@ fn body_edit_family_diff_cost(declarations: usize) -> (u64, u64) {
     let file = project.file("p/src/lib.rs");
     file.write(source(2)).unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&updated);
     let [certificates, _, _, _, steps, ..] = take_warm_path_stats_for_test(&workspace_id);
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -2786,6 +2925,7 @@ fn a_self_binding_of_the_extern_crate_keeps_the_head_a_dependency() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let events = take_derive_events_for_test(
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -2829,6 +2969,7 @@ fn a_self_binding_of_the_extern_crate_keeps_the_head_a_dependency() {
     .unwrap();
     assert!(!local.2.contains(&"leaf2:lib".to_owned()), "{local:?}");
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -2997,6 +3138,7 @@ fn reached_module_aliases_preserve_negative_lookups_and_globs() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_derive_events_for_test(store);
     let cold = recorded_frontiers(store);
@@ -3042,7 +3184,9 @@ fn reached_module_aliases_preserve_negative_lookups_and_globs() {
     file.write("pub mod api { pub struct Existing; pub struct Hidden; pub struct Missing; }\n")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&updated);
     let fresh = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&fresh);
     let updated_rows = export_answers(store_of(&updated));
     assert!(
         exports("consumer:lib", &updated_rows, "crate|type|Missing|"),
@@ -3146,7 +3290,9 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
 
     let project = value_reexport_project();
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
-    let _ = value_reexport_definition(&workspace);
+    prepare_rust_for_test(&workspace);
+    let definition = value_reexport_definition(&workspace);
+    assert!(definition.is_object(), "{definition:?}");
     let store = store_of(&workspace);
     let snapshot = staged_rust_snapshot(store);
     let conn = store.read_conn().unwrap();
@@ -3202,11 +3348,9 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
     );
     assert_eq!(baseline.providers, [hub.0]);
     assert_eq!(baseline.witness_providers, BTreeSet::from([hub.0]));
-    assert_eq!(
-        derive(&[hub, value_crate]),
-        baseline,
-        "published speculative unit"
-    );
+    let published = derive(&[hub, value_crate]);
+    assert_eq!(published.content_key, baseline.content_key, "unused speculative seed identity");
+    assert_eq!(published, baseline, "published speculative unit");
     store
         .conn
         .execute_fixture(move |conn| {
@@ -3237,6 +3381,7 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
     assert_eq!(unpublished, baseline, "unpublished speculative unit");
     // A missing eligible summary makes the roster Unpublished and keeps path
     // placements closed: #[path] and include can mount outside the manifest.
+    let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
     let answer = crate::searchtools::get_definitions_by_location(
         workspace.analyzer(),
         crate::searchtools::GetDefinitionParams {
@@ -3247,11 +3392,14 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
             }],
         },
     );
+    assert!(scope.captured_rust_placement_stop().is_some());
+    drop(scope);
     assert_eq!(answer.results.len(), 1);
     let result = &answer.results[0];
     assert_eq!(
         result.completion.incomplete_reason(),
-        Some(crate::searchtools::DefinitionLookupIncompleteReason::StructureUnavailable)
+        Some(crate::searchtools::DefinitionLookupIncompleteReason::AnalysisFailure),
+        "{answer:?}"
     );
     assert_eq!(result.status, "incomplete", "{answer:?}");
     assert!(result.definitions.is_empty(), "{answer:?}");
@@ -3267,7 +3415,11 @@ fn an_unpublished_speculative_provider_stays_out_of_the_frontier() {
             .collect::<Vec<_>>(),
         [(
             "native_unavailable",
-            "selected Rust point operation is unavailable: MissingDefinitionUnit { reason: UnplacedDefinition, storage_language: \"rust\", persisted_relative_path: \"consumer/src/lib.rs\" }",
+            "selected Rust point operation is unavailable: MissingDefinitionUnit { reason: RustPlacementUnpublished, storage_language: \"rust\", persisted_relative_path: \"consumer/src/lib.rs\" }",
+            None
+        ), (
+            "analysis_incomplete",
+            "structured semantic evidence was incomplete: rust_placement_unpublished",
             None
         )],
         "{answer:?}"
@@ -3316,6 +3468,7 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&workspace);
         let workspace_id = rust_workspace_id(
             brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
                 workspace.store().unwrap().as_ref(),
@@ -3329,6 +3482,7 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
             .unwrap();
         let reopened =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config).unwrap();
+        prepare_rust_for_test(&reopened);
         let [certificates, membership, ..] = take_warm_path_stats_for_test(&workspace_id);
         assert!(
             certificates >= 1 && membership > 0,
@@ -3344,6 +3498,7 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
     let workspace =
         WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
             .unwrap();
+    prepare_rust_for_test(&workspace);
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
     );
@@ -3407,12 +3562,10 @@ fn family_shortcut_detects_same_count_footprint_corruption_on_cold_reopen() {
         .file("p/src/lib.rs")
         .write("pub fn f() -> u8 { 2 }\n")
         .unwrap();
-    let error = match WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config) {
-        Ok(_) => panic!(
-            "same-count footprint corruption must fail StoreError::corrupt on the family shortcut"
-        ),
-        Err(error) => error,
-    };
+    let reopened = WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config).unwrap();
+    let token = brokk_bifrost_core::CancellationToken::new();
+    let error = reopened.ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+        .expect_err("same-count footprint corruption must fail on the family shortcut");
     assert!(
         error.is_corrupt(),
         "expected StoreError::corrupt on tampered shortcut footprint, got: {error}"
@@ -3455,6 +3608,7 @@ fn rust_frontier_legacy_producer_regenerates_and_damaged_set_digest_fails_corrup
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&workspace);
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         );
@@ -3499,7 +3653,9 @@ fn rust_frontier_legacy_producer_regenerates_and_damaged_set_digest_fails_corrup
         let reopened =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
                 .expect("legacy v2 producer rows must miss and regenerate cleanly");
+        prepare_rust_for_test(&reopened);
         let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             export_answers(
                 brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -3550,6 +3706,7 @@ fn rust_frontier_legacy_producer_regenerates_and_damaged_set_digest_fails_corrup
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config.clone())
                 .unwrap();
+        prepare_rust_for_test(&workspace);
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
         )
@@ -3579,15 +3736,10 @@ fn rust_frontier_legacy_producer_regenerates_and_damaged_set_digest_fails_corrup
             .file("p/src/lib.rs")
             .write("pub fn f() -> u8 { 2 }\n")
             .unwrap();
-        let error =
-            match WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config) {
-                Ok(_) => {
-                    panic!(
-                        "current-producer damaged footprint_digest must fail StoreError::corrupt"
-                    )
-                }
-                Err(error) => error,
-            };
+        let reopened = WorkspaceAnalyzer::build_persisted(project.certified_project_dyn(), config).unwrap();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let error = reopened.ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .expect_err("current-producer damaged footprint_digest must fail");
         assert!(
             error.is_corrupt(),
             "expected StoreError::corrupt on current-producer damaged footprint_digest, got: {error}"
@@ -3614,6 +3766,7 @@ fn public_container_project(body: &str) -> BuiltInlineTestProject {
 fn rust_frontier_seed_public_container_flow_early_restart() {
     let project = public_container_project("pub use facade::sub;");
     let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let events = take_derive_events_for_test(store);
     let event = events
@@ -3634,6 +3787,7 @@ fn rust_frontier_seed_public_container_flow_early_restart() {
         );
     }
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(store),
         recorded_frontiers(store_of(&fresh))
@@ -3644,6 +3798,7 @@ fn rust_frontier_seed_public_container_flow_early_restart() {
     file.write("pub struct Item; fn private() -> u8 { 2 }")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&updated);
     let events = take_derive_events_for_test(store_of(&updated));
     assert!(
         !events
@@ -3651,6 +3806,7 @@ fn rust_frontier_seed_public_container_flow_early_restart() {
             .any(|e| crate_label(store_of(&updated), &e.consumer) == "consumer:lib")
     );
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(store_of(&updated)),
         recorded_frontiers(store_of(&fresh))
@@ -3663,6 +3819,7 @@ fn rust_frontier_seed_public_container_flow_early_restart() {
     file.write("pub struct Item; pub struct Added; fn private() -> u8 { 2 }")
         .unwrap();
     let updated = updated.update(&BTreeSet::from([file]));
+    prepare_rust_for_test(&updated);
     let events = take_derive_events_for_test(store_of(&updated));
     assert!(
         events
@@ -3670,6 +3827,7 @@ fn rust_frontier_seed_public_container_flow_early_restart() {
             .any(|e| crate_label(store_of(&updated), &e.consumer) == "consumer:lib")
     );
     let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
     assert_eq!(
         recorded_frontiers(store_of(&updated)),
         recorded_frontiers(store_of(&fresh))
@@ -3695,6 +3853,7 @@ fn rust_frontier_seed_shadowed_glob_stays_out() {
             .unwrap();
         project.file("facade/src/lib.rs").write(facade).unwrap();
         let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_for_test(&workspace);
         let store = store_of(&workspace);
         let frontiers = recorded_frontiers(store);
         let consumer_frontier = frontiers
@@ -3709,6 +3868,7 @@ fn rust_frontier_seed_shadowed_glob_stays_out() {
         let file = project.file("leaf/src/lib.rs");
         file.write("pub fn f() { let _ = 1; }").unwrap();
         let updated = workspace.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&updated);
         let events = take_derive_events_for_test(store_of(&updated));
         assert!(
             !events
@@ -3718,6 +3878,7 @@ fn rust_frontier_seed_shadowed_glob_stays_out() {
             describe(store_of(&updated), &events)
         );
         let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_for_test(&fresh);
         assert_eq!(
             recorded_frontiers(store_of(&updated)),
             recorded_frontiers(store_of(&fresh))
@@ -3751,6 +3912,7 @@ fn foreign_conflict_dropped_declaration_is_replayed_after_promotion() {
         .build();
     let solve = || {
         let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_for_test(&workspace);
         let store = store_of(&workspace);
         let events = take_derive_events_for_test(store);
         let event = events
@@ -3813,6 +3975,7 @@ fn incomplete_reexport_edit_rederives_and_matches_cold() {
         .build();
     let config = AnalyzerConfig::default();
     let first = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&first);
     let store = store_of(&first);
     let summaries: Vec<(String, i64, bool, bool)> = store.read_conn().unwrap().prepare(
         "SELECT c.crate_name, s.summary_id, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL"
@@ -3851,6 +4014,7 @@ fn incomplete_reexport_edit_rederives_and_matches_cold() {
     file.write("#[cfg(feature=\"x\")] pub use crate::source::g;\n")
         .unwrap();
     let warm = first.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&warm);
     let store = store_of(&warm);
     let events = take_s1_events_for_test(store);
     assert!(
@@ -3868,6 +4032,7 @@ fn incomplete_reexport_edit_rederives_and_matches_cold() {
     );
     let warm_answer = answer(&warm);
     let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
     let cold_answer = answer(&fresh);
     assert_eq!(warm_answer, cold_answer);
 }
@@ -3905,6 +4070,7 @@ fn incomplete_external_glob_edits_rederive_and_match_cold() {
             .build();
         let config = AnalyzerConfig::default();
         let first = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&first);
         let store = store_of(&first);
         let summaries: Vec<(String, i64, bool, bool)> = store.read_conn().unwrap().prepare(
             "SELECT c.crate_name, s.summary_id, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL"
@@ -3932,6 +4098,7 @@ fn incomplete_external_glob_edits_rederive_and_match_cold() {
         let file = project.file(path);
         file.write(replacement).unwrap();
         let warm = first.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&warm);
         let events = take_s1_events_for_test(store_of(&warm));
         assert!(
             !events.iter().any(|e| matches!(e, S1Event::Hit(_))),
@@ -3948,6 +4115,7 @@ fn incomplete_external_glob_edits_rederive_and_match_cold() {
         );
         let warm_answer = answer(&warm);
         let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
         let cold_answer = answer(&fresh);
         assert_eq!(warm_answer, cold_answer, "{label}");
     }
@@ -3976,6 +4144,7 @@ fn incomplete_feature_activation_rederives_and_matches_cold() {
         .build();
     let config = AnalyzerConfig::default();
     let first = project.certified_workspace_analyzer(config.clone());
+        prepare_rust_for_test(&first);
     let store = store_of(&first);
     let summaries: Vec<(String, i64, bool, bool)> = store.read_conn().unwrap().prepare(
         "SELECT c.crate_name, s.summary_id, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL"
@@ -4010,6 +4179,7 @@ fn incomplete_feature_activation_rederives_and_matches_cold() {
     let file = project.file("Cargo.toml");
     file.write(edited_manifest).unwrap();
     let warm = first.update(&BTreeSet::from([file]));
+        prepare_rust_for_test(&warm);
     let events = take_s1_events_for_test(store_of(&warm));
     assert!(
         !events.iter().any(|e| matches!(e, S1Event::Hit(_))),
@@ -4026,13 +4196,14 @@ fn incomplete_feature_activation_rederives_and_matches_cold() {
     );
     let warm_answer = answer(&warm);
     let fresh = project.certified_workspace_analyzer(config);
+        prepare_rust_for_test(&fresh);
     let cold_answer = answer(&fresh);
     assert_eq!(warm_answer["results"][0]["status"], "resolved");
     assert_eq!(warm_answer, cold_answer);
 }
 
 #[test]
-#[hardwon("#18682: incomplete inventory must not certify an S1 shortcut")]
+#[hardwon("#18682+#21193: incomplete inventory must not certify an S1 shortcut or skip its unit fill")]
 #[expect(clippy::disallowed_methods, reason = "#12820: fixture inspection only")]
 fn incomplete_inventory_withholds_attestation_and_misses_s1() {
     const CHILD: &str = "BIFROST_18682_INVENTORY_CHILD";
@@ -4073,14 +4244,18 @@ fn incomplete_inventory_withholds_attestation_and_misses_s1() {
         .build();
     let config = AnalyzerConfig::default();
     let first = project.certified_workspace_analyzer(config.clone());
+    prepare_rust_for_test(&first);
     let store = store_of(&first);
     let (key, complete, attested): (Vec<u8>, bool, bool) = store.read_conn().unwrap().query_row(
         "SELECT v.unit_key, s.complete, EXISTS(SELECT 1 FROM rust_content_frontiers f WHERE f.summary_id=s.summary_id AND f.attested=1) FROM resolution_unit_summary_versions v JOIN resolution_unit_summaries s USING(summary_id) JOIN rust_resolution_unit_summary_contexts c USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND c.crate_name='probe'", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
     assert!(!complete && !attested);
     take_s1_events_for_test(store);
+    let before = store.rust_pinned_selection_counts_for_test();
     let report = store
         .reconcile_rust_crates(&staged_rust_snapshot(store))
         .unwrap();
+    let after = store.rust_pinned_selection_counts_for_test();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1), "one unattested incomplete unit needs one probe and one fill");
     assert!(report.failed.is_empty() && !report.cancelled, "{report:?}");
     let events = take_s1_events_for_test(store);
     assert!(
@@ -4099,6 +4274,7 @@ fn incomplete_inventory_withholds_attestation_and_misses_s1() {
         "reusing an incomplete row must not attest it"
     );
     let cold = project.certified_workspace_analyzer(config);
+    prepare_rust_for_test(&cold);
     assert_eq!(export_answers(store), export_answers(store_of(&cold)));
 }
 
@@ -4123,6 +4299,7 @@ fn incomplete_listing_withholds_attestation_and_misses_s1() {
         .build();
     let config = AnalyzerConfig::default();
     let workspace = project.certified_workspace_analyzer(config.clone());
+    prepare_rust_for_test(&workspace);
     let store = store_of(&workspace);
     let snapshot = staged_rust_snapshot(store);
     overwrite_rust_listing_certificate(
@@ -4157,11 +4334,13 @@ fn incomplete_deferred_derivation_attests_and_reuses() {
         .file("src/a.rs", "pub fn stdout() {}\n")
         .build();
     let first = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&first);
     let store = store_of(&first);
     take_s1_events_for_test(store);
     let manifest = project.file("Cargo.toml");
     manifest.write("[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[features]\ndefault=['x']\nx=[]\n").unwrap();
     let warm = first.update(&BTreeSet::from([manifest]));
+    prepare_rust_for_test(&warm);
     let store = store_of(&warm);
     let events = take_s1_events_for_test(store);
     let key = events

@@ -1229,6 +1229,12 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
                 }
             }
 
+            // A direct await runs the lazy body this call constructs (#18156),
+            // so the transfer enters it; its normal return reaches the await's
+            // resume value, where the value-flow plan delivers it.
+            let directly_awaited =
+                crate::analyzer::semantic::partial_flow::ports::DirectAwaits::for_call(caller, call)
+                    .is_some();
             for mut candidate in candidates.into_vec() {
                 let properties = candidate.target.semantics().properties();
                 if semantic_call.invocation_mode == CallInvocationMode::Detached {
@@ -1274,7 +1280,12 @@ impl<'a> FrozenOwnershipIcfgProvider<'a> {
                         });
                     continue;
                 }
-                if properties.invocation.is_deferred() {
+                if properties.invocation.is_deferred()
+                    && !(directly_awaited
+                        && crate::analyzer::semantic::partial_flow::ports::activated_by_direct_await(
+                            &candidate.target,
+                        ))
+                {
                     let previous_reason_bytes = completeness_reason_bytes(&candidate.completeness);
                     let completeness = EvidenceCompleteness::Partial(
                         "callee body execution requires a later resume transfer".into(),

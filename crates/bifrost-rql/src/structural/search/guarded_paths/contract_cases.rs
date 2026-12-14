@@ -1,10 +1,12 @@
 //! Contract-case projection of the guarded-paths local walk.
 
-use super::payload::ReturnType;
-use super::traverse::push_open;
+use super::exit_run::{ExitRun, exit_seed, with_exit_summary};
+use super::payload::{ExitPayload, ReturnType};
+use super::traverse::{PathParts, push_open};
 use super::*;
 use crate::analyzer::semantic::LengthDelimitedDigest;
 use brokk_bifrost_analysis::analyzer::i_analyzer::RustStdVariant;
+use brokk_bifrost_rql_api::structural::results::{ContractDependency, ContractStateWrite};
 
 struct CaseDraft {
     sort_key: Vec<u32>,
@@ -13,8 +15,8 @@ struct CaseDraft {
 }
 
 impl BudgetTailRow for CaseDraft {
-    fn opens(&self) -> &[GuardedPathOpenFrontier] {
-        &self.row.open
+    fn opens(&self) -> impl Iterator<Item = &GuardedPathOpenFrontier> {
+        self.row.open.iter()
     }
     fn complete(&self) -> bool {
         self.row.complete
@@ -37,34 +39,9 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
     filter: ContractCaseKindFilter,
     depth: u8,
 ) -> Vec<PipelineValue> {
-    let language = crate::analyzer::common::language_for_file(code_row_file(seed)).config_label();
-    let PipelineValue::Semantic(SemanticPipelineValue::Procedure(procedure)) = seed else {
-        let mut diagnostic = incomplete_diagnostic(
-            CodeQueryDiagnosticCode::InvalidPlan,
-            Incompleteness::Content,
-            language,
-            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
-                "contract-cases requires a procedure seed",
-            ),
-            Vec::new(),
-        );
-        diagnostic.impact = CodeQueryDiagnosticImpact::Invalid;
-        diagnostics.push(diagnostic);
+    let Some((language, procedure)) = exit_seed(seed, "contract-cases", diagnostics, sink) else {
         return Vec::new();
     };
-    if language != "rust" {
-        push_once(
-            diagnostics,
-            sink,
-            partial_diagnostic(
-                language,
-                brokk_bifrost_core::bounded_prose!(
-                    "contract-cases: UnsupportedLanguage: {language} seeds are not analyzed"
-                ),
-            ),
-        );
-        return Vec::new();
-    }
     if matches!(
         filter,
         ContractCaseKindFilter::Panic | ContractCaseKindFilter::All
@@ -88,90 +65,59 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
         );
         push_once(diagnostics, sink, diagnostic);
     }
-    let uncancelled = CancellationToken::new();
-    let cancel = cancellation.unwrap_or(&uncancelled);
-    if cancel.is_cancelled() {
-        super::super::pipeline::push_cancelled_diagnostic(diagnostics);
-        return Vec::new();
-    }
-    let Some(semantic) = semantic else {
-        push_once(
-            diagnostics,
-            sink,
-            partial_diagnostic(
-                language,
-                brokk_bifrost_core::bounded_output::BoundedProse::fixed(
-                    "contract-cases requires a semantic workspace and none is available",
-                ),
-            ),
-        );
-        return Vec::new();
-    };
-    let procedure = &**procedure;
-    let path = rel_path_string(procedure.file());
-    let mut report = Report::new(language, diagnostics, sink);
-    let provider = semantic.icfg_provider();
-    let plan = interproc::plan_outgoing(
-        semantic,
-        &provider,
-        &mut report,
-        cancel,
-        procedure,
-        None,
-        0,
-        &path,
-    );
     let wanted = |kind| {
         matches!(
             kind,
             GuardedPathEventKind::Return | GuardedPathEventKind::Raise
         )
     };
-    let caller_sites = HashMap::default();
-    let needs = summary::Needs {
-        wanted: &wanted,
-        direction: GuardedPathDirection::Outgoing,
-        depth: 0,
-        pinned: None,
-        caller_sites: &caller_sites,
-        exit_payloads: true,
-    };
-    let account = super::super::semantic::GuardedPathsResidentAccount::new(semantic);
-    let Some(summarized) = summary::summarize(
+    with_exit_summary(
         analyzer,
         token,
-        &account,
-        &provider,
-        cancel,
-        &mut report,
-        &plan.arena,
+        semantic,
+        cancellation,
+        diagnostics,
+        sink,
+        language,
+        "contract-cases",
         procedure,
-        &needs,
-    ) else {
-        return Vec::new();
-    };
-    let engine = Engine::new(
-        &account,
-        summarized.summaries,
-        summarized.states,
-        summarized.truncation,
-    );
-    let Some(summary) = engine.try_summary(0) else {
-        return Vec::new();
-    };
-    let mut classification: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (kind, detail) in &summary.classification {
-        classification
-            .entry(format!("{kind:?}"))
-            .or_default()
-            .insert(detail.clone());
-    }
+        &wanted,
+        depth > 0,
+        None,
+        None,
+        |_| Vec::new(),
+        |run| project_cases(run, language, procedure, budget, limits, filter, depth),
+    )
+}
+
+fn project_cases(
+    run: ExitRun<'_, '_, '_, '_, '_>,
+    language: &'static str,
+    procedure: &SemanticProcedureValue,
+    budget: &mut CodeQueryExecutionBudget,
+    limits: CodeQueryExecutionLimits,
+    filter: ContractCaseKindFilter,
+    depth: u8,
+) -> Vec<PipelineValue> {
+    let ExitRun {
+        report,
+        engine,
+        summary,
+        path,
+        classification,
+    } = run;
     let mut rows = Vec::new();
     let row_cap = limits
         .max_pipeline_rows
         .saturating_sub(budget.pipeline_rows)
         .saturating_add(1);
     'events: for facts in &summary.events {
+        if !matches!(
+            facts.kind,
+            GuardedPathEventKind::Return | GuardedPathEventKind::Raise
+        ) {
+            continue;
+        }
         let Some(detail) = &facts.detail else {
             continue;
         };
@@ -190,31 +136,7 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
                 );
                 continue;
             };
-            let kind = if facts.kind == GuardedPathEventKind::Raise {
-                ContractCaseKind::Panic
-            } else if detail.record.exit_or_panic_origin.as_deref() == Some("fallthrough") {
-                ContractCaseKind::Return
-            } else if payload.origin.kind == ContractErrorOriginKind::TryPropagation {
-                match payload.return_type {
-                    ReturnType::StdResult | ReturnType::StdOption => ContractCaseKind::Error,
-                    _ => ContractCaseKind::Undetermined,
-                }
-            } else {
-                match payload.variant {
-                    Some(RustStdVariant::Err) => ContractCaseKind::Error,
-                    Some(RustStdVariant::Ok | RustStdVariant::Some | RustStdVariant::None) => {
-                        ContractCaseKind::Return
-                    }
-                    None if matches!(
-                        payload.return_type,
-                        ReturnType::Unit | ReturnType::NonUnit
-                    ) =>
-                    {
-                        ContractCaseKind::Return
-                    }
-                    None => ContractCaseKind::Undetermined,
-                }
-            };
+            let kind = case_kind(facts, detail, payload);
             let selected = match filter {
                 ContractCaseKindFilter::All => true,
                 ContractCaseKindFilter::Panic => kind == ContractCaseKind::Panic,
@@ -230,6 +152,7 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
             if !selected {
                 continue;
             }
+            let candidate = Candidate::new(facts, detail, parts, payload);
             let mut open = parts.open.clone();
             // The row builder keeps the list-detail omitted aggregate in
             // `PathParts::omitted`/`omitted_open`; guarded-paths rows emit it in
@@ -302,6 +225,21 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
                     detail.record.range,
                 );
             }
+            // Contract cases never enter callees, so at depth above zero a
+            // call on the route has neither its outcomes nor its effects
+            // substituted. The call may be an operand (`f(x)`, `f(x)?`), run
+            // before the exit with its result unused, or have run inside a
+            // collapsed or folded branch.
+            if depth > 0 && candidate.calls_on_route() {
+                push_open(
+                    &mut open,
+                    GuardedPathOpenKind::CalleeNotEntered,
+                    "a call on the route was not entered: callee substitution is not implemented"
+                        .to_owned(),
+                    detail.record.file.clone(),
+                    detail.record.range,
+                );
+            }
             let mut digest = LengthDelimitedDigest::new(b"bifrost.code_query.contract_case.v1");
             digest.push(
                 summary
@@ -359,6 +297,10 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
                 feasibility,
                 complete: open.is_empty(),
                 open,
+                dependencies: candidate.dependencies,
+                dependencies_truncated: candidate.dependencies_truncated,
+                writes: candidate.writes.to_vec(),
+                writes_truncated: candidate.writes_truncated,
             };
             let bytes = 1024usize
                 .saturating_add(super::summary::estimate_witnesses(
@@ -371,7 +313,10 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
                     &row.loops,
                     &row.open,
                 ))
-                .saturating_add(payload.retained_bytes());
+                .saturating_add(payload.operand_bytes())
+                .saturating_add(state_bytes(&row.dependencies, &row.writes));
+            // One charge covers everything the row owns, so a refusal drops
+            // the whole row and nothing else needs refunding.
             if !engine.charge(bytes) {
                 report.budget(
                     CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
@@ -434,35 +379,131 @@ pub(in crate::structural::search) fn execute_contract_cases<'a>(
         push_once(report.diagnostics, report.sink, diagnostic);
     }
     // Callee substitution (depth >= 1) is a later slice. The query is partial
-    // only when some row actually carries an undescribed call result; a
-    // call-free procedure is complete at any depth.
-    if depth > 0
-        && rows.iter().any(|draft| {
-            draft.row.operands.iter().any(|operand| {
-                operand.open_reason == Some(ContractOperandOpenReason::CallResultNotDescribed)
-            })
-        })
-    {
+    // when a returned row has a call on its route; a call-free procedure is
+    // complete at any depth.
+    // The rows kept after byte charging and the row cap decide the partial.
+    if rows.iter().any(|draft| {
+        draft
+            .row
+            .open
+            .iter()
+            .any(|open| open.kind == GuardedPathOpenKind::CalleeNotEntered)
+    }) {
         push_once(
             report.diagnostics,
             report.sink,
             partial_diagnostic(
                 language,
                 brokk_bifrost_core::bounded_output::BoundedProse::fixed(
-                    "callee substitution is not implemented; call results are open operands",
+                    "callee substitution is not implemented; calls on the route are not entered",
                 ),
             ),
         );
     }
     rows.into_iter()
         .map(|CaseDraft { row, location, .. }| {
-            PipelineValue::ContractCase(Box::new(
-                super::super::contract_case_value::ContractCaseValue {
-                    row,
-                    procedure_file: procedure.file().clone(),
-                    event_location: location.map(|(file, span)| (file, Some(span))),
-                },
-            ))
+            PipelineValue::ContractCase(Box::new(super::super::located_row::ContractCaseValue {
+                row,
+                procedure_file: procedure.file().clone(),
+                event_location: location.map(|(file, span)| (file, Some(span))),
+            }))
         })
         .collect()
+}
+
+fn case_kind(
+    facts: &summary::EventFacts,
+    detail: &summary::EventDetail,
+    payload: &ExitPayload,
+) -> ContractCaseKind {
+    if facts.kind == GuardedPathEventKind::Raise {
+        ContractCaseKind::Panic
+    } else if detail.record.exit_or_panic_origin.as_deref() == Some("fallthrough") {
+        ContractCaseKind::Return
+    } else if payload.origin.kind == ContractErrorOriginKind::TryPropagation {
+        match payload.return_type {
+            ReturnType::StdResult | ReturnType::StdOption => ContractCaseKind::Error,
+            _ => ContractCaseKind::Undetermined,
+        }
+    } else {
+        match payload.variant {
+            Some(RustStdVariant::Err) => ContractCaseKind::Error,
+            Some(RustStdVariant::Ok | RustStdVariant::Some | RustStdVariant::None) => {
+                ContractCaseKind::Return
+            }
+            None if matches!(payload.return_type, ReturnType::Unit | ReturnType::NonUnit) => {
+                ContractCaseKind::Return
+            }
+            None => ContractCaseKind::Undetermined,
+        }
+    }
+}
+
+/// One case with the state it was observed to read and write.
+struct Candidate<'s> {
+    detail: &'s summary::EventDetail,
+    payload: &'s ExitPayload,
+    dependencies: Vec<ContractDependency>,
+    /// Borrowed from the route's retained effects.
+    writes: &'s [ContractStateWrite],
+    has_call: bool,
+    dependencies_truncated: bool,
+    writes_truncated: bool,
+}
+
+impl<'s> Candidate<'s> {
+    fn new(
+        _facts: &'s summary::EventFacts,
+        detail: &'s summary::EventDetail,
+        parts: &'s PathParts,
+        payload: &'s ExitPayload,
+    ) -> Self {
+        let mut writes: &'s [ContractStateWrite] = &[];
+        let mut has_call = false;
+        let mut writes_truncated = false;
+        if let Some(effects) = &parts.effects {
+            writes = &effects.writes;
+            has_call = effects.has_call;
+            writes_truncated = effects.writes_truncated;
+        }
+        Self {
+            detail,
+            payload,
+            dependencies: payload
+                .dependencies
+                .iter()
+                .map(|draft| {
+                    draft
+                        .wire()
+                        .expect("a collected dependency is not a constant")
+                })
+                .collect(),
+            writes,
+            has_call,
+            dependencies_truncated: payload.dependencies_truncated,
+            writes_truncated,
+        }
+    }
+
+    /// Whether a call ran, or may have run, on the route: as an operand, as a
+    /// call before the exit whose result is unused, inside a branch, or as the
+    /// exit itself (a call proven never to return).
+    fn calls_on_route(&self) -> bool {
+        self.has_call
+            || self.detail.record.exit_or_panic_origin.as_deref() == Some("never_returning_call")
+            || self
+                .payload
+                .operands
+                .iter()
+                .any(|operand| operand.leaf == ContractOperandLeaf::CallResult)
+    }
+}
+
+/// The heap bytes of a row's dependencies and writes: each list's capacity
+/// and everything its entries own.
+#[allow(clippy::ptr_arg)]
+fn state_bytes(dependencies: &Vec<ContractDependency>, writes: &Vec<ContractStateWrite>) -> usize {
+    state_effects::list_heap(dependencies, |dependency| {
+        state_effects::place_heap(&dependency.place) + state_effects::site_heap(&dependency.site)
+    }) + state_effects::list_heap(writes, state_effects::write_heap)
 }

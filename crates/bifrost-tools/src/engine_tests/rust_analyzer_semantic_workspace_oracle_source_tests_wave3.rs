@@ -20,6 +20,7 @@ mod rust_departing_wave3_tests_tests {
 
     fn rust_fixture(files: &[(&str, &str)]) -> AnalyzerFixture {
         let fixture = AnalyzerFixture::new_for_language(Language::Rust, files);
+        crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
         // These tests read stored semantic IR directly instead of going
         // through a production semantic choke point.
         let ensure = fixture

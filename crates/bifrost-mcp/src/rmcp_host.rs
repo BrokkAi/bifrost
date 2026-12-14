@@ -33,7 +33,10 @@ use crate::{
     policy::escape_terminal_text,
     profiling,
     searchtools_render::RenderOptions,
-    searchtools_service::{PreparedRunPolicyPreflight, RunPolicyPreflight, TransportTimings},
+    searchtools_service::{
+        HostedResolutionPreinstall, PreparedRunPolicyPreflight, RunPolicyPreflight,
+        TransportTimings,
+    },
 };
 use brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext;
 use rmcp::model::{
@@ -143,7 +146,7 @@ struct NamedWorkspaceRouter {
     /// Whether the resolved toolset advertises a semantic tool; every named
     /// workspace service passes it through to hosted activation.
     advertises_semantic_tools: bool,
-    advertises_resolution_tools: bool,
+    advertises_resolution_tools: HostedResolutionPreinstall,
 }
 
 impl NamedWorkspaceRouter {
@@ -152,7 +155,7 @@ impl NamedWorkspaceRouter {
         watch_files: bool,
         host: Arc<HostActivationContext>,
         advertises_semantic_tools: bool,
-        advertises_resolution_tools: bool,
+        advertises_resolution_tools: HostedResolutionPreinstall,
     ) -> Result<Self, String> {
         if workspaces.is_empty() {
             return Err("named workspace mode requires at least one workspace".to_string());
@@ -286,24 +289,15 @@ fn new_workspace_service(
     watch_files: bool,
     host: &Arc<HostActivationContext>,
     advertises_semantic_tools: bool,
-    advertises_resolution_tools: bool,
+    advertises_resolution_tools: HostedResolutionPreinstall,
 ) -> Result<SearchToolsService, String> {
-    let host = Arc::clone(host);
-    if watch_files {
-        SearchToolsService::new_deferred_with_host_activation_context_and_semantic_tool_advertisement(
-            root.to_path_buf(),
-            host,
-            advertises_semantic_tools,
-            advertises_resolution_tools,
-        )
-    } else {
-        SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
-            root.to_path_buf(),
-            host,
-            advertises_semantic_tools,
-            advertises_resolution_tools,
-        )
-    }
+    SearchToolsService::new_for_host(
+        Some(root.to_path_buf()),
+        watch_files,
+        Arc::clone(host),
+        advertises_semantic_tools,
+        advertises_resolution_tools,
+    )
 }
 
 /// Whether the resolved toolset advertises any tool that reads persisted
@@ -314,10 +308,22 @@ fn advertises_semantic_tools(spec: &McpServerSpec) -> bool {
         .any(|name| spec.tool_names.contains(name))
 }
 
-fn advertises_resolution_tools(spec: &McpServerSpec) -> bool {
-    spec.tool_names
+fn advertises_resolution_tools(spec: &McpServerSpec) -> HostedResolutionPreinstall {
+    if spec
+        .tool_names
         .iter()
         .any(|name| crate::searchtools_service::tool_requires_resolution(name))
+    {
+        HostedResolutionPreinstall::All
+    } else if spec
+        .tool_names
+        .iter()
+        .any(|name| crate::searchtools_service::tool_requires_rust_resolution(name))
+    {
+        HostedResolutionPreinstall::RustOnly
+    } else {
+        HostedResolutionPreinstall::None
+    }
 }
 
 fn validate_workspace_name(name: &str) -> Result<(), String> {
@@ -1143,6 +1149,19 @@ impl ProgressReporter {
 /// Adapt shared native descriptors to the paged MCP query contract. The CLI
 /// uses this same view when displaying the MCP tool list.
 pub fn mcp_tool_descriptors(native: &[Value]) -> Vec<Value> {
+    annotated_mcp_tool_descriptors(native)
+        .into_iter()
+        .map(|mut descriptor| {
+            descriptor
+                .as_object_mut()
+                .expect("tool descriptor is an object")
+                .remove(crate::mcp_common::WORKSPACE_READINESS_MARKER);
+            descriptor
+        })
+        .collect()
+}
+
+fn annotated_mcp_tool_descriptors(native: &[Value]) -> Vec<Value> {
     let has_continuation = native
         .iter()
         .any(|item| item.get("name").and_then(Value::as_str) == Some("query_code_diagnostics"));
@@ -1159,7 +1178,7 @@ pub fn mcp_tool_descriptors(native: &[Value]) -> Vec<Value> {
                 continuation["outputSchema"] =
                     crate::output_schemas::mcp_query_output_schema_for("query_code_diagnostics")
                         .unwrap();
-                tools.push(continuation);
+                tools.push(crate::mcp_common::readiness_exempt(continuation));
             }
             let object = descriptor
                 .as_object_mut()
@@ -1195,6 +1214,7 @@ pub struct BifrostMcpHandler {
     build_identity: String,
     tools: Vec<Tool>,
     tool_names: HashSet<String>,
+    tool_readiness: HashMap<String, crate::mcp_common::WorkspaceReadinessRequirement>,
     render_options: McpRenderOptions,
     /// Shared with task futures, which are `'static` and must own their
     /// admission path: a task queues for a real analyzer slot exactly like a
@@ -1267,7 +1287,33 @@ impl BifrostMcpHandler {
         // Converting the registry's hand-written descriptors into the SDK's
         // `Tool` here turns a malformed descriptor into a startup error naming
         // the offender, instead of wire garbage a client has to diagnose.
-        let host_descriptors = mcp_tool_descriptors(&spec.tool_descriptors);
+        let host_descriptors = annotated_mcp_tool_descriptors(&spec.tool_descriptors);
+        let mut tool_readiness = spec.workspace_readiness.clone();
+        tool_readiness.extend(
+            host_descriptors
+                .iter()
+                .filter_map(|descriptor| {
+                    descriptor.get("name").and_then(Value::as_str).map(|name| {
+                        (
+                            name.to_owned(),
+                            crate::mcp_common::workspace_readiness(descriptor),
+                        )
+                    })
+                })
+                .filter(|(_, requirement)| {
+                    *requirement != crate::mcp_common::WorkspaceReadinessRequirement::Required
+                }),
+        );
+        let host_descriptors = host_descriptors
+            .into_iter()
+            .map(|mut descriptor| {
+                descriptor
+                    .as_object_mut()
+                    .expect("tool descriptor is an object")
+                    .remove(crate::mcp_common::WORKSPACE_READINESS_MARKER);
+                descriptor
+            })
+            .collect::<Vec<_>>();
         let descriptors = match &named_workspaces {
             Some(router) => named_workspace_descriptors(&host_descriptors, router)?,
             None => host_descriptors,
@@ -1307,6 +1353,7 @@ impl BifrostMcpHandler {
             build_identity: build_identity.to_string(),
             tools,
             tool_names,
+            tool_readiness,
             render_options,
             analyzer_pool: Arc::new(AnalyzerExecutionPool::default()),
             in_flight: Arc::new(InFlightRequests::default()),
@@ -3650,7 +3697,12 @@ impl ServerHandler for BifrostMcpHandler {
         // Observe initial construction without waiting for it. Scheduling and
         // installation contention share the normal request budget; durable
         // workers above retain their blocking preparation path.
-        if !matches!(name.as_str(), "get_active_workspace" | "activate_workspace" | "query_code_diagnostics") {
+        if self
+            .tool_readiness
+            .get(&name)
+            .is_none_or(|requirement| requirement.requires_workspace(&arguments))
+        {
+
             // Observation can install a finished build under synchronous
             // service locks. Keep that work off the transport runtime.
             let readiness_service = Arc::clone(&service);
@@ -4049,38 +4101,13 @@ pub fn run_stdio_server_with_host_activation_context(
     // so the resolved toolset must be known before construction starts it.
     let advertises_semantic_tools = advertises_semantic_tools(spec);
     let advertises_resolution_tools = advertises_resolution_tools(spec);
-    let service = match (root, watch_files) {
-        (Some(root), true) => {
-            SearchToolsService::new_deferred_with_host_activation_context_and_semantic_tool_advertisement(
-                root,
-                host,
-                advertises_semantic_tools,
-            advertises_resolution_tools,
-            )?
-        }
-        (Some(root), false) => {
-            SearchToolsService::new_deferred_manual_with_host_activation_context_and_semantic_tool_advertisement(
-                root,
-                host,
-                advertises_semantic_tools,
-            advertises_resolution_tools,
-            )?
-        }
-        (None, true) => {
-            SearchToolsService::new_unbound_with_host_activation_context_and_semantic_tool_advertisement(
-                host,
-                advertises_semantic_tools,
-            advertises_resolution_tools,
-            )
-        }
-        (None, false) => {
-            SearchToolsService::new_unbound_manual_with_host_activation_context_and_semantic_tool_advertisement(
-                host,
-                advertises_semantic_tools,
-            advertises_resolution_tools,
-            )
-        }
-    };
+    let service = SearchToolsService::new_for_host(
+        root,
+        watch_files,
+        host,
+        advertises_semantic_tools,
+        advertises_resolution_tools,
+    )?;
     let service = match diff_snapshot_object_dir {
         Some(dir) => service.with_diff_snapshot_object_dir(dir),
         None => service,
@@ -4270,7 +4297,7 @@ mod named_workspace_tests {
             watch_files: false,
             host_activation: HostActivationContext::library_none(),
             advertises_semantic_tools: true,
-            advertises_resolution_tools: true,
+            advertises_resolution_tools: HostedResolutionPreinstall::All,
         }
     }
 
@@ -4295,7 +4322,7 @@ mod named_workspace_tests {
                 false,
                 HostActivationContext::library_none(),
                 false,
-                false,
+                HostedResolutionPreinstall::None,
             )
             .expect("named router"),
         );
@@ -5039,8 +5066,14 @@ mod hosted_resident_tests {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let pure_spec = crate::mcp_registry::resolve_server_spec("text").unwrap();
         let symbol_spec = crate::mcp_registry::resolve_server_spec("symbol").unwrap();
-        assert!(!advertises_resolution_tools(&pure_spec));
-        assert!(advertises_resolution_tools(&symbol_spec));
+        assert_eq!(
+            advertises_resolution_tools(&pure_spec),
+            HostedResolutionPreinstall::None
+        );
+        assert_eq!(
+            advertises_resolution_tools(&symbol_spec),
+            HostedResolutionPreinstall::All
+        );
         let custom = McpServerSpec {
             instructions: String::new(),
             tool_names: [
@@ -5051,8 +5084,22 @@ mod hosted_resident_tests {
             .into_iter()
             .collect(),
             tool_descriptors: Vec::new(),
+            workspace_readiness: Default::default(),
         };
-        assert!(!advertises_resolution_tools(&custom));
+        assert_eq!(
+            advertises_resolution_tools(&custom),
+            HostedResolutionPreinstall::RustOnly
+        );
+        let file_graph_only = McpServerSpec {
+            instructions: String::new(),
+            tool_names: ["file_graph".to_owned()].into_iter().collect(),
+            tool_descriptors: Vec::new(),
+            workspace_readiness: Default::default(),
+        };
+        assert_eq!(
+            advertises_resolution_tools(&file_graph_only),
+            HostedResolutionPreinstall::RustOnly
+        );
         for advertised in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
@@ -5099,6 +5146,36 @@ mod hosted_resident_tests {
                 assert_eq!(count, 0, "pure source session stays source-only");
             }
         }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='hosted_naming'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Marker;\n").unwrap();
+        std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
+        git2::Repository::init(&root).unwrap();
+        let service = SearchToolsService::new_for_host(
+            None,
+            false,
+            HostActivationContext::library_none(),
+            false,
+            advertises_resolution_tools(&file_graph_only),
+        )
+        .unwrap();
+        service.bind_client_workspace(root.clone()).unwrap();
+        service.wait_workspace_ready(&|| false).unwrap();
+        let connection = rusqlite::Connection::open(analyzer_db_path(&root)).unwrap();
+        let count = |language: &str| -> usize {
+            connection.query_row("SELECT count(*) FROM resolution_fragment_interiors i JOIN blobs b ON b.id=i.blob_id WHERE b.lang=?1", [language], |row| row.get(0)).unwrap()
+        };
+        assert!(
+            count("rust") > 0,
+            "Rust naming must be prepared before publication"
+        );
+        assert_eq!(count("java"), 0, "source-only Java needs no resolution");
     }
 
     /// The hosted resident server's stale-generation refusal (#15007) reaches
@@ -5300,7 +5377,7 @@ mod progress_delivery_tests {
             false,
             Arc::clone(&host),
             false,
-            false,
+            HostedResolutionPreinstall::None,
         )
         .expect("named router");
         assert!(Arc::ptr_eq(
@@ -5395,5 +5472,150 @@ mod task_authorization_tests {
             handler.check_task_authorization(&revoked),
             Err(workspace_revoked_error())
         );
+    }
+}
+
+#[cfg(test)]
+mod readiness_property_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21034: root-only tools must not wait for a workspace build"
+    )]
+    async fn root_only_tools_run_while_workspace_build_is_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = git2::Repository::init(root).unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn changed() -> u32 { 1 }\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("lib.rs")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("test", "test@example.org").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+            .unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn changed() -> u32 { 2 }\n").unwrap();
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (service, started, release) =
+            SearchToolsService::held_workspace_for_readiness_test(root.to_path_buf());
+        started
+            .recv_timeout(Duration::from_secs(120))
+            .expect("build reaches held watcher");
+        let service = Arc::new(service);
+        assert!(service.workspace_build_pending());
+        let spec = crate::mcp_registry::resolve_server_spec("core|extended|slopcop").unwrap();
+        assert!(spec.tool_descriptors.iter().all(|tool| {
+            tool.get(crate::mcp_common::WORKSPACE_READINESS_MARKER)
+                .is_none()
+        }));
+        let handler = BifrostMcpHandler::new(
+            Arc::clone(&service),
+            None,
+            McpRenderOptions::default(),
+            &spec,
+            "test",
+            false,
+            Arc::new(RootsRevocations::default()),
+            Arc::new(OutboundResponseTimings::default()),
+        )
+        .unwrap();
+        assert!(
+            !serde_json::to_string(&handler.tools)
+                .unwrap()
+                .contains(crate::mcp_common::WORKSPACE_READINESS_MARKER)
+        );
+        let registry = handler
+            .diagnostic_registries
+            .workspace(0, service.retention_budget());
+        let snapshot = crate::diagnostic_paging::Snapshot {
+            records: (0..=crate::diagnostic_paging::PAGE_SIZE)
+                .map(|i| format!("{{\"record\":{i}}}"))
+                .collect(),
+            runs: Vec::new(),
+            completion: "{\"type\":\"incomplete\",\"codes\":[]}".into(),
+            workspace_id: 0,
+            generation: service.workspace_generation(),
+        };
+        let cursor = registry
+            .insert(
+                snapshot,
+                crate::diagnostic_paging::PAGE_SIZE,
+                uuid::Uuid::new_v4().simple().to_string(),
+            )
+            .unwrap();
+        let (server_transport, _client_transport) = tokio::io::duplex(4096);
+        let server = rmcp::service::serve_directly(handler, server_transport, None);
+        let list_context = RequestContext::new(
+            rmcp::model::NumberOrString::Number(0),
+            server.peer().clone(),
+        );
+        let listed = server
+            .service()
+            .list_tools(None, list_context)
+            .await
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&listed)
+                .unwrap()
+                .contains(crate::mcp_common::WORKSPACE_READINESS_MARKER)
+        );
+        for (id, name, args, expect_gated) in [
+            (
+                1,
+                "analyze_diff",
+                json!({"base":"HEAD", "call_edges":"omit", "include_tests":false}),
+                false,
+            ),
+            (2, "analyze_diff", json!({"base":"HEAD"}), true),
+            (
+                3,
+                "analyze_diff",
+                json!({"base":"HEAD", "call_edges":"changed_files"}),
+                true,
+            ),
+            (4, "cyclomatic_complexity", json!({"base":"HEAD"}), true),
+            (
+                5,
+                "report_secret_like_code",
+                json!({"max_commits":1}),
+                false,
+            ),
+            (6, "get_active_workspace", json!({}), false),
+            (7, "query_code_diagnostics", json!({"cursor":cursor}), false),
+            (
+                8,
+                "list_function_sources",
+                json!({"paths":["lib.rs"]}),
+                true,
+            ),
+        ] {
+            let request = serde_json::from_value(json!({"name":name,"arguments":args})).unwrap();
+            let context = RequestContext::new(
+                rmcp::model::NumberOrString::Number(id),
+                server.peer().clone(),
+            );
+            let response = server.service().call_tool(request, context).await.unwrap();
+            let CallToolResponse::Complete(response) = response else {
+                panic!("{name} returned a task")
+            };
+            let wire = serde_json::to_value(response).unwrap();
+            if expect_gated {
+                assert!(
+                    wire.to_string().contains("workspace_not_ready"),
+                    "{name}: {wire}"
+                );
+            } else {
+                assert_ne!(wire["isError"], true, "{name}: {wire}");
+                assert!(
+                    !wire.to_string().contains("workspace_not_ready"),
+                    "{name}: {wire}"
+                );
+            }
+        }
+        release.send(()).unwrap();
+        server.cancel().await.unwrap();
+        service.close().unwrap();
     }
 }

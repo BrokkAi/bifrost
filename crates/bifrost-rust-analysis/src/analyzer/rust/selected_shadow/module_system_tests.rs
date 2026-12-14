@@ -204,6 +204,7 @@ fn production_rust_module_gate_matches_mutually_dependent_modules() {
         .file("src/cycle_b.rs", cycle_b_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -247,6 +248,7 @@ fn production_rust_module_gate_selects_exact_same_named_inline_sibling() {
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let declaration = "pub fn target() {}";
     let left_start = lib_source
         .find(declaration)
@@ -310,6 +312,7 @@ fn assert_absolute_dependency_anchor(app_manifest: &str, app_source: &str, spell
         .file("engine/src/lib.rs", dependency_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_native_at_range(
         &fixture,
         &analyzer,
@@ -347,6 +350,7 @@ fn production_rust_module_gate_anchors_rust_2015_leading_absolute_imports_to_cra
         .file("src/root_model.rs", "pub fn target() {}\n")
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -377,6 +381,7 @@ fn production_rust_root_reference_absence_and_unknown_routes_stay_local() {
             .file("src/left.rs", "fn hidden() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_complete_shadow(
             &fixture,
             &analyzer,
@@ -420,6 +425,7 @@ fn production_rust_root_reference_absolute_terminal_uses_2015_crate_root() {
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     // Rust 2015 resolves this from the crate root.
     assert_complete_native_at_range(
         &fixture,
@@ -466,6 +472,7 @@ fn production_rust_cfg_boundaries_distinguish_disabled_and_unknown_modules() {
         .file("src/disabled.rs", "pub fn disabled_target() {}\n")
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let native = shadow_results(
         &fixture,
         &analyzer,
@@ -511,6 +518,7 @@ fn production_rust_cfg_boundaries_distinguish_disabled_and_unknown_modules() {
         .file("src/lib.rs", unknown_source)
         .build();
     let unknown_analyzer = RustAnalyzer::new(unknown_fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&unknown_analyzer);
     let native = shadow_results(
         &unknown_fixture,
         &unknown_analyzer,
@@ -578,6 +586,7 @@ fn production_rust_macro_and_include_surfaces_remain_explicit_boundaries() {
         }
         let fixture = project.build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         let native = shadow_results(
             &fixture,
             &analyzer,
@@ -844,6 +853,7 @@ fn production_rust_module_gate_matches_structure_imports_reexports_and_visibilit
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
 
     for (path, source, spelling, expected_source) in [
         (
@@ -966,6 +976,7 @@ fn production_rust_module_gate_matches_external_file_nested_in_inline_module() {
         .file("src/inline/leaf.rs", leaf_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -992,6 +1003,7 @@ fn production_rust_module_gate_bridges_public_items_in_inline_modules() {
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -1020,6 +1032,7 @@ fn production_rust_module_gate_does_not_leak_exports_between_inline_siblings() {
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let native = shadow_results(
         &fixture,
         &analyzer,
@@ -1058,6 +1071,7 @@ fn production_rust_trait_impl_body_reference_resolves_lexically() {
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let native = shadow_results(
         &fixture,
         &analyzer,
@@ -1096,6 +1110,7 @@ fn production_rust_inherent_impl_body_references_resolve_lexically() {
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let target = analyzer
         .all_declarations()
         .find(|unit| unit.identifier() == "target")
@@ -1146,6 +1161,7 @@ fn production_rust_inherent_self_type_observation_resolves_nominal_definition() 
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     for (start_byte, _) in source.match_indices("Self") {
         let mut site = reference_site("src/lib.rs", source, "Self");
         site.range.start_byte = start_byte;
@@ -1208,6 +1224,7 @@ fn production_rust_nested_inherent_impl_does_not_invent_a_callable_crosswalk() {
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert!(
         !analyzer
             .all_declarations()
@@ -1256,6 +1273,7 @@ fn production_rust_inherent_calls_do_not_bind_a_free_function_decoy() {
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let inherent_method = analyzer
         .all_declarations()
         .find(|unit| unit.identifier() == "method" && unit.owner_identifier() == Some("Service"))
@@ -1333,6 +1351,7 @@ fn production_rust_module_gate_expands_modules_declared_by_included_content() {
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let native = shadow_results(
         &fixture,
         &analyzer,
@@ -1393,6 +1412,7 @@ fn production_rust_module_gate_attaches_inline_imports_and_reexports_exactly() {
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let target_declaration = "pub fn target() {}";
     let decoy_declaration = "pub fn decoy() {}";
     let target_start = lib_source
@@ -1495,6 +1515,7 @@ fn production_rust_module_gate_matches_chained_let_operands_and_bodies() {
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let declaration = "pub fn target() -> bool { true }";
     let declaration_start = source.find(declaration).expect("target declaration");
     let expected_range = Range {
@@ -1538,6 +1559,7 @@ fn production_rust_module_gate_attaches_inline_glob_reexports_exactly() {
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let declaration = "pub fn target() {}";
     let target_start = lib_source
         .find(declaration)
@@ -1596,6 +1618,7 @@ fn production_rust_module_gate_matches_public_external_file_nested_in_inline_mod
         .file("engine/src/inline/leaf.rs", "pub fn target() {}\n")
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -1622,6 +1645,7 @@ fn production_rust_module_gate_matches_restricted_inline_module_within_crate() {
         .file("src/inline/leaf.rs", "pub fn target() {}\n")
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -1653,6 +1677,7 @@ fn production_rust_module_gate_matches_rust_2015_crate_root_imports() {
         .file("src/model.rs", "pub fn edition_target() {}\n")
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -1689,6 +1714,7 @@ fn production_rust_module_gate_anchors_nested_rust_2015_imports_exactly() {
         .file("src/root_model.rs", root_model_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let declaration = "pub fn target() {}";
     let child_start = lib_source
         .find(declaration)
@@ -1740,6 +1766,7 @@ fn production_rust_qualified_module_calls_use_the_selected_route() {
             .file("src/right.rs", "pub fn target() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
         assert_complete_shadow(
             &fixture,
             &analyzer,
@@ -1773,6 +1800,7 @@ fn production_rust_root_references_preserve_nested_module_anchors() {
         .file("src/lib.rs", source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     assert_complete_shadow(
         &fixture,
         &analyzer,
@@ -1801,6 +1829,7 @@ fn production_rust_module_qualified_paths_prove_absence() {
         .file("src/model.rs", "pub fn unrelated() {}\n")
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
 
     for spelling in ["missing_qualified_target", "MissingQualifiedType"] {
         let native = shadow_results(
@@ -1852,6 +1881,7 @@ fn directive_3_milestone_1_rust_fact_baseline_records_declarations_shadowing_and
         .file("src/consumer.rs", consumer_source)
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let provider_file = fixture.file("src/provider.rs");
     let consumer_file = fixture.file("src/consumer.rs");
 
@@ -2110,6 +2140,7 @@ fn selected_inverse_preserves_cancellation_after_successful_admission() {
         )
         .build();
     let analyzer = RustAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::rust::test_support::prepare_rust_for_test(&analyzer);
     let target = analyzer
         .all_declarations()
         .find(|unit| unit.identifier() == "target")

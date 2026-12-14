@@ -393,6 +393,48 @@ impl<'a> ReferenceEngine<'a> {
         )
     }
 
+    /// Observe a scan by shared reference for budget accounting before a
+    /// provider stop removes its answer payload. The callback runs for every
+    /// scan and must retain only accounting and diagnostic information.
+    #[doc(hidden)]
+    pub fn query_with_source_budget_accounted(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        overloads: &[CodeUnit],
+        max_files: usize,
+        max_usages: usize,
+        max_source_bytes: usize,
+        account: impl FnOnce(&QueryResult),
+    ) -> QueryResult {
+        let (mut result, stopped) = crate::analyzer::i_analyzer::capture_provider_stop_during(
+            analyzer,
+            || {
+                #[cfg(any(test, feature = "test-support"))]
+                let stops_before =
+                    brokk_bifrost_core::analyzer::carried_context::usage_scan_stop_count_for_test();
+                let result = self.query_with_provider_and_source_budget_inner(
+                    analyzer,
+                    overloads,
+                    None,
+                    max_files,
+                    max_usages,
+                    Some(max_source_bytes),
+                );
+                #[cfg(any(test, feature = "test-support"))]
+            if stops_before == brokk_bifrost_core::analyzer::carried_context::usage_scan_stop_count_for_test()
+                && brokk_bifrost_core::analyzer::carried_context::unprepared_after_usage_scan_for_test() {
+                analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::ProviderNotPrepared);
+            }
+                account(&result);
+                result
+            },
+        );
+        if stopped {
+            mark_unprepared_provider_incomplete(&mut result, overloads);
+        }
+        result
+    }
+
     pub fn query_with_provider(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -413,6 +455,32 @@ impl<'a> ReferenceEngine<'a> {
 
     #[doc(hidden)]
     pub fn query_with_provider_and_source_budget(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        overloads: &[CodeUnit],
+        explicit_provider: Option<&dyn CandidateFileProvider>,
+        max_files: usize,
+        max_usages: usize,
+        max_source_bytes: Option<usize>,
+    ) -> QueryResult {
+        let (mut result, stopped) =
+            crate::analyzer::i_analyzer::capture_provider_stop_during(analyzer, || {
+                self.query_with_provider_and_source_budget_inner(
+                    analyzer,
+                    overloads,
+                    explicit_provider,
+                    max_files,
+                    max_usages,
+                    max_source_bytes,
+                )
+            });
+        if stopped {
+            mark_unprepared_provider_incomplete(&mut result, overloads);
+        }
+        result
+    }
+
+    fn query_with_provider_and_source_budget_inner(
         &self,
         analyzer: &dyn IAnalyzer,
         overloads: &[CodeUnit],
@@ -740,25 +808,45 @@ impl<'a> ReferenceEngine<'a> {
         max_files: usize,
         max_usages: usize,
         max_source_bytes: usize,
-    ) -> Vec<QueryResult> {
+    ) -> Vec<(
+        QueryResult,
+        Option<crate::analyzer::QueryReadIncomplete>,
+        usize,
+    )> {
         let _scope = AnalyzerQueryScope::with_cancellation(analyzer, &self.cancellation);
-        let mut answers: Vec<Option<QueryResult>> = (0..targets.len()).map(|_| None).collect();
+        let mut answers: Vec<
+            Option<(
+                QueryResult,
+                Option<crate::analyzer::QueryReadIncomplete>,
+                usize,
+            )>,
+        > = (0..targets.len()).map(|_| None).collect();
         let mut groups: crate::hash::HashMap<Language, Vec<_>> = crate::hash::HashMap::default();
         for (index, target) in targets.iter().enumerate() {
-            match self.admit_query(
-                analyzer,
-                std::slice::from_ref(target),
-                None,
-                max_files,
-                Some(max_source_bytes),
-            ) {
+            let (admission, stopped) = capture_target_provider_stop(analyzer, || {
+                self.admit_query(
+                    analyzer,
+                    std::slice::from_ref(target),
+                    None,
+                    max_files,
+                    Some(max_source_bytes),
+                )
+            });
+            match admission {
                 Ok(query) => {
                     groups
                         .entry(language_for_target(target))
                         .or_default()
-                        .push((index, query));
+                        .push((index, query, stopped));
                 }
-                Err(result) => answers[index] = Some(*result),
+                Err(result) => {
+                    answers[index] = Some((
+                        *result,
+                        stopped
+                            .then_some(crate::analyzer::QueryReadIncomplete::ProviderNotPrepared),
+                        0,
+                    ));
+                }
             }
         }
         let mut filter_failures = Vec::new();
@@ -805,7 +893,7 @@ impl<'a> ReferenceEngine<'a> {
             let queries: Vec<_> = admitted
                 .iter()
                 .map(
-                    |(target_index, (query, prepared, _))| GraphUsageBatchQuery {
+                    |(target_index, (query, prepared, _), _)| GraphUsageBatchQuery {
                         overloads: std::slice::from_ref(&targets[*target_index]),
                         scope: UsageScanScope::with_cancellation(
                             &query.candidate_files,
@@ -817,28 +905,48 @@ impl<'a> ReferenceEngine<'a> {
                     },
                 )
                 .collect();
-            let outcomes = match language_support_for_hook(language, "reference_plugin") {
-                Some(support) => support
-                    .reference_plugin()
-                    .target_strategy()
-                    .find_graph_usages_batch(analyzer, &queries, max_usages),
-                None => queries
+            let (outcomes, batch_stopped) = capture_target_provider_stop(analyzer, || {
+                let outcomes = match language_support_for_hook(language, "reference_plugin") {
+                    Some(support) => support
+                        .reference_plugin()
+                        .target_strategy()
+                        .find_graph_usages_batch(analyzer, &queries, max_usages),
+                    None => queries
+                        .iter()
+                        .map(|query| {
+                            graph_find_usages(
+                                language,
+                                analyzer,
+                                query.overloads,
+                                &query.scope,
+                                query.prepared,
+                                max_usages,
+                            )
+                        })
+                        .collect(),
+                };
+                // Exercise a stop after a real Java batch without changing
+                // production acquisition behavior or touching sibling languages.
+                #[cfg(any(test, feature = "test-support"))]
+                if language == Language::Java
+                    && brokk_bifrost_core::analyzer::carried_context::unprepared_after_usage_scan_for_test()
+                {
+                    analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::ProviderNotPrepared);
+                }
+                let work = admitted
                     .iter()
-                    .map(|query| {
-                        graph_find_usages(
-                            language,
-                            analyzer,
-                            query.overloads,
-                            &query.scope,
-                            query.prepared,
-                            max_usages,
-                        )
+                    .map(|(index, _, _)| {
+                        crate::analyzer::i_analyzer::provider_stop_usage_work(&targets[*index]).1
                     })
-                    .collect(),
-            };
+                    .collect::<Vec<_>>();
+                (outcomes, work)
+            });
+            let (outcomes, work) = outcomes;
             assert_eq!(outcomes.len(), admitted.len());
-            for ((target_index, (query, _, classification_failures)), outcome) in
-                admitted.into_iter().zip(outcomes)
+            for (
+                ((target_index, (query, _, classification_failures), admission_stopped), outcome),
+                stopped_work,
+            ) in admitted.into_iter().zip(outcomes).zip(work)
             {
                 let strategy = language_support_for_hook(language, "reference_plugin")
                     .map(|support| support.reference_plugin().target_strategy());
@@ -857,15 +965,19 @@ impl<'a> ReferenceEngine<'a> {
                     &targets[target_index],
                     relevant_filter_failures.clone(),
                 );
-                self.add_refused_sources(
-                    analyzer,
-                    std::slice::from_ref(&targets[target_index]),
-                    &sources,
-                    None,
-                    None,
-                    &mut result,
-                );
-                answers[target_index] = Some(result);
+                let (_, refusal_stopped) = capture_target_provider_stop(analyzer, || {
+                    self.add_refused_sources(
+                        analyzer,
+                        std::slice::from_ref(&targets[target_index]),
+                        &sources,
+                        None,
+                        None,
+                        &mut result,
+                    );
+                });
+                let stop = (admission_stopped || batch_stopped || refusal_stopped)
+                    .then_some(crate::analyzer::QueryReadIncomplete::ProviderNotPrepared);
+                answers[target_index] = Some((result, stop, stopped_work));
             }
         }
         answers
@@ -892,6 +1004,81 @@ impl<'a> ReferenceEngine<'a> {
     ) -> FuzzyResult {
         self.find_usages(analyzer, overloads, DEFAULT_MAX_FILES, DEFAULT_MAX_USAGES)
     }
+}
+
+// A sibling's stop is present on the enclosing frame, but belongs only to the
+// target that recorded it. Inspect this new capture, not the enclosing frame.
+fn capture_target_provider_stop<T>(analyzer: &dyn IAnalyzer, run: impl FnOnce() -> T) -> (T, bool) {
+    let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+    let value = run();
+    let stopped = scope.captured_read_incompleteness().iter().any(|reason| {
+        matches!(
+            reason.base_cause(),
+            crate::analyzer::QueryReadIncomplete::ProviderNotPrepared
+        )
+    });
+    (value, stopped)
+}
+
+fn mark_unprepared_provider_incomplete(query: &mut QueryResult, targets: &[CodeUnit]) {
+    let diagnostic = crate::analyzer::usages::model::UsageAnalysisDiagnostic {
+        fq_name: targets
+            .iter()
+            .map(|target| target.fq_name().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        strategy: "provider_admission".to_owned(),
+        reason_kind: "semantic_evidence_unavailable".to_owned(),
+        reason: "external provider is not prepared".to_owned(),
+        execution_cause: Some(DerivationExecutionCause::Provider),
+        callsite_cap: None,
+    };
+    let original = std::mem::replace(&mut query.result, FuzzyResult::empty_success());
+    let mut diagnostics = match original {
+        FuzzyResult::Incomplete { diagnostics, .. } => diagnostics,
+        FuzzyResult::Failure {
+            fq_name,
+            reason_kind,
+            reason,
+        } => vec![crate::analyzer::usages::model::UsageAnalysisDiagnostic {
+            fq_name,
+            strategy: "graph".to_owned(),
+            reason_kind,
+            reason,
+            // Keep the graph failure's own cause (for example `Cancelled`);
+            // only a failure without one is attributed to the provider.
+            execution_cause: query
+                .graph_failure
+                .as_ref()
+                .and_then(|failure| failure.execution_cause)
+                .or(Some(DerivationExecutionCause::Provider)),
+            callsite_cap: None,
+        }],
+        FuzzyResult::TooManyCallsites {
+            short_name,
+            total_callsites,
+            limit,
+            ..
+        } => {
+            query.graph_failure = Some(diagnostic);
+            query.result = FuzzyResult::TooManyCallsites {
+                short_name,
+                total_callsites,
+                limit,
+                sample_hits: Default::default(),
+            };
+            return;
+        }
+        FuzzyResult::Success { .. } => Vec::new(),
+    };
+    diagnostics.push(diagnostic.clone());
+    query.graph_failure = Some(diagnostic);
+    query.result = FuzzyResult::Incomplete {
+        hits_by_overload: Default::default(),
+        unproven_by_overload: Default::default(),
+        unproven_total_by_overload: Default::default(),
+        diagnostics,
+    };
 }
 
 fn append_usage_diagnostic(
@@ -1286,6 +1473,56 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[test]
+    fn stopped_usage_retains_cancellation_and_callsite_limit() {
+        let mut result = cancelled_query_result();
+        result.result = FuzzyResult::TooManyCallsites {
+            short_name: "f".to_owned(),
+            total_callsites: 7,
+            limit: 2,
+            sample_hits: Default::default(),
+        };
+        mark_unprepared_provider_incomplete(&mut result, &[]);
+        assert_eq!(result.completion, UsageQueryCompletion::Cancelled);
+        assert!(result.graph_failure.is_some());
+        assert!(
+            matches!(result.result, FuzzyResult::TooManyCallsites { total_callsites: 7, limit: 2, ref sample_hits, .. } if sample_hits.is_empty())
+        );
+        assert!(!result.has_complete_coverage());
+    }
+
+    #[test]
+    fn stopped_usage_retains_existing_incomplete_diagnostics() {
+        let mut result = cancelled_query_result();
+        result.result = FuzzyResult::Incomplete {
+            hits_by_overload: Default::default(),
+            unproven_by_overload: Default::default(),
+            unproven_total_by_overload: Default::default(),
+            diagnostics: vec![crate::analyzer::usages::model::UsageAnalysisDiagnostic {
+                fq_name: "f".to_owned(),
+                strategy: "earlier".to_owned(),
+                reason_kind: "independent_limit".to_owned(),
+                reason: "first pass limit".to_owned(),
+                execution_cause: Some(DerivationExecutionCause::Budget),
+                callsite_cap: None,
+            }],
+        };
+        mark_unprepared_provider_incomplete(&mut result, &[]);
+        let FuzzyResult::Incomplete { diagnostics, .. } = result.result else {
+            panic!("expected incomplete")
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.reason_kind == "independent_limit")
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.reason_kind == "semantic_evidence_unavailable")
+        );
+    }
 
     #[test]
     #[hardwon("#11321: an unavailable indexed source was mislabeled as a source-byte budget cut")]

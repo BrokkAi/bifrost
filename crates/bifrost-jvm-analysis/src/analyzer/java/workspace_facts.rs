@@ -332,6 +332,7 @@ mod tests {
                         None,
                         Some(&site),
                     )
+                    .expect("external provider available")
                     .map(|target| match target {
                         JavaTypeResolution::Source(unit) => format!("source:{}", unit.fq_name()),
                         JavaTypeResolution::External(hit) => format!("external:{}", hit.fqn()),
@@ -431,14 +432,16 @@ mod tests {
             node,
         };
         let name = JavaTypeName::from_components(vec!["Helper".to_owned()]).unwrap();
-        let target = java.resolve_type_name_at(
-            scope.token(),
-            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
-            &project.file("Use.java"),
-            &name,
-            None,
-            Some(&site),
-        );
+        let target = java
+            .resolve_type_name_at(
+                scope.token(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &project.file("Use.java"),
+                &name,
+                None,
+                Some(&site),
+            )
+            .expect("external provider available");
         assert!(
             matches!(&target, Some(JavaTypeResolution::Source(unit)) if unit.fq_name() == "source.Helper"),
             "the import binds past an unresolved supertype: {target:?}"
@@ -531,7 +534,8 @@ mod tests {
                             &name,
                             None,
                             Some(&site),
-                        );
+                        )
+                        .expect("external provider available");
                     }
                 });
                 let reasons = receipt.incomplete_reasons();
@@ -582,7 +586,8 @@ mod tests {
             &name,
             None,
             None,
-        );
+        )
+        .expect("external provider available");
         assert!(
             capture
                 .captured_read_incompleteness()
@@ -1383,7 +1388,9 @@ mod external_receipt_budget_tests {
             &analyzer,
             &analyzer.external_index,
             || {
-                analyzer.external_declaration_index();
+                analyzer
+                    .external_declaration_index()
+                    .expect("external provider available");
             },
         );
         let tiny = JavaAnalyzer::new_with_config(

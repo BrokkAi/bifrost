@@ -76,6 +76,7 @@ mod rust_departing_tests_tests {
                 ("src/b.rs", "pub struct S<T> {\n    pub value: T,\n}\n"),
             ],
         );
+        crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer());
         let plain = canonical_identity_of(fixture.analyzer(), &fixture.declaration("a.S"));
         let generic = canonical_identity_of(fixture.analyzer(), &fixture.declaration("b.S"));
         assert_eq!(plain.generic_arity, Some(0));

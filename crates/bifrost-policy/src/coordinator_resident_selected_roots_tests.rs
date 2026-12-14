@@ -61,6 +61,79 @@ fn rust_match_target_policy(id: &str) -> String {
     )
 }
 
+#[test]
+fn unprepared_rust_policy_unit_is_refused_and_not_stored() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname=\"policy-test\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+    init_and_commit_git_repo(root.path());
+    let workspace = build_persisted_workspace(root.path());
+    let token = CancellationToken::new();
+    let pinned = workspace.pin_current_view(&token).unwrap();
+    let inputs = [embedded_input(
+        "match.rqlp",
+        &rust_match_target_policy("test.unprepared"),
+    )];
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+    let count = || {
+        #[allow(clippy::disallowed_methods)]
+        let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap();
+        conn.query_row("SELECT count(*) FROM policy_units", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let evaluate = |analyzer: &WorkspaceAnalyzer| {
+        evaluate_policy_inputs_with_analyzer(
+            root.path(),
+            &inputs,
+            analyzer,
+            &flow,
+            &eval_options().with_incremental(true),
+            None,
+            &budget,
+        )
+    };
+    let error = match evaluate(pinned.analyzer()) {
+        Ok(_) => panic!("unprepared read-only policy must refuse"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            error.kind(),
+            PolicyCoordinatorErrorKind::ResolutionNotPrepared { .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(count(), 0);
+    let ready = workspace
+        .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+        .unwrap();
+    assert!(
+        matches!(
+            ready,
+            brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionEnsureOutcome::Ready(
+                _
+            )
+        ),
+        "{ready:?}"
+    );
+    let outcome = evaluate(&workspace).unwrap();
+    let run = run_by_id(outcome.report(), "test.unprepared");
+    assert_eq!(run.findings().len(), 1, "{run:#?}");
+    assert!(count() > 0, "prepared policy unit must be stored");
+}
+
 fn rust_inside_decl_policy(id: &str) -> String {
     format!(
         r#"(policy
@@ -3846,8 +3919,7 @@ fn resident_relational_roots_require_prepared_bindings_and_file_isolating_keys()
         Eligible,
     );
     for language in ["cpp", "rust"] {
-        // Option III admits single-binding ProcedureOf even when it reads workspace data,
-        // but declines any policy carrying an unused second binding (CE4).
+        // Every prepared binding is checked even when it is not used by the assertion.
         check(
             &binding(&format!(
                 "(loop-relations (procedure-of (language {language} (callable))))"
@@ -3859,7 +3931,7 @@ fn resident_relational_roots_require_prepared_bindings_and_file_isolating_keys()
                 "{seed} (bind :name unused :query (rql :schema-version 1
                 (procedure-of (language {language} (callable)))))"
             ),
-            fallback,
+            Eligible,
         );
     }
     // Every prepared binding must pass, including an unused batched binding.
@@ -4557,6 +4629,19 @@ fn option_iii_relational_mode_classifies_pack_policies() {
     );
     assert_eq!(
         mode(&relational_root_policy("test.option-iii-join", &join)),
+        PresenceOnlyOptionIii
+    );
+    let left = join.replace(":kind inner", ":kind left");
+    assert_eq!(
+        mode(&relational_root_policy("test.option-iii-left-join", &left)),
+        Unsupported
+    );
+    let unproven = join.replace("((id id))", "((verdict verdict))");
+    assert_eq!(
+        mode(&relational_root_policy(
+            "test.option-iii-unproven-inner-join",
+            &unproven
+        )),
         Unsupported
     );
     let cross_file = relational_root_policy("test.option-iii-cross-file", site)
@@ -6810,6 +6895,16 @@ const SELECTOR_TEMPORARY: &str =
     include_str!("../tests/fixtures/option-iii-call-selectors/insecure-temporary-file.rqlp");
 
 fn selector_policy_registry(workspace: &WorkspaceAnalyzer, source: &str) -> crate::PolicyRegistry {
+    if workspace.analyzer().languages().contains(&Language::Rust) {
+        let token = CancellationToken::default();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert!(workspace.analyzer().all_declarations().next().is_some());
+    }
     let catalogs = Arc::new(crate::TaintCatalogRegistry::new_without_workspace(
         crate::CatalogRegistryLimits::default(),
     ));
@@ -6856,7 +6951,7 @@ fn option_iii_call_selector_admission() {
         ("multiple", &multiple),
     ] {
         let registry = selector_policy_registry(&workspace, source);
-        let expected = if matches!(label, "permissions" | "temporary" | "index") {
+        let expected = if matches!(label, "permissions" | "temporary" | "index" | "multiple") {
             Eligible
         } else {
             WholeFallback(RelationalAssertion)
@@ -9235,4 +9330,993 @@ fn resident_selected_roots_call_result_obligations_cpp_fallback() {
         );
         assert_selected_findings_match_whole_slice(selected, whole, &roots);
     }
+}
+
+#[test]
+fn resident_selected_roots_go_nilness_matches_whole_with_neighbor_files() {
+    let root = tempfile::tempdir().unwrap();
+    for (path, source) in [
+        ("go.mod", "module example.com/test\n\ngo 1.21\n"),
+        (
+            "main.go",
+            "package main\nfunc f() { var p *int; *p = helper() }\n",
+        ),
+        (
+            "helper.go",
+            "package main\nfunc helper() int { return 1 }\n",
+        ),
+        (
+            "other.go",
+            "package main\nfunc other() { var p *int; *p = 2 }\n",
+        ),
+        ("lib.rs", "fn other() {}\n"),
+        ("README.md", "test\n"),
+    ] {
+        fs::write(root.path().join(path), source).unwrap();
+    }
+    let policy = relational_root_policy(
+        "test.go-nilness",
+        "(bind :name site :query (rql :schema-version 1 (nilness-operations (procedure-of (language go (callable))))))",
+    );
+    let inputs = [embedded_input("nilness.rqlp", &policy)];
+    let workspace = build_persisted_workspace(root.path());
+    let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+    let evaluate = |options| {
+        evaluate_policy_inputs_with_analyzer(
+            root.path(),
+            &inputs,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &options,
+            None,
+            &budget,
+        )
+        .unwrap()
+    };
+    let whole = evaluate(eval_options());
+    let whole = run_by_id(whole.report(), "test.go-nilness");
+    assert!(
+        whole
+            .findings()
+            .iter()
+            .any(|finding| finding.primary().path() == "main.go"),
+        "{whole:#?}"
+    );
+    for roots in [
+        vec!["main.go"],
+        vec!["main.go", "go.mod"],
+        vec!["main.go", "README.md"],
+        vec!["main.go", "lib.rs"],
+        vec!["lib.rs"],
+        vec![],
+    ] {
+        let selected =
+            evaluate(eval_options().with_resident_selected_roots(roots.iter().map(|p| rel(p))));
+        let selected = run_by_id(selected.report(), "test.go-nilness");
+        assert!(
+            !selected.scope().unwrap().is_resident_workspace_fallback(),
+            "{roots:?}: {selected:#?}"
+        );
+        assert_selected_findings_match_whole_slice(selected, whole, &roots);
+    }
+    fs::create_dir_all(root.path().join(".bifrost")).unwrap();
+    fs::write(root.path().join(".bifrost/policy-scope.json"),
+        r#"{ "schema_version": 1, "scopes": [{ "path": "main.go", "reason": "excluded", "exclude_roots": true }] }"#).unwrap();
+    let excluded = evaluate(eval_options().with_resident_selected_roots([rel("main.go")]));
+    let excluded = run_by_id(excluded.report(), "test.go-nilness");
+    assert!(
+        !excluded.scope().unwrap().is_resident_workspace_fallback(),
+        "{excluded:#?}"
+    );
+    assert!(excluded.scope().unwrap().seed_files().is_empty());
+    assert!(excluded.findings().is_empty());
+}
+
+#[test]
+fn resident_selected_roots_go_failure_uses_match_whole() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        CatalogOptions, CompilerOptions, HostActivationContext, SemanticModelActivationEvidence,
+        SemanticModelRuntimeLimits, SessionPackSource, SessionPackSourceKind, SourceFormat,
+        compile_source,
+    };
+    let root = tempfile::tempdir().unwrap();
+    for (path, source) in [
+        ("go.mod", "module example.com/test\n\ngo 1.21\n"),
+        (
+            "helper.go",
+            "package main\ntype opener struct{}\nfunc (opener) Open(name string) (int, error) { return 0, nil }\nfunc (opener) PartialOpen(name string) (int, error) { return 0, nil }\n",
+        ),
+        (
+            "main.go",
+            "package main\nimport missing \"example.com/missing\"\nfunc f(o opener) error { _, err := o.Open(\"a\"); if err != nil { var other error; return other }; return nil }\nfunc h() { _, _ = missing.Open(\"b\") }\n",
+        ),
+        (
+            "partial_caller.go",
+            "package main\nfunc p(o opener) error { _, err := o.PartialOpen(\"c\"); if err != nil { var other error; return other }; return nil }\n",
+        ),
+        (
+            "other.go",
+            "package main\nfunc g(o opener) error { _, err := o.Open(\"b\"); if err != nil { var other error; return other }; return nil }\n",
+        ),
+        ("README.md", "test\n"),
+    ] {
+        fs::write(root.path().join(path), source).unwrap();
+    }
+    let workspace = build_persisted_workspace(root.path());
+    let decls = workspace.analyzer().get_all_declarations();
+    let target = decls
+        .iter()
+        .find(|unit| unit.identifier() == "Open" && unit.owner_is_type_scope())
+        .unwrap();
+    let partial_target = decls
+        .iter()
+        .find(|unit| {
+            unit.identifier() == "PartialOpen"
+                && unit.owner_is_type_scope()
+                && !unit.fq_name().contains("partialOpener")
+        })
+        .unwrap();
+    let symbol = format!("{}(name string)", target.fq_name());
+    let partial_symbol = format!("{}(name string)", partial_target.fq_name());
+    let model = serde_json::json!({
+        "schema_version": 2, "pack_id": "test.go.result-contract", "version": "1.0.0",
+        "producer": {"name": "test", "version": "1.0.0"}, "language": "go", "ecosystem": "go",
+        "compatibility": {"bifrost": "*", "toolchains": []},
+        "provenance": {"source": "test:go-result-contract"}, "license": "NOASSERTION",
+        "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{"id": "result", "activation": [{}], "payload": {
+            "kind": "procedure_summaries", "summaries": [{"id": "open", "target": {
+                "path": "helper.go", "symbol": symbol, "has_receiver": true,
+                "variadic": false, "parameter_count": 1}, "completeness": "complete",
+                "normal_result_count": 2, "transfers": [], "effects": [], "result_contracts": [{
+                    "result_ordinal": 0, "condition_result_ordinal": 1,
+                    "predicate": "null", "member_contracts": []}]},
+                {"id": "partial-open", "target": {
+                    "path": "helper.go", "symbol": partial_symbol, "has_receiver": true,
+                    "variadic": false, "parameter_count": 1}, "completeness": "partial",
+                    "normal_result_count": 2, "transfers": [], "effects": [], "result_contracts": [{
+                        "result_ordinal": 0, "condition_result_ordinal": 1,
+                        "predicate": "null", "member_contracts": []}]},
+                {"id": "external-open", "target": {
+                    "path": "missing.go", "symbol": "example.com/missing.Open(name string)",
+                    "has_receiver": false, "variadic": false, "parameter_count": 1},
+                    "completeness": "complete", "normal_result_count": 2,
+                    "transfers": [], "effects": [], "result_contracts": [{
+                        "result_ordinal": 0, "condition_result_ordinal": 1,
+                        "predicate": "null", "member_contracts": []}]}]}}]
+    });
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&model).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let conflict_model = serde_json::json!({
+        "schema_version": 2, "pack_id": "test.go.result-contract-conflict", "version": "1.0.0",
+        "producer": {"name": "test-conflict", "version": "1.0.0"}, "language": "go", "ecosystem": "go",
+        "compatibility": {"bifrost": "*", "toolchains": []},
+        "provenance": {"source": "test:go-result-contract-conflict"}, "license": "NOASSERTION",
+        "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{"id": "result", "activation": [{}], "payload": {
+            "kind": "procedure_summaries", "summaries": [{"id": "partial-open-conflict", "target": {
+                "path": "helper.go", "symbol": partial_symbol, "has_receiver": true,
+                "variadic": false, "parameter_count": 1}, "completeness": "complete",
+                "normal_result_count": 3, "transfers": [], "effects": [], "result_contracts": [{
+                    "result_ordinal": 0, "condition_result_ordinal": 1,
+                    "predicate": "null", "member_contracts": []}]}]}}]
+    });
+    let conflict_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&conflict_model).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    catalog
+        .register_session_pack(
+            &pack,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test.go.result-contract".into(),
+            },
+        )
+        .unwrap();
+    catalog
+        .register_session_pack(
+            &conflict_pack,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test.go.result-contract-conflict".into(),
+            },
+        )
+        .unwrap();
+    let runtime = acquire_active_semantic_models(
+        workspace.analyzer(),
+        &catalog,
+        None,
+        &SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+            evidence: vec![SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "go".into(),
+                ecosystem: "go".into(),
+                package: None,
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        },
+        &CancellationToken::default(),
+    );
+    assert!(
+        matches!(runtime, SemanticModelRuntimeOutcome::Ready { .. }),
+        "{runtime:#?}"
+    );
+    let policy = relational_root_policy(
+        "test.go-failure-use",
+        "(bind :name site :query (rql :schema-version 1 (result-contract-failure-uses (call-result-contracts (result-contract-calls (call-shape (language go (call))))))))",
+    );
+    let inputs = [embedded_input("failure.rqlp", &policy)];
+    let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+    let evaluate = |options| {
+        evaluate_policy_inputs_with_analyzer(
+            root.path(),
+            &inputs,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &options,
+            None,
+            &budget,
+        )
+        .unwrap()
+    };
+    let whole = evaluate(eval_options());
+    let whole = run_by_id(whole.report(), "test.go-failure-use");
+    assert!(
+        whole
+            .findings()
+            .iter()
+            .any(|f| f.primary().path() == "main.go"),
+        "failure-use row must reach the debug assertion: {whole:#?}"
+    );
+    for roots in [
+        vec!["main.go"],
+        vec!["main.go", "go.mod"],
+        vec!["main.go", "README.md"],
+    ] {
+        let selected =
+            evaluate(eval_options().with_resident_selected_roots(roots.iter().map(|p| rel(p))));
+        let selected = run_by_id(selected.report(), "test.go-failure-use");
+        assert!(
+            !selected.scope().unwrap().is_resident_workspace_fallback(),
+            "{selected:#?}"
+        );
+        assert_selected_findings_match_whole_slice(selected, whole, &roots);
+        assert!(
+            !selected.diagnostics().is_empty(),
+            "unknown callee must remain open: {selected:#?}"
+        );
+    }
+    // Under Option III (55a31d5c967), main.go's content-level open dispatch
+    // carries single_file provenance so it must not leak onto other.go's
+    // finding evidence across selected_roots subsets. Whole-workspace mode
+    // stays at RelationalResidentMode::Unsupported per assertion.rs:10085
+    // (#16759), so subset consistency compares against selecting all Go files.
+    let other_selected = evaluate(eval_options().with_resident_selected_roots([rel("other.go")]));
+    let other_selected = run_by_id(other_selected.report(), "test.go-failure-use");
+    assert!(
+        !other_selected
+            .scope()
+            .unwrap()
+            .is_resident_workspace_fallback(),
+        "{other_selected:#?}"
+    );
+    assert!(
+        !other_selected.findings().is_empty(),
+        "other.go must emit a finding so subset slice parity is non-vacuous: {other_selected:#?}"
+    );
+
+    // A selected caller whose resolved callee lives in an unselected file with
+    // conflicting modeled summaries (ModelAnswer::Conflict) must retain the
+    // incomplete diagnostic on the caller file (not the callee file).
+    let partial_selected =
+        evaluate(eval_options().with_resident_selected_roots([rel("partial_caller.go")]));
+    let partial_selected = run_by_id(partial_selected.report(), "test.go-failure-use");
+    assert!(
+        !partial_selected
+            .scope()
+            .unwrap()
+            .is_resident_workspace_fallback(),
+        "{partial_selected:#?}"
+    );
+    assert_ne!(
+        partial_selected.completion(),
+        &PolicyRunCompletion::Complete,
+        "partial callee contract in unselected helper.go must keep caller incomplete: {partial_selected:#?}"
+    );
+    assert!(
+        serde_json::to_string(partial_selected.diagnostics())
+            .unwrap()
+            .contains("partial_caller.go"),
+        "diagnostic must record caller file partial_caller.go: {partial_selected:#?}"
+    );
+
+    let all_selected = evaluate(
+        eval_options().with_resident_selected_roots(
+            ["main.go", "helper.go", "partial_caller.go", "other.go"]
+                .into_iter()
+                .map(rel),
+        ),
+    );
+    let all_selected = run_by_id(all_selected.report(), "test.go-failure-use");
+    assert!(
+        !all_selected
+            .scope()
+            .unwrap()
+            .is_resident_workspace_fallback(),
+        "{all_selected:#?}"
+    );
+    assert!(
+        !all_selected.diagnostics().is_empty(),
+        "selecting all Go files must retain main.go's open-dispatch diagnostic: {all_selected:#?}"
+    );
+    assert_selected_findings_match_whole_slice(other_selected, all_selected, &["other.go"]);
+    let main_findings_json = |run: &PolicyRun| {
+        let findings: Vec<_> = run
+            .findings()
+            .iter()
+            .filter(|finding| finding.primary().path() == "main.go")
+            .collect();
+        serde_json::to_vec(&findings).unwrap()
+    };
+    assert_eq!(main_findings_json(all_selected), main_findings_json(whole));
+    assert_eq!(
+        serde_json::to_vec(all_selected.diagnostics()).unwrap(),
+        serde_json::to_vec(whole.diagnostics()).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(all_selected.completion()).unwrap(),
+        serde_json::to_vec(whole.completion()).unwrap()
+    );
+}
+
+#[test]
+fn resident_selected_roots_effect_family_gate_fails_closed_for_unscoped_and_unaudited() {
+    use brokk_bifrost_rql_api::query::CodeQuery;
+    let root = tempfile::tempdir().unwrap();
+    for (path, content) in [
+        ("main.go", "package main\nfunc f() {}\n"),
+        ("lib.rs", "fn f() {}\n"),
+        ("Main.java", "class Main {}\n"),
+        ("Cargo.toml", ""),
+        ("unknown.zzz", ""),
+    ] {
+        fs::write(root.path().join(path), content).unwrap();
+    }
+    let workspace = build_persisted_workspace(root.path());
+    let go = CodeQuery::from_sexp("(nilness-operations (procedure-of (language go (callable))))")
+        .unwrap();
+    let unscoped = CodeQuery::from_sexp("(nilness-operations (procedure-of (callable)))").unwrap();
+    let rust_java = CodeQuery::from_sexp("(union (call-result-obligations (call-shape (language rust (call)))) (call-result-obligations (call-shape (language java (call)))))").unwrap();
+    let check = |query: &CodeQuery, paths: &[&str]| {
+        selected_roots_effect_families_are_audited(
+            std::slice::from_ref(query),
+            Some(&workspace),
+            root.path(),
+            || paths.iter().map(|p| rel(p)).collect(),
+        )
+    };
+    assert!(check(&go, &["main.go", "Cargo.toml", "lib.rs"]));
+    assert!(!check(&unscoped, &["unknown.zzz"]));
+    assert!(check(&rust_java, &["lib.rs", "Cargo.toml"]));
+    assert!(!check(&rust_java, &["lib.rs", "Main.java"]));
+    assert!(selected_roots_effect_families_are_audited(
+        std::slice::from_ref(&go),
+        None,
+        root.path(),
+        Vec::new
+    ));
+    assert!(!selected_roots_effect_families_are_audited(
+        &[go],
+        None,
+        root.path(),
+        || vec![rel("main.go")]
+    ));
+}
+
+#[test]
+fn resident_selected_roots_go_nilness_content_gap_then_budget_stop_is_not_persisted() {
+    use crate::finding::PolicyDiagnosticExecutionCause;
+    use brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("go.mod"),
+        "module example.com/test\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("main.go"),
+        "package main\nfunc f() { var p *int; *p = 1; *p = 2; *p = 3; *p = 4 }\nfunc broken( {\n",
+    )
+    .unwrap();
+    let workspace = build_persisted_workspace(root.path());
+    let policy = relational_root_policy(
+        "test.go-nilness-budget",
+        "(bind :name site :query (rql :schema-version 1 (nilness-operations (procedure-of (language go (callable))))))",
+    );
+    let inputs = [embedded_input("nilness-budget.rqlp", &policy)];
+    let per_policy = PolicyBudget::builder()
+        .with_query_limits(CodeQueryExecutionLimits {
+            max_fact_nodes: 1,
+            ..Default::default()
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    let batch = PolicyBatchBudget::builder()
+        .with_per_policy(per_policy)
+        .unwrap()
+        .build()
+        .unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let outcome = evaluate_policy_inputs_with_limits(
+        root.path(),
+        &inputs,
+        &eval_options().with_resident_selected_roots([rel("main.go")]),
+        batch,
+        PolicyRegistryLimits::default(),
+        PolicyWorkspaceSource::Supplied(&workspace),
+        Some(&flow),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+    )
+    .unwrap();
+    let run = run_by_id(outcome.report(), "test.go-nilness-budget");
+    assert!(
+        !run.scope().unwrap().is_resident_workspace_fallback(),
+        "{run:#?}"
+    );
+    assert!(
+        matches!(
+            run.completion(),
+            PolicyRunCompletion::Inconclusive { .. } | PolicyRunCompletion::ProvenSubset { .. }
+        ),
+        "{run:#?}"
+    );
+    assert!(
+        run.diagnostics()
+            .iter()
+            .any(|d| d.execution_cause() == PolicyDiagnosticExecutionCause::Known(None)),
+        "content gap: {run:#?}"
+    );
+    assert!(
+        run.diagnostics().iter().any(|d| d.execution_cause()
+            == PolicyDiagnosticExecutionCause::Known(Some(DiagnosticExecutionCause::Budget))),
+        "budget stop: {run:#?}"
+    );
+    assert!(outcome.published_snapshot().is_none());
+    #[allow(clippy::disallowed_methods)]
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
+    let units: i64 = conn
+        .query_row("SELECT count(*) FROM policy_units", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(units, 0);
+}
+
+#[test]
+fn resident_selected_roots_go_nilness_partial_package_matches_whole() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("go.mod"),
+        "module example.com/test\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("main.go"),
+        "package main\nfunc f() { var p *int; *p = helper() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("other.go"),
+        "package main\nfunc g() { var p *int; *p = 2 }\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("helper.go"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let workspace = build_persisted_workspace(root.path());
+    let policy = relational_root_policy(
+        "test.go-nilness-open",
+        "(bind :name site :query (rql :schema-version 1 (nilness-operations (procedure-of (language go (callable))))))",
+    );
+    let inputs = [embedded_input("nilness-open.rqlp", &policy)];
+    let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+    let evaluate = |options| {
+        evaluate_policy_inputs_with_analyzer(
+            root.path(),
+            &inputs,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &options,
+            None,
+            &budget,
+        )
+        .unwrap()
+    };
+    let whole = evaluate(eval_options());
+    let selected = evaluate(eval_options().with_resident_selected_roots([rel("main.go")]));
+    let whole = run_by_id(whole.report(), "test.go-nilness-open");
+    let selected = run_by_id(selected.report(), "test.go-nilness-open");
+    assert!(
+        !selected.scope().unwrap().is_resident_workspace_fallback(),
+        "{selected:#?}"
+    );
+    assert_selected_findings_match_whole_slice(selected, whole, &["main.go"]);
+    assert!(
+        matches!(whole.completion(), PolicyRunCompletion::Inconclusive { .. }),
+        "{whole:#?}"
+    );
+    assert!(
+        matches!(
+            selected.completion(),
+            PolicyRunCompletion::Inconclusive { .. }
+        ),
+        "{selected:#?}"
+    );
+}
+
+#[test]
+fn resident_selected_roots_rust_effect_empty_after_root_exclusion() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("lib.rs"),
+        "fn f() { return; let _x = 1; }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.path().join(".bifrost")).unwrap();
+    fs::write(root.path().join(".bifrost/policy-scope.json"), r#"{ "schema_version": 1, "scopes": [{"path":"lib.rs","reason":"excluded","exclude_roots":true}] }"#).unwrap();
+    let policy = relational_root_policy(
+        "test.rust-reach-excluded",
+        "(bind :name site :query (rql :schema-version 1 (statement-reachability (procedure-of (language rust (callable))))))",
+    );
+    let inputs = [embedded_input("reach.rqlp", &policy)];
+    let workspace = build_persisted_workspace(root.path());
+    let outcome = evaluate_policy_inputs_with_analyzer(
+        root.path(),
+        &inputs,
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &eval_options().with_resident_selected_roots([rel("lib.rs")]),
+        None,
+        &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+    )
+    .unwrap();
+    let run = run_by_id(outcome.report(), "test.rust-reach-excluded");
+    assert!(
+        !run.scope().unwrap().is_resident_workspace_fallback(),
+        "{run:#?}"
+    );
+    assert!(run.scope().unwrap().seed_files().is_empty());
+    assert!(run.findings().is_empty());
+}
+
+#[test]
+fn resident_selected_roots_js_control_call_binding_intersect() {
+    let root = tempfile::tempdir().unwrap();
+    let source =
+        "function check(x) {}\nfunction use(x) {}\nexport function run(x) { check(x); use(x); }\n";
+    for path in ["one.js", "two.js"] {
+        fs::write(root.path().join(path), source).unwrap();
+    }
+    fs::write(
+        root.path().join("package.json"),
+        "{\"name\":\"test\",\"type\":\"module\"}\n",
+    )
+    .unwrap();
+    fs::write(root.path().join("other.rs"), "fn f() {}\n").unwrap();
+    let policy = relational_root_policy(
+        "test.js-control-binding",
+        r#"
+      (bind :name site :query (rql :schema-version 1
+        (filter :where ((program_point_id is-not-null))
+          (call-bindings (call-shape (language javascript (call :callee (name "check"))))))))
+      (bind :name reach :query (rql :schema-version 1
+        (control-relations :relation [reaches] (intersect
+          (procedure-of (language javascript (call :callee (name "check"))))
+          (procedure-of (language javascript (call :callee (name "use"))))))))
+      (join :left site :right reach :kind inner :on ((program_point_id source_id)))"#,
+    );
+    let inputs = [embedded_input("js-control.rqlp", &policy)];
+    let workspace = build_persisted_workspace(root.path());
+    let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+    let evaluate = |options| {
+        evaluate_policy_inputs_with_analyzer(
+            root.path(),
+            &inputs,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &options,
+            None,
+            &budget,
+        )
+        .unwrap()
+    };
+    let whole = evaluate(eval_options());
+    let whole = run_by_id(whole.report(), "test.js-control-binding");
+    assert!(
+        whole
+            .findings()
+            .iter()
+            .any(|f| f.primary().path() == "one.js"),
+        "{whole:#?}"
+    );
+    for roots in [
+        vec!["one.js"],
+        vec!["one.js", "package.json"],
+        vec!["two.js"],
+        vec!["other.rs"],
+    ] {
+        let selected =
+            evaluate(eval_options().with_resident_selected_roots(roots.iter().map(|p| rel(p))));
+        let selected = run_by_id(selected.report(), "test.js-control-binding");
+        assert!(
+            !selected.scope().unwrap().is_resident_workspace_fallback(),
+            "{selected:#?}"
+        );
+        assert_selected_findings_match_whole_slice(selected, whole, &roots);
+    }
+    fs::write(root.path().join("broken.js"),
+        "function check(x) {}\nfunction use(x) {}\nexport function run(x) { check(x); use(x); if ( }\n").unwrap();
+    let broken_workspace = build_persisted_workspace(root.path());
+    let partial = evaluate_policy_inputs_with_analyzer(
+        root.path(),
+        &inputs,
+        &broken_workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &eval_options().with_resident_selected_roots([rel("broken.js")]),
+        None,
+        &budget,
+    )
+    .unwrap();
+    let partial = run_by_id(partial.report(), "test.js-control-binding");
+    assert!(
+        !partial.scope().unwrap().is_resident_workspace_fallback(),
+        "{partial:#?}"
+    );
+    assert!(
+        matches!(
+            partial.completion(),
+            PolicyRunCompletion::Inconclusive { .. } | PolicyRunCompletion::ProvenSubset { .. }
+        ),
+        "{partial:#?}"
+    );
+    assert!(
+        partial
+            .diagnostics()
+            .iter()
+            .any(|d| d.code().stable_label() == "code_query/recovered_syntax_incomplete"),
+        "{partial:#?}"
+    );
+    let broken_whole = evaluate_policy_inputs_with_analyzer(
+        root.path(),
+        &inputs,
+        &broken_workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &eval_options(),
+        None,
+        &budget,
+    )
+    .unwrap();
+    let broken_whole = run_by_id(broken_whole.report(), "test.js-control-binding");
+    assert_eq!(partial.completion(), broken_whole.completion());
+    assert!(
+        broken_whole
+            .diagnostics()
+            .iter()
+            .any(|d| d.code().stable_label() == "code_query/recovered_syntax_incomplete")
+    );
+}
+
+#[test]
+fn resident_selected_roots_csharp_empty_branch_inner_join() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "class C { void F(bool b) { if (b) { } } }\n";
+    for path in ["One.cs", "Two.cs"] {
+        fs::write(root.path().join(path), source).unwrap();
+    }
+    let policy = relational_root_policy(
+        "test.cs-empty-branch",
+        r#"
+      (bind :name site :query (rql :schema-version 1 (language csharp (if))))
+      (bind :name branch :query (rql :schema-version 1
+        (branch-relations :relation [empty-arm] (language csharp (if)))))
+      (join :left site :right branch :kind inner :on ((ast_id owner_id)))"#,
+    );
+    let inputs = [embedded_input("cs-branch.rqlp", &policy)];
+    let registry =
+        crate::test_support::registry_with_policy("cs-branch.rqlp", &policy, "C# fixture");
+    let loaded = registry.policies().next().unwrap();
+    let prepared = prepared_relational_policy_bindings(loaded).unwrap();
+    assert_eq!(
+        prepared.mode,
+        crate::evaluator::RelationalResidentMode::PresenceOnlyOptionIii
+    );
+    assert_eq!(
+        prepared.selected_roots_mode(),
+        crate::evaluator::RelationalResidentMode::PresenceOnlyOptionIii
+    );
+    let workspace = build_persisted_workspace(root.path());
+    let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+    let evaluate = |options| {
+        evaluate_policy_inputs_with_analyzer(
+            root.path(),
+            &inputs,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &options,
+            None,
+            &budget,
+        )
+        .unwrap()
+    };
+    let whole = evaluate(eval_options());
+    let whole = run_by_id(whole.report(), "test.cs-empty-branch");
+    assert_eq!(
+        whole.completion(),
+        &PolicyRunCompletion::Complete,
+        "{whole:#?}"
+    );
+    assert!(
+        whole
+            .findings()
+            .iter()
+            .any(|f| f.primary().path() == "One.cs"),
+        "{whole:#?}"
+    );
+    for root in ["One.cs", "Two.cs"] {
+        let selected = evaluate(eval_options().with_resident_selected_roots([rel(root)]));
+        let selected = run_by_id(selected.report(), "test.cs-empty-branch");
+        assert!(
+            !selected.scope().unwrap().is_resident_workspace_fallback(),
+            "{selected:#?}"
+        );
+        assert_selected_findings_match_whole_slice(selected, whole, &[root]);
+    }
+    fs::write(root.path().join("Broken.cs"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let partial_workspace = build_persisted_workspace(root.path());
+    let partial = evaluate_policy_inputs_with_analyzer(
+        root.path(),
+        &inputs,
+        &partial_workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &eval_options(),
+        None,
+        &budget,
+    )
+    .unwrap();
+    let partial = run_by_id(partial.report(), "test.cs-empty-branch");
+    let finding = partial
+        .findings()
+        .iter()
+        .find(|f| f.primary().path() == "One.cs")
+        .expect("clean-file finding");
+    assert!(
+        matches!(
+            partial.completion(),
+            PolicyRunCompletion::Inconclusive { .. }
+        ),
+        "{partial:#?}"
+    );
+    assert!(
+        partial
+            .diagnostics()
+            .iter()
+            .any(|d| d.code().stable_label() == "code_query/source_admission_refused"),
+        "{partial:#?}"
+    );
+    assert_eq!(
+        finding.certainty(),
+        &crate::finding::FindingCertainty::Definite
+    );
+    let crate::finding::PolicyFindingEvidence::Assertion { evidence } = finding.evidence() else {
+        panic!("assertion evidence");
+    };
+    assert!(
+        evidence.capability().contains(
+            &crate::finding::PolicyCapability::query_feature("csharp", "source_admission_refused")
+                .unwrap()
+        )
+    );
+    eprintln!(
+        "PRD-CS-PARTIAL completion={:?} diagnostics={:?} certainty={:?} evidence={:?}",
+        partial.completion(),
+        partial.diagnostics(),
+        finding.certainty(),
+        finding.evidence()
+    );
+}
+
+#[test]
+fn resident_selected_roots_js_control_content_gap_is_file_local() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("package.json"), "{\"type\":\"module\"}\n").unwrap();
+    let prefix = "function check(x) {}\nfunction use(x) {}\n";
+    fs::write(
+        root.path().join("clean.js"),
+        format!("{prefix}export function run(x) {{ check(x); use(x); }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("gap.js"),
+        format!("{prefix}export function run(x) {{ check(x); use(x); while (true) {{}} }}\n"),
+    )
+    .unwrap();
+    let policy = relational_root_policy(
+        "test.js-control-gap",
+        r#"
+      (bind :name site :query (rql :schema-version 1
+        (filter :where ((program_point_id is-not-null))
+          (call-bindings (call-shape (language javascript (call :callee (name "check"))))))))
+      (bind :name reach :query (rql :schema-version 1
+        (control-relations :relation [reaches postdominates] (intersect
+          (procedure-of (language javascript (call :callee (name "check"))))
+          (procedure-of (language javascript (call :callee (name "use"))))))))
+      (join :left site :right reach :kind inner :on ((program_point_id source_id)))"#,
+    );
+    let inputs = [embedded_input("js-gap.rqlp", &policy)];
+    let workspace = build_persisted_workspace(root.path());
+    let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+    let evaluate = |options| {
+        evaluate_policy_inputs_with_analyzer(
+            root.path(),
+            &inputs,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &options,
+            None,
+            &budget,
+        )
+        .unwrap()
+    };
+    let whole = evaluate(eval_options());
+    let all =
+        evaluate(eval_options().with_resident_selected_roots([rel("gap.js"), rel("clean.js")]));
+    let clean = evaluate(eval_options().with_resident_selected_roots([rel("clean.js")]));
+    let whole = run_by_id(whole.report(), "test.js-control-gap");
+    let all = run_by_id(all.report(), "test.js-control-gap");
+    let clean = run_by_id(clean.report(), "test.js-control-gap");
+    assert!(
+        !all.scope().unwrap().is_resident_workspace_fallback(),
+        "{all:#?}"
+    );
+    assert!(
+        !clean.scope().unwrap().is_resident_workspace_fallback(),
+        "{clean:#?}"
+    );
+    assert!(!clean.findings().is_empty(), "{clean:#?}");
+    assert!(
+        all.diagnostics().iter().any(
+            |d| d.code().stable_label() == "code_query/control_relation_exit_partition_partial"
+        ),
+        "{all:#?}"
+    );
+    assert_selected_findings_match_whole_slice(clean, all, &["clean.js"]);
+    let gap = |run: &PolicyRun| {
+        run.findings()
+            .iter()
+            .filter(|f| f.primary().path() == "gap.js")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(gap(all), gap(whole), "all={all:#?} whole={whole:#?}");
+    assert_eq!(
+        all.completion(),
+        whole.completion(),
+        "all={all:#?} whole={whole:#?}"
+    );
+    assert_eq!(
+        all.diagnostics(),
+        whole.diagnostics(),
+        "all={all:#?} whole={whole:#?}"
+    );
+}
+
+#[test]
+fn resident_selected_roots_js_control_capacity_stop_is_not_persisted() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("package.json"), "{\"type\":\"module\"}\n").unwrap();
+    let source = format!(
+        "function check(x) {{}}\nfunction use(x) {{}}\nexport function run(x) {{ check(x); {} use(x); }}\n",
+        "x += 1;\n".repeat(1200)
+    );
+    fs::write(root.path().join("main.js"), source).unwrap();
+    let policy = relational_root_policy(
+        "test.js-control-capacity",
+        r#"
+      (bind :name site :query (rql :schema-version 1
+        (filter :where ((program_point_id is-not-null))
+          (call-bindings (call-shape (language javascript (call :callee (name "check"))))))))
+      (bind :name reach :query (rql :schema-version 1
+        (control-relations :relation [reaches postdominates] (intersect
+          (procedure-of (language javascript (call :callee (name "check"))))
+          (procedure-of (language javascript (call :callee (name "use"))))))))
+      (join :left site :right reach :kind inner :on ((program_point_id source_id)))"#,
+    );
+    let inputs = [embedded_input("js-capacity.rqlp", &policy)];
+    let workspace = build_persisted_workspace(root.path());
+    let mut limits = CodeQueryExecutionLimits::default();
+    limits.semantic.max_retained_bytes = 1;
+    let per_policy = PolicyBudget::builder()
+        .with_query_limits(limits)
+        .unwrap()
+        .build()
+        .unwrap();
+    let batch = PolicyBatchBudget::builder()
+        .with_per_policy(per_policy)
+        .unwrap()
+        .build()
+        .unwrap();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let outcome = evaluate_policy_inputs_with_limits(
+        root.path(),
+        &inputs,
+        &eval_options().with_resident_selected_roots([rel("main.js")]),
+        batch,
+        PolicyRegistryLimits::default(),
+        PolicyWorkspaceSource::Supplied(&workspace),
+        Some(&flow),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+    )
+    .unwrap();
+    let run = run_by_id(outcome.report(), "test.js-control-capacity");
+    assert!(
+        !run.scope().unwrap().is_resident_workspace_fallback(),
+        "{run:#?}"
+    );
+    assert!(
+        run.diagnostics().iter().any(|d| {
+            d.code().stable_label() == "code_query/control_relation_derivation_incomplete"
+            && d.execution_cause() == crate::finding::PolicyDiagnosticExecutionCause::Known(Some(
+                brokk_bifrost_rql_api::structural::results::DiagnosticExecutionCause::Budget,
+            ))
+        }),
+        "{run:#?}"
+    );
+    assert!(
+        matches!(
+            run.completion(),
+            PolicyRunCompletion::Inconclusive { .. } | PolicyRunCompletion::ProvenSubset { .. }
+        ),
+        "{run:#?}"
+    );
+    assert!(outcome.published_snapshot().is_none());
+    #[allow(clippy::disallowed_methods)]
+    let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        workspace.store().unwrap().as_ref(),
+    )
+    .read_conn()
+    .unwrap();
+    let units: i64 = conn
+        .query_row("SELECT count(*) FROM policy_units", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(units, 0);
 }

@@ -225,6 +225,7 @@ pub(crate) fn coarse_index_for_test(path: &Path) -> CoarseIndexGuard {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct IgnoreInputs {
     inputs: Vec<(PathBuf, Option<FileIdentity>)>,
+    skip_worktree_witness: Option<crate::gitblob::SkipWorktreeBoundaryWitness>,
     // The Git-visible environment this receipt was captured under. Plain data
     // fixed at capture start, not a memo: `valid()` refuses the receipt once
     // the live environment differs, and a witness hashes it.
@@ -280,6 +281,7 @@ pub struct RacyIgnoreInputTimestamp {
     /// The inputs as the refused observation saw them, so a reader can tell a
     /// merely racy receipt from one whose inputs are already proven changed.
     inputs: Vec<(PathBuf, Option<FileIdentity>)>,
+    skip_worktree_witness: Option<crate::gitblob::SkipWorktreeBoundaryWitness>,
 }
 
 impl std::fmt::Display for RacyIgnoreInputTimestamp {
@@ -334,6 +336,10 @@ impl InputReceiptUnavailable {
         racy.inputs
             .iter()
             .all(|(path, before)| stat_identity(path).is_ok_and(|now| &now == before))
+            && racy
+                .skip_worktree_witness
+                .as_ref()
+                .is_none_or(|w| w.verify_current().unwrap_or(false))
     }
 
     /// Heap bytes this refusal retains beyond its root path: the recorded
@@ -344,7 +350,11 @@ impl InputReceiptUnavailable {
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<RacyIgnoreInputTimestamp>())
             .map_or(0, |racy| {
-                racy.inputs.capacity() * std::mem::size_of::<(PathBuf, Option<FileIdentity>)>()
+                racy.skip_worktree_witness
+                    .as_ref()
+                    .map_or(0, |w| w.retained_bytes())
+                    + racy.inputs.capacity()
+                        * std::mem::size_of::<(PathBuf, Option<FileIdentity>)>()
                     + racy
                         .inputs
                         .iter()
@@ -760,6 +770,8 @@ pub(super) fn preflight(
                 inputs: inputs
                     .map(|inputs| inputs.inputs.clone())
                     .unwrap_or_default(),
+                skip_worktree_witness: inputs
+                    .and_then(|inputs| inputs.skip_worktree_witness.clone()),
             }),
         ));
     }
@@ -952,13 +964,25 @@ impl IgnoreInputs {
             path(&mut hash, &index.path);
             hash.value(&index.digest);
         }
+        if let Some(witness) = &self.skip_worktree_witness {
+            hash.field(
+                "skip_worktree_root",
+                witness.workdir().as_os_str().as_encoded_bytes(),
+            );
+            hash.value(format!("{:?}", witness.root_identity()).as_bytes());
+            for (path, state) in witness.entries() {
+                hash.value(path.as_os_str().as_encoded_bytes());
+                hash.value(format!("{state:?}").as_bytes());
+            }
+        }
         Some(hash.finish())
     }
 
     pub(crate) fn same_inputs(&self, other: &Self) -> bool {
         // Parallel discovery order is not part of the receipt. Each receipt's
         // valid() has already checked every duplicate observation individually.
-        self.selection == other.selection
+        self.skip_worktree_witness == other.skip_worktree_witness
+            && self.selection == other.selection
             && self.gitfile_discovery_root == other.gitfile_discovery_root
             && self.realpath_witnesses.iter().collect::<BTreeSet<_>>()
                 == other.realpath_witnesses.iter().collect::<BTreeSet<_>>()
@@ -975,6 +999,11 @@ impl IgnoreInputs {
     }
 
     pub(crate) fn valid(&self) -> io::Result<bool> {
+        if let Some(witness) = &self.skip_worktree_witness
+            && !witness.verify_current()?
+        {
+            return Ok(false);
+        }
         if self
             .git_env
             .is_some_and(|captured| captured != current_git_environment())
@@ -1018,6 +1047,16 @@ impl IgnoreInputs {
             .inputs
             .iter()
             .any(|(_, state)| state.as_ref().is_some_and(|state| state.racy(cutoff)))
+            || self.skip_worktree_witness.as_ref().is_some_and(|witness| {
+                witness.entries().iter().any(|(_, state)| {
+                    state
+                        .identity()
+                        .is_some_and(|identity| identity.racy(cutoff))
+                }) || witness
+                    .capture_directories()
+                    .iter()
+                    .any(|(_, identity)| identity.racy(cutoff))
+            })
         {
             return Ok(false);
         }
@@ -1055,6 +1094,16 @@ impl IgnoreInputs {
                     latest = latest.max(state.mtime_ns).max(state.ctime_ns);
                 }
             }
+            if let Some(witness) = &self.skip_worktree_witness {
+                for (_, state) in witness.entries() {
+                    if let Some(identity) = state.identity() {
+                        latest = latest.max(identity.mtime_ns).max(identity.ctime_ns);
+                    }
+                }
+                for (_, identity) in witness.capture_directories() {
+                    latest = latest.max(identity.mtime_ns).max(identity.ctime_ns);
+                }
+            }
             // The strict check reports the first refusal. Bound the wait by
             // every discovered proxy as well, so a later proxy need not incur
             // another timestamp window. Failure to sample keeps retry disabled.
@@ -1088,14 +1137,40 @@ impl IgnoreInputs {
             message,
             latest_timestamp,
             inputs,
+            skip_worktree_witness: self.skip_worktree_witness.clone(),
         })
     }
 
-    pub(crate) fn finish(self, started: SystemTime) -> io::Result<Arc<Self>> {
+    pub(crate) fn finish(mut self, started: SystemTime) -> io::Result<Arc<Self>> {
         // Like Git's racy-index timestamp rule, an input newer than the
         // enumeration cannot certify what that enumeration read. Two seconds
         // also cover coarse filesystem timestamp granularity (e.g. FAT).
         let cutoff = racy_cutoff(started)?;
+        if let Some(witness) = &self.skip_worktree_witness {
+            if !witness.verify_capture()? {
+                return Err(io::Error::other(
+                    "skip-worktree boundary changed during capture",
+                ));
+            }
+            for (path, state) in witness.entries() {
+                if let Some(identity) = state.identity()
+                    && identity.racy(cutoff)
+                {
+                    return Err(self.racy_timestamp_error(
+                        format!("racy skip-worktree boundary: {}", path.display()),
+                        identity,
+                    ));
+                }
+            }
+            for (path, identity) in witness.capture_directories() {
+                if identity.racy(cutoff) {
+                    return Err(self.racy_timestamp_error(
+                        format!("racy skip-worktree boundary directory: {}", path.display()),
+                        identity,
+                    ));
+                }
+            }
+        }
         for (path, state) in &self.inputs {
             if state.as_ref().is_some_and(|state| state.racy(cutoff)) {
                 return Err(self.racy_timestamp_error(
@@ -1155,12 +1230,22 @@ impl IgnoreInputs {
                 "ignore inputs changed during receipt capture",
             ));
         }
+        // Directory timestamp guards apply at capture only; drop them once
+        // capture is certified so retained receipts stay lean and unrelated
+        // directory churn never invalidates warm updates.
+        if let Some(witness) = &mut self.skip_worktree_witness {
+            witness.clear_capture_directories();
+        }
         Ok(Arc::new(self))
     }
 
     #[cfg(feature = "test-support")]
     pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self
+                .skip_worktree_witness
+                .as_ref()
+                .map_or(0, |w| w.retained_bytes())
             + self.pre_known_proxies.len()
                 * std::mem::size_of::<(PathBuf, (PathBuf, FileIdentity))>()
             + self.discovered_proxies.len() * std::mem::size_of::<PathBuf>()
@@ -1921,6 +2006,7 @@ pub(crate) fn git_listing_inputs(
     inputs: io::Result<IgnoreInputs>,
     directories: Result<BTreeSet<PathBuf>, String>,
     index: io::Result<IndexReceipt>,
+    skip_worktree_witness: crate::gitblob::SkipWorktreeWitnessCapture,
 ) -> io::Result<IgnoreInputs> {
     // Preserve census/index/pre-input error priority for both enumeration modes.
     // Structural failures must not be hidden by transient config failures.
@@ -1936,6 +2022,34 @@ pub(crate) fn git_listing_inputs(
         ));
     }
     inputs.index = Some(index);
+    match skip_worktree_witness {
+        crate::gitblob::SkipWorktreeWitnessCapture::None => {}
+        crate::gitblob::SkipWorktreeWitnessCapture::Ready(witness) => {
+            inputs.skip_worktree_witness = Some(witness)
+        }
+        crate::gitblob::SkipWorktreeWitnessCapture::ChangedDuringCapture { path } => {
+            return Err(io::Error::other(format!(
+                "skip-worktree boundary changed during capture: {}",
+                path.display()
+            )));
+        }
+        crate::gitblob::SkipWorktreeWitnessCapture::Unresolved { path } => {
+            return Err(io::Error::other(format!(
+                "skip-worktree boundary unresolved during capture: {}",
+                path.display()
+            )));
+        }
+        crate::gitblob::SkipWorktreeWitnessCapture::CapExceeded { observed, limit } => {
+            if crate::profiling::enabled() {
+                crate::profiling::note_with(|| {
+                    format!("skip_worktree.witness_cap_exceeded observed={observed} limit={limit}")
+                });
+            }
+            return Err(io::Error::other(format!(
+                "skip-worktree boundary witness cap exceeded: at least {observed} distinct boundaries (limit {limit})"
+            )));
+        }
+    }
     let workspace_root = root.canonicalize()?;
     for directory in directories {
         // The workspace-to-repository chain was sampled before status.
@@ -1959,8 +2073,9 @@ pub(crate) fn git_receipt(
     directories: Result<BTreeSet<PathBuf>, String>,
     started: SystemTime,
     index: io::Result<IndexReceipt>,
+    skip_worktree_witness: crate::gitblob::SkipWorktreeWitnessCapture,
 ) -> InputReceipt {
-    git_listing_inputs(root, inputs, directories, index)
+    git_listing_inputs(root, inputs, directories, index, skip_worktree_witness)
         .and_then(|inputs| inputs.finish(started))
         .map_err(|error| InputReceiptUnavailable::new(root, error))
 }
@@ -2050,6 +2165,179 @@ mod windows_tests {
 
 #[cfg(test)]
 mod witness_tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: a skip-worktree materialization must invalidate the retained receipt"
+    )]
+    fn skip_worktree_receipt_tracks_boundary_materialization() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/skip.rs"), "old").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "pkg/skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("pkg/skip.rs")).unwrap();
+        let scan =
+            crate::gitblob::working_tree_listing_with_inputs(&repo, None, None, None).unwrap();
+        let crate::gitblob::SkipWorktreeWitnessCapture::Ready(witness) = scan.skip_worktree_witness
+        else {
+            panic!("expected boundary witness")
+        };
+        let inputs = IgnoreInputs {
+            skip_worktree_witness: Some(witness),
+            ..IgnoreInputs::default()
+        };
+        let receipt = inputs
+            .finish(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(receipt.valid().unwrap());
+        std::fs::write(root.join("pkg/skip.rs"), "new").unwrap();
+        assert!(!receipt.valid().unwrap());
+        assert!(
+            crate::gitblob::all_working_tree_paths(&repo)
+                .unwrap()
+                .contains("pkg/skip.rs")
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: a racy sparse boundary refusal must detect subsequent materialization"
+    )]
+    fn racy_skip_worktree_receipt_detects_boundary_change() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/skip.rs"), "old").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["update-index", "--skip-worktree", "pkg/skip.rs"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("pkg/skip.rs")).unwrap();
+        let scan =
+            crate::gitblob::working_tree_listing_with_inputs(&repo, None, None, None).unwrap();
+        let crate::gitblob::SkipWorktreeWitnessCapture::Ready(witness) = scan.skip_worktree_witness
+        else {
+            panic!("expected boundary witness")
+        };
+        let inputs = IgnoreInputs {
+            skip_worktree_witness: Some(witness),
+            ..IgnoreInputs::default()
+        };
+        let unavailable =
+            InputReceiptUnavailable::new(root, inputs.finish(SystemTime::now()).unwrap_err());
+        assert!(unavailable.racy_timestamp().is_some());
+        assert!(unavailable.racy_inputs_unchanged());
+        std::fs::write(root.join("pkg/skip.rs"), "new").unwrap();
+        assert!(!unavailable.racy_inputs_unchanged());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13089: unrelated sibling churn must not invalidate sparse membership receipts"
+    )]
+    fn skip_worktree_receipt_survives_unrelated_directory_churn() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = crate::gitblob::test_repo::init_repo(root);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::create_dir_all(root.join("excluded/sub")).unwrap();
+        std::fs::write(root.join("root_skip.rs"), "root").unwrap();
+        std::fs::write(root.join("pkg/nested_skip.rs"), "nested").unwrap();
+        std::fs::write(root.join("excluded/sub/cone.rs"), "cone").unwrap();
+        std::fs::write(root.join("leaf_dir_skip"), "was file").unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args([
+                    "update-index",
+                    "--skip-worktree",
+                    "root_skip.rs",
+                    "pkg/nested_skip.rs",
+                    "excluded/sub/cone.rs",
+                    "leaf_dir_skip",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(root.join("root_skip.rs")).unwrap();
+        std::fs::remove_file(root.join("pkg/nested_skip.rs")).unwrap();
+        std::fs::remove_dir_all(root.join("excluded")).unwrap();
+        std::fs::remove_file(root.join("leaf_dir_skip")).unwrap();
+        std::fs::create_dir(root.join("leaf_dir_skip")).unwrap();
+
+        let scan =
+            crate::gitblob::working_tree_listing_with_inputs(&repo, None, None, None).unwrap();
+        let crate::gitblob::SkipWorktreeWitnessCapture::Ready(witness) = scan.skip_worktree_witness
+        else {
+            panic!("expected boundary witness")
+        };
+        let inputs = IgnoreInputs {
+            skip_worktree_witness: Some(witness),
+            ..IgnoreInputs::default()
+        };
+        let receipt = inputs
+            .finish(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(receipt.valid().unwrap());
+
+        // Creating and removing unrelated files in root, pkg, and leaf_dir_skip
+        // changes every directory's mtime/ctime without changing skipped state.
+        for churn in [
+            root.join("unrelated_root.tmp"),
+            root.join("pkg/unrelated_nested.tmp"),
+            root.join("leaf_dir_skip/unrelated_child.tmp"),
+        ] {
+            std::fs::write(&churn, "churn").unwrap();
+            assert!(receipt.valid().unwrap(), "churn at {}", churn.display());
+            std::fs::remove_file(&churn).unwrap();
+            assert!(receipt.valid().unwrap(), "removal at {}", churn.display());
+        }
+
+        // Materializing any absent skipped entry or replacing a leaf directory
+        // with a file must still invalidate the receipt.
+        std::fs::write(root.join("root_skip.rs"), "materialized").unwrap();
+        assert!(!receipt.valid().unwrap());
+        std::fs::remove_file(root.join("root_skip.rs")).unwrap();
+        assert!(receipt.valid().unwrap());
+
+        std::fs::write(root.join("pkg/nested_skip.rs"), "materialized").unwrap();
+        assert!(!receipt.valid().unwrap());
+        std::fs::remove_file(root.join("pkg/nested_skip.rs")).unwrap();
+        assert!(receipt.valid().unwrap());
+
+        std::fs::create_dir(root.join("excluded")).unwrap();
+        assert!(!receipt.valid().unwrap());
+        std::fs::remove_dir(root.join("excluded")).unwrap();
+        assert!(receipt.valid().unwrap());
+
+        std::fs::remove_dir(root.join("leaf_dir_skip")).unwrap();
+        std::fs::write(root.join("leaf_dir_skip"), "now a file").unwrap();
+        assert!(!receipt.valid().unwrap());
+    }
+
     use super::*;
     use crate::analyzer::project::IgnoreTestEnvironment;
     use brokk_bifrost_test_macros::hardwon;

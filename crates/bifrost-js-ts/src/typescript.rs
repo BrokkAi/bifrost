@@ -19,10 +19,7 @@ use crate::model::*;
 use crate::parse::flow_dialect_blocks_extraction;
 use crate::primary::JsTsParsedFile;
 use crate::providers::JsTsSource;
-use crate::syntax::{
-    expression_preserves_parameter_shape, function_returns_parameter_shape, inline_object_type,
-    js_program_is_external_module, parameter_name_at_index,
-};
+use crate::syntax::{inline_object_type, js_program_is_external_module};
 use crate::ts_owners::{node_text_matches, ts_parameter_name_node, ts_unwrap_expression};
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
@@ -928,19 +925,8 @@ fn ts_call_preserves_object_argument_shape(
         call,
         source,
         argument_index,
-        ts_call_object_argument_shape_preservation(anchor, call, source, argument_index),
+        TS_SHAPE_DIALECT.call_shape(anchor, call, source, argument_index),
     )
-}
-
-fn ts_source_function_preserves_parameter_shape(
-    anchor: Node<'_>,
-    source: &str,
-    function_name: &str,
-    parameter_index: usize,
-) -> ShapePreservation {
-    source_function_shape_preservation(anchor, source, function_name, |function| {
-        ts_function_node_preserves_parameter_shape(function, source, parameter_index)
-    })
 }
 
 fn ts_surface_call_object_argument<'tree>(
@@ -963,45 +949,32 @@ fn ts_surface_call_preserves_object_argument_shape(
         call,
         source,
         argument_index,
-        ts_call_object_argument_shape_preservation(anchor, call, source, argument_index),
+        TS_SHAPE_DIALECT.call_shape(anchor, call, source, argument_index),
     )
 }
 
-fn ts_call_object_argument_shape_preservation(
-    anchor: Node<'_>,
-    call: Node<'_>,
-    source: &str,
-    argument_index: usize,
-) -> ShapePreservation {
-    let Some(callee_name) = call_identifier_name(call, source) else {
-        return ShapePreservation::Unknown;
+const TS_SHAPE_DIALECT: crate::shape_preservation::ShapeDialect =
+    crate::shape_preservation::ShapeDialect {
+        boundary_kinds: &[
+            "function_declaration",
+            "function_expression",
+            "arrow_function",
+            "method_definition",
+            "class_declaration",
+            "abstract_class_declaration",
+            "interface_declaration",
+        ],
+        parameter_name: ts_parameter_name_node,
+        unwrap_expression: ts_unwrap_expression,
+        text_matches: node_text_matches,
     };
-    ts_source_function_preserves_parameter_shape(anchor, source, &callee_name, argument_index)
-}
 
 pub fn ts_function_node_preserves_parameter_shape(
     function: Node<'_>,
     source: &str,
     parameter_index: usize,
 ) -> bool {
-    let Some(parameter_name) = ts_function_parameter_name(function, source, parameter_index) else {
-        return false;
-    };
-    if function.kind() == "arrow_function"
-        && let Some(body) = function.child_by_field_name("body")
-        && ts_expression_preserves_parameter_shape(body, source, &parameter_name)
-    {
-        return true;
-    }
-    ts_function_returns_parameter_shape(function, function.id(), source, &parameter_name)
-}
-
-fn ts_function_parameter_name(
-    function: Node<'_>,
-    source: &str,
-    parameter_index: usize,
-) -> Option<String> {
-    parameter_name_at_index(function, source, parameter_index, ts_parameter_name_node)
+    TS_SHAPE_DIALECT.function_shape(function, source, parameter_index)
 }
 
 fn ts_parameter_labels(function: Node<'_>, source: &str) -> Vec<String> {
@@ -1017,44 +990,6 @@ fn ts_parameter_labels(function: Node<'_>, source: &str) -> Vec<String> {
             (!label.is_empty()).then(|| label.to_string())
         })
         .collect()
-}
-
-fn ts_function_returns_parameter_shape(
-    node: Node<'_>,
-    root_id: usize,
-    source: &str,
-    parameter_name: &str,
-) -> bool {
-    function_returns_parameter_shape(
-        node,
-        root_id,
-        |kind| {
-            matches!(
-                kind,
-                "function_declaration"
-                    | "function_expression"
-                    | "arrow_function"
-                    | "method_definition"
-                    | "class_declaration"
-                    | "abstract_class_declaration"
-                    | "interface_declaration"
-            )
-        },
-        |expression| ts_expression_preserves_parameter_shape(expression, source, parameter_name),
-    )
-}
-
-fn ts_expression_preserves_parameter_shape(
-    expression: Node<'_>,
-    source: &str,
-    parameter_name: &str,
-) -> bool {
-    expression_preserves_parameter_shape(
-        expression,
-        parameter_name,
-        ts_unwrap_expression,
-        |node, name| node_text_matches(node, source, name),
-    )
 }
 
 #[cfg(test)]
@@ -2008,7 +1943,7 @@ mod typescript_declaration_surface_tests {
         )
         .unwrap();
         assert_eq!(
-            ts_call_object_argument_shape_preservation(call, call, source, 0),
+            TS_SHAPE_DIALECT.call_shape(call, call, source, 0),
             ShapePreservation::DoesNotPreserve
         );
     }

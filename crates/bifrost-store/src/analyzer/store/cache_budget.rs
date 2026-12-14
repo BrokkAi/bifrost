@@ -168,6 +168,8 @@ pub struct StoreCacheBudget {
         Arc<std::sync::Mutex<Vec<super::rust_crates::derivation::DeriveEvent>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) rust_s1_events: Arc<std::sync::Mutex<Vec<super::rust_crates::S1Event>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_step_c_failure: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
     /// How many derivations the runtime verify switch checked and how many
     /// differed from their fresh derivation.
     pub(super) rust_derivation_verify:
@@ -245,6 +247,8 @@ impl StoreCacheBudget {
             rust_carried_reuse_stats: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             rust_s1_events: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_step_c_failure: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             rust_frontier_counts: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]

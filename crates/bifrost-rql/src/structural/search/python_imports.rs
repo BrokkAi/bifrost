@@ -442,11 +442,11 @@ fn import_contexts(
                 },
             );
         }
-        for index in (0..node.named_child_count()).rev() {
-            if let Some(child) = node.named_child(index) {
-                pending.push((child, handler_context, main_guard_context));
-            }
-        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+            node,
+            &mut pending,
+            |child| (child, handler_context, main_guard_context),
+        );
     }
     Some(contexts)
 }

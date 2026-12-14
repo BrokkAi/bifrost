@@ -43,48 +43,13 @@ use std::path::Path;
 
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::rust_facts::{RustIncludeBindingKind, RustIncludeEdgeFact};
-use brokk_bifrost_core::analyzer::usages::model::ImportKind;
 use brokk_bifrost_core::hash::HashSet;
 
 use crate::graph_support::{RustCargoRouteError, RustFactSource};
 use crate::imports::rust_crate_root_package_with;
 use crate::lexical_scope::lexical_package_at_with;
-use crate::usage_walks::{RustUsageWalks, WalkFill, Walked};
-
-/// The lexical owner route for a physical file consumed by `include!(...)`.
-///
-/// The declaration index keeps the included file's physical identity. Rust
-/// resolves its imports at the macro host, so this route carries the crate and
-/// module package that the included tokens inherit from that host.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RustIncludeRoute {
-    pub root_file: ProjectFile,
-    pub crate_package: String,
-    pub module_package: String,
-    pub host_bindings: Vec<RustIncludeHostBinding>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RustIncludeHostBinding {
-    pub local_name: String,
-    pub module_specifier: String,
-    pub imported_name: Option<String>,
-    pub module_package: String,
-    pub scope_start: usize,
-    pub kind: RustIncludeBindingKind,
-}
-
-impl RustIncludeHostBinding {
-    /// The binding shape the shared import vocabulary speaks, for the callers
-    /// that hand a host binding to a general resolver.
-    pub fn import_kind(&self) -> ImportKind {
-        match self.kind {
-            RustIncludeBindingKind::Named => ImportKind::Named,
-            RustIncludeBindingKind::Namespace => ImportKind::Namespace,
-            RustIncludeBindingKind::Glob => ImportKind::Glob,
-        }
-    }
-}
+use crate::route_cache::{RustIncludeHostBinding, RustIncludeRoute, WalkFill, Walked};
+use crate::usage_walks::RustUsageWalks;
 
 /// The include routes of one file, composed on demand.
 ///

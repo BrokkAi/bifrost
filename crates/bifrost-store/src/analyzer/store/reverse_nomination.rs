@@ -66,6 +66,17 @@ pub(super) enum ReverseTargetFrontier {
     Placed(ResolutionCompletion),
 }
 
+pub(super) enum PersistedTargetOutcome {
+    Ready(Option<(i64, i64)>),
+    Unavailable(crate::analyzer::store::resolution_selection::MissingDefinitionReason),
+    Cancelled,
+}
+pub(super) enum ReverseNominationOutcome {
+    Ready(ReverseCandidateSet),
+    Unavailable(crate::analyzer::store::resolution_selection::MissingDefinitionReason),
+    Cancelled,
+}
+
 /// Language hooks read existing indexed summaries and classify source forms.
 /// The shared caller owns traversal, selection, grouping and deduplication.
 pub(super) trait ReverseNominationHooks {
@@ -85,7 +96,7 @@ pub(super) trait ReverseNominationHooks {
         mount: &SelectedResolutionOperationMount,
         target: &CodeUnit,
         cancellation: &CancellationToken,
-    ) -> Result<Option<(i64, i64)>>;
+    ) -> Result<PersistedTargetOutcome>;
     fn overlay_routes(
         &self,
         mount: &SelectedResolutionOperationMount,
@@ -205,8 +216,16 @@ pub(super) fn nominate_reverse_target(
     cancellation: &CancellationToken,
 ) -> Result<Option<ReverseCandidateSet>> {
     Ok(
-        nominate_reverse_target_with_reason(operation, hooks, target, extra_names, cancellation)?
-            .ok(),
+        match nominate_reverse_target_with_reason(
+            operation,
+            hooks,
+            target,
+            extra_names,
+            cancellation,
+        )? {
+            ReverseNominationOutcome::Ready(set) => Some(set),
+            ReverseNominationOutcome::Unavailable(_) | ReverseNominationOutcome::Cancelled => None,
+        },
     )
 }
 
@@ -217,22 +236,23 @@ pub(super) fn nominate_reverse_target_with_reason(
     target: &CodeUnit,
     extra_names: &[String],
     cancellation: &CancellationToken,
-) -> Result<
-    std::result::Result<
-        ReverseCandidateSet,
-        crate::analyzer::store::resolution_selection::MissingDefinitionReason,
-    >,
-> {
+) -> Result<ReverseNominationOutcome> {
+    let unavailable = || {
+        if cancellation.is_cancelled() {
+            ReverseNominationOutcome::Cancelled
+        } else {
+            ReverseNominationOutcome::Unavailable(crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition)
+        }
+    };
+    if cancellation.is_cancelled() {
+        return Ok(ReverseNominationOutcome::Cancelled);
+    }
     let Some(definition) = hooks.locate_reverse_definition(target, cancellation)? else {
-        return Ok(Err(
-            crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-        ));
+        return Ok(unavailable());
     };
     let lexical = operation.ready.lexical_source();
     let Some(provenance) = lexical.semantic_provenance(definition, cancellation)? else {
-        return Ok(Err(
-            crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-        ));
+        return Ok(unavailable());
     };
     let SelectedSemanticProvenance::FragmentLocal(local) = provenance else {
         return Err(StoreError::new(
@@ -247,7 +267,13 @@ pub(super) fn nominate_reverse_target_with_reason(
     let mut overlay_locators = Vec::new();
     let coordinate = if operation.is_overlay_mount(&mount) {
         overlay_locators.extend(hooks.overlay_routes(&mount, target.identifier(), cancellation)?);
-        hooks.persisted_target(&mount, target, cancellation)?
+        match hooks.persisted_target(&mount, target, cancellation)? {
+            PersistedTargetOutcome::Ready(coordinate) => coordinate,
+            PersistedTargetOutcome::Unavailable(reason) => {
+                return Ok(ReverseNominationOutcome::Unavailable(reason));
+            }
+            PersistedTargetOutcome::Cancelled => return Ok(ReverseNominationOutcome::Cancelled),
+        }
     } else {
         Some(
             conn.prepare_cached(REVERSE_DEFINITION_SITE_SQL)?
@@ -258,11 +284,17 @@ pub(super) fn nominate_reverse_target_with_reason(
         )
     };
     let completion = match hooks.target_frontier(target, definition)? {
-        ReverseTargetFrontier::Unavailable(reason) => return Ok(Err(reason)),
+        ReverseTargetFrontier::Unavailable(reason) => {
+            return Ok(if cancellation.is_cancelled() {
+                ReverseNominationOutcome::Cancelled
+            } else {
+                ReverseNominationOutcome::Unavailable(reason)
+            });
+        }
         ReverseTargetFrontier::Placed(completion) => completion,
     };
     let Some((blob, site)) = coordinate else {
-        return Ok(Ok(ReverseCandidateSet {
+        return Ok(ReverseNominationOutcome::Ready(ReverseCandidateSet {
             locators: overlay_locators,
             names: Vec::new(),
             completion,
@@ -281,9 +313,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     let mut inventory_names = Vec::new();
     while let Some(exposure) = pending.pop() {
         if cancellation.is_cancelled() {
-            return Ok(Err(
-                crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-            ));
+            return Ok(unavailable());
         }
         if exposure.depth == 64 {
             return Err(StoreError::new("reverse export route reached depth 64"));
@@ -296,9 +326,7 @@ pub(super) fn nominate_reverse_target_with_reason(
         ));
         let step = hooks.exposure_successors(&exposure, extra_names)?;
         if cancellation.is_cancelled() {
-            return Ok(Err(
-                crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-            ));
+            return Ok(unavailable());
         }
         candidates.extend(step.candidates);
         sources.extend(step.sources);
@@ -329,9 +357,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     let mut lookup_keys = Vec::new();
     for (blob, name, scope) in sources {
         if cancellation.is_cancelled() {
-            return Ok(Err(
-                crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-            ));
+            return Ok(unavailable());
         }
         let found = hooks.source_lookup(blob, &name, scope, cancellation)?;
         candidates.extend(found.candidates);
@@ -340,9 +366,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     let Some(groups) =
         read_reverse_candidates_with_arms(operation, &lookup_keys, candidate_arms, cancellation)?
     else {
-        return Ok(Err(
-            crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-        ));
+        return Ok(unavailable());
     };
     for candidate in groups.into_iter().flatten() {
         candidates.insert((candidate.context.blob, candidate.site.get()));
@@ -350,9 +374,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     let mut root_keys = Vec::new();
     for name in &names {
         let Some(found) = hooks.root_lookup(name, cancellation)? else {
-            return Ok(Err(
-                crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-            ));
+            return Ok(unavailable());
         };
         candidates.extend(found.candidates);
         root_keys.extend(found.keys);
@@ -360,9 +382,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     let Some(groups) =
         read_reverse_candidates_with_arms(operation, &root_keys, candidate_arms, cancellation)?
     else {
-        return Ok(Err(
-            crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-        ));
+        return Ok(unavailable());
     };
     for candidate in groups.into_iter().flatten() {
         candidates.insert((candidate.context.blob, candidate.site.get()));
@@ -382,9 +402,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     let mut observations = Vec::new();
     for &(blob, site) in &candidates {
         let Some(observed) = hooks.observation_sites(blob, site, cancellation)? else {
-            return Ok(Err(
-                crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-            ));
+            return Ok(unavailable());
         };
         observations.extend(observed.into_iter().map(|site| (blob, site.get())));
     }
@@ -393,9 +411,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     locators.extend(range_locators);
     for (blob, site) in candidates {
         if cancellation.is_cancelled() {
-            return Ok(Err(
-                crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
-            ));
+            return Ok(unavailable());
         }
         locators.extend(hooks.site_locators(blob, site)?);
     }
@@ -403,7 +419,7 @@ pub(super) fn nominate_reverse_target_with_reason(
     locators.dedup();
     inventory_names.sort_unstable();
     inventory_names.dedup();
-    Ok(Ok(ReverseCandidateSet {
+    Ok(ReverseNominationOutcome::Ready(ReverseCandidateSet {
         locators,
         names: inventory_names,
         completion,

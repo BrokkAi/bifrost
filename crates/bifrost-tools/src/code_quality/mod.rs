@@ -9,7 +9,7 @@
 //! `searchtools_service.rs` (and any future caller) stay flat:
 //! `crate::code_quality::compute_cyclomatic_complexity` etc.
 
-use brokk_bifrost_core::analyzer::model::CodeUnit;
+use brokk_bifrost_core::analyzer::model::{CodeUnit, Range};
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
@@ -310,6 +310,14 @@ pub fn cyclomatic_complexity_for(analyzer: &dyn IAnalyzer, code_unit: &CodeUnit)
     cyclomatic_complexity_for_sources(std::iter::once(source.as_str()))
 }
 
+/// One function's cyclomatic score and, when the score is not a faithful scan
+/// of its body, why.
+pub(crate) struct CyclomaticScore {
+    pub unit: CodeUnit,
+    pub score: u32,
+    pub issue: Option<ComplexitySkipReason>,
+}
+
 /// Compute every function's cyclomatic complexity from one lightweight file
 /// projection and one source read. The fallback preserves support for analyzer
 /// implementations that do not expose summary projections.
@@ -325,6 +333,42 @@ pub(crate) fn cyclomatic_complexities_for_file(
             cyclomatic_complexities_from_projection(&projection, &source)
         }
         _ => cyclomatic_complexities_from_analyzer(analyzer, file),
+    }
+}
+
+pub(crate) fn cyclomatic_scores_for_file(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    projection: Option<&SummaryFileProjection>,
+) -> Vec<CyclomaticScore> {
+    match projection.zip(projection.and_then(|_| analyzer.indexed_source(file))) {
+        Some((projection, source)) => cyclomatic_scores_from_projection(file, projection, &source),
+        None => cyclomatic_scores_from_analyzer(analyzer, file),
+    }
+}
+
+/// The non-synthetic functions `file` declares, in `CodeUnit` order.
+///
+/// This is the file's declaration inventory, not a walk of its rendering
+/// hierarchy. A hierarchy is wrong for a per-file scorer in both directions:
+/// `direct_children` can cross files (Java package modules, Rust `impl`
+/// blocks for a type declared elsewhere), while the file-local hierarchy
+/// cannot reach a method whose owner is declared in another file. The
+/// inventory has each function exactly once, under the file that contains it.
+pub(crate) fn declared_functions_in_file(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    projection: Option<&SummaryFileProjection>,
+) -> Vec<CodeUnit> {
+    fn functions<'a>(units: impl Iterator<Item = &'a CodeUnit>) -> Vec<CodeUnit> {
+        units
+            .filter(|unit| !unit.is_file_scope() && unit.is_function() && !unit.is_synthetic())
+            .cloned()
+            .collect()
+    }
+    match projection {
+        Some(projection) => functions(projection.declarations.iter()),
+        None => functions(analyzer.declarations(file).iter()),
     }
 }
 
@@ -370,6 +414,107 @@ pub(crate) fn cyclomatic_complexities_from_projection(
     result
 }
 
+/// Each function is scored from its own declaration ranges. Same-file
+/// overloads share an `fq_name` but not a body, so they must not share a
+/// score.
+fn cyclomatic_scores_from_projection(
+    file: &ProjectFile,
+    projection: &SummaryFileProjection,
+    source: &str,
+) -> Vec<CyclomaticScore> {
+    projection
+        .declarations
+        .iter()
+        .filter(|unit| !unit.is_file_scope() && unit.is_function() && !unit.is_synthetic())
+        .map(|code_unit| {
+            // The ranges are sliced from `file`'s source, so they must be
+            // `file`'s own: a unit from another file would be scored from the
+            // wrong text.
+            assert_eq!(
+                code_unit.source(),
+                file,
+                "cyclomatic scoring slices one file's source with that file's units"
+            );
+            let (score, issue) = score_unit_ranges(
+                source,
+                projection
+                    .ranges
+                    .get(code_unit)
+                    .map(|ranges| ranges.as_slice()),
+            );
+            CyclomaticScore {
+                issue,
+                unit: code_unit.clone(),
+                score,
+            }
+        })
+        .collect()
+}
+
+/// Score one function from its declaration `ranges` in `source`. Same-file
+/// overloads share an `fq_name` but not a body, so each is scored from its own
+/// ranges. Missing ranges, or a range outside `source`, are unreadable.
+fn score_unit_ranges(
+    source: &str,
+    ranges: Option<&[Range]>,
+) -> (u32, Option<ComplexitySkipReason>) {
+    let mut fragments: BTreeSet<&str> = BTreeSet::new();
+    let mut unreadable = ranges.is_none_or(<[Range]>::is_empty);
+    for range in ranges.unwrap_or_default() {
+        match source.get(range.start_byte..range.end_byte) {
+            Some(fragment) => {
+                fragments.insert(fragment);
+            }
+            None => unreadable = true,
+        }
+    }
+    let (score, oversized) = scan_cyclomatic_sources(fragments.iter().copied());
+    let issue = if unreadable {
+        Some(ComplexitySkipReason::SourceUnavailable)
+    } else if oversized {
+        Some(ComplexitySkipReason::OversizedSource)
+    } else {
+        None
+    };
+    (score, issue)
+}
+
+/// The analyzer fallback, used when no summary projection is available. Each
+/// function is scored from its own declaration ranges in the file's indexed
+/// source. `get_source` may group same-name overloads, so it is never used: a
+/// file without indexed source leaves each function `SourceUnavailable`.
+fn cyclomatic_scores_from_analyzer(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+) -> Vec<CyclomaticScore> {
+    let file_source = analyzer.indexed_source(file);
+    declared_functions_in_file(analyzer, file, None)
+        .into_iter()
+        .map(|code_unit| {
+            let (score, issue) = match file_source.as_deref() {
+                Some(source) => {
+                    // The ranges are sliced from `file`'s source, so they must
+                    // be `file`'s own: a unit from another file would be
+                    // scored from the wrong text.
+                    assert_eq!(
+                        code_unit.source(),
+                        file,
+                        "cyclomatic scoring slices one file's source with that file's units"
+                    );
+                    let ranges = analyzer.ranges(&code_unit);
+                    score_unit_ranges(source, (!ranges.is_empty()).then_some(ranges.as_slice()))
+                }
+                None => (1, Some(ComplexitySkipReason::SourceUnavailable)),
+            };
+            CyclomaticScore {
+                issue,
+                unit: code_unit,
+                score,
+            }
+        })
+        .collect()
+}
+
 fn cyclomatic_complexities_from_analyzer(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
@@ -401,6 +546,25 @@ fn cyclomatic_complexity_for_sources<'a>(sources: impl Iterator<Item = &'a str>)
             .saturating_add(COMPLEXITY_KEYWORDS.find_iter(source).count() as u32)
             .saturating_add(COMPLEXITY_OPERATORS.find_iter(source).count() as u32)
     })
+}
+
+/// The score, and whether the sources were too large to scan (score 1).
+fn scan_cyclomatic_sources<'a>(sources: impl Iterator<Item = &'a str>) -> (u32, bool) {
+    let sources = sources.collect::<Vec<_>>();
+    let total_bytes = sources
+        .iter()
+        .map(|source| source.len())
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(sources.len().saturating_sub(1).saturating_mul(2));
+    if total_bytes > MAX_SOURCE_BYTES {
+        return (1, true);
+    }
+    let score = sources.iter().fold(1u32, |complexity, source| {
+        complexity
+            .saturating_add(COMPLEXITY_KEYWORDS.find_iter(source).count() as u32)
+            .saturating_add(COMPLEXITY_OPERATORS.find_iter(source).count() as u32)
+    });
+    (score, false)
 }
 
 /// Pick `candidate` when non-negative, otherwise fall back to `fallback`.
@@ -438,6 +602,7 @@ pub(crate) fn sanitize_table_cell(value: &str) -> String {
 
 mod cognitive;
 mod comment_density;
+mod complexity_rows;
 mod cyclomatic;
 pub(crate) mod dead_code_smells;
 mod exception_smells;
@@ -453,7 +618,25 @@ pub use crate::code_quality::cognitive::ComputeCognitiveComplexityParams;
 
 pub use crate::code_quality::cognitive::ComputeCognitiveComplexityResult;
 
-pub use crate::code_quality::cognitive::compute_cognitive_complexity;
+pub use crate::code_quality::cognitive::{
+    compute_cognitive_complexity, compute_cognitive_complexity_with_cancellation,
+};
+
+pub use crate::code_quality::complexity_rows::ComplexityPage;
+
+pub use crate::code_quality::complexity_rows::ComplexityParams;
+
+pub use crate::code_quality::complexity_rows::ComplexityResult;
+
+pub use crate::code_quality::complexity_rows::ComplexityScope;
+
+pub use crate::code_quality::complexity_rows::ComplexitySkipReason;
+
+pub use crate::code_quality::complexity_rows::ComplexitySkippedFile;
+
+pub use crate::code_quality::complexity_rows::ComplexitySummary;
+
+pub use crate::code_quality::complexity_rows::FunctionComplexityRow;
 
 pub use crate::code_quality::comment_density::ReportCommentDensityForCodeUnitParams;
 
@@ -471,7 +654,9 @@ pub use crate::code_quality::cyclomatic::ComputeCyclomaticComplexityParams;
 
 pub use crate::code_quality::cyclomatic::ComputeCyclomaticComplexityResult;
 
-pub use crate::code_quality::cyclomatic::compute_cyclomatic_complexity;
+pub use crate::code_quality::cyclomatic::{
+    compute_cyclomatic_complexity, compute_cyclomatic_complexity_with_cancellation,
+};
 
 pub use crate::code_quality::dead_code_smells::ReportDeadCodeAndUnusedAbstractionSmellsParams;
 

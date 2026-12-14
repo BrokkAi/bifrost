@@ -878,6 +878,13 @@ fn project_code_query_row_field<'a>(
 ) -> Option<CodeQueryRowScalarRef<'a>> {
     use CodeQueryRowScalarRef as Scalar;
     match (value, name) {
+        (CodeQueryResultValue::StructuralMatch { value }, "path") => {
+            Some(Scalar::String(&value.path))
+        }
+        (CodeQueryResultValue::Declaration { value }, "path") => Some(Scalar::String(&value.path)),
+        (CodeQueryResultValue::CallSite { value }, "path") => Some(Scalar::String(&value.path)),
+        (CodeQueryResultValue::CallShape { value }, "path") => Some(Scalar::String(&value.path)),
+        (CodeQueryResultValue::CallBinding { value }, "path") => Some(Scalar::String(&value.path)),
         (CodeQueryResultValue::StructuralMatch { value }, "id") => {
             value.id.as_deref().map(Scalar::StableId)
         }
@@ -3733,6 +3740,33 @@ fn project_code_query_row_field<'a>(
         (CodeQueryResultValue::ContractCase { value }, "complete") => {
             Some(Scalar::Boolean(value.complete))
         }
+        (CodeQueryResultValue::ValueTransfer { value }, "direction") => {
+            Some(Scalar::ConstrainedEnum(value.direction.label()))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "port") => {
+            Some(Scalar::ConstrainedEnum(value.port.label()))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "source_kind") => {
+            Some(Scalar::ConstrainedEnum(value.source.kind.label()))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "proof") => {
+            Some(Scalar::ConstrainedEnum(value.proof.label()))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "transfer_count") => {
+            Some(Scalar::Integer(value.transfers.len() as u64))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "guard_count") => {
+            Some(Scalar::Integer(value.guard_count()))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "feasibility") => {
+            Some(Scalar::ConstrainedEnum(value.feasibility.label()))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "open_count") => {
+            Some(Scalar::Integer(value.open.len() as u64))
+        }
+        (CodeQueryResultValue::ValueTransfer { value }, "complete") => {
+            Some(Scalar::Boolean(value.complete))
+        }
         (CodeQueryResultValue::BranchRelation { value }, "intervening_arms") => value
             .intervening_arms
             .map(|arms| Scalar::Integer(arms as u64)),
@@ -5046,6 +5080,9 @@ pub enum DetailedCodeQueryKey {
     ContractCase {
         case_id: String,
     },
+    ValueTransfer {
+        transfer_id: String,
+    },
     LoopRelation {
         id: String,
         procedure_id: String,
@@ -5284,7 +5321,11 @@ fn assert_row_projects_its_registered_surface(value: &CodeQueryResultValue) {
         }
         return;
     };
-    for field in domain.default_row_fields() {
+    for field in domain
+        .row_fields()
+        .iter()
+        .filter(|field| !field.explicit_only)
+    {
         // `field` itself asserts the scalar type, the nullability and the
         // value domain; reaching every registered name is what this adds.
         if let Err(error) = row.field(field.name) {
@@ -5386,6 +5427,12 @@ fn detailed_semantic_identity(
             DetailedCodeQueryDomain::ContractCase,
             DetailedCodeQueryKey::ContractCase {
                 case_id: value.case_id.clone(),
+            },
+        )),
+        CodeQueryResultValue::ValueTransfer { value } => Some((
+            DetailedCodeQueryDomain::ValueTransfer,
+            DetailedCodeQueryKey::ValueTransfer {
+                transfer_id: value.transfer_id.clone(),
             },
         )),
         CodeQueryResultValue::GuardedPath { value } => Some((
@@ -5688,6 +5735,7 @@ fn semantic_wire_id(key: &DetailedCodeQueryKey) -> Option<&str> {
         | DetailedCodeQueryKey::AssignmentRelation { .. }
         | DetailedCodeQueryKey::GuardedPath { .. }
         | DetailedCodeQueryKey::ContractCase { .. }
+        | DetailedCodeQueryKey::ValueTransfer { .. }
         | DetailedCodeQueryKey::LoopRelation { .. }
         | DetailedCodeQueryKey::Directive { .. }
         | DetailedCodeQueryKey::CppExpression { .. }

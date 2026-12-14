@@ -298,6 +298,12 @@ fn usage_answer_digest_distinguishes_coverage_and_proof_tiers() {
             hit.proof = UsageProof::Unproven;
             hit
         },
+        {
+            // Rename refuses an implied hit it would accept when spelled.
+            let mut hit = hit.clone();
+            hit.spelling = brokk_bifrost_core::analyzer::usages::model::ReferenceSpelling::Implied;
+            hit
+        },
     ] {
         query.result = FuzzyResult::success(target.clone(), [edited].into_iter().collect());
         assert_ne!(original, usage_answer_digest(&query, target));

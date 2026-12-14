@@ -3852,6 +3852,7 @@ fn legacy_usage_graph_withheld_references<
                 );
                 WithheldReference {
                     site: EdgeSite {
+                        site_kind: None,
                         file,
                         range: site.range,
                         ast_id: None,
@@ -3859,6 +3860,9 @@ fn legacy_usage_graph_withheld_references<
                     },
                     callee: WithheldCallee::Named(site.name),
                     reason: WithheldReferenceReason::LegacyUnprovenSite,
+                    // Containment-derived enclosing: never positive
+                    // owner evidence for exactly that declaration.
+                    owner_resolved: false,
                 }
             })
         })
@@ -4422,6 +4426,25 @@ fn selected_site_gap_message(
     }
 }
 
+fn usage_graph_resolution_stop(
+    analyzer: &dyn IAnalyzer,
+    cancellation: &CancellationToken,
+) -> Option<UsageGraphResult> {
+    let stop =
+        crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(cancellation)).err()?;
+    let kind = match &stop {
+        crate::result_incomplete::ResolutionPrepStop::TimeBudget => "time_budget",
+        crate::result_incomplete::ResolutionPrepStop::Cancelled => "cancelled",
+        crate::result_incomplete::ResolutionPrepStop::Unavailable(_) => "analysis_incomplete",
+    };
+    Some(unavailable_usage_graph_result(
+        analyzer,
+        &UsageGraphPathDiagnostics::default(),
+        kind,
+        stop.to_string(),
+    ))
+}
+
 type UsageGraphSiteKey = (String, usize, String, String);
 type UsageGraphEndpointPair = (DeclarationId, DeclarationId);
 type UsageGraphExactSites = HashMap<UsageGraphSiteKey, BTreeSet<UsageGraphEndpointPair>>;
@@ -4437,20 +4460,8 @@ pub(crate) fn usage_graph_at_lines(
     include_tests: bool,
     cancellation: &CancellationToken,
 ) -> UsageGraphResult {
-    if let Err(stop) =
-        crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(cancellation))
-    {
-        let kind = match &stop {
-            crate::result_incomplete::ResolutionPrepStop::TimeBudget => "time_budget",
-            crate::result_incomplete::ResolutionPrepStop::Cancelled => "cancelled",
-            crate::result_incomplete::ResolutionPrepStop::Unavailable(_) => "analysis_incomplete",
-        };
-        return unavailable_usage_graph_result(
-            analyzer,
-            &UsageGraphPathDiagnostics::default(),
-            kind,
-            stop.to_string(),
-        );
+    if let Some(result) = usage_graph_resolution_stop(analyzer, cancellation) {
+        return result;
     }
     use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::occurrences_for_file_at_lines;
 
@@ -4791,20 +4802,8 @@ pub(crate) fn usage_graph_with_passes(
     passes: &[brokk_bifrost_analysis::analyzer::languages::EdgePassEntry],
     cancellation: &CancellationToken,
 ) -> UsageGraphResult {
-    if let Err(stop) =
-        crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(cancellation))
-    {
-        let kind = match &stop {
-            crate::result_incomplete::ResolutionPrepStop::TimeBudget => "time_budget",
-            crate::result_incomplete::ResolutionPrepStop::Cancelled => "cancelled",
-            crate::result_incomplete::ResolutionPrepStop::Unavailable(_) => "analysis_incomplete",
-        };
-        return unavailable_usage_graph_result(
-            analyzer,
-            &UsageGraphPathDiagnostics::default(),
-            kind,
-            stop.to_string(),
-        );
+    if let Some(result) = usage_graph_resolution_stop(analyzer, cancellation) {
+        return result;
     }
     // One request boundary for the whole scan. The exact layer resolves every
     // file's occurrence batch through the definition resolver, and each batch
@@ -9089,7 +9088,9 @@ impl ScanUsagesPathFilter {
 /// A request may name hundreds of selectors, each of any length, so any list
 /// echoed back has to be bounded the same way or one request's `paths` becomes
 /// the whole response.
-fn bounded_scope_paths<'a>(paths: impl Iterator<Item = &'a str>) -> (Vec<String>, Option<usize>) {
+pub(crate) fn bounded_scope_paths<'a>(
+    paths: impl Iterator<Item = &'a str>,
+) -> (Vec<String>, Option<usize>) {
     let mut bounded = Vec::new();
     let mut total = 0usize;
     for path in paths {
@@ -9113,7 +9114,7 @@ pub(crate) fn truncate_scan_usages_scope_path(path: &str) -> String {
     format!("{}…", &path[..cut])
 }
 
-fn format_invalid_path_selector(raw: &str, trimmed: &str) -> String {
+pub(crate) fn format_invalid_path_selector(raw: &str, trimmed: &str) -> String {
     // Quote blank or whitespace-only entries so diagnostics preserve "" vs "   "
     // rather than collapsing to an invisible entry (#6492).
     if trimmed.is_empty() {
@@ -9303,6 +9304,22 @@ impl crate::searchtools::summaries::ReadCompleted for ClassifyTestFilesResult {
 }
 
 pub fn classify_test_files(
+    analyzer: &dyn IAnalyzer,
+    params: ClassifyTestFilesParams,
+) -> Result<ClassifyTestFilesResult, String> {
+    crate::result_incomplete::retry_rust_placement(
+        analyzer,
+        None,
+        || classify_test_files_once(analyzer, params.clone()),
+        |answer, detail| {
+            if answer.is_ok() {
+                *answer = Err(detail);
+            }
+        },
+    )
+}
+
+fn classify_test_files_once(
     analyzer: &dyn IAnalyzer,
     params: ClassifyTestFilesParams,
 ) -> Result<ClassifyTestFilesResult, String> {
@@ -9512,6 +9529,7 @@ shards:
             .build();
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let registration = register_workspace_semantic_models(
             fixture.root(),
             &catalog,
@@ -9580,6 +9598,7 @@ shards:
             .file("src/tests.rs", "pub fn sibling_helper() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let patterns = SearchSymbolPatternBatch::compile(vec!["helper".into()], false, None);
         let candidates = analyzer.search_symbol_candidates(&patterns, None);
         for (name, expected) in [
@@ -9647,6 +9666,7 @@ shards:
             .file("src/part.rs", "pub fn helper() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let part = fixture.file("src/part.rs");
         let oid = analyzer
             .live_path_snapshot()
@@ -9703,6 +9723,7 @@ shards:
             .file("perf/speed.rs", "fn main() {}\n")
             .build();
         let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        crate::engine_tests::ensure_test_analyzer_resolution(&analyzer);
         let test_only = |path: &str| {
             analyzer
                 .file_is_test_only(&fixture.file(path))

@@ -76,6 +76,20 @@ impl Read for DrainedStderr {
     }
 }
 
+impl Drop for DrainedStderr {
+    fn drop(&mut self) {
+        let text = self.text_so_far();
+        let trace = text
+            .lines()
+            .filter(|line| line.contains("[bifrost-view]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !trace.is_empty() {
+            eprintln!("server view trace:\n{trace}");
+        }
+    }
+}
+
 pub fn write_line(stdin: &mut impl Write, payload: Value) {
     writeln!(stdin, "{payload}").expect("write MCP request");
     stdin.flush().expect("flush MCP request");

@@ -662,9 +662,17 @@ impl From<ProjectFile> for UnanalyzedImportTarget {
 }
 impl std::fmt::Display for UnanalyzedImportTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.target)?;
+        write!(
+            f,
+            "{}",
+            brokk_bifrost_core::path_utils::rel_path_string(&self.target)
+        )?;
         if let Some(source) = &self.competing_source {
-            write!(f, " (conflicts with later source {source})")?;
+            write!(
+                f,
+                " (conflicts with later source {})",
+                brokk_bifrost_core::path_utils::rel_path_string(source)
+            )?;
         }
         Ok(())
     }
@@ -780,31 +788,31 @@ pub fn resolve_js_ts_binder_module(
     aliases: Option<&AliasResolver>,
 ) -> JsTsModuleResolution {
     let path = Path::new(module_specifier);
-    let (bases, ordered_count) = if module_specifier.starts_with('.') {
-        (vec![source_file.parent().join(path)], 1)
-    } else if path.is_absolute() {
-        let bases: Vec<_> = path
-            .strip_prefix(source_file.root())
-            .ok()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect();
-        let count = bases.len();
-        (bases, count)
-    } else if let Some(aliases) = aliases {
-        let mut bases = aliases.candidate_bases(source_file, module_specifier);
-        let count = bases.len();
-        bases.extend(aliases.workspace_package_bases(source_file, module_specifier));
-        (bases, count)
-    } else {
-        (Vec::new(), 0)
-    };
     let probe = BinderProbe {
         project,
         aliases,
         language,
     };
     let resolve = || -> Result<JsTsModuleResolution, ()> {
+        let (bases, ordered_count) = if module_specifier.starts_with('.') {
+            (vec![source_file.parent().join(path)], 1)
+        } else if path.is_absolute() {
+            let bases: Vec<_> = path
+                .strip_prefix(source_file.root())
+                .ok()
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect();
+            let count = bases.len();
+            (bases, count)
+        } else if let Some(aliases) = aliases {
+            let mut bases = aliases.try_candidate_bases(source_file, module_specifier)?;
+            let count = bases.len();
+            bases.extend(aliases.workspace_package_bases(source_file, module_specifier));
+            (bases, count)
+        } else {
+            (Vec::new(), 0)
+        };
         let mut earlier_non_source: Option<ProjectFile> = None;
         for base in bases.iter().take(ordered_count) {
             let mut candidates = probe.source_candidates(source_file.root(), base)?;
@@ -937,6 +945,9 @@ fn classify_js_ts_source_candidates(
 /// with the JS/TS export-usage graph so both resolvers stay in lock-step.
 /// Resolve project file edges, not binder targets. Binder-to-declaration
 /// lookups must use `resolve_js_ts_binder_module` and handle its typed states.
+/// Unavailable extended configs record an indeterminate path while retaining
+/// best-effort local alias and workspace package edges (#20978). The strict
+/// resolver and binder fail closed instead.
 pub fn resolve_js_ts_module_specifier(
     project: &dyn Project,
     source_file: &ProjectFile,
@@ -944,23 +955,49 @@ pub fn resolve_js_ts_module_specifier(
     language: Language,
     aliases: Option<&AliasResolver>,
 ) -> Vec<ProjectFile> {
-    try_resolve_js_ts_module_specifier(project, source_file, module_specifier, language, aliases)
-        .unwrap_or_default()
+    resolve_js_ts_module_specifier_with_mode(
+        project,
+        source_file,
+        module_specifier,
+        language,
+        aliases,
+        false,
+    )
+    .unwrap_or_default()
 }
 
-fn try_resolve_js_ts_module_specifier(
+pub(crate) fn try_resolve_js_ts_module_specifier(
     project: &dyn Project,
     source_file: &ProjectFile,
     module_specifier: &str,
     language: Language,
     aliases: Option<&AliasResolver>,
 ) -> Result<Vec<ProjectFile>, ()> {
-    let (files, failed_bases) = match resolve_js_ts_module_specifier_files(
+    resolve_js_ts_module_specifier_with_mode(
         project,
         source_file,
         module_specifier,
         language,
         aliases,
+        true,
+    )
+}
+
+fn resolve_js_ts_module_specifier_with_mode(
+    project: &dyn Project,
+    source_file: &ProjectFile,
+    module_specifier: &str,
+    language: Language,
+    aliases: Option<&AliasResolver>,
+    strict_config: bool,
+) -> Result<Vec<ProjectFile>, ()> {
+    let (files, failed_bases, config_unavailable) = match resolve_js_ts_module_specifier_files(
+        project,
+        source_file,
+        module_specifier,
+        language,
+        aliases,
+        strict_config,
     ) {
         Ok(result) => result,
         Err(()) => {
@@ -970,6 +1007,9 @@ fn try_resolve_js_ts_module_specifier(
             return Err(());
         }
     };
+    if config_unavailable && let Some(aliases) = aliases {
+        aliases.record_indeterminate_module_path();
+    }
     if let Some(aliases) = aliases
         && (files.is_empty() || !failed_bases.is_empty())
     {
@@ -989,19 +1029,26 @@ fn resolve_js_ts_module_specifier_files(
     module_specifier: &str,
     language: Language,
     aliases: Option<&AliasResolver>,
-) -> Result<(Vec<ProjectFile>, Vec<FailedModuleProbe>), ()> {
+    strict_config: bool,
+) -> Result<(Vec<ProjectFile>, Vec<FailedModuleProbe>, bool), ()> {
     let exts = language.extensions();
+    let mut config_unavailable = false;
     let (bases, ordered_count): (Vec<PathBuf>, usize) = if Path::new(module_specifier).is_absolute()
     {
         let Ok(base) = Path::new(module_specifier).strip_prefix(source_file.root()) else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), false));
         };
         (vec![base.to_path_buf()], 1)
     } else if !module_specifier.starts_with('.') {
         let Some(aliases) = aliases else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), false));
         };
-        let mut bases = aliases.candidate_bases(source_file, module_specifier);
+        let (mut bases, availability) =
+            aliases.candidate_bases_with_availability(source_file, module_specifier);
+        config_unavailable = availability == crate::tsconfig::ConfigInputAvailability::Unavailable;
+        if strict_config && config_unavailable {
+            return Err(());
+        }
         let count = bases.len();
         bases.extend(aliases.workspace_package_bases(source_file, module_specifier));
         (bases, count)
@@ -1023,7 +1070,7 @@ fn resolve_js_ts_module_specifier_files(
         if !candidates.is_empty() {
             candidates.sort();
             candidates.dedup();
-            return Ok((candidates, failed_bases));
+            return Ok((candidates, failed_bases, config_unavailable));
         }
         if ordinal < ordered_count
             && let Some(candidate) = foreign_language_candidate(source_file.root(), base, language)
@@ -1039,7 +1086,7 @@ fn resolve_js_ts_module_specifier_files(
                 if let Some(aliases) = aliases {
                     aliases.record_module_path_observation(language, candidate.clone(), kind);
                 }
-                return Ok((vec![candidate], failed_bases));
+                return Ok((vec![candidate], failed_bases, config_unavailable));
             }
             failed_bases.push((candidate, kind));
         }
@@ -1058,11 +1105,11 @@ fn resolve_js_ts_module_specifier_files(
             if let Some(aliases) = aliases {
                 aliases.record_module_path_observation(language, candidate.clone(), kind);
             }
-            return Ok((vec![candidate], failed_bases));
+            return Ok((vec![candidate], failed_bases, config_unavailable));
         }
         failed_bases.push((candidate, kind));
     }
-    Ok((Vec::new(), failed_bases))
+    Ok((Vec::new(), failed_bases, config_unavailable))
 }
 
 /// The scheme Node's module resolution puts in front of a builtin module name.
@@ -2072,6 +2119,394 @@ mod tests {
                     .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())),
                 expected,
                 "{source}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20757: JS/TS edge resolution can silently miss scoped directory-link candidates")]
+    fn certified_directory_link_candidate_is_absent_in_scoped_edge_resolver() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, FilesystemProject, Project, WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        use std::path::Path;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real_dir")).unwrap();
+        for name in ["helper.ts", "helper.js", "index.ts"] {
+            std::fs::write(root.join("real_dir").join(name), "export function f() {}\n").unwrap();
+        }
+        std::fs::write(
+            root.join("caller.ts"),
+            "import { f } from './link_dir/helper'; f();\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("real_dir", root.join("link_dir")).unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new("link_dir"))
+            .unwrap();
+        assert_eq!(row.reason, WorkspaceFileOmissionReason::SymlinkToDirectory);
+        assert!(row.directory_entries.is_some(), "{row:?}");
+        let scoped = FileSetProject::new(&root, vec![std::path::PathBuf::from("caller.ts")])
+            .with_omissions(listing.omissions().clone());
+        let caller = ProjectFile::new(&root, "caller.ts");
+        for (language, specifier, probe) in [
+            (
+                Language::TypeScript,
+                "./link_dir/helper",
+                "link_dir/helper.ts",
+            ),
+            (
+                Language::JavaScript,
+                "./link_dir/helper.js",
+                "link_dir/helper.js",
+            ),
+            (Language::TypeScript, "./link_dir", "link_dir/index.ts"),
+        ] {
+            assert_eq!(
+                project.lookup_literal(Path::new(probe)).1,
+                WorkspacePathKind::File
+            );
+            assert_eq!(
+                scoped.lookup_literal(Path::new(probe)).1,
+                WorkspacePathKind::Refused
+            );
+            assert!(
+                super::resolve_js_ts_module_specifier(&scoped, &caller, specifier, language, None)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#20874: scoped binder refuses exact asset targets behind certified directory symlinks"
+    )]
+    fn scoped_binder_refuses_exact_asset_behind_certified_directory_link() {
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, FilesystemProject, Project};
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/theme.css"), "body {}\n").unwrap();
+        std::fs::write(root.join("caller.ts"), "import './link_dir/theme.css';\n").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link_dir")).unwrap();
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let listing = project.all_files_with_omissions().unwrap();
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("link_dir") && o.directory_entries.is_some())
+        );
+        let scoped = FileSetProject::new(&root, vec![PathBuf::from("caller.ts")])
+            .with_omissions(listing.omissions().clone())
+            .with_project_build(Arc::clone(&project));
+        let caller = ProjectFile::new(&root, "caller.ts");
+        assert_eq!(
+            project.lookup_literal(Path::new("link_dir/theme.css")).1,
+            WorkspacePathKind::File
+        );
+        assert_eq!(
+            scoped.lookup_literal(Path::new("link_dir/theme.css")).1,
+            WorkspacePathKind::Refused
+        );
+        assert!(!scoped.admits_source_path(Path::new("link_dir/theme.css")));
+        assert_eq!(
+            scoped.lookup_literal(Path::new("link_dir")).1,
+            WorkspacePathKind::Refused
+        );
+        assert_eq!(
+            scoped.lookup_literal(Path::new("link_other/theme.css")).1,
+            WorkspacePathKind::Absent
+        );
+        assert!(matches!(
+            super::resolve_js_ts_binder_module(
+                &scoped,
+                &caller,
+                "./link_dir/theme.css",
+                Language::TypeScript,
+                None
+            ),
+            super::JsTsModuleResolution::InventoryUnavailable
+        ));
+    }
+
+    #[cfg(unix)]
+    fn symlinked_extends_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<brokk_bifrost_core::analyzer::project::FilesystemProject>,
+    ) {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(
+            root.join("src/main.ts"),
+            "import { target } from '@alias/target'; target();\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/target.ts"), "export function target() {}\n").unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":"./link/base.json"}"#,
+        )
+        .unwrap();
+        // baseUrl is relative to the extended file, so `..` selects the workspace.
+        std::fs::write(
+            root.join("data/base.json"),
+            r#"{"compilerOptions":{"baseUrl":"..","paths":{"@alias/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let project = std::sync::Arc::new(FilesystemProject::new(root).unwrap());
+        (tmp, project)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20900: a refused extended tsconfig cannot become an external import")]
+    fn scoped_symlinked_extends_makes_alias_resolution_unavailable() {
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, Project};
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        use std::sync::Arc;
+        let (tmp, live) = symlinked_extends_fixture();
+        let listing = live.all_files_with_omissions().unwrap();
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+        );
+        let scoped = Arc::new(
+            FileSetProject::new(
+                tmp.path(),
+                ["src/main.ts", "src/target.ts", "tsconfig.json"]
+                    .into_iter()
+                    .map(std::path::PathBuf::from),
+            )
+            .with_omissions(listing.omissions().clone())
+            .with_project_build(live),
+        );
+        assert_eq!(
+            scoped
+                .lookup_literal(std::path::Path::new("link/base.json"))
+                .1,
+            WorkspacePathKind::Refused
+        );
+        let source = ProjectFile::new(tmp.path(), "src/main.ts");
+        let aliases = crate::tsconfig::AliasResolver::new(scoped.clone());
+        assert!(matches!(
+            super::resolve_js_ts_binder_module(
+                scoped.as_ref(),
+                &source,
+                "@alias/target",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            super::JsTsModuleResolution::InventoryUnavailable
+        ));
+        assert!(
+            super::try_resolve_js_ts_module_specifier(
+                scoped.as_ref(),
+                &source,
+                "@alias/target",
+                Language::TypeScript,
+                Some(&aliases)
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20900: live tsconfig extends follows a contained directory symlink")]
+    fn live_symlinked_extends_resolves_alias_target() {
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        let (tmp, project) = symlinked_extends_fixture();
+        let source = ProjectFile::new(tmp.path(), "src/main.ts");
+        let target = ProjectFile::new(tmp.path(), "src/target.ts");
+        let aliases = crate::tsconfig::AliasResolver::new(project.clone());
+        assert_eq!(
+            super::resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "@alias/target",
+                Language::TypeScript,
+                Some(&aliases)
+            ),
+            super::JsTsModuleResolution::Resolved(vec![target])
+        );
+    }
+
+    #[test]
+    #[hardwon("#20900: refused extended configs retain local and package graph edges")]
+    fn refused_extends_retains_best_effort_alias_and_package_edges() {
+        use crate::tsconfig::{AliasResolver, JsTsReadAuthority};
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, FilesystemProject, Project, WorkspaceFileOmission,
+            WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+        // FileSetProject does not classify ordinary NotSupplied rows as refused
+        // probes, so this adapter supplies the denied read over the same file set.
+        struct RefusedConfigProject(FileSetProject);
+        impl Project for RefusedConfigProject {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.0.all_files_with_omissions()
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                if path == Path::new("missing/base.json") {
+                    (None, WorkspacePathKind::Refused)
+                } else {
+                    self.0.lookup_literal(path)
+                }
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>
+            {
+                self.0.read_source_snapshot_limited(file, max)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.ts"), "export {};\n").unwrap();
+        std::fs::write(root.join("src/local.ts"), "export const local = 1;\n").unwrap();
+        std::fs::write(root.join("src/package.ts"), "export const package = 1;\n").unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./missing/base.json","compilerOptions":{"paths":{"@local/*":["./src/*"]}}}"#).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"workspace-pkg","main":"src/package.ts"}"#,
+        )
+        .unwrap();
+        let live = Arc::new(FilesystemProject::new(root).unwrap());
+        let scoped = Arc::new(RefusedConfigProject(
+            FileSetProject::from_listing(
+                root,
+                [
+                    "src/main.ts",
+                    "src/local.ts",
+                    "src/package.ts",
+                    "tsconfig.json",
+                    "package.json",
+                ]
+                .map(PathBuf::from),
+                vec![WorkspaceFileOmission {
+                    path: PathBuf::from("missing/base.json"),
+                    reason: WorkspaceFileOmissionReason::NotSupplied,
+                    link_target: None,
+                    bounded: None,
+                    directory_entries: None,
+                }],
+            )
+            .with_project_build(live),
+        ));
+        assert_eq!(
+            scoped.lookup_literal(Path::new("missing/base.json")).1,
+            WorkspacePathKind::Refused
+        );
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&records);
+        let aliases = AliasResolver::new(scoped.clone()).with_configuration_read_recorder(
+            Arc::new(move |authority, _| captured.lock().unwrap().push(authority)),
+        );
+        let source = ProjectFile::new(root, "src/main.ts");
+        assert_eq!(
+            aliases.candidate_bases(&source, "@local/local"),
+            vec![PathBuf::from("src/local")]
+        );
+        for (specifier, target) in [
+            ("@local/local", "src/local.ts"),
+            ("workspace-pkg", "src/package.ts"),
+        ] {
+            records.lock().unwrap().clear();
+            assert_eq!(
+                super::resolve_js_ts_module_specifier(
+                    scoped.as_ref(),
+                    &source,
+                    specifier,
+                    Language::TypeScript,
+                    Some(&aliases)
+                ),
+                vec![ProjectFile::new(root, target)]
+            );
+            let calls = records.lock().unwrap();
+            assert!(
+                calls.iter().any(|a| matches!(
+                    a,
+                    JsTsReadAuthority::ModulePathCandidates { answer: None, .. }
+                )),
+                "{calls:?}"
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|a| matches!(a, JsTsReadAuthority::IndeterminateModulePath))
+                    .count(),
+                1,
+                "{calls:?}"
+            );
+            drop(calls);
+            assert!(matches!(
+                super::resolve_js_ts_binder_module(
+                    scoped.as_ref(),
+                    &source,
+                    specifier,
+                    Language::TypeScript,
+                    Some(&aliases)
+                ),
+                super::JsTsModuleResolution::InventoryUnavailable
+            ));
+            assert!(
+                super::try_resolve_js_ts_module_specifier(
+                    scoped.as_ref(),
+                    &source,
+                    specifier,
+                    Language::TypeScript,
+                    Some(&aliases)
+                )
+                .is_err()
             );
         }
     }

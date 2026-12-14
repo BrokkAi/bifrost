@@ -458,3 +458,66 @@ fn live_references_to_pending_retirement_are_rerooted_by_repair() {
     assert_eq!(owners[0].revision, 2);
     drop(held);
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21213: review: candidate visibility checkout ignored readiness cancellation"
+)]
+fn readiness_candidate_saturated_reader_cancels() {
+    use std::time::Duration;
+    let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+    let snapshot = snapshots(1).remove("rust").unwrap();
+    let _fence = store
+        .begin_pending_candidate_fence(&snapshot.workspace_id, &WorkspaceSnapshots::default())
+        .unwrap();
+    let (release, holder) = store.saturate_readers_for_test();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let token = crate::CancellationToken::new().with_timeout(Duration::from_secs(2));
+        let result = store.rust_pending_paths_readiness(&snapshot, &["src/lib.rs".into()], &token);
+        tx.send((result, token.is_cancelled())).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(10));
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    worker.join().unwrap();
+    let (result, cancelled) = result.expect("readiness blocked past cancellation deadline");
+    assert!(cancelled);
+    assert!(result.unwrap_err().is_cancelled());
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21213: review: candidate pin must not take a second reader from a one-slot pool"
+)]
+fn readiness_candidate_one_reader_completes() {
+    use std::time::Duration;
+    let mut store = AnalyzerStore::open_ephemeral().unwrap();
+    Arc::get_mut(&mut store.readers).unwrap().capacity = 1;
+    let store = Arc::new(store);
+    let snapshot = snapshots(1).remove("rust").unwrap();
+    let _fence = store
+        .begin_pending_candidate_fence(&snapshot.workspace_id, &WorkspaceSnapshots::default())
+        .unwrap();
+    let observed = Arc::clone(&store);
+    let before = observed.readiness_connection_counts().0;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = store.rust_pending_paths_readiness(
+            &snapshot,
+            &["src/lib.rs".into()],
+            &crate::CancellationToken::new(),
+        );
+        tx.send(result).unwrap();
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("one-slot reader deadlocked during candidate pin");
+    worker.join().unwrap();
+    assert!(!result.unwrap());
+    assert_eq!(
+        observed.readiness_connection_counts().0 - before,
+        1,
+        "candidate pin must reuse the held reader"
+    );
+}

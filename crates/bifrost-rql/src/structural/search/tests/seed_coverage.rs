@@ -4532,6 +4532,70 @@ fn static_capability_admission_declines_unknown_sources_steps_and_providers() {
 }
 
 #[test]
+fn static_capability_admission_checks_occurrences_in_roles_and_resets_after_target() {
+    let py_project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "app.py",
+            "class C:\n    items = []\n    def f(self):\n        self.items.append(1)\n",
+        )
+        .build();
+    let py_workspace = py_project.workspace_analyzer(AnalyzerConfig::default());
+    let occ_query = CodeQuery::from_sexp(
+        "(occurrences-in :class reference :role member_position (language python (call)))",
+    )
+    .unwrap();
+    assert!(static_capability_diagnostics_absent(
+        py_workspace.analyzer(),
+        &occ_query.plan
+    ));
+    let target_query = CodeQuery::from_sexp(
+        "(occurrence-target (occurrences-in :class reference :role member_position (language python (call))))",
+    )
+    .unwrap();
+    assert!(static_capability_diagnostics_absent(
+        py_workspace.analyzer(),
+        &target_query.plan
+    ));
+
+    // Once OccurrenceTarget can cross files or languages, a subsequent
+    // OccurrencesIn step has no direct verified seed language and must decline.
+    let occ_step = occ_query.plan.steps[0].clone();
+    let mut chained = target_query.plan.clone();
+    chained.steps.push(occ_step.clone());
+    assert!(!static_capability_diagnostics_absent(
+        py_workspace.analyzer(),
+        &chained
+    ));
+
+    // A Set input does not carry direct seed languages for OccurrencesIn.
+    let mut from_set =
+        CodeQuery::from_sexp("(union (language python (call)) (language python (assignment)))")
+            .unwrap()
+            .plan;
+    from_set.steps.push(occ_step);
+    assert!(!static_capability_diagnostics_absent(
+        py_workspace.analyzer(),
+        &from_set
+    ));
+
+    // Unsupported occurrence role on a direct seed provider must decline.
+    let cs_project = InlineTestProject::with_language(Language::CSharp)
+        .file(
+            "Example.cs",
+            "class Example { int x; int Read() { return x; } }\n",
+        )
+        .build();
+    let cs_workspace = cs_project.workspace_analyzer(AnalyzerConfig::default());
+    let unsupported_role =
+        CodeQuery::from_sexp("(occurrences-in :role type_operand (language csharp (identifier)))")
+            .unwrap();
+    assert!(!static_capability_diagnostics_absent(
+        cs_workspace.analyzer(),
+        &unsupported_role.plan
+    ));
+}
+
+#[test]
 fn gap_site_tracks_cross_file_matched_owner_fact() {
     let project = InlineTestProject::new()
         .file("Cargo.toml", "[package]\nname = \"owner_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
@@ -5091,6 +5155,7 @@ fn hiding_omission_with_supplied_descendant_is_unattributable_and_global() {
         root.clone(),
         [PathBuf::from("pkg/kept.py")],
         vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("pkg"),
             reason: WorkspaceFileOmissionReason::WalkError,
@@ -5248,6 +5313,7 @@ fn omitted_build_input_is_language_wide_and_unattributed() {
         root.clone(),
         [PathBuf::from("src/lib.rs")],
         vec![WorkspaceFileOmission {
+            directory_entries: None,
             link_target: None,
             path: PathBuf::from("Cargo.toml"),
             reason: WorkspaceFileOmissionReason::NotSupplied,
@@ -5555,5 +5621,767 @@ fn java_wildcard_type_tier_counts_indexed_bindings() {
             };
             assert_eq!(value.outcome == "selected", !competing, "{value:?}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20874: omitted directory-link sources cover their resolution family")]
+fn certified_directory_link_omissions_cover_language_families() {
+    use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
+        RefusalCoverage, refused_source_coverage, refused_sources,
+    };
+    use std::os::unix::fs::symlink;
+    let cases = [
+        (
+            "data/helper.js",
+            "export function helper() {}\n",
+            "src/main.ts",
+            "export function main() {}\n",
+            "typescript",
+            Language::JavaScript,
+        ),
+        (
+            "data/Helper.java",
+            "class Helper {}\n",
+            "src/Main.kt",
+            "class Main\n",
+            "kotlin",
+            Language::Java,
+        ),
+        (
+            "data/Helper.java",
+            "class Helper {}\n",
+            "src/Main.scala",
+            "class Main\n",
+            "scala",
+            Language::Java,
+        ),
+        (
+            "data/helper.h",
+            "void helper();\n",
+            "src/main.cpp",
+            "void main_fn() {}\n",
+            "cpp",
+            Language::Cpp,
+        ),
+        (
+            "data/helper.rs",
+            "pub fn helper() {}\n",
+            "src/main.rs",
+            "fn main() {}\n",
+            "rust",
+            Language::Rust,
+        ),
+        (
+            "data/helper.py",
+            "def helper(): pass\n",
+            "src/main.py",
+            "def main(): pass\n",
+            "python",
+            Language::Python,
+        ),
+        (
+            "data/helper.go",
+            "package data\nfunc helper() {}\n",
+            "src/main.go",
+            "package main\nfunc main() {}\n",
+            "go",
+            Language::Go,
+        ),
+        (
+            "data/Helper.cs",
+            "class Helper {}\n",
+            "src/Main.cs",
+            "class Main {}\n",
+            "csharp",
+            Language::CSharp,
+        ),
+        (
+            "data/helper.php",
+            "<?php function helper() {}\n",
+            "src/main.php",
+            "<?php function main_fn() {}\n",
+            "php",
+            Language::Php,
+        ),
+        (
+            "data/helper.rb",
+            "def helper; end\n",
+            "src/main.rb",
+            "def main_fn; end\n",
+            "ruby",
+            Language::Ruby,
+        ),
+    ];
+    for (target, contents, main, main_contents, language, owner) in cases {
+        let project = InlineTestProject::new()
+            .file(target, contents)
+            .file(main, main_contents)
+            .with_git()
+            .build();
+        symlink("data", project.root().join("link")).unwrap();
+        project.commit("add link");
+        let live = project.certified_project_dyn();
+        let listing = live.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == std::path::Path::new("link"))
+            .unwrap();
+        assert!(row.directory_entries.is_some(), "{target}: {row:?}");
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            live,
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let analyzer = workspace.analyzer();
+        let refused = refused_sources(analyzer);
+        let expected_path = format!(
+            "link/{}",
+            std::path::Path::new(target)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let source = refused
+            .iter()
+            .find(|source| source.path == expected_path)
+            .unwrap_or_else(|| panic!("{target}: {refused:?}"));
+        assert_eq!(source.owner, Some(owner));
+        if target == "data/helper.js" {
+            let present = BTreeSet::from([Language::TypeScript]);
+            let RefusalCoverage::Languages(languages) =
+                refused_source_coverage(source, owner, &present)
+            else {
+                panic!("expected language coverage")
+            };
+            assert_eq!(languages, vec![Language::JavaScript, Language::TypeScript]);
+        }
+        let RefusalCoverage::Languages(covered) =
+            refused_source_coverage(source, owner, &analyzer.languages())
+        else {
+            panic!("{target}: unexpected global gap")
+        };
+        let family = brokk_bifrost_analysis::analyzer::language_family::DiagnosticLanguageFamily::of_language(owner).unwrap();
+        for member in family.languages() {
+            assert!(covered.contains(member), "{target}: {covered:?}");
+        }
+        let query =
+            CodeQuery::from_json(&json!({"languages":[language], "match":{"kind":"function"}}))
+                .unwrap();
+        let gaps = plan_refused_source_gaps(analyzer, &query.plan, |_| true, None);
+        assert!(
+            gaps.paths.contains(&expected_path),
+            "{target}, {language}: {gaps:#?}"
+        );
+        let unrelated = if language == "rust" { "python" } else { "rust" };
+        let query =
+            CodeQuery::from_json(&json!({"languages":[unrelated], "match":{"kind":"function"}}))
+                .unwrap();
+        let gaps = plan_refused_source_gaps(analyzer, &query.plan, |_| true, None);
+        assert!(
+            !gaps.paths.contains(&expected_path),
+            "{target}, {unrelated}: {gaps:#?}"
+        );
+    }
+    let project = InlineTestProject::new()
+        .file("src/main.ts", "export function main() {}\n")
+        .file("data/a.js", "export function a() {}\n")
+        .file("data/b.ts", "export function b() {}\n")
+        .with_git()
+        .build();
+    symlink("data", project.root().join("link")).unwrap();
+    project.commit("add link");
+    let live = project.certified_project_dyn();
+    let listing = live.all_files_with_omissions().unwrap();
+    assert!(
+        listing
+            .omissions()
+            .iter()
+            .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+    );
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        live,
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    let refused = refused_sources(workspace.analyzer());
+    assert_eq!(
+        refused
+            .iter()
+            .filter(|source| source.path.starts_with("link/"))
+            .count(),
+        1,
+        "{refused:?}"
+    );
+}
+
+#[test]
+#[hardwon("#20874: ordinary omitted sources cover their resolution family")]
+fn ordinary_omitted_javascript_covers_typescript_seed() {
+    use brokk_bifrost_analysis::analyzer::FileSetProject;
+    use brokk_bifrost_core::analyzer::project::{
+        WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("main.ts"), "export function main() {}\n").unwrap();
+    let project = FileSetProject::from_listing(
+        root,
+        [PathBuf::from("main.ts")],
+        vec![WorkspaceFileOmission {
+            path: PathBuf::from("helper.js"),
+            reason: WorkspaceFileOmissionReason::NotSupplied,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        }],
+    )
+    .with_live_sources_subset();
+    let workspace =
+        WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(project), AnalyzerConfig::default())
+            .unwrap();
+    let query =
+        CodeQuery::from_json(&json!({"languages":["typescript"], "match":{"kind":"function"}}))
+            .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+    assert!(gaps.paths.contains(&"helper.js".to_owned()), "{gaps:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: certified directory links hid language configuration inputs")]
+fn certified_directory_link_configuration_coverage() {
+    use std::os::unix::fs::symlink;
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "typescript",
+            "src/main.ts",
+            "export function main() {}\n",
+            &[
+                "package.json",
+                "yarn.lock",
+                "tsconfig.base.json",
+                "jsconfig.json",
+            ],
+        ),
+        (
+            "rust",
+            "src/main.rs",
+            "fn main() {}\n",
+            &["Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"],
+        ),
+        (
+            "python",
+            "src/main.py",
+            "def main(): pass\n",
+            &[
+                "pyproject.toml",
+                "setup.cfg",
+                ".python-version",
+                "uv.lock",
+                "requirements.txt",
+            ],
+        ),
+        (
+            "kotlin",
+            "src/Main.kt",
+            "class Main\n",
+            &[
+                "pom.xml",
+                "build.gradle.kts",
+                "libs.versions.toml",
+                "build.sbt",
+                ".java-version",
+            ],
+        ),
+        (
+            "csharp",
+            "src/Main.cs",
+            "class Main {}\n",
+            &["Directory.Build.props", "packages.lock.json"],
+        ),
+        (
+            "ruby",
+            "src/main.rb",
+            "def main; end\n",
+            &["Gemfile", "sig/types.rbs"],
+        ),
+        (
+            "cpp",
+            "src/main.cpp",
+            "void main_fn() {}\n",
+            &["compile_commands.json", "notes.txt"],
+        ),
+        (
+            "php",
+            "src/main.php",
+            "<?php function main_fn() {}\n",
+            &["x.inc"],
+        ),
+        (
+            "go",
+            "src/main.go",
+            "package main\nfunc main() {}\n",
+            &["go.mod", "assets/data.bin"],
+        ),
+    ];
+    for &(language, main, contents, paths) in cases {
+        for path in paths.iter().copied().chain(std::iter::once("README.md")) {
+            let target = format!("data/{path}");
+            let project = InlineTestProject::new()
+                .file(main, contents)
+                .file(&target, "fixture\n")
+                .with_git()
+                .build();
+            symlink("data", project.root().join("link")).unwrap();
+            project.commit("add link");
+            let live = project.certified_project_dyn();
+            assert!(
+                live.all_files_with_omissions()
+                    .unwrap()
+                    .omissions()
+                    .iter()
+                    .any(
+                        |o| o.path == std::path::Path::new("link") && o.directory_entries.is_some()
+                    )
+            );
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                live,
+                brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+            )
+            .unwrap();
+            let query =
+                CodeQuery::from_json(&json!({"languages":[language], "match":{"kind":"function"}}))
+                    .unwrap();
+            let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+            let expected = path != "README.md" || matches!(language, "cpp" | "php" | "go");
+            assert_eq!(
+                gaps.paths.iter().any(|p| p.starts_with("link/")),
+                expected,
+                "{language} {path}: {gaps:#?}"
+            );
+            if language == "typescript" && path == "package.json" {
+                let query = CodeQuery::from_json(&json!({"match":{"kind":"function"}})).unwrap();
+                let gaps =
+                    plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+                assert!(
+                    gaps.paths.iter().any(|p| p.starts_with("link/")),
+                    "{gaps:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#20900: configuration coverage must not spill into unrelated narrowed families")]
+fn directory_link_configuration_families_do_not_overlap() {
+    use brokk_bifrost_analysis::analyzer::language_family::DiagnosticLanguageFamily;
+    use brokk_bifrost_analysis::analyzer::languages::language_support;
+    let project = InlineTestProject::new()
+        .file("src/main.ts", "export function main() {}\n")
+        .build();
+    let _workspace = project
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let root = project.root();
+    let languages = [
+        Language::Java,
+        Language::Kotlin,
+        Language::Scala,
+        Language::JavaScript,
+        Language::TypeScript,
+        Language::Rust,
+        Language::Python,
+        Language::CSharp,
+        Language::Ruby,
+    ];
+    for path in [
+        "package.json",
+        "yarn.lock",
+        "tsconfig.base.json",
+        "jsconfig.json",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "pyproject.toml",
+        "setup.cfg",
+        ".python-version",
+        "uv.lock",
+        "requirements.txt",
+        "pom.xml",
+        "build.gradle.kts",
+        "libs.versions.toml",
+        ".bifrost/jvm-toolchains.json",
+        "Directory.Build.props",
+        "packages.lock.json",
+        "Gemfile",
+        "sig/types.rbs",
+    ] {
+        let file = ProjectFile::new(root, path);
+        let families: std::collections::HashSet<_> = languages
+            .iter()
+            .filter(|language| {
+                language_support(**language)
+                    .expect("language support registered")
+                    .directory_link_entry_requires_coverage(&file)
+            })
+            .filter_map(|language| DiagnosticLanguageFamily::of_language(*language))
+            .collect();
+        assert_eq!(families.len(), 1, "{path}: {families:?}");
+    }
+    let file = ProjectFile::new(root, ".tool-versions");
+    let families: std::collections::HashSet<_> = languages
+        .iter()
+        .filter(|language| {
+            language_support(**language)
+                .unwrap()
+                .directory_link_entry_requires_coverage(&file)
+        })
+        .filter_map(|language| DiagnosticLanguageFamily::of_language(*language))
+        .collect();
+    assert_eq!(
+        families,
+        std::collections::HashSet::from([
+            DiagnosticLanguageFamily::Jvm,
+            DiagnosticLanguageFamily::Ruby
+        ])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: a shared directory link must cover both PHP includes and JS configuration")]
+fn certified_directory_link_covers_php_and_typescript() {
+    use std::os::unix::fs::symlink;
+    let project = InlineTestProject::new()
+        .file("src/main.ts", "export function main() {}\n")
+        .file("src/main.php", "<?php function main_fn() {}\n")
+        .file("data/package.json", "{}\n")
+        .file("data/x.inc", "<?php function x() {}\n")
+        .with_git()
+        .build();
+    symlink("data", project.root().join("link")).unwrap();
+    project.commit("add link");
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        project.certified_project_dyn(),
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    for language in ["php", "typescript"] {
+        let query =
+            CodeQuery::from_json(&json!({"languages":[language], "match":{"kind":"function"}}))
+                .unwrap();
+        let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+        assert!(
+            gaps.paths.iter().any(|p| p.starts_with("link/")),
+            "{language}: {gaps:#?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: shared tool version files affect both JVM and Ruby")]
+fn certified_directory_link_shared_tool_versions() {
+    use std::os::unix::fs::symlink;
+    let project = InlineTestProject::new()
+        .file("src/Main.kt", "class Main\n")
+        .file("src/main.rb", "def main; end\n")
+        .file("src/main.ts", "export function main() {}\n")
+        .file("data/.tool-versions", "java 21\nruby 3.3\n")
+        .with_git()
+        .build();
+    symlink("data", project.root().join("link")).unwrap();
+    project.commit("add link");
+    let live = project.certified_project_dyn();
+    assert!(
+        live.all_files_with_omissions()
+            .unwrap()
+            .omissions()
+            .iter()
+            .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+    );
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        live,
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    for (language, expected) in [("kotlin", true), ("ruby", true), ("typescript", false)] {
+        let query =
+            CodeQuery::from_json(&json!({"languages":[language], "match":{"kind":"function"}}))
+                .unwrap();
+        let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+        assert_eq!(
+            gaps.paths.iter().any(|p| p.starts_with("link/")),
+            expected,
+            "{language}: {gaps:#?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: unfiltered shared scope uses certified-link language coverage")]
+fn certified_directory_link_scope_with_no_language_filter() {
+    use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
+        refused_source_covers_scope, refused_sources,
+    };
+    use std::os::unix::fs::symlink;
+    let project = InlineTestProject::new()
+        .file("main.ts", "export function main() {}\n")
+        .file("main.php", "<?php function main_fn() {}\n")
+        .file("data/package.json", "{}\n")
+        .file("data/README.md", "hello\n")
+        .with_git()
+        .build();
+    symlink("data", project.root().join("link")).unwrap();
+    project.commit("add link");
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        project.certified_project_dyn(),
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    let sources = refused_sources(workspace.analyzer());
+    let present = BTreeSet::from([Language::TypeScript]);
+    for (path, expected) in [("link/package.json", true), ("link/README.md", false)] {
+        let source = sources
+            .iter()
+            .find(|s| s.path == path)
+            .unwrap_or_else(|| panic!("{sources:?}"));
+        assert!(source.via_symlink_dir().is_some());
+        assert_eq!(
+            refused_source_covers_scope(source, Language::TypeScript, &[], &present, |_| true),
+            expected,
+            "{path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: root JVM toolchains document behind a directory link needs coverage")]
+fn certified_directory_link_root_jvm_toolchains() {
+    use std::os::unix::fs::symlink;
+    let project = InlineTestProject::new()
+        .file("src/Main.kt", "class Main\n")
+        .file(
+            "data/jvm-toolchains.json",
+            r#"{"schema_version":1,"source_toolchains":[]}"#,
+        )
+        .with_git()
+        .build();
+    symlink("data", project.root().join(".bifrost")).unwrap();
+    project.commit("add link");
+    let live = project.certified_project_dyn();
+    assert!(
+        live.all_files_with_omissions()
+            .unwrap()
+            .omissions()
+            .iter()
+            .any(|o| o.path == std::path::Path::new(".bifrost") && o.directory_entries.is_some())
+    );
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        live,
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    let query = CodeQuery::from_json(&json!({"languages":["kotlin"], "match":{"kind":"function"}}))
+        .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+    assert!(
+        gaps.paths.iter().any(|p| p.starts_with(".bifrost/")),
+        "{gaps:#?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: hidden config extends targets must retain certified directory-link gaps")]
+fn certified_directory_link_workspace_config_extends_targets() {
+    use std::os::unix::fs::symlink;
+    let cases = [
+        (r#"{"extends":"./link/base.json"}"#, "base.json", None, true),
+        (r#"{"extends":"./link/base"}"#, "base", None, true),
+        (
+            r#"{"extends":"./shared.json"}"#,
+            "transitive.json",
+            Some(r#"{"extends":"./link/transitive.json"}"#),
+            true,
+        ),
+        ("{}", "unrelated.json", None, false),
+        ("{", "unrelated.txt", None, true),
+    ];
+    for (config, hidden, shared, expected) in cases {
+        let mut builder = InlineTestProject::new()
+            .file("src/main.ts", "export function main() {}\n")
+            .file("tsconfig.json", config)
+            .file(format!("data/{hidden}"), "{}")
+            .with_git();
+        if let Some(shared) = shared {
+            builder = builder.file("shared.json", shared);
+        }
+        let project = builder.build();
+        symlink("data", project.root().join("link")).unwrap();
+        project.commit("add link");
+        let live = project.certified_project_dyn();
+        assert!(
+            live.all_files_with_omissions()
+                .unwrap()
+                .omissions()
+                .iter()
+                .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+        );
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            live,
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        for language in ["typescript", "javascript"] {
+            let query =
+                CodeQuery::from_json(&json!({"languages":[language], "match":{"kind":"function"}}))
+                    .unwrap();
+            let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+            assert_eq!(
+                gaps.paths
+                    .iter()
+                    .any(|path| path == &format!("link/{hidden}")),
+                expected,
+                "{language} {config}: {gaps:#?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: request-scoped config targets coalesce and cancelled scans can retry")]
+fn directory_link_targets_share_request_and_retry_after_cancel() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_core::analyzer::outer_request::OuterRequest;
+    use brokk_bifrost_js_ts::tsconfig::WorkspaceConfigScanObserver;
+    use std::sync::Arc;
+    let project = InlineTestProject::new()
+        .file("src/main.ts", "export function main() {}\n")
+        .file("src/main.js", "export function other() {}\n")
+        .file("tsconfig.json", r#"{"extends":"./link/base.json"}"#)
+        .file("data/base.json", "{}")
+        .with_git()
+        .build();
+    std::os::unix::fs::symlink("data", project.root().join("link")).unwrap();
+    project.commit("add link");
+    let live = project.certified_project_dyn();
+    assert!(
+        live.all_files_with_omissions()
+            .unwrap()
+            .omissions()
+            .iter()
+            .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+    );
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        live,
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    let analyzer = workspace.analyzer();
+    let js =
+        CodeQuery::from_json(&json!({"languages":["javascript"], "match":{"kind":"function"}}))
+            .unwrap();
+    let ts =
+        CodeQuery::from_json(&json!({"languages":["typescript"], "match":{"kind":"function"}}))
+            .unwrap();
+    let observer = WorkspaceConfigScanObserver::new();
+    let _ = brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_sources(analyzer);
+    assert_eq!(observer.count(), 1);
+    let _ = brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_sources(analyzer);
+    assert_eq!(observer.count(), 2);
+    let request = OuterRequest::new();
+    let _scope = AnalyzerQueryScope::with_outer_request(analyzer, Arc::clone(&request));
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(plan_refused_source_gaps(analyzer, &ts.plan, |_| true, Some(&token)).cancelled);
+    assert_eq!(observer.count(), 2);
+    let mid_token = CancellationToken::new();
+    let mid = mid_token.clone();
+    observer.on_next_scan(move || mid.cancel());
+    assert!(plan_refused_source_gaps(analyzer, &ts.plan, |_| true, Some(&mid_token)).cancelled);
+    assert_eq!(observer.count(), 3);
+    for query in [&js, &ts] {
+        let gaps = plan_refused_source_gaps(analyzer, &query.plan, |_| true, None);
+        assert!(
+            !gaps.cancelled && gaps.paths.contains(&"link/base.json".to_owned()),
+            "{gaps:?}"
+        );
+    }
+    assert_eq!(observer.count(), 4);
+    request.close();
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20900: request memo cannot retain a changed host extends chain across requests")]
+fn directory_link_targets_reobserve_host_preset_across_requests() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_core::analyzer::outer_request::OuterRequest;
+    use brokk_bifrost_js_ts::tsconfig::WorkspaceConfigScanObserver;
+    use std::sync::Arc;
+    let project = InlineTestProject::new()
+        .file("src/main.ts", "export function main() {}\n")
+        .file("tsconfig.json", r#"{"extends":"preset/tsconfig.json"}"#)
+        .file("data/secret-base.json", "{}")
+        .file("data/README.md", "hi\n")
+        .file(".gitignore", "node_modules/\n")
+        .with_git()
+        .build();
+    std::os::unix::fs::symlink("data", project.root().join("link")).unwrap();
+    project.commit("add link");
+    let host_preset = project.root().join("node_modules/preset/tsconfig.json");
+    std::fs::create_dir_all(host_preset.parent().unwrap()).unwrap();
+    std::fs::write(&host_preset, "{}").unwrap();
+    // RevisionImageProject::from_tree deliberately leaves directory links uncertified (#20757, #20826).
+    let live = project.certified_project_dyn();
+    let listing = live.all_files_with_omissions().unwrap();
+    assert!(
+        listing
+            .omissions()
+            .iter()
+            .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+    );
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        live,
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    let analyzer = workspace.analyzer();
+    let generation = analyzer.project().analysis_generation();
+    let epoch = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+    let observer = WorkspaceConfigScanObserver::new();
+    let query =
+        CodeQuery::from_json(&json!({"languages":["typescript"], "match":{"kind":"function"}}))
+            .unwrap();
+    for (i, expected) in [false, true].into_iter().enumerate() {
+        if expected {
+            std::fs::write(&host_preset, r#"{"extends":"../../link/secret-base.json"}"#).unwrap();
+        }
+        let request = OuterRequest::new();
+        {
+            let _scope = AnalyzerQueryScope::with_outer_request(analyzer, Arc::clone(&request));
+            let gaps = plan_refused_source_gaps(analyzer, &query.plan, |_| true, None);
+            assert_eq!(
+                gaps.paths.contains(&"link/secret-base.json".to_owned()),
+                expected,
+                "{gaps:?}"
+            );
+        }
+        request.close();
+        assert_eq!(analyzer.project().analysis_generation(), generation);
+        assert_eq!(
+            brokk_bifrost_core::analyzer::project::analyzer_input_epoch(),
+            epoch
+        );
+        assert_eq!(observer.count(), i + 1);
     }
 }

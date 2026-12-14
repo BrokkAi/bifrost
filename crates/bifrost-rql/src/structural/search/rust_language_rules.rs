@@ -870,6 +870,20 @@ mod tests {
     use crate::structural::CodeQuerySemanticLimits;
     use brokk_bifrost_analysis::analyzer::semantic::SemanticBudget;
 
+    fn prepare_rust_for_test(workspace: &WorkspaceAnalyzer) {
+        let token = crate::cancellation::CancellationToken::new();
+        let outcome = workspace
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ),
+            "{outcome:?}"
+        );
+    }
+
     /// Run the rule under a fresh query context over `workspace`.
     fn rule_matches(
         workspace: &WorkspaceAnalyzer,
@@ -1178,6 +1192,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let snapshot = activate_poem_pack(&workspace);
         let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
@@ -1400,6 +1415,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let snapshot = activate_poem_pack(&workspace);
         let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
@@ -1542,6 +1558,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let snapshot = activate_poem_pack(&workspace);
         let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
@@ -1612,6 +1629,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let reads = |with_workspace: bool| {
             // The context reads the active model set when it is built; only
@@ -1695,6 +1713,7 @@ mod tests {
                 AnalyzerConfig::default(),
             )
             .expect("Rust workspace");
+            prepare_rust_for_test(&workspace);
             let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
             let matched = rule_matches(&workspace, &file, source);
             assert!(
@@ -1733,6 +1752,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let snapshot = activate_poem_pack(&workspace);
         let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
@@ -1772,6 +1792,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         (project, workspace)
     }
 
@@ -1897,6 +1918,7 @@ mod tests {
                 AnalyzerConfig::default(),
             )
             .expect("Rust workspace");
+            prepare_rust_for_test(&workspace);
             let snapshot = activate_poem_pack(&workspace);
             let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
@@ -1942,6 +1964,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let snapshot = activate_poem_pack(&workspace);
         let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
             workspace.analyzer(),
@@ -1985,6 +2008,7 @@ mod tests {
                 AnalyzerConfig::default(),
             )
             .expect("Rust workspace");
+            prepare_rust_for_test(&workspace);
             let snapshot = activate_poem_pack(&workspace);
             let _scope = crate::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
@@ -2020,6 +2044,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let cancellation = crate::cancellation::CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -2065,6 +2090,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .expect("Rust workspace");
+        prepare_rust_for_test(&workspace);
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let source = "pub fn handler(name: String) -> usize { name.len() }\n";
         let (_, empty) = QueryReadReceipt::capture(workspace.analyzer(), || ());

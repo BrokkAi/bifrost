@@ -4187,6 +4187,9 @@ fn cpp_incomplete_type_outcome(
             "analysis_incomplete",
             format!("internal invariant: {detail}"),
         ),
+        QueryReadIncomplete::ProviderNotPrepared => {
+            no_definition("analysis_incomplete", "external provider is not prepared")
+        }
         QueryReadIncomplete::SemanticModelsPending => no_definition(
             "analysis_incomplete",
             "semantic models selected but not published",

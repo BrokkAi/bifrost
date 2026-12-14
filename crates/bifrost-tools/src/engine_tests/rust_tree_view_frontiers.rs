@@ -85,7 +85,7 @@ impl TreeFrontierFixture {
         cache: Option<&SharedAnalyzerCache>,
     ) -> PinnedTreeView {
         let budget = brokk_bifrost_analysis::analyzer::test_support::workspace_test_budget();
-        WorkspaceAnalyzer::open_tree_view(
+        let view = WorkspaceAnalyzer::open_tree_view(
             image.clone(),
             AnalyzerConfig::default(),
             Some(&BTreeSet::from([Language::Rust])),
@@ -94,7 +94,9 @@ impl TreeFrontierFixture {
             &budget,
             &brokk_bifrost_analysis::CancellationToken::new(),
         )
-        .unwrap()
+        .unwrap();
+        prepare_rust_for_test(view.analyzer());
+        view
     }
 }
 
@@ -666,6 +668,7 @@ fn bounded_rust_listing_s1_recovery_matches_fresh_tree() {
     )
     .unwrap();
     let omissions = vec![WorkspaceFileOmission {
+        directory_entries: None,
         link_target: None,
         path: PathBuf::new(),
         reason: WorkspaceFileOmissionReason::BoundedTree,

@@ -89,6 +89,7 @@ fn interface_private_edit_matrix(referenced: bool) {
     ] {
         let fixture = interface_fixture(baseline, referenced);
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = interface_states(&workspace);
         let baseline_answers = chain_answers(&workspace);
         let path = if referenced {
@@ -102,6 +103,7 @@ fn interface_private_edit_matrix(referenced: bool) {
         );
         fixture.file(path).write(source).unwrap();
         let updated = workspace.update(&BTreeSet::from([fixture.file(path)]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let after = interface_states(&updated);
         assert_ne!(
             before["a"].id, after["a"].id,
@@ -150,6 +152,7 @@ fn interface_private_edit_matrix(referenced: bool) {
             }
         }
         let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
         assert_eq!(
             chain_answers(&updated),
             chain_answers(&fresh),
@@ -228,12 +231,14 @@ fn rust_interface_body_local_trait_and_inherent_impls_move_dependent_keys() {
         eprintln!("IMPL_CONTROL begin={edit}");
         let fixture = interface_fixture("fn private_body() {}\n", false);
         let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let before = interface_states(&workspace);
         fixture
             .file("a/src/body.rs")
             .write(format!("fn private_body() {{ {body} }}\n"))
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([fixture.file("a/src/body.rs")]));
+        crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
         let after = interface_states(&updated);
         eprintln!("IMPL_CONTROL end={edit}");
         assert_ne!(before["a"].interface, after["a"].interface, "{edit}");
@@ -255,6 +260,7 @@ fn rust_interface_existing_impl_member_addition_matches_fresh_answers() {
     let consumer = "use a::Foo; pub fn run() { Foo.x(); Foo.y(); }\n";
     let fixture = crates_fixture("b", &["a"], consumer, &[("a", &[], source)]);
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let member_target = |workspace: &WorkspaceAnalyzer, member: &str| {
         let analyzer = workspace.analyzer();
         let _scope = AnalyzerQueryScope::new(analyzer);
@@ -302,6 +308,7 @@ fn rust_interface_existing_impl_member_addition_matches_fresh_answers() {
         .write("pub struct Foo; impl Foo { pub fn x(&self) {} pub fn y(&self) {} }\n")
         .unwrap();
     let updated = workspace.update(&BTreeSet::from([fixture.file("a/src/lib.rs")]));
+    crate::engine_tests::ensure_test_analyzer_resolution(updated.analyzer());
     let after = interface_states(&updated);
     eprintln!(
         "EXISTING_IMPL_MEMBER a_interface_moved={} b_derived={}",
@@ -309,6 +316,7 @@ fn rust_interface_existing_impl_member_addition_matches_fresh_answers() {
         before["b"].id != after["b"].id
     );
     let fresh = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(fresh.analyzer());
     let target = member_target(&updated, "y");
     assert_eq!(
         target,
@@ -488,6 +496,7 @@ fn private_probe() {
         .build();
 
     let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     // Also exercise an incremental re-derivation so both initial and updated
     // summary versions are checked against the oracle.
     let mid_lib = fixture.file("mid/src/lib.rs");
@@ -497,6 +506,7 @@ fn private_probe() {
     );
     mid_lib.write(updated_mid).unwrap();
     let workspace = workspace.update(&BTreeSet::from([mid_lib]));
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
 
     let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         workspace.store().unwrap().as_ref(),
@@ -782,6 +792,7 @@ fn rust_cfg_unknown_local_imports_preserve_dependency_digests() {
     }
     let fixture = interface_fixture("fn private_body() {}", true);
     let mut workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let before = interface_states(&workspace);
     let before_surface = surface(&workspace);
     let before_output = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
@@ -800,6 +811,7 @@ fn rust_cfg_unknown_local_imports_preserve_dependency_digests() {
             .write(format!("{INTERFACE_ROOT}{body}"))
             .unwrap();
         workspace = workspace.update(&changed);
+        crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
         let after = interface_states(&workspace);
         assert_eq!(
             before_surface,
@@ -832,6 +844,7 @@ fn rust_cfg_unknown_local_imports_preserve_dependency_digests() {
     }
     fixture.file("a/src/lib.rs").write(format!("{INTERFACE_ROOT}#[cfg(unknown)] pub use crate::core::target as chosen;\nfn private_body() {{ #[cfg(unknown)] use crate::core::target as chosen; }}")).unwrap();
     workspace = workspace.update(&changed);
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let module = interface_states(&workspace);
     let module_surface = surface(&workspace);
     assert_ne!(before_surface, module_surface);
@@ -841,6 +854,7 @@ fn rust_cfg_unknown_local_imports_preserve_dependency_digests() {
     );
     fixture.file("a/src/lib.rs").write(format!("{INTERFACE_ROOT}#[cfg(unknown)] pub use crate::core::target as chosen;\nfn private_body() {{ #[cfg(unknown)] use crate::core::target as renamed; }}")).unwrap();
     workspace = workspace.update(&changed);
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     let mixed = interface_states(&workspace);
     // #15786 follow-up: renaming a local alias that shares a module-unknown
     // name can remove demand-created module Pending rows. This rare shape
@@ -858,6 +872,7 @@ fn rust_cfg_unknown_local_imports_preserve_dependency_digests() {
     );
     fixture.file("a/src/lib.rs").write(format!("{INTERFACE_ROOT}#[cfg(unknown)] pub use crate::core::target as public_alias;\nfn private_body() {{ #[cfg(unknown)] use crate::core::target as renamed; }}")).unwrap();
     workspace = workspace.update(&changed);
+    crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
     assert_ne!(
         mixed_surface,
         surface(&workspace),

@@ -118,6 +118,100 @@ pub struct CallShapeReport {
 }
 
 impl CallShapeReport {
+    /// Call-wide `(position, written_position)` per argument, aligned with
+    /// `self.arguments` (group-major emission order).
+    ///
+    /// `position` is a running counter over unnamed rows in `Ordinary`
+    /// groups across every application of a curried call, so the second
+    /// application of `f(1)(2)` continues at 1 instead of restarting at 0.
+    /// Spread rows are counted: a spread actual keeps its ordinal,
+    /// matching the single-application `argument_index` mapping the
+    /// outgoing providers used before.
+    /// `written_position` is the row's per-application `position` plus the
+    /// number of argument rows in earlier applications (a new application
+    /// starts at each `Ordinary` group; the following `Named` group keeps
+    /// that base), counting positional and keyword arguments in written
+    /// order across the whole call. Both are `None` exactly where the row
+    /// itself carries no ordinal or written position.
+    ///
+    /// The base is derived by walking the groups themselves, not only the
+    /// argument rows: an application whose `Ordinary` group is empty
+    /// (`f(1)(b = 2)`, `f(1)()(2)`) contributes no rows under that group,
+    /// but it still starts a new application, so the following `Named`
+    /// group (or next application) counts every earlier row.
+    ///
+    /// The rows themselves are unchanged: `argument_index` remains the
+    /// per-group index persisted call-binding rows use as `actual_index`.
+    pub fn call_wide_positions(&self) -> Vec<(Option<usize>, Option<usize>)> {
+        // Single ordered merge pass over the two group-major sequences:
+        // `groups` and `arguments` arrive in matching order, so one
+        // monotonic cursor over `groups` suffices — no per-group lookup
+        // table and no allocation beyond the output. Advancing the cursor
+        // visits every group up to the next argument's group, including
+        // empty `Ordinary` groups, so each started application sets the
+        // base to the row count before it (the current argument index)
+        // and following groups keep that base.
+        let mut positions = Vec::with_capacity(self.arguments.len());
+        let mut ordinal = 0usize;
+        let mut group_cursor = 0usize;
+        let mut current_group: Option<usize> = None;
+        let mut application_base = 0usize;
+        let mut last_matched_group: Option<usize> = None;
+        for (index, argument) in self.arguments.iter().enumerate() {
+            let supplies =
+                current_group.is_some_and(|group| self.groups[group].id == argument.group_id);
+            if !supplies {
+                current_group = None;
+                while group_cursor < self.groups.len() {
+                    let group = &self.groups[group_cursor];
+                    group_cursor += 1;
+                    if group.kind == ArgumentListKind::Ordinary {
+                        application_base = index;
+                    }
+                    if group.id == argument.group_id {
+                        current_group = Some(group_cursor - 1);
+                        break;
+                    }
+                }
+                match current_group {
+                    Some(group) => {
+                        debug_assert!(
+                            last_matched_group.is_none_or(|last| group >= last),
+                            "argument rows must arrive in group order"
+                        );
+                        last_matched_group = Some(group);
+                    }
+                    None => {
+                        debug_assert!(
+                            self.groups.is_empty(),
+                            "every argument row's group must appear in groups, in order"
+                        );
+                    }
+                }
+            }
+            // Rows without a group row are a single written list.
+            let (ordinary, application_base) = match current_group {
+                Some(group) => (
+                    self.groups[group].kind == ArgumentListKind::Ordinary,
+                    application_base,
+                ),
+                None => (true, 0),
+            };
+            let position = if ordinary && argument.name.is_none() {
+                let position = ordinal;
+                ordinal += 1;
+                Some(position)
+            } else {
+                None
+            };
+            let written_position = argument
+                .position
+                .map(|position| application_base + position);
+            positions.push((position, written_position));
+        }
+        positions
+    }
+
     /// Project producer-proven result slots of one written actual. The caller
     /// supplies the existing semantic argument count, never an inferred arity.
     pub fn expand_sole_argument(&mut self, count: usize) {
@@ -862,9 +956,139 @@ mod tests {
         );
     }
 
-    /// A C++ call of a function-like macro defined in the same file reports
-    /// unknown coverage and no argument rows: its source arguments are the
-    /// macro's, not the callable's.
+    /// A curried shape's call-wide positions continue across applications:
+    /// ordinals count unnamed rows (spread included) without restarting,
+    /// named rows carry no ordinal, and written positions shift by the
+    /// earlier applications' row counts. An application with an empty
+    /// `Ordinary` group still starts a new application, so a following
+    /// named-only list counts every earlier row. The per-group
+    /// `argument_index` rows keep their persisted meaning.
+    #[test]
+    fn call_wide_positions_continue_across_curried_applications() {
+        let range = Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        // `(kind, argument_count)` per group, then
+        // `(group, argument_index, name, spread, position)` per row, in
+        // group-major emission order.
+        type Row<'a> = (usize, usize, Option<&'a str>, bool, Option<usize>);
+        let shape =
+            |groups: &[(ArgumentListKind, usize)], arguments: &[Row<'_>]| -> CallShapeReport {
+                CallShapeReport {
+                    outcome: CallShapeOutcome {
+                        id: "site".to_owned(),
+                        site_id: "site".to_owned(),
+                        site_ast_id: "site-ast".to_owned(),
+                        file: file("App.scala"),
+                        range,
+                        callee_range: None,
+                        callee_name: Some("f".to_owned()),
+                        receiver_range: None,
+                        call_kind: CallKind::Function,
+                        coverage: CallShapeCoverage::Exact,
+                        callee_name_fixed_by_method_syntax: false,
+                        callee_provenance: None,
+                    },
+                    groups: groups
+                        .iter()
+                        .enumerate()
+                        .map(|(group_index, &(kind, argument_count))| ArgumentGroupRow {
+                            id: format!("group-{group_index}"),
+                            site_id: "site".to_owned(),
+                            group_index,
+                            kind,
+                            argument_count,
+                        })
+                        .collect(),
+                    arguments: arguments
+                        .iter()
+                        .map(
+                            |(group, argument_index, name, spread, position)| ArgumentRow {
+                                id: format!("group-{group}-argument-{argument_index}"),
+                                group_id: format!("group-{group}"),
+                                argument_index: *argument_index,
+                                name: name.map(str::to_owned),
+                                spread: *spread,
+                                node: None,
+                                position: *position,
+                                range,
+                            },
+                        )
+                        .collect(),
+                }
+            };
+
+        // `f(1, xs: _*)(2, b = 3)`
+        let report = shape(
+            &[
+                (ArgumentListKind::Ordinary, 2),
+                (ArgumentListKind::Ordinary, 1),
+                (ArgumentListKind::Named, 1),
+            ],
+            &[
+                (0, 0, None, false, Some(0)),
+                (0, 1, None, true, Some(1)),
+                (1, 0, None, false, Some(0)),
+                (2, 0, Some("b"), false, Some(1)),
+            ],
+        );
+        assert_eq!(
+            report.call_wide_positions(),
+            [
+                (Some(0), Some(0)),
+                (Some(1), Some(1)),
+                (Some(2), Some(2)),
+                (None, Some(3)),
+            ],
+            "ordinals and written positions are call-wide in written order"
+        );
+        assert_eq!(
+            report
+                .arguments
+                .iter()
+                .map(|argument| argument.argument_index)
+                .collect::<Vec<_>>(),
+            [0, 1, 0, 0],
+            "per-group argument_index rows are unchanged"
+        );
+
+        // `f(1)(b = 2)`: the second application's ordinary group is empty,
+        // so only its named group carries a row.
+        let report = shape(
+            &[
+                (ArgumentListKind::Ordinary, 1),
+                (ArgumentListKind::Ordinary, 0),
+                (ArgumentListKind::Named, 1),
+            ],
+            &[
+                (0, 0, None, false, Some(0)),
+                (2, 0, Some("b"), false, Some(0)),
+            ],
+        );
+        assert_eq!(
+            report.call_wide_positions(),
+            [(Some(0), Some(0)), (None, Some(1))],
+            "a named-only application still advances the written base"
+        );
+
+        // `f(1)()(2)`: a zero-argument application between two applications.
+        let report = shape(
+            &[
+                (ArgumentListKind::Ordinary, 1),
+                (ArgumentListKind::Ordinary, 0),
+                (ArgumentListKind::Ordinary, 1),
+            ],
+            &[(0, 0, None, false, Some(0)), (2, 0, None, false, Some(0))],
+        );
+        assert_eq!(
+            report.call_wide_positions(),
+            [(Some(0), Some(0)), (Some(1), Some(1))],
+            "a zero-argument application does not restart the counts"
+        );
+    }
 
     #[test]
     fn limit_bounds_per_file_enumeration() {
